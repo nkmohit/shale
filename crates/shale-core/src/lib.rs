@@ -9,7 +9,9 @@ pub mod error;
 pub mod events;
 pub mod ids;
 pub mod markdown;
+pub mod math;
 pub mod mcp;
+pub mod mermaid;
 pub mod preset;
 pub mod provider;
 pub mod theme;
@@ -27,11 +29,23 @@ pub use ids::{
     ToolCallId,
 };
 pub use markdown::{
-    MarkdownBlock, MarkdownBlockKind, split_frozen_and_tail, split_markdown_blocks,
+    MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
+    split_rich_blocks, split_rich_frozen_and_tail,
+};
+pub use math::{
+    AccentKind, MAX_MATH_DEPTH, MAX_MATH_INPUT_BYTES, MAX_MATH_TOKENS, MAX_MATRIX_CELLS, MathNode,
+    MathSegment, MathSpace, MathSpan, MathStyle, MatrixStyle, ParsedMath, find_math_spans,
+    parse_latex, parse_latex_detailed, render_inline_math_unicode, render_latex_unicode,
+    split_inline_math,
 };
 pub use mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolApprovalState, ToolCallOutput,
     ToolCallRecord,
+};
+pub use mermaid::{
+    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
+    MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_NESTING,
+    MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use preset::{AssistantPreset, builtin_presets};
 pub use provider::{
