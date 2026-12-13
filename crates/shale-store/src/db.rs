@@ -1,5 +1,6 @@
 //! Connection management: opening, pragmas, migrations, and first-run seeding.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -8,6 +9,273 @@ use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
 use crate::migrations;
+
+/// SQLite sidecar suffixes that may exist alongside the main database file.
+const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
+/// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
+/// kernel without needing an external FFI crate.
+#[cfg(unix)]
+pub(crate) const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open symlink path: {}", path.display()),
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open non-regular file: {}", path.display()),
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to use symlinked database directory: {}",
+                        dir.display()
+                    ),
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("database parent path is not a directory: {}", dir.display()),
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode();
+                // Do not chmod shared sticky directories such as /tmp.
+                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+#[cfg(unix)]
+fn prepare_private_db_file(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // Pre-create or open the database file with O_NOFOLLOW and 0o600 before
+    // SQLite opens it, eliminating both the world-readable creation window and
+    // symlink-following races. The handle is closed before Connection::open so
+    // it never interferes with SQLite's POSIX fcntl locks.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(o_nofollow_flag())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open non-regular file: {}", path.display()),
+        )));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    drop(file);
+
+    // Tighten any pre-existing sidecar files before SQLite opens them.
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let sidecar = sidecar_path(path, suffix);
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(o_nofollow_flag())
+            .open(&sidecar)
+        {
+            Ok(f) => {
+                if !f.metadata()?.is_file() {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to open non-regular file: {}", sidecar.display()),
+                    )));
+                }
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_db_and_sidecar_permissions(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Use symlink_metadata + set_permissions (chmod) rather than open/close so
+    // we do not disturb POSIX fcntl locks held by the live SQLite connection.
+    let mut candidates = Vec::with_capacity(1 + SQLITE_SIDECAR_SUFFIXES.len());
+    candidates.push(path.to_path_buf());
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        candidates.push(sidecar_path(path, suffix));
+    }
+    for candidate in candidates {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlink path: {}", candidate.display()),
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to use non-regular file: {}", candidate.display()),
+                )));
+            }
+            Ok(meta) => {
+                if (meta.permissions().mode() & 0o777) != 0o600 {
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Writes `contents` to `path` with owner-only permissions (`0o600` on Unix),
+/// refusing to follow or overwrite symbolic links.
+pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
+    let path = path.as_ref();
+    reject_symlink_or_non_file(path)?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(o_nofollow_flag());
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to write non-regular file: {}", path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    file.flush()?;
+    Ok(())
+}
 
 /// Pragmas applied to every connection on open.
 const CONNECTION_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
@@ -52,16 +320,29 @@ impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     ///
     /// The special path `:memory:` opens a private in-memory database.
+    /// On Unix, parent directories are hardened to `0o700`, the database file
+    /// and any WAL/SHM sidecars are hardened to `0o600`, and symlink targets
+    /// are rejected.
     pub fn open(path: impl AsRef<Path>, secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {
             return Self::open_in_memory(secrets);
         }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
+        reject_symlink_or_non_file(path)?;
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+        }
+        #[cfg(unix)]
+        prepare_private_db_file(path)?;
+
         let conn = Connection::open(path)?;
-        Self::init(conn, secrets, Some(path.to_path_buf()))
+        let store = Self::init(conn, secrets, Some(path.to_path_buf()))?;
+        #[cfg(unix)]
+        tighten_db_and_sidecar_permissions(path)?;
+        Ok(store)
     }
 
     /// Opens a private in-memory database (tests and headless tooling).
