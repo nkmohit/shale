@@ -6,12 +6,32 @@ use shale_core::mcp::{ToolApprovalState, ToolCallRecord};
 use shale_core::provider::ModelParams;
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
+use crate::error::ProviderError;
+
 /// Prefix of provider call ids synthesized by Shale (never echoed to providers
 /// that mint their own ids).
 pub const SYNTHETIC_CALL_PREFIX: &str = "shale_call_";
 
-/// Maximum decoded size of a text attachment inlined into a prompt.
-const MAX_INLINE_TEXT_BYTES: usize = 512 * 1024;
+/// Strict allowlist of inline image MIME types accepted in vision payloads.
+pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Maximum decoded byte size of a single inline image attachment (20 MiB).
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Maximum base64-encoded length corresponding to [`MAX_IMAGE_BYTES`].
+pub const MAX_IMAGE_BASE64_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+
+/// Maximum decoded size of a text attachment inlined into a prompt (512 KiB).
+pub const MAX_INLINE_TEXT_BYTES: usize = 512 * 1024;
+
+/// Maximum base64-encoded prefix decoded for a text attachment.
+const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_BYTES.div_ceil(3) * 4;
+
+/// Maximum accumulated JSON argument bytes per streamed tool call (512 KiB).
+pub const MAX_TOOL_CALL_ARG_BYTES: usize = 512 * 1024;
+
+/// Maximum number of concurrent tool calls accepted in a single assistant turn.
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 
 /// Returns the provider call id of a record, synthesizing a stable one if absent.
 pub(crate) fn call_id(record: &ToolCallRecord) -> String {
@@ -68,44 +88,205 @@ pub(crate) fn object_schema(schema: &Value) -> Value {
     }
 }
 
-/// An inline image extracted from an attachment.
+/// An inline image extracted from a validated attachment.
 pub(crate) struct InlineImage<'a> {
-    pub mime_type: &'a str,
+    pub mime_type: &'static str,
     pub data_base64: &'a str,
 }
 
-/// Returns inline image data for image attachments carrying base64 data.
-pub(crate) fn inline_image(att: &Attachment) -> Option<InlineImage<'_>> {
+fn canonical_image_mime(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some("image/png");
+    }
+    ALLOWED_IMAGE_MIMES
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+/// Validates and extracts inline image data for image attachments carrying base64 data.
+///
+/// Enforces [`ALLOWED_IMAGE_MIMES`], [`MAX_IMAGE_BYTES`], and valid base64 encoding.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if an image attachment has a disallowed
+/// MIME type, exceeds 20 MiB, or carries malformed base64 data.
+pub(crate) fn inline_image(att: &Attachment) -> Result<Option<InlineImage<'_>>, ProviderError> {
     if att.kind != AttachmentKind::Image {
+        return Ok(None);
+    }
+    let Some(data) = att.data_base64.as_deref().map(str::trim) else {
+        return Ok(None);
+    };
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let Some(mime) = canonical_image_mime(&att.mime_type) else {
+        return Err(ProviderError::InvalidConfig(format!(
+            "unsupported image MIME type `{}` (allowed: {})",
+            sanitize_label(&att.mime_type),
+            ALLOWED_IMAGE_MIMES.join(", ")
+        )));
+    };
+    if att.size_bytes > MAX_IMAGE_BYTES as u64 || data.len() > MAX_IMAGE_BASE64_BYTES {
+        return Err(ProviderError::InvalidConfig(format!(
+            "image attachment `{}` exceeds the {} MiB limit",
+            sanitize_label(&att.name),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    if data
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ProviderError::InvalidConfig(format!(
+            "image attachment `{}` contains invalid whitespace or control characters in base64 data",
+            sanitize_label(&att.name)
+        )));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| {
+            ProviderError::InvalidConfig(format!(
+                "image attachment `{}` contains invalid base64 data",
+                sanitize_label(&att.name)
+            ))
+        })?;
+    if decoded.len() > MAX_IMAGE_BYTES {
+        return Err(ProviderError::InvalidConfig(format!(
+            "image attachment `{}` exceeds the {} MiB limit",
+            sanitize_label(&att.name),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(Some(InlineImage {
+        mime_type: mime,
+        data_base64: data,
+    }))
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn code_fence_lang(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "sh" | "bash" | "zsh" => "bash",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "java" => "java",
+        "xml" => "xml",
+        _ => "",
+    }
+}
+
+/// Returns a backtick fence strictly longer than any contiguous backtick run in `content`.
+fn safe_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            run += 1;
+            if run > max_run {
+                max_run = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+/// Returns a structured fenced context block for file / snippet attachments
+/// carrying UTF-8 base64 data.
+///
+/// Decodes at most [`MAX_INLINE_TEXT_BYTES`] bytes so huge files cannot exhaust
+/// memory; oversized text attachments are truncated cleanly on a UTF-8 boundary.
+pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
+    if att.kind == AttachmentKind::Image {
         return None;
     }
     let data = att.data_base64.as_deref()?.trim();
     if data.is_empty() {
         return None;
     }
-    let mime = if att.mime_type.is_empty() {
-        "image/png"
+    let truncated = data.len() > MAX_INLINE_TEXT_BASE64_BYTES;
+    let bytes = if truncated {
+        // Decode only a bounded 4-byte-aligned prefix without allocating for the full payload.
+        let prefix_len = (MAX_INLINE_TEXT_BASE64_BYTES / 4) * 4;
+        let mut decoded = base64::engine::general_purpose::STANDARD
+            .decode(&data[..prefix_len])
+            .ok()?;
+        if decoded.len() > MAX_INLINE_TEXT_BYTES {
+            decoded.truncate(MAX_INLINE_TEXT_BYTES);
+        }
+        decoded
     } else {
-        att.mime_type.as_str()
+        let mut decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?;
+        if decoded.len() > MAX_INLINE_TEXT_BYTES {
+            decoded.truncate(MAX_INLINE_TEXT_BYTES);
+        }
+        decoded
     };
-    Some(InlineImage {
-        mime_type: mime,
-        data_base64: data,
-    })
-}
-
-/// Returns inlined text for file / snippet attachments carrying UTF-8 base64 data.
-pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
-    if att.kind == AttachmentKind::Image {
+    // Reject binary payloads containing NUL bytes.
+    if bytes.contains(&0) {
         return None;
     }
-    let data = att.data_base64.as_deref()?.trim();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .ok()
-        .filter(|b| b.len() <= MAX_INLINE_TEXT_BYTES)?;
-    let text = String::from_utf8(bytes).ok()?;
-    Some(format!("[Attachment: {}]\n{}", att.name, text))
+    let text = if truncated {
+        // Trim any trailing incomplete UTF-8 sequence caused by slicing mid-codepoint.
+        match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_owned(),
+            Err(err) if err.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..err.valid_up_to()])
+                    .ok()?
+                    .to_owned()
+            }
+            Err(_) => return None,
+        }
+    } else {
+        String::from_utf8(bytes).ok()?
+    };
+
+    let name = sanitize_label(&att.name);
+    let lang = code_fence_lang(&name);
+    let fence = safe_fence(&text);
+    let body = if truncated || att.size_bytes > MAX_INLINE_TEXT_BYTES as u64 {
+        format!(
+            "{text}\n[truncated — attachment exceeded {} KiB limit]",
+            MAX_INLINE_TEXT_BYTES / 1024
+        )
+    } else {
+        text
+    };
+    Some(format!(
+        "[Attachment: {name}]\n{fence}{lang}\n{body}\n{fence}"
+    ))
 }
 
 /// Combined system prompt: `params.system_prompt` followed by any system-role messages.

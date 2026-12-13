@@ -4,6 +4,8 @@
 //! are either a single JSON body or a `text/event-stream` carrying zero or
 //! more server messages followed by the response to the request.
 
+use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -28,6 +30,54 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn authority_has_at(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_multicast()
+        }
+    }
+}
+
+fn is_blocked_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.aws.internal"
+            | "instance-data"
+            | "169.254.169.254"
+    )
 }
 
 /// Incremental parser for `text/event-stream` bodies.
@@ -136,25 +186,69 @@ pub struct HttpTransport {
     events: mpsc::UnboundedSender<TransportEvent>,
 }
 
+impl fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut safe_url = self.url.clone();
+        if safe_url.query().is_some() {
+            safe_url.set_query(Some("[REDACTED]"));
+        }
+        let header_names: Vec<&str> = self.base_headers.keys().map(HeaderName::as_str).collect();
+        let state = lock(&self.state);
+        f.debug_struct("HttpTransport")
+            .field("url", &safe_url.as_str())
+            .field("header_names", &header_names)
+            .field("has_session_id", &state.session_id.is_some())
+            .field("protocol_version", &state.protocol_version)
+            .finish()
+    }
+}
+
 impl HttpTransport {
     /// Validates the endpoint and headers and builds the HTTP client.
     pub fn new(
-        url: &str,
+        raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
         events: mpsc::UnboundedSender<TransportEvent>,
     ) -> McpResult<Self> {
-        let url = Url::parse(url)
+        if has_control_chars(raw_url) {
+            return Err(McpError::InvalidConfig(
+                "server URL must not contain control characters".into(),
+            ));
+        }
+        let trimmed = raw_url.trim();
+        let url = Url::parse(trimmed)
             .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(McpError::InvalidConfig(
                 "server URL must use http:// or https://".into(),
             ));
         }
+        if !url.username().is_empty() || url.password().is_some() || authority_has_at(trimmed) {
+            return Err(McpError::InvalidConfig(
+                "server URL must not embed credentials; use an Authorization header".into(),
+            ));
+        }
         if url.host_str().is_none() {
             return Err(McpError::InvalidConfig("server URL has no host".into()));
         }
+        if is_blocked_host(&url) {
+            return Err(McpError::InvalidConfig(
+                "server URL points to a blocked link-local, unspecified, or metadata address"
+                    .into(),
+            ));
+        }
         let mut base_headers = HeaderMap::new();
         for (name, value) in headers {
+            if name.is_empty() || has_control_chars(name) {
+                return Err(McpError::InvalidConfig(
+                    "header name must not be empty or contain control characters".into(),
+                ));
+            }
+            if has_control_chars(value) {
+                return Err(McpError::InvalidConfig(format!(
+                    "header `{name}` value must not contain control characters"
+                )));
+            }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| McpError::InvalidConfig(format!("invalid header name `{name}`")))?;
             let mut value = HeaderValue::from_str(value).map_err(|_| {
@@ -181,6 +275,28 @@ impl HttpTransport {
     #[must_use]
     pub fn session_id(&self) -> Option<String> {
         lock(&self.state).session_id.clone()
+    }
+
+    fn scrub_secrets(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for value in self.base_headers.values() {
+            if let Ok(raw) = value.to_str() {
+                let raw = raw.trim();
+                if raw.len() >= 4 {
+                    out = out.replace(raw, "[REDACTED]");
+                }
+                if let Some(token) = raw
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw.strip_prefix("bearer "))
+                {
+                    let token = token.trim();
+                    if token.len() >= 4 {
+                        out = out.replace(token, "[REDACTED]");
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
@@ -224,7 +340,7 @@ impl HttpTransport {
             StatusCode::NOT_FOUND if had_session => Err(McpError::SessionExpired),
             StatusCode::UNAUTHORIZED => Err(McpError::Unauthorized),
             _ => {
-                let snippet = read_snippet(response).await;
+                let snippet = self.scrub_secrets(&read_snippet(response).await);
                 Err(McpError::HttpStatus {
                     status: status.as_u16(),
                     body: snippet,

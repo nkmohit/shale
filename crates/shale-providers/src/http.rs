@@ -53,12 +53,57 @@ impl BaseUrl {
     }
 }
 
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn authority_has_at(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_multicast()
+        }
+    }
+}
+
+fn is_blocked_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_blocked_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_blocked_ip(IpAddr::V6(ip)),
+        Some(url::Host::Domain(d)) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "metadata.google.internal"
+                    | "metadata.goog"
+                    | "metadata.aws.internal"
+                    | "instance-data"
+                    | "169.254.169.254"
+            )
+        }
+        None => true,
+    }
+}
+
 fn classify_host(url: &Url) -> HostClass {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => {
-            let d = d.to_ascii_lowercase();
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
             if d == "localhost" || d.ends_with(".localhost") {
                 HostClass::Loopback
             } else if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
@@ -74,26 +119,41 @@ fn classify_host(url: &Url) -> HostClass {
 fn classify_ip(ip: IpAddr) -> HostClass {
     match ip {
         IpAddr::V4(v4) if v4.is_loopback() => HostClass::Loopback,
-        IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => HostClass::Private,
-        IpAddr::V6(v6) if v6.is_loopback() => HostClass::Loopback,
-        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => HostClass::Private,
-        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => HostClass::Private,
+        IpAddr::V4(v4) if v4.is_private() => HostClass::Private,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_ip(IpAddr::V4(v4));
+            }
+            if v6.is_loopback() {
+                HostClass::Loopback
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                HostClass::Private
+            } else {
+                HostClass::Public
+            }
+        }
         _ => HostClass::Public,
     }
 }
 
 /// Validates and normalizes a provider base URL.
 ///
-/// Rules: must parse; scheme `http`/`https`; no embedded credentials, query,
-/// or fragment; plain `http` is only allowed for loopback hosts, or for
-/// private-network hosts when the provider is local (Ollama / LM Studio) or no
-/// API key would be sent.
+/// Rules: must parse; no control characters; scheme `http`/`https`; no
+/// embedded credentials, query, or fragment; no link-local, unspecified,
+/// multicast, or cloud metadata addresses; plain `http://` is only allowed for
+/// loopback hosts, or for private-network LAN hosts on local providers
+/// (Ollama / LM Studio). All non-loopback custom endpoints require `https://`.
 pub(crate) fn validate_base_url(
     kind: ProviderKind,
     raw: &str,
-    has_key: bool,
+    _has_key: bool,
 ) -> Result<BaseUrl, ProviderError> {
     let label = kind.display_name();
+    if has_control_chars(raw) {
+        return Err(ProviderError::InvalidConfig(format!(
+            "{label}: base URL must not contain control characters"
+        )));
+    }
     let trimmed = raw.trim();
     let candidate = if trimmed.is_empty() {
         kind.default_base_url()
@@ -115,7 +175,7 @@ pub(crate) fn validate_base_url(
             )));
         }
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if !url.username().is_empty() || url.password().is_some() || authority_has_at(candidate) {
         return Err(ProviderError::InvalidConfig(format!(
             "{label}: base URL must not embed credentials; store the key in the keychain"
         )));
@@ -130,16 +190,21 @@ pub(crate) fn validate_base_url(
             "{label}: base URL has no host"
         )));
     }
+    if is_blocked_host(&url) {
+        return Err(ProviderError::InvalidConfig(format!(
+            "{label}: base URL points to a blocked link-local, unspecified, or metadata address"
+        )));
+    }
     let host_class = classify_host(&url);
     if url.scheme() == "http" {
         let allowed = match host_class {
             HostClass::Loopback => true,
-            HostClass::Private => kind.is_local() || !has_key,
+            HostClass::Private => kind.is_local(),
             HostClass::Public => false,
         };
         if !allowed {
             return Err(ProviderError::InvalidConfig(format!(
-                "{label}: plain http:// is only allowed for loopback or local-network servers; use https://"
+                "{label}: plain http:// is only allowed for loopback endpoints; use https://"
             )));
         }
     }
@@ -501,6 +566,14 @@ mod tests {
                 "http://192.168.1.5:8000/v1",
                 false
             )
+            .is_err()
+        );
+        assert!(
+            validate_base_url(
+                ProviderKind::OpenAiCompatible,
+                "https://192.168.1.5:8000/v1",
+                false
+            )
             .is_ok()
         );
         assert!(
@@ -510,6 +583,42 @@ mod tests {
                 true
             )
             .is_err()
+        );
+        assert!(
+            validate_base_url(
+                ProviderKind::OpenAiCompatible,
+                "https://169.254.169.254/latest/meta-data",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_base_url(
+                ProviderKind::OpenAiCompatible,
+                "https://[fe80::1]/v1",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_base_url(
+                ProviderKind::OpenAiCompatible,
+                "http://0.0.0.0:8000/v1",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_base_url(ProviderKind::OpenAiCompatible, "http://[::]:8000/v1", false)
+                .is_err()
+        );
+        assert!(
+            validate_base_url(
+                ProviderKind::OpenAiCompatible,
+                "http://[::1]:8000/v1",
+                false
+            )
+            .is_ok()
         );
         assert!(validate_base_url(ProviderKind::Ollama, "http://192.168.1.5:11434", false).is_ok());
         assert!(

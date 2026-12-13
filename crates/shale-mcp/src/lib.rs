@@ -17,9 +17,10 @@ pub mod output;
 pub mod stdio;
 pub mod transport;
 
-pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES};
+pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH};
 pub use client::{ClientOptions, McpClient, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use error::{McpError, McpResult};
-pub use manager::{DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT, McpManager};
+pub use jsonrpc::{MAX_BATCH_SIZE, MAX_JSON_DEPTH, exceeds_json_depth};
+pub use manager::{DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT, MAX_CONSECUTIVE_FAILURES, McpManager};
 pub use output::{MAX_OUTPUT_BYTES, TRUNCATION_MARKER, format_tool_result, truncate_utf8};
 pub use transport::{MAX_MESSAGE_BYTES, Transport, TransportEvent};

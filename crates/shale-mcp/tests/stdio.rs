@@ -115,8 +115,7 @@ async fn missing_command_and_early_exit_fail_cleanly() {
     };
     let err = McpClient::connect(&config, ClientOptions::default())
         .await
-        .err()
-        .expect("must fail");
+        .expect_err("must fail");
     assert!(err.to_string().contains("command not found"), "{err}");
 
     config.transport = shale_core::McpTransport::Stdio {
@@ -144,8 +143,7 @@ async fn unsupported_protocol_version_is_rejected() {
     };
     let err = McpClient::connect(&config, ClientOptions::default())
         .await
-        .err()
-        .expect("must fail");
+        .expect_err("must fail");
     assert!(matches!(err, McpError::UnsupportedVersion(v) if v == "1999-01-01"));
 }
 

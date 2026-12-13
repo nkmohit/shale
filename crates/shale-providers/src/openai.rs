@@ -4,6 +4,7 @@
 //! path normalization and `/api/tags` model discovery), and `LmStudio`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{is_openai_chat_model, is_openai_reasoning_model, local_model, openai_meta};
 use crate::convert::{
-    assistant_has_payload, attachment_text, call_id, inline_image, object_schema, system_text,
-    tool_result,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload, attachment_text,
+    call_id, inline_image, object_schema, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -40,6 +41,17 @@ pub struct OpenAiProvider {
     stream_client: reqwest::Client,
     meta_client: reqwest::Client,
     idle_timeout: Duration,
+}
+
+impl fmt::Debug for OpenAiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiProvider")
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url.url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
 }
 
 impl OpenAiProvider {
@@ -145,7 +157,11 @@ impl OpenAiProvider {
         Ok(headers)
     }
 
-    fn build_request_body(&self, req: &ChatRequest, include_stream_options: bool) -> Value {
+    fn build_request_body(
+        &self,
+        req: &ChatRequest,
+        include_stream_options: bool,
+    ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
         body.insert("stream".into(), Value::Bool(true));
@@ -153,7 +169,7 @@ impl OpenAiProvider {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
-        let messages = serialize_messages(req);
+        let messages = serialize_messages(req)?;
         body.insert("messages".into(), Value::Array(messages));
 
         let is_reasoning_family =
@@ -198,11 +214,11 @@ impl OpenAiProvider {
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        Value::Object(body)
+        Ok(Value::Object(body))
     }
 }
 
-fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
+fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(sys) = system_text(&req.params, &req.messages) {
         out.push(json!({ "role": "system", "content": sys }));
@@ -212,7 +228,7 @@ fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
         match msg.role {
             Role::System | Role::Tool => {}
             Role::User => {
-                out.push(serialize_user_message(msg));
+                out.push(serialize_user_message(msg)?);
             }
             Role::Assistant => {
                 if !assistant_has_payload(msg) {
@@ -267,11 +283,16 @@ fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn serialize_user_message(msg: &Message) -> Value {
-    let images: Vec<_> = msg.attachments.iter().filter_map(inline_image).collect();
+fn serialize_user_message(msg: &Message) -> Result<Value, ProviderError> {
+    let mut images = Vec::new();
+    for att in &msg.attachments {
+        if let Some(img) = inline_image(att)? {
+            images.push(img);
+        }
+    }
     let mut text = msg.content.clone();
     for att in &msg.attachments {
         if let Some(inlined) = attachment_text(att) {
@@ -282,7 +303,7 @@ fn serialize_user_message(msg: &Message) -> Value {
         }
     }
     if images.is_empty() {
-        return json!({ "role": "user", "content": text });
+        return Ok(json!({ "role": "user", "content": text }));
     }
     let mut parts = Vec::with_capacity(images.len() + 1);
     if !text.is_empty() {
@@ -296,7 +317,7 @@ fn serialize_user_message(msg: &Message) -> Value {
             }
         }));
     }
-    json!({ "role": "user", "content": parts })
+    Ok(json!({ "role": "user", "content": parts }))
 }
 
 #[async_trait]
@@ -349,7 +370,7 @@ impl LlmProvider for OpenAiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let body = self.build_request_body(&req, true);
+        let body = self.build_request_body(&req, true)?;
         let resp = match send_request(
             || {
                 self.stream_client
@@ -367,7 +388,7 @@ impl LlmProvider for OpenAiProvider {
                 status: 400,
                 ref message,
             }) if message.to_ascii_lowercase().contains("stream_options") => {
-                let fallback_body = self.build_request_body(&req, false);
+                let fallback_body = self.build_request_body(&req, false)?;
                 send_request(
                     || {
                         self.stream_client
@@ -492,7 +513,22 @@ struct ToolCallAccumulator {
 }
 
 impl ToolCallAccumulator {
-    fn push(&mut self, delta: WireToolCallDelta) {
+    fn alloc_slot(&mut self, label: &str) -> Result<usize, ProviderError> {
+        if self.calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+            return Err(ProviderError::Protocol(format!(
+                "{label}: tool calls per turn exceed limit of {MAX_TOOL_CALLS_PER_TURN}"
+            )));
+        }
+        let slot = self.calls.len();
+        self.calls.push(PendingToolCall {
+            id: String::new(),
+            name: String::new(),
+            args: String::new(),
+        });
+        Ok(slot)
+    }
+
+    fn push(&mut self, delta: WireToolCallDelta, label: &str) -> Result<(), ProviderError> {
         let incoming_id = delta.id.filter(|s| !s.is_empty());
         let slot = match delta.index {
             Some(idx) => {
@@ -503,24 +539,14 @@ impl ToolCallAccumulator {
                         (Some(new_id), false) if new_id != existing_id
                     );
                     if is_new_call {
-                        let new_slot = self.calls.len();
-                        self.calls.push(PendingToolCall {
-                            id: String::new(),
-                            name: String::new(),
-                            args: String::new(),
-                        });
+                        let new_slot = self.alloc_slot(label)?;
                         self.index_map.insert(idx, new_slot);
                         new_slot
                     } else {
                         existing_slot
                     }
                 } else {
-                    let new_slot = self.calls.len();
-                    self.calls.push(PendingToolCall {
-                        id: String::new(),
-                        name: String::new(),
-                        args: String::new(),
-                    });
+                    let new_slot = self.alloc_slot(label)?;
                     self.index_map.insert(idx, new_slot);
                     new_slot
                 }
@@ -530,21 +556,10 @@ impl ToolCallAccumulator {
                     if let Some(pos) = self.calls.iter().position(|c| c.id == *new_id) {
                         pos
                     } else {
-                        let new_slot = self.calls.len();
-                        self.calls.push(PendingToolCall {
-                            id: String::new(),
-                            name: String::new(),
-                            args: String::new(),
-                        });
-                        new_slot
+                        self.alloc_slot(label)?
                     }
                 } else if self.calls.is_empty() {
-                    self.calls.push(PendingToolCall {
-                        id: String::new(),
-                        name: String::new(),
-                        args: String::new(),
-                    });
-                    0
+                    self.alloc_slot(label)?
                 } else {
                     self.calls.len() - 1
                 }
@@ -564,9 +579,15 @@ impl ToolCallAccumulator {
                 call.name = name;
             }
             if let Some(args) = func.arguments {
+                if call.args.len().saturating_add(args.len()) > MAX_TOOL_CALL_ARG_BYTES {
+                    return Err(ProviderError::Protocol(format!(
+                        "{label}: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                    )));
+                }
                 call.args.push_str(&args);
             }
         }
+        Ok(())
     }
 
     fn is_empty(&self) -> bool {
@@ -748,7 +769,7 @@ impl SseDecoder for OpenAiSseDecoder {
                 }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
-                        self.tool_calls.push(tc);
+                        self.tool_calls.push(tc, self.label)?;
                     }
                 }
             }

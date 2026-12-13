@@ -30,6 +30,10 @@ pub use coalesce::{
     CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,
     StreamSummary, coalesce_stream,
 };
+pub use convert::{
+    ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
+};
 pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{GeminiProvider, sanitize_openapi_schema};
 pub use local_detect::{
@@ -37,7 +41,9 @@ pub use local_detect::{
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
 };
 pub use openai::OpenAiProvider;
-pub use sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
+pub use sse::{
+    MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
+};
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
 pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
 

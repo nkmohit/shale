@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -269,6 +270,18 @@ pub struct StdioTransport {
     shared: Arc<Shared>,
     writer: mpsc::Sender<WriterCmd>,
     child: Mutex<Option<Child>>,
+}
+
+impl fmt::Debug for StdioTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending = lock(&self.shared.pending);
+        let stderr_lines = lock(&self.shared.stderr).lines.len();
+        f.debug_struct("StdioTransport")
+            .field("pending_requests", &pending.map.len())
+            .field("closed", &pending.closed.is_some())
+            .field("stderr_lines", &stderr_lines)
+            .finish()
+    }
 }
 
 impl StdioTransport {
