@@ -1,0 +1,17 @@
+//! Desktop runtime, CLI, process RSS telemetry, demo seeder, and async
+//! background engine for Shale.
+
+pub mod cli;
+pub mod demo;
+pub mod engine;
+pub mod rss;
+
+pub use cli::{
+    APP_VERSION, CliAction, CliConfig, default_db_path, help_text, parse_args, version_text,
+};
+pub use demo::seed_demo_data;
+pub use engine::{
+    DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL, DEFAULT_STREAM_PERSIST_INTERVAL,
+    EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
+};
+pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};

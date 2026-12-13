@@ -1,0 +1,2348 @@
+//! Asynchronous background engine decoupling GPUI UI views from all I/O.
+//!
+//! [`ShaleEngine`] owns the SQLite [`Store`], OS keychain [`SecretStore`],
+//! [`McpManager`], active LLM stream [`CancellationToken`]s, and active Arena
+//! sessions on a dedicated Tokio multi-thread runtime. The UI communicates
+//! exclusively via [`AppCommand`] and [`CoreEvent`] channels.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures::StreamExt as _;
+use serde_json::Value;
+use shale_core::{
+    AppCommand, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, AssistantPreset,
+    Attachment, Conversation, ConversationId, CoreEvent, ExportFormat, FolderId, MAX_ARENA_COLUMNS,
+    McpServerConfig, Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, ProviderConfig, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
+    ToolApprovalState, ToolCallOutput, ToolCallRecord, builtin_model_catalog,
+    import_zed_theme_json,
+};
+use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
+use shale_providers::{
+    ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, ProviderError,
+    build_provider, coalesce_stream, detect_local_servers,
+};
+use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
+use shale_store::{
+    MemorySecretStore, Store, default_secret_store, export_conversation_json,
+    export_conversation_markdown,
+};
+use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::rss::sample_process_rss_bytes;
+
+/// Default interval between intermediate SQLite checkpoints while streaming.
+pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default maximum number of consecutive MCP tool-calling rounds per turn.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
+
+/// Default interval for background process RSS sampling.
+pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Key in `app_settings` storing the active assistant preset id.
+const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
+
+/// Key in `app_settings` storing user-imported Zed themes.
+const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
+
+/// Runtime tuning knobs for [`ShaleEngine`].
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Probe local Ollama (`:11434`) and LM Studio (`:1234`) at startup.
+    pub auto_detect_local: bool,
+    /// Interval for periodic SQLite writes during long streaming responses.
+    pub stream_persist_interval: Duration,
+    /// Maximum number of consecutive MCP tool-call rounds in one turn.
+    pub max_tool_rounds: usize,
+    /// Coalescing window for streaming text/reasoning deltas (default 8 ms).
+    pub coalesce_window: Duration,
+    /// Interval for sampling process RSS off the UI thread.
+    pub rss_poll_interval: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            auto_detect_local: true,
+            stream_persist_interval: DEFAULT_STREAM_PERSIST_INTERVAL,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            coalesce_window: DEFAULT_COALESCE_WINDOW,
+            rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Resolves the platform OS keychain [`SecretStore`], falling back cleanly to
+/// an in-memory store on headless hosts where no keychain service is running.
+#[must_use]
+pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
+    match default_secret_store() {
+        Ok(store) => (store, true),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "OS keychain unavailable; falling back to volatile in-memory secret store"
+            );
+            (Arc::new(MemorySecretStore::new()), false)
+        }
+    }
+}
+
+/// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
+pub struct EngineHandle {
+    cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    rss_bytes: Arc<AtomicU64>,
+    shutdown_token: CancellationToken,
+    runtime: Option<Runtime>,
+}
+
+impl EngineHandle {
+    /// Enqueues a command for off-thread execution. Never blocks.
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+        self.cmd_tx.send(cmd).map_err(Box::new)
+    }
+
+    /// Clones the underlying unbounded command sender (for GPUI view callbacks).
+    #[must_use]
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<AppCommand> {
+        self.cmd_tx.clone()
+    }
+
+    /// Returns a shared atomic holding the latest sampled process RSS in bytes.
+    #[must_use]
+    pub fn rss_bytes_atomic(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rss_bytes)
+    }
+
+    /// Latest sampled process resident set size in bytes (`0` if unavailable).
+    #[must_use]
+    pub fn rss_bytes(&self) -> u64 {
+        self.rss_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Latest sampled process resident set size in MiB.
+    #[must_use]
+    pub fn rss_mb(&self) -> f64 {
+        self.rss_bytes() as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Cancels active work and shuts down background tasks cleanly.
+    pub fn shutdown(mut self) {
+        self.shutdown_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Shared internal state owned by the background Tokio engine loop.
+struct EngineState {
+    store: Arc<Store>,
+    secrets: Arc<dyn SecretStore>,
+    mcp: Arc<McpManager>,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
+    config: EngineConfig,
+    shutdown: CancellationToken,
+    active_streams: Mutex<HashMap<ConversationId, (MessageId, CancellationToken)>>,
+    active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
+    model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
+    rss_bytes: Arc<AtomicU64>,
+}
+
+struct ArenaRun {
+    session: ArenaSession,
+    cancel: CancellationToken,
+}
+
+/// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
+pub struct ShaleEngine;
+
+impl ShaleEngine {
+    /// Spawns the engine on a dedicated multi-thread Tokio runtime, returning
+    /// `(EngineHandle, CoreEvent receiver)`.
+    pub fn spawn_dedicated(
+        store: Arc<Store>,
+        secrets: Arc<dyn SecretStore>,
+        config: EngineConfig,
+    ) -> anyhow::Result<(EngineHandle, mpsc::UnboundedReceiver<CoreEvent>)> {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("shale-engine")
+            .enable_all()
+            .build()?;
+
+        let (mut handle, event_rx) = Self::spawn_on(runtime.handle(), store, secrets, config);
+        handle.runtime = Some(runtime);
+        Ok((handle, event_rx))
+    }
+
+    /// Spawns the engine onto an existing Tokio runtime [`RuntimeHandle`]
+    /// (ideal for async integration tests).
+    #[must_use]
+    pub fn spawn_on(
+        rt: &RuntimeHandle,
+        store: Arc<Store>,
+        secrets: Arc<dyn SecretStore>,
+        config: EngineConfig,
+    ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
+
+        let state = Arc::new(EngineState {
+            store,
+            secrets,
+            mcp: Arc::new(McpManager::new()),
+            event_tx,
+            config,
+            shutdown: shutdown.clone(),
+            active_streams: Mutex::new(HashMap::new()),
+            active_arenas: Mutex::new(HashMap::new()),
+            model_catalog: Mutex::new(initial_model_catalog_map()),
+            rss_bytes: Arc::clone(&rss_bytes),
+        });
+
+        // Background RSS sampler task (runs off UI thread).
+        let rss_state = Arc::clone(&state);
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(rss_state.config.rss_poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = rss_state.shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Some(bytes) = sample_process_rss_bytes() {
+                            rss_state.rss_bytes.store(bytes, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Main command loop + startup bootstrap.
+        let loop_state = Arc::clone(&state);
+        rt.spawn(async move {
+            run_engine_loop(loop_state, cmd_rx).await;
+        });
+
+        let handle = EngineHandle {
+            cmd_tx,
+            rss_bytes,
+            shutdown_token: shutdown,
+            runtime: None,
+        };
+        (handle, event_rx)
+    }
+}
+
+fn initial_model_catalog_map() -> HashMap<ProviderKind, Vec<ModelInfo>> {
+    let mut map: HashMap<ProviderKind, Vec<ModelInfo>> = HashMap::new();
+    for model in builtin_model_catalog() {
+        map.entry(model.provider_kind).or_default().push(model);
+    }
+    map
+}
+
+impl EngineState {
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    fn notify(
+        &self,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.emit(CoreEvent::Notification {
+            level,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
+    fn cancel_conversation_stream(
+        &self,
+        conversation_id: ConversationId,
+        only_msg: Option<MessageId>,
+    ) {
+        if let Ok(mut guard) = self.active_streams.lock() {
+            let should_remove = match guard.get(&conversation_id) {
+                Some((active_msg, _)) => only_msg.is_none_or(|target| target == *active_msg),
+                None => false,
+            };
+            if should_remove && let Some((_, token)) = guard.remove(&conversation_id) {
+                token.cancel();
+            }
+        }
+    }
+
+    fn register_conversation_stream(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        token: CancellationToken,
+    ) {
+        if let Ok(mut guard) = self.active_streams.lock()
+            && let Some((_, prev)) = guard.insert(conversation_id, (message_id, token))
+        {
+            prev.cancel();
+        }
+    }
+
+    fn finish_conversation_stream(&self, conversation_id: ConversationId, message_id: MessageId) {
+        if let Ok(mut guard) = self.active_streams.lock()
+            && matches!(guard.get(&conversation_id), Some((mid, _)) if *mid == message_id)
+        {
+            guard.remove(&conversation_id);
+        }
+    }
+
+    fn cached_pricing(
+        &self,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<shale_core::ModelPricing> {
+        self.model_catalog.lock().ok().and_then(|map| {
+            map.get(&provider)?
+                .iter()
+                .find(|m| m.id == model_id)
+                .and_then(|m| m.pricing)
+        })
+    }
+
+    async fn emit_conversations_loaded(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || {
+            let conversations = store.list_conversations()?;
+            let folders = store.list_folders()?;
+            Ok::<_, shale_store::StoreError>((conversations, folders))
+        })
+        .await
+        {
+            Ok(Ok((conversations, folders))) => {
+                self.emit(CoreEvent::ConversationsLoaded {
+                    conversations,
+                    folders,
+                });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Storage Error",
+                    format!("Failed to load conversations: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading conversations");
+            }
+        }
+    }
+
+    async fn emit_providers_updated(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        let secrets = Arc::clone(&self.secrets);
+        match tokio::task::spawn_blocking(move || {
+            let providers = store.list_provider_configs()?;
+            let mut configured_keys = Vec::new();
+            for cfg in &providers {
+                let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
+                let has_env = cfg
+                    .kind
+                    .env_var_name()
+                    .and_then(|var| std::env::var(var).ok())
+                    .is_some_and(|val| !val.trim().is_empty());
+                if (has_keychain || has_env) && !configured_keys.contains(&cfg.kind) {
+                    configured_keys.push(cfg.kind);
+                }
+            }
+            Ok::<_, shale_store::StoreError>((providers, configured_keys))
+        })
+        .await
+        {
+            Ok(Ok((providers, configured_keys))) => {
+                self.emit(CoreEvent::ProvidersUpdated {
+                    providers,
+                    configured_keys,
+                });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Provider Configuration Error",
+                    format!("Failed to load providers: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading providers");
+            }
+        }
+    }
+
+    async fn emit_presets_updated(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || {
+            let presets = store.list_presets()?;
+            let active = store
+                .get_setting(ACTIVE_PRESET_SETTING_KEY)?
+                .and_then(|raw| raw.parse::<PresetId>().ok());
+            Ok::<_, shale_store::StoreError>((presets, active))
+        })
+        .await
+        {
+            Ok(Ok((presets, active_preset_id))) => {
+                self.emit(CoreEvent::PresetsUpdated {
+                    presets,
+                    active_preset_id,
+                });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Preset Error",
+                    format!("Failed to load presets: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading presets");
+            }
+        }
+    }
+
+    async fn emit_cost_summary(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.compute_cost_summary()).await {
+            Ok(Ok(summary)) => {
+                self.emit(CoreEvent::CostSummaryUpdated { summary });
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to compute cost summary");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while computing cost summary");
+            }
+        }
+    }
+
+    fn emit_mcp_snapshot(&self) {
+        self.emit(CoreEvent::McpServersUpdated {
+            servers: self.mcp.servers(),
+            tools: self.mcp.tools(),
+        });
+    }
+
+    /// Loads the matching [`ProviderConfig`] and its [`SecretKey`] off-thread.
+    async fn resolve_provider_client(
+        self: &Arc<Self>,
+        provider_kind: ProviderKind,
+    ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
+        let store = Arc::clone(&self.store);
+        let secrets = Arc::clone(&self.secrets);
+        let (cfg, key) = tokio::task::spawn_blocking(move || {
+            let configs = store.list_provider_configs()?;
+            let matching: Vec<ProviderConfig> = configs
+                .into_iter()
+                .filter(|c| c.kind == provider_kind)
+                .collect();
+            let cfg = matching
+                .iter()
+                .rev()
+                .find(|c| c.enabled && !c.base_url.trim().is_empty())
+                .or_else(|| {
+                    matching
+                        .iter()
+                        .rev()
+                        .find(|c| !c.base_url.trim().is_empty())
+                })
+                .or_else(|| matching.last())
+                .cloned()
+                .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+
+            let mut key = secrets
+                .get(&cfg.keychain_account)
+                .ok()
+                .flatten()
+                .filter(|k| !k.is_empty());
+
+            if key.is_none()
+                && let Some(env_var) = provider_kind.env_var_name()
+                && let Ok(raw) = std::env::var(env_var)
+                && !raw.trim().is_empty()
+            {
+                key = Some(SecretKey::new(raw));
+            }
+            Ok::<_, shale_store::StoreError>((cfg, key))
+        })
+        .await
+        .map_err(|e| format!("failed to load provider config: {e}"))?
+        .map_err(|e| format!("failed to load provider config: {e}"))?;
+
+        let client = build_provider(&cfg, key).map_err(|e| e.to_string())?;
+        Ok((cfg, client))
+    }
+}
+
+async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>) {
+    bootstrap(&state).await;
+
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                handle_command(&state, cmd).await;
+            }
+        }
+    }
+
+    // Cancel all in-flight streams and shut down MCP child processes cleanly.
+    if let Ok(mut streams) = state.active_streams.lock() {
+        for (_, (_, token)) in streams.drain() {
+            token.cancel();
+        }
+    }
+    if let Ok(mut arenas) = state.active_arenas.lock() {
+        for (_, run) in arenas.drain() {
+            run.cancel.cancel();
+        }
+    }
+    state.mcp.cancel_all_pending("application shutting down");
+    state.mcp.shutdown().await;
+}
+
+async fn bootstrap(state: &Arc<EngineState>) {
+    // 1. Recover any pending/streaming rows left from a crashed prior process.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(repaired)) =
+        tokio::task::spawn_blocking(move || store.recover_interrupted_messages()).await
+        && repaired > 0
+    {
+        tracing::info!(repaired, "marked interrupted messages as cancelled");
+    }
+
+    // 2. Emit initial conversations, presets, providers, built-in model catalog, and cost summary.
+    state.emit_conversations_loaded().await;
+    state.emit_presets_updated().await;
+    state.emit_providers_updated().await;
+
+    let initial_models: Vec<(ProviderKind, Vec<ModelInfo>)> = state
+        .model_catalog
+        .lock()
+        .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
+        .unwrap_or_default();
+    for (provider, models) in initial_models {
+        state.emit(CoreEvent::ModelsUpdated { provider, models });
+    }
+
+    // 3. Register persisted MCP servers and connect enabled servers off the startup path.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(servers)) = tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
+        for cfg in servers {
+            state.mcp.upsert_server(cfg).await;
+        }
+        state.emit_mcp_snapshot();
+
+        let mcp_state = Arc::clone(state);
+        tokio::spawn(async move {
+            let errors = mcp_state.mcp.connect_all_enabled().await;
+            for (server_id, err) in errors {
+                tracing::warn!(server_id = %server_id, error = %err, "MCP server failed to connect");
+            }
+            mcp_state.emit_mcp_snapshot();
+        });
+    }
+
+    // 4. Emit persisted cost analytics.
+    state.emit_cost_summary().await;
+
+    // 5. Emit any saved imported Zed themes.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(Some(themes))) = tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(IMPORTED_THEMES_SETTING_KEY)
+    })
+    .await
+        && !themes.is_empty()
+    {
+        state.emit(CoreEvent::ThemesImported { themes });
+    }
+
+    // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    if state.config.auto_detect_local {
+        let detect_state = Arc::clone(state);
+        tokio::spawn(async move {
+            let report = detect_local_servers().await;
+            for probe in report.online_servers() {
+                tracing::info!(
+                    provider = %probe.kind,
+                    base_url = %probe.base_url,
+                    model_count = probe.models.len(),
+                    "detected local inference server"
+                );
+                if let Ok(mut cat) = detect_state.model_catalog.lock() {
+                    cat.insert(probe.kind, probe.models.clone());
+                }
+                detect_state.emit(CoreEvent::ModelsUpdated {
+                    provider: probe.kind,
+                    models: probe.models.clone(),
+                });
+            }
+        });
+    }
+}
+
+async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
+    match cmd {
+        AppCommand::SendMessage {
+            conversation_id,
+            parent_id,
+            content,
+            attachments,
+            provider,
+            model_id,
+            params,
+        } => {
+            handle_send_message(
+                state,
+                conversation_id,
+                parent_id,
+                content,
+                attachments,
+                provider,
+                model_id,
+                params,
+            )
+            .await;
+        }
+        AppCommand::EditAndBranch {
+            conversation_id,
+            target_message_id,
+            new_content,
+            attachments,
+            provider,
+            model_id,
+            params,
+        } => {
+            handle_edit_and_branch(
+                state,
+                conversation_id,
+                target_message_id,
+                new_content,
+                attachments,
+                provider,
+                model_id,
+                params,
+            )
+            .await;
+        }
+        AppCommand::Regenerate {
+            conversation_id,
+            assistant_message_id,
+            provider,
+            model_id,
+            params,
+        } => {
+            handle_regenerate(
+                state,
+                conversation_id,
+                assistant_message_id,
+                provider,
+                model_id,
+                params,
+            )
+            .await;
+        }
+        AppCommand::StopGeneration {
+            conversation_id,
+            message_id,
+        } => {
+            state.cancel_conversation_stream(conversation_id, message_id);
+            state.mcp.cancel_all_pending("generation stopped");
+        }
+        AppCommand::RunArena { prompt, targets } => {
+            handle_run_arena(state, prompt, targets).await;
+        }
+        AppCommand::PickArenaWinner {
+            session_id,
+            column_index,
+        } => {
+            handle_pick_arena_winner(state, session_id, column_index).await;
+        }
+        AppCommand::PromoteQuickAsk {
+            prompt,
+            response,
+            provider,
+            model_id,
+        } => {
+            handle_promote_quick_ask(state, prompt, response, provider, model_id).await;
+        }
+        AppCommand::SearchConversations { query, limit } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                let store = Arc::clone(&s.store);
+                let q = query.clone();
+                match tokio::task::spawn_blocking(move || store.search_messages(&q, limit)).await {
+                    Ok(Ok((hits, elapsed_ms))) => {
+                        s.emit(CoreEvent::SearchResults {
+                            query,
+                            hits,
+                            elapsed_ms,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        s.notify(
+                            NotificationLevel::Error,
+                            "Search Failed",
+                            format!("FTS5 query failed: {err}"),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "search task panicked");
+                    }
+                }
+            });
+        }
+        AppCommand::SelectConversation { conversation_id } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || store.load_tree(conversation_id)).await {
+                Ok(Ok(tree)) => {
+                    state.emit(CoreEvent::ConversationLoaded {
+                        tree: Box::new(tree),
+                    });
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Load Failed",
+                        format!("Could not load conversation: {err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+            }
+        }
+        AppCommand::CreateConversation {
+            title,
+            folder_id,
+            preset_id,
+        } => {
+            handle_create_conversation(state, title, folder_id, preset_id).await;
+        }
+        AppCommand::RenameConversation {
+            conversation_id,
+            title,
+        } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.rename_conversation(conversation_id, &title)?;
+                store.get_conversation(conversation_id)
+            })
+            .await
+            {
+                Ok(Ok(conversation)) => {
+                    state.emit(CoreEvent::ConversationUpdated { conversation });
+                    state.emit_conversations_loaded().await;
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Rename Failed",
+                        format!("Could not rename conversation: {err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "rename task panicked"),
+            }
+        }
+        AppCommand::DeleteConversation { conversation_id } => {
+            state.cancel_conversation_stream(conversation_id, None);
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id))
+                .await
+            {
+                Ok(Ok(_)) => {
+                    state.emit(CoreEvent::ConversationDeleted { conversation_id });
+                    state.emit_conversations_loaded().await;
+                    state.emit_cost_summary().await;
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Delete Failed",
+                        format!("Could not delete conversation: {err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "delete task panicked"),
+            }
+        }
+        AppCommand::PinConversation {
+            conversation_id,
+            pinned,
+        } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.set_conversation_pinned(conversation_id, pinned)?;
+                store.get_conversation(conversation_id)
+            })
+            .await
+            {
+                Ok(Ok(conversation)) => {
+                    state.emit(CoreEvent::ConversationUpdated { conversation });
+                    state.emit_conversations_loaded().await;
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Pin Failed",
+                        format!("Could not update pin state: {err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "pin task panicked"),
+            }
+        }
+        AppCommand::SwitchBranch {
+            conversation_id,
+            message_id,
+            delta,
+        } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                let mut tree = store.load_tree(conversation_id)?;
+                let leaf = tree.switch_sibling(message_id, delta)?;
+                store.set_active_leaf(conversation_id, Some(leaf))?;
+                Ok::<_, shale_store::StoreError>(tree)
+            })
+            .await
+            {
+                Ok(Ok(tree)) => {
+                    let conv = tree.conversation().clone();
+                    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+                    state.emit(CoreEvent::ConversationLoaded {
+                        tree: Box::new(tree),
+                    });
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        "Branch Switch Failed",
+                        format!("{err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "switch_branch panicked"),
+            }
+        }
+        AppCommand::SelectBranchNode {
+            conversation_id,
+            message_id,
+        } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                let mut tree = store.load_tree(conversation_id)?;
+                let leaf = tree.switch_to_branch(message_id)?;
+                store.set_active_leaf(conversation_id, Some(leaf))?;
+                Ok::<_, shale_store::StoreError>(tree)
+            })
+            .await
+            {
+                Ok(Ok(tree)) => {
+                    let conv = tree.conversation().clone();
+                    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+                    state.emit(CoreEvent::ConversationLoaded {
+                        tree: Box::new(tree),
+                    });
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        "Branch Selection Failed",
+                        format!("{err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "select_branch_node panicked"),
+            }
+        }
+        AppCommand::ForkConversation {
+            conversation_id,
+            pivot_message_id,
+            new_title,
+        } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                let tree = store.load_tree(conversation_id)?;
+                let title =
+                    new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
+                let forked = tree.fork_from(pivot_message_id, title)?;
+                store.save_tree(&forked)?;
+                Ok::<_, shale_store::StoreError>(forked)
+            })
+            .await
+            {
+                Ok(Ok(forked)) => {
+                    state.emit(CoreEvent::ConversationLoaded {
+                        tree: Box::new(forked),
+                    });
+                    state.emit_conversations_loaded().await;
+                }
+                Ok(Err(err)) => {
+                    state.notify(NotificationLevel::Error, "Fork Failed", format!("{err}"));
+                }
+                Err(err) => tracing::error!(error = %err, "fork task panicked"),
+            }
+        }
+        AppCommand::ApproveToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+        } => match state.mcp.approve(tool_call_id) {
+            Ok(record) => {
+                state.emit(CoreEvent::ToolCallUpdated {
+                    conversation_id,
+                    message_id,
+                    tool_call: record,
+                });
+            }
+            Err(err) => {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Tool Approval",
+                    format!("Could not approve tool call: {err}"),
+                );
+            }
+        },
+        AppCommand::DenyToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+            reason,
+        } => match state.mcp.deny(tool_call_id, reason) {
+            Ok(record) => {
+                state.emit(CoreEvent::ToolCallUpdated {
+                    conversation_id,
+                    message_id,
+                    tool_call: record,
+                });
+            }
+            Err(err) => {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Tool Denial",
+                    format!("Could not deny tool call: {err}"),
+                );
+            }
+        },
+        AppCommand::RefreshModels { provider } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                match s.resolve_provider_client(provider).await {
+                    Ok((_, client)) => match client.list_models().await {
+                        Ok(models) => {
+                            if let Ok(mut cat) = s.model_catalog.lock() {
+                                cat.insert(provider, models.clone());
+                            }
+                            s.emit(CoreEvent::ModelsUpdated { provider, models });
+                        }
+                        Err(err) => {
+                            s.notify(
+                                NotificationLevel::Warning,
+                                format!("{} Model Refresh Failed", provider.display_name()),
+                                err.to_string(),
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            format!("{} Configuration Error", provider.display_name()),
+                            err,
+                        );
+                    }
+                }
+            });
+        }
+        AppCommand::SaveProviderConfig { config } => {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || store.upsert_provider_config(&config)).await {
+                Ok(Ok(())) => {
+                    state.emit_providers_updated().await;
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Provider Save Failed",
+                        format!("{err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "save provider task panicked"),
+            }
+        }
+        AppCommand::SaveApiKey {
+            provider,
+            account,
+            api_key,
+        } => {
+            let secrets = Arc::clone(&state.secrets);
+            let acct = account.clone();
+            match tokio::task::spawn_blocking(move || secrets.set(&acct, &api_key)).await {
+                Ok(Ok(())) => {
+                    state.emit_providers_updated().await;
+                    state.notify(
+                        NotificationLevel::Success,
+                        "API Key Saved",
+                        format!(
+                            "Stored credential for {} in secret store.",
+                            provider.display_name()
+                        ),
+                    );
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Keychain Error",
+                        format!(
+                            "Could not store credential for {}: {err}",
+                            provider.display_name()
+                        ),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "save api key task panicked"),
+            }
+        }
+        AppCommand::DeleteApiKey { provider, account } => {
+            let secrets = Arc::clone(&state.secrets);
+            match tokio::task::spawn_blocking(move || secrets.delete(&account)).await {
+                Ok(Ok(())) => {
+                    state.emit_providers_updated().await;
+                    state.notify(
+                        NotificationLevel::Info,
+                        "API Key Removed",
+                        format!(
+                            "Removed credential for {} from secret store.",
+                            provider.display_name()
+                        ),
+                    );
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Keychain Error",
+                        format!("Could not remove credential: {err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
+            }
+        }
+        AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            destination_path,
+        } => {
+            handle_export_conversation(state, conversation_id, format, destination_path).await;
+        }
+        AppCommand::ImportChatGpt { source_path } => {
+            handle_import_chatgpt(state, source_path).await;
+        }
+        AppCommand::SelectPreset { preset_id } => {
+            let store = Arc::clone(&state.store);
+            let id_str = preset_id.to_string();
+            match tokio::task::spawn_blocking(move || {
+                store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str)
+            })
+            .await
+            {
+                Ok(Ok(())) => state.emit_presets_updated().await,
+                Ok(Err(err)) => {
+                    state.notify(NotificationLevel::Error, "Preset Error", format!("{err}"));
+                }
+                Err(err) => tracing::error!(error = %err, "select preset panicked"),
+            }
+        }
+        AppCommand::SavePreset { preset } => {
+            handle_save_preset(state, preset).await;
+        }
+        AppCommand::SaveMcpServer { config } => {
+            handle_save_mcp_server(state, config).await;
+        }
+        AppCommand::DeleteMcpServer { server_id } => {
+            let store = Arc::clone(&state.store);
+            let sid = server_id.clone();
+            match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+                Ok(Ok(_)) => {
+                    state.mcp.remove_server(&server_id).await;
+                    state.emit_mcp_snapshot();
+                }
+                Ok(Err(err)) => {
+                    state.notify(
+                        NotificationLevel::Error,
+                        "MCP Delete Failed",
+                        format!("{err}"),
+                    );
+                }
+                Err(err) => tracing::error!(error = %err, "delete mcp server panicked"),
+            }
+        }
+        AppCommand::ImportZedTheme { json } => {
+            handle_import_zed_theme(state, json).await;
+        }
+        AppCommand::RequestCostSummary => {
+            state.emit_cost_summary().await;
+        }
+    }
+}
+
+async fn handle_create_conversation(
+    state: &Arc<EngineState>,
+    title: Option<String>,
+    folder_id: Option<FolderId>,
+    preset_id: Option<PresetId>,
+) {
+    let mut conv = Conversation::new(
+        title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "New Chat".into()),
+    );
+    conv.folder_id = folder_id;
+    conv.preset_id = preset_id;
+
+    let store = Arc::clone(&state.store);
+    let conv_clone = conv.clone();
+    match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
+        Ok(Ok(())) => {
+            let tree = shale_core::ConversationTree::new(conv);
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Create Failed",
+                format!("Could not create conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    parent_id: Option<MessageId>,
+    content: String,
+    attachments: Vec<Attachment>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    let store = Arc::clone(&state.store);
+    let content_clone = content.clone();
+    let model_clone = model_id.clone();
+
+    let prep = tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        let effective_parent = parent_id.or(tree.conversation().active_leaf);
+
+        let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
+        user_msg.attachments = attachments;
+        let user_id = tree.insert_message(user_msg.clone())?;
+        store.insert_message(&user_msg)?;
+
+        // Auto-title brand new conversations from the first user prompt.
+        let mut title_changed = false;
+        let existing_title = tree.conversation().title.trim();
+        if (existing_title.is_empty() || existing_title.eq_ignore_ascii_case("new chat"))
+            && let Some(derived) = derive_conversation_title(&user_msg.content)
+        {
+            tree.conversation_mut().title = derived.clone();
+            store.rename_conversation(conversation_id, &derived)?;
+            title_changed = true;
+        }
+
+        // Snapshot prompt history BEFORE appending the empty assistant placeholder.
+        let history: Vec<Message> = tree.active_path(user_id).into_iter().cloned().collect();
+
+        let assistant_msg = Message::assistant(
+            conversation_id,
+            Some(user_id),
+            provider,
+            model_clone,
+            "",
+            MessageStatus::Streaming,
+        );
+        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+
+        Ok::<_, shale_store::StoreError>((
+            tree.conversation().clone(),
+            user_msg,
+            assistant_msg,
+            history,
+            title_changed,
+        ))
+    })
+    .await;
+
+    let (conv, user_msg, assistant_msg, history, title_changed) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Send Failed",
+                format!("Could not save message: {err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "send_message preparation panicked");
+            return;
+        }
+    };
+
+    state.emit(CoreEvent::MessageAdded {
+        conversation_id,
+        message: Box::new(user_msg),
+    });
+    state.emit(CoreEvent::MessageAdded {
+        conversation_id,
+        message: Box::new(assistant_msg.clone()),
+    });
+    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    if title_changed {
+        state.emit_conversations_loaded().await;
+    }
+
+    spawn_assistant_stream(
+        Arc::clone(state),
+        conversation_id,
+        assistant_msg,
+        history,
+        provider,
+        model_id,
+        params,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_edit_and_branch(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    target_message_id: MessageId,
+    new_content: String,
+    attachments: Vec<Attachment>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    let store = Arc::clone(&state.store);
+    let model_clone = model_id.clone();
+
+    let prep = tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
+        let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
+            shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
+        })?;
+        store.insert_message(&branched_msg)?;
+
+        let history: Vec<Message> = tree.active_path(branched_id).into_iter().cloned().collect();
+
+        let assistant_msg = Message::assistant(
+            conversation_id,
+            Some(branched_id),
+            provider,
+            model_clone,
+            "",
+            MessageStatus::Streaming,
+        );
+        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+    })
+    .await;
+
+    let (tree, assistant_msg, history) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Edit & Branch Failed",
+                format!("{err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "edit_and_branch preparation panicked");
+            return;
+        }
+    };
+
+    state.emit(CoreEvent::ConversationUpdated {
+        conversation: tree.conversation().clone(),
+    });
+    state.emit(CoreEvent::ConversationLoaded {
+        tree: Box::new(tree),
+    });
+
+    spawn_assistant_stream(
+        Arc::clone(state),
+        conversation_id,
+        assistant_msg,
+        history,
+        provider,
+        model_id,
+        params,
+    );
+}
+
+async fn handle_regenerate(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    assistant_message_id: MessageId,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    let store = Arc::clone(&state.store);
+    let model_clone = model_id.clone();
+
+    let prep = tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        let target = tree.get(assistant_message_id).ok_or_else(|| {
+            shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
+                assistant_message_id,
+            ))
+        })?;
+        let parent_id = target.parent_id;
+
+        let history: Vec<Message> = match parent_id {
+            Some(pid) => tree.active_path(pid).into_iter().cloned().collect(),
+            None => Vec::new(),
+        };
+
+        let assistant_msg = Message::assistant(
+            conversation_id,
+            parent_id,
+            provider,
+            model_clone,
+            "",
+            MessageStatus::Streaming,
+        );
+        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+    })
+    .await;
+
+    let (tree, assistant_msg, history) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Regenerate Failed",
+                format!("{err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "regenerate preparation panicked");
+            return;
+        }
+    };
+
+    state.emit(CoreEvent::ConversationUpdated {
+        conversation: tree.conversation().clone(),
+    });
+    state.emit(CoreEvent::ConversationLoaded {
+        tree: Box::new(tree),
+    });
+
+    spawn_assistant_stream(
+        Arc::clone(state),
+        conversation_id,
+        assistant_msg,
+        history,
+        provider,
+        model_id,
+        params,
+    );
+}
+
+fn spawn_assistant_stream(
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    mut assistant_msg: Message,
+    mut history: Vec<Message>,
+    provider_kind: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    let message_id = assistant_msg.id;
+    let cancel = state.shutdown.child_token();
+    state.register_conversation_stream(conversation_id, message_id, cancel.clone());
+
+    tokio::spawn(async move {
+        let client = match state.resolve_provider_client(provider_kind).await {
+            Ok((_, c)) => c,
+            Err(err) => {
+                persist_and_emit_stream_error(&state, &mut assistant_msg, err).await;
+                state.finish_conversation_stream(conversation_id, message_id);
+                return;
+            }
+        };
+
+        let overall_started = Instant::now();
+        let mut first_token_ms: Option<u64> = None;
+        let mut total_usage: Option<TokenUsage> = None;
+        let mut replay_state: HashMap<String, Value> = HashMap::new();
+        let mut last_persist = Instant::now();
+        let max_rounds = state.config.max_tool_rounds.max(1);
+
+        for round in 0..max_rounds {
+            if cancel.is_cancelled() {
+                finalize_cancelled(
+                    &state,
+                    &mut assistant_msg,
+                    total_usage,
+                    first_token_ms,
+                    overall_started,
+                )
+                .await;
+                state.finish_conversation_stream(conversation_id, message_id);
+                return;
+            }
+
+            let tools = state.mcp.tools();
+            let chat_req = ChatRequest::new(model_id.clone(), history.clone(), params.clone())
+                .with_tools(tools)
+                .with_replay_state(replay_state.clone());
+
+            let round_started = Instant::now();
+            let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
+                Ok(s) => s,
+                Err(ProviderError::Cancelled) => {
+                    finalize_cancelled(
+                        &state,
+                        &mut assistant_msg,
+                        total_usage,
+                        first_token_ms,
+                        overall_started,
+                    )
+                    .await;
+                    state.finish_conversation_stream(conversation_id, message_id);
+                    return;
+                }
+                Err(err) => {
+                    persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
+                        .await;
+                    state.finish_conversation_stream(conversation_id, message_id);
+                    return;
+                }
+            };
+
+            let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
+                .with_window(state.config.coalesce_window)
+                .with_pricing(state.cached_pricing(provider_kind, &model_id))
+                .with_started_at(round_started);
+            let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+
+            let mut round_text = String::new();
+            let mut round_reasoning = String::new();
+            let mut pending_calls: Vec<(String, String, Value, Option<Value>)> = Vec::new();
+            let mut round_usage: Option<TokenUsage> = None;
+
+            if round > 0
+                && !assistant_msg.content.is_empty()
+                && !assistant_msg.content.ends_with('\n')
+            {
+                assistant_msg.content.push_str("\n\n");
+                state.emit(CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id,
+                    text_delta: "\n\n".to_owned(),
+                    reasoning_delta: None,
+                });
+            }
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(CoalescedEvent::Delta(delta)) => {
+                        if first_token_ms.is_none()
+                            && (!delta.text.is_empty()
+                                || delta.reasoning.as_deref().is_some_and(|r| !r.is_empty()))
+                        {
+                            first_token_ms = Some(overall_started.elapsed().as_millis() as u64);
+                        }
+                        if !delta.text.is_empty() {
+                            round_text.push_str(&delta.text);
+                            assistant_msg.content.push_str(&delta.text);
+                        }
+                        if let Some(ref r) = delta.reasoning
+                            && !r.is_empty()
+                        {
+                            round_reasoning.push_str(r);
+                            assistant_msg
+                                .reasoning
+                                .get_or_insert_with(String::new)
+                                .push_str(r);
+                        }
+
+                        state.emit(CoreEvent::StreamDelta {
+                            conversation_id,
+                            message_id,
+                            text_delta: delta.text,
+                            reasoning_delta: delta.reasoning,
+                        });
+
+                        if last_persist.elapsed() >= state.config.stream_persist_interval {
+                            let store = Arc::clone(&state.store);
+                            let mid = message_id;
+                            let content_snap = assistant_msg.content.clone();
+                            let reasoning_snap = assistant_msg.reasoning.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                store.update_message_content(
+                                    mid,
+                                    &content_snap,
+                                    reasoning_snap.as_deref(),
+                                )
+                            })
+                            .await;
+                            last_persist = Instant::now();
+                        }
+                    }
+                    Ok(CoalescedEvent::ToolCall {
+                        provider_call_id,
+                        name,
+                        arguments,
+                        provider_state,
+                    }) => {
+                        if let Some(ref ps) = provider_state {
+                            replay_state.insert(provider_call_id.clone(), ps.clone());
+                        }
+                        pending_calls.push((provider_call_id, name, arguments, provider_state));
+                    }
+                    Ok(CoalescedEvent::Usage(u)) => {
+                        round_usage = Some(u);
+                    }
+                    Ok(CoalescedEvent::Finished(summary)) => {
+                        if let Some(u) = summary.usage {
+                            round_usage = Some(u);
+                        }
+                    }
+                    Err(ProviderError::Cancelled) => {
+                        finalize_cancelled(
+                            &state,
+                            &mut assistant_msg,
+                            combine_usage(total_usage, round_usage),
+                            first_token_ms,
+                            overall_started,
+                        )
+                        .await;
+                        state.finish_conversation_stream(conversation_id, message_id);
+                        return;
+                    }
+                    Err(err) => {
+                        persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
+                            .await;
+                        state.finish_conversation_stream(conversation_id, message_id);
+                        return;
+                    }
+                }
+            }
+
+            total_usage = combine_usage(total_usage, round_usage);
+
+            if cancel.is_cancelled() {
+                finalize_cancelled(
+                    &state,
+                    &mut assistant_msg,
+                    total_usage,
+                    first_token_ms,
+                    overall_started,
+                )
+                .await;
+                state.finish_conversation_stream(conversation_id, message_id);
+                return;
+            }
+
+            // If no tool calls were requested, or we hit the round cap, finish the turn!
+            if pending_calls.is_empty() || round + 1 >= max_rounds {
+                let total_ms = overall_started.elapsed().as_millis() as u64;
+                let ttft_ms = first_token_ms.unwrap_or(total_ms);
+                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
+                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
+
+                assistant_msg.status = MessageStatus::Complete;
+                assistant_msg.usage = total_usage;
+                assistant_msg.latency = Some(latency);
+
+                let store = Arc::clone(&state.store);
+                let snap = assistant_msg.clone();
+                let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+
+                state.emit(CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id,
+                    usage: total_usage,
+                    latency: Some(latency),
+                    status: MessageStatus::Complete,
+                });
+                state.emit_cost_summary().await;
+                state.emit_conversations_loaded().await;
+                state.finish_conversation_stream(conversation_id, message_id);
+                return;
+            }
+
+            // Execute requested MCP tool calls behind explicit Pending -> Approved/Denied gate.
+            let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
+            for (provider_call_id, wire_name, arguments, _provider_state) in pending_calls {
+                let Some(tool_ref) = chat_req.resolve_tool(&wire_name) else {
+                    let mut failed =
+                        ToolCallRecord::pending("unknown", wire_name.clone(), arguments);
+                    failed.provider_call_id = Some(provider_call_id);
+                    failed.approval = ToolApprovalState::Denied {
+                        reason: format!("unknown tool `{wire_name}`"),
+                    };
+                    failed.output = Some(ToolCallOutput {
+                        content: format!("Error: unknown tool `{wire_name}`"),
+                        is_error: true,
+                        structured_content: None,
+                    });
+                    failed.finished_at = Some(Utc::now());
+                    assistant_msg.tool_calls.push(failed.clone());
+                    round_records.push(failed.clone());
+                    state.emit(CoreEvent::ToolCallUpdated {
+                        conversation_id,
+                        message_id,
+                        tool_call: failed,
+                    });
+                    continue;
+                };
+
+                let mut record = ToolCallRecord::pending(
+                    tool_ref.server_id.clone(),
+                    tool_ref.tool_name.clone(),
+                    arguments,
+                );
+                record.provider_call_id = Some(provider_call_id);
+
+                match state.mcp.request_approval(record.clone()) {
+                    Ok(tc_id) => {
+                        let idx = assistant_msg.tool_calls.len();
+                        assistant_msg.tool_calls.push(record.clone());
+                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
+                        state.emit(CoreEvent::ToolApprovalRequested {
+                            conversation_id,
+                            message_id,
+                            tool_call: record,
+                        });
+
+                        let completed = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                let _ = state.mcp.deny(tc_id, "generation stopped");
+                                let mut cancelled_rec = assistant_msg.tool_calls[idx].clone();
+                                cancelled_rec.approval = ToolApprovalState::Denied {
+                                    reason: "generation stopped".into(),
+                                };
+                                cancelled_rec.output = Some(ToolCallOutput {
+                                    content: "Generation stopped by user.".into(),
+                                    is_error: true,
+                                    structured_content: None,
+                                });
+                                cancelled_rec.finished_at = Some(Utc::now());
+                                cancelled_rec
+                            }
+                            res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                                match res {
+                                    Ok(finished) => finished,
+                                    Err(err) => {
+                                        let mut err_rec = assistant_msg.tool_calls[idx].clone();
+                                        err_rec.output = Some(ToolCallOutput {
+                                            content: format!("Tool execution failed: {err}"),
+                                            is_error: true,
+                                            structured_content: None,
+                                        });
+                                        err_rec.finished_at = Some(Utc::now());
+                                        err_rec
+                                    }
+                                }
+                            }
+                        };
+
+                        assistant_msg.tool_calls[idx] = completed.clone();
+                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
+                        state.emit(CoreEvent::ToolCallUpdated {
+                            conversation_id,
+                            message_id,
+                            tool_call: completed.clone(),
+                        });
+                        round_records.push(completed);
+                    }
+                    Err(err) => {
+                        record.approval = ToolApprovalState::Denied {
+                            reason: err.to_string(),
+                        };
+                        record.output = Some(ToolCallOutput {
+                            content: format!("Tool call rejected: {err}"),
+                            is_error: true,
+                            structured_content: None,
+                        });
+                        record.finished_at = Some(Utc::now());
+                        assistant_msg.tool_calls.push(record.clone());
+                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
+                        state.emit(CoreEvent::ToolCallUpdated {
+                            conversation_id,
+                            message_id,
+                            tool_call: record.clone(),
+                        });
+                        round_records.push(record);
+                    }
+                }
+            }
+
+            // Append this round's assistant + tool_call results into in-memory history
+            // so the next provider round receives exact tool results + replay_state.
+            let mut round_msg = Message::assistant(
+                conversation_id,
+                assistant_msg.parent_id,
+                provider_kind,
+                model_id.clone(),
+                round_text,
+                MessageStatus::Complete,
+            );
+            if !round_reasoning.is_empty() {
+                round_msg.reasoning = Some(round_reasoning);
+            }
+            round_msg.tool_calls = round_records;
+            history.push(round_msg);
+        }
+    });
+}
+
+async fn persist_tool_calls(
+    state: &Arc<EngineState>,
+    message_id: MessageId,
+    tool_calls: &[ToolCallRecord],
+) {
+    let store = Arc::clone(&state.store);
+    let owned = tool_calls.to_vec();
+    let _ =
+        tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
+            .await;
+}
+
+async fn finalize_cancelled(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    usage: Option<TokenUsage>,
+    first_token_ms: Option<u64>,
+    started: Instant,
+) {
+    let total_ms = started.elapsed().as_millis() as u64;
+    let latency = ResponseLatency::from_metrics(
+        first_token_ms.unwrap_or(total_ms),
+        total_ms,
+        usage.map_or(0, |u| u.output_tokens),
+    );
+    assistant_msg.status = MessageStatus::Cancelled;
+    assistant_msg.usage = usage;
+    assistant_msg.latency = Some(latency);
+
+    let store = Arc::clone(&state.store);
+    let snap = assistant_msg.clone();
+    let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+
+    state.emit(CoreEvent::StreamFinished {
+        conversation_id: assistant_msg.conversation_id,
+        message_id: assistant_msg.id,
+        usage,
+        latency: Some(latency),
+        status: MessageStatus::Cancelled,
+    });
+    state.emit_cost_summary().await;
+}
+
+async fn persist_and_emit_stream_error(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    error: String,
+) {
+    assistant_msg.status = MessageStatus::Error(error.clone());
+    let store = Arc::clone(&state.store);
+    let snap = assistant_msg.clone();
+    let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+
+    state.emit(CoreEvent::StreamError {
+        conversation_id: assistant_msg.conversation_id,
+        message_id: assistant_msg.id,
+        error,
+    });
+}
+
+fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec<ArenaTarget>) {
+    if targets.is_empty() || targets.len() > MAX_ARENA_COLUMNS {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Arena Request",
+            format!("Arena requires between 1 and {MAX_ARENA_COLUMNS} model targets."),
+        );
+        return;
+    }
+
+    let columns: Vec<ArenaColumn> = targets
+        .iter()
+        .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
+        .collect();
+
+    let session = match ArenaSession::new(prompt.clone(), columns) {
+        Ok(s) => s,
+        Err(err) => {
+            state.notify(NotificationLevel::Error, "Arena Error", err.to_string());
+            return;
+        }
+    };
+
+    let session_id = session.id;
+    let cancel = state.shutdown.child_token();
+
+    {
+        let store = Arc::clone(&state.store);
+        let sess_snap = session.clone();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || store.save_arena_session(&sess_snap)).await
+        {
+            tracing::warn!(error = %err, "failed to persist initial arena session");
+        }
+    }
+
+    if let Ok(mut guard) = state.active_arenas.lock() {
+        guard.insert(
+            session_id,
+            ArenaRun {
+                session: session.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+
+    state.emit(CoreEvent::ArenaStarted {
+        session: Box::new(session),
+    });
+
+    // Spawn up to 4 concurrent streaming column tasks, each with its own 8 ms coalescer.
+    for (col_idx, target) in targets.into_iter().enumerate() {
+        let s = Arc::clone(state);
+        let col_cancel = cancel.child_token();
+        let prompt_clone = prompt.clone();
+
+        tokio::spawn(async move {
+            run_arena_column(s, session_id, col_idx, prompt_clone, target, col_cancel).await;
+        });
+    }
+}
+
+async fn run_arena_column(
+    state: Arc<EngineState>,
+    session_id: ArenaSessionId,
+    column_index: usize,
+    prompt: String,
+    target: ArenaTarget,
+    cancel: CancellationToken,
+) {
+    let client = match state.resolve_provider_client(target.provider_kind).await {
+        Ok((_, c)) => c,
+        Err(err) => {
+            finish_arena_column(
+                &state,
+                session_id,
+                column_index,
+                None,
+                None,
+                None,
+                MessageStatus::Error(err),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let synthetic_conv = ConversationId::new();
+    let user_msg = Message::user(synthetic_conv, None, prompt);
+    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params);
+    let started = Instant::now();
+
+    let part_stream = match client.stream_chat(req, cancel.clone()).await {
+        Ok(s) => s,
+        Err(ProviderError::Cancelled) => {
+            finish_arena_column(
+                &state,
+                session_id,
+                column_index,
+                None,
+                None,
+                None,
+                MessageStatus::Cancelled,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            finish_arena_column(
+                &state,
+                session_id,
+                column_index,
+                None,
+                None,
+                None,
+                MessageStatus::Error(err.to_string()),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
+        .with_window(state.config.coalesce_window)
+        .with_pricing(state.cached_pricing(target.provider_kind, &target.model_id))
+        .with_started_at(started);
+    let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+
+    let mut final_usage = None;
+    let mut final_latency = None;
+    let mut final_cost = None;
+
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(CoalescedEvent::Delta(delta)) => {
+                if let Ok(mut arenas) = state.active_arenas.lock()
+                    && let Some(run) = arenas.get_mut(&session_id)
+                {
+                    let _ = run.session.append_delta(
+                        column_index,
+                        &delta.text,
+                        delta.reasoning.as_deref(),
+                    );
+                }
+                state.emit(CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index,
+                    text_delta: delta.text,
+                    reasoning_delta: delta.reasoning,
+                });
+            }
+            Ok(CoalescedEvent::Usage(u)) => {
+                final_usage = Some(u);
+            }
+            Ok(CoalescedEvent::Finished(summary)) => {
+                if summary.usage.is_some() {
+                    final_usage = summary.usage;
+                }
+                final_latency = Some(summary.latency);
+                final_cost = summary.cost_usd;
+            }
+            Ok(CoalescedEvent::ToolCall { .. }) => {}
+            Err(ProviderError::Cancelled) => {
+                finish_arena_column(
+                    &state,
+                    session_id,
+                    column_index,
+                    final_usage,
+                    final_latency,
+                    final_cost,
+                    MessageStatus::Cancelled,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                finish_arena_column(
+                    &state,
+                    session_id,
+                    column_index,
+                    final_usage,
+                    final_latency,
+                    final_cost,
+                    MessageStatus::Error(err.to_string()),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    let status = if cancel.is_cancelled() {
+        MessageStatus::Cancelled
+    } else {
+        MessageStatus::Complete
+    };
+
+    let latency = final_latency.unwrap_or_else(|| {
+        let total_ms = started.elapsed().as_millis() as u64;
+        ResponseLatency::from_metrics(
+            total_ms,
+            total_ms,
+            final_usage.map_or(0, |u| u.output_tokens),
+        )
+    });
+
+    finish_arena_column(
+        &state,
+        session_id,
+        column_index,
+        final_usage,
+        Some(latency),
+        final_cost,
+        status,
+    )
+    .await;
+}
+
+async fn finish_arena_column(
+    state: &Arc<EngineState>,
+    session_id: ArenaSessionId,
+    column_index: usize,
+    usage: Option<TokenUsage>,
+    latency: Option<ResponseLatency>,
+    cost_usd: Option<f64>,
+    status: MessageStatus,
+) {
+    let snapshot = {
+        state.active_arenas.lock().ok().and_then(|mut arenas| {
+            let run = arenas.get_mut(&session_id)?;
+            if let Some(col) = run.session.columns.get_mut(column_index) {
+                col.usage = usage;
+                col.latency = latency;
+                col.cost_usd = cost_usd;
+                col.status = status.clone();
+            }
+            Some(run.session.clone())
+        })
+    };
+
+    if let Some(sess) = snapshot {
+        let store = Arc::clone(&state.store);
+        let _ = tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await;
+    }
+
+    state.emit(CoreEvent::ArenaColumnFinished {
+        session_id,
+        column_index,
+        usage,
+        latency,
+        cost_usd,
+        status,
+    });
+}
+
+async fn handle_pick_arena_winner(
+    state: &Arc<EngineState>,
+    session_id: ArenaSessionId,
+    column_index: usize,
+) {
+    let updated = {
+        state.active_arenas.lock().ok().and_then(|mut arenas| {
+            let run = arenas.get_mut(&session_id)?;
+            run.session.pick_winner(column_index).ok()?;
+            Some(run.session.clone())
+        })
+    };
+
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut session = match updated {
+            Some(s) => s,
+            None => {
+                let mut loaded = store.load_arena_session(session_id)?;
+                loaded.pick_winner(column_index)?;
+                loaded
+            }
+        };
+        if session.winner != Some(column_index) {
+            session.pick_winner(column_index)?;
+        }
+        store.save_arena_session(&session)?;
+        Ok::<_, shale_store::StoreError>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            state.emit(CoreEvent::ArenaWinnerPicked {
+                session_id,
+                column_index,
+            });
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Arena Winner",
+                format!("Could not record winner: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "pick_arena_winner panicked"),
+    }
+}
+
+async fn handle_promote_quick_ask(
+    state: &Arc<EngineState>,
+    prompt: String,
+    response: String,
+    provider: ProviderKind,
+    model_id: String,
+) {
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
+        let conv = Conversation::new(title);
+        let conv_id = conv.id;
+        let mut tree = shale_core::ConversationTree::new(conv);
+        let u_id = tree.insert_message(Message::user(conv_id, None, prompt))?;
+        if !response.is_empty() {
+            tree.insert_message(Message::assistant(
+                conv_id,
+                Some(u_id),
+                provider,
+                model_id,
+                response,
+                MessageStatus::Complete,
+            ))?;
+        }
+        store.save_tree(&tree)?;
+        Ok::<_, shale_store::StoreError>(tree)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(tree)) => {
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            state.emit_conversations_loaded().await;
+            state.notify(
+                NotificationLevel::Success,
+                "Promoted to Chat",
+                "Quick Ask exchange saved as a conversation.",
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Promote Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "promote_quick_ask panicked"),
+    }
+}
+
+async fn handle_export_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    format: ExportFormat,
+    destination_path: String,
+) {
+    let store = Arc::clone(&state.store);
+    let dest = PathBuf::from(&destination_path);
+    let res = tokio::task::spawn_blocking(move || {
+        let tree = store.load_tree(conversation_id)?;
+        let payload = match format {
+            ExportFormat::Markdown => export_conversation_markdown(&tree),
+            ExportFormat::Json => export_conversation_json(&tree)?,
+        };
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, payload)?;
+        Ok::<_, shale_store::StoreError>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            state.notify(
+                NotificationLevel::Success,
+                "Export Complete",
+                format!("Exported conversation to {destination_path}"),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "export task panicked"),
+    }
+}
+
+async fn handle_import_chatgpt(state: &Arc<EngineState>, source_path: String) {
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        let store = Arc::clone(&s.store);
+        let event_tx = s.event_tx.clone();
+        let path = PathBuf::from(&source_path);
+        let mut last_reported = 0u64;
+
+        let res = tokio::task::spawn_blocking(move || {
+            import_chatgpt_export_with_progress(&store, &path, |report| {
+                if report.imported_conversations >= last_reported + 25 {
+                    last_reported = report.imported_conversations;
+                    let _ = event_tx.send(CoreEvent::Notification {
+                        level: NotificationLevel::Info,
+                        title: "Importing ChatGPT Export".into(),
+                        message: report.summary(),
+                    });
+                }
+            })
+        })
+        .await;
+
+        match res {
+            Ok(Ok(report)) => {
+                s.emit_conversations_loaded().await;
+                s.emit_cost_summary().await;
+                s.notify(
+                    NotificationLevel::Success,
+                    "ChatGPT Import Complete",
+                    report.summary(),
+                );
+            }
+            Ok(Err(err)) => {
+                s.notify(
+                    NotificationLevel::Error,
+                    "ChatGPT Import Failed",
+                    format!("{err}"),
+                );
+            }
+            Err(err) => tracing::error!(error = %err, "import_chatgpt task panicked"),
+        }
+    });
+}
+
+async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
+        Ok(Ok(())) => state.emit_presets_updated().await,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Preset Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save preset panicked"),
+    }
+}
+
+async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
+    let store = Arc::clone(&state.store);
+    let cfg_for_store = config.clone();
+    match tokio::task::spawn_blocking(move || store.upsert_mcp_server(&cfg_for_store)).await {
+        Ok(Ok(())) => {
+            let server_id = config.id.clone();
+            let should_connect = config.enabled;
+            state.mcp.upsert_server(config).await;
+            state.emit_mcp_snapshot();
+
+            if should_connect {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save mcp server panicked"),
+    }
+}
+
+async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
+    match import_zed_theme_json(&json) {
+        Ok(themes) => {
+            let count = themes.len();
+            let store = Arc::clone(&state.store);
+            let to_save = themes.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut existing: BTreeMap<String, shale_core::ShaleThemeTokens> = store
+                    .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
+                        IMPORTED_THEMES_SETTING_KEY,
+                    )?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.name.clone(), t))
+                    .collect();
+                for t in to_save {
+                    existing.insert(t.name.clone(), t);
+                }
+                let merged: Vec<_> = existing.into_values().collect();
+                store.set_setting_json(IMPORTED_THEMES_SETTING_KEY, &merged)
+            })
+            .await;
+
+            state.emit(CoreEvent::ThemesImported { themes });
+            state.notify(
+                NotificationLevel::Success,
+                "Theme Imported",
+                format!("Imported {count} Zed theme(s)."),
+            );
+        }
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Theme Import Failed",
+                format!("{err}"),
+            );
+        }
+    }
+}
+
+fn derive_conversation_title(content: &str) -> Option<String> {
+    let first = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        Some(format!("{head}..."))
+    } else {
+        Some(head)
+    }
+}
