@@ -364,3 +364,65 @@ async fn filesystem_sandbox_lists_and_blocks_traversal() {
 
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancel_pending_for_conversation_leaves_other_conversations_pending() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let conv_a = shale_core::ConversationId::new();
+    let conv_b = shale_core::ConversationId::new();
+
+    let id_a = manager
+        .request_approval_for_conversation(
+            conv_a,
+            ToolCallRecord::pending("fs", "read_file", json!({"path": "hello.txt"})),
+        )
+        .unwrap();
+    let id_b = manager
+        .request_approval_for_conversation(
+            conv_b,
+            ToolCallRecord::pending("fs", "read_file", json!({"path": "hello.txt"})),
+        )
+        .unwrap();
+
+    let h_a = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id_a, Duration::from_secs(5)).await }
+    });
+    let h_b = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id_b, Duration::from_secs(5)).await }
+    });
+
+    // Cancelling conversation A must deny only A and leave B pending.
+    assert_eq!(
+        manager.cancel_pending_for_conversation(conv_a, "generation stopped"),
+        1
+    );
+    let rec_a = h_a.await.unwrap().unwrap();
+    assert_eq!(
+        rec_a.approval,
+        ToolApprovalState::Denied {
+            reason: "generation stopped".into()
+        }
+    );
+    assert_eq!(fx.tool_call_count(), 0);
+    assert!(
+        !h_b.is_finished(),
+        "conversation B must still be awaiting approval"
+    );
+
+    // Conversation B can still be approved and executed normally.
+    manager.approve(id_b).unwrap();
+    let rec_b = h_b.await.unwrap().unwrap();
+    assert_eq!(rec_b.approval, ToolApprovalState::Approved);
+    let out_b = rec_b.output.expect("output");
+    assert!(!out_b.is_error);
+    assert_eq!(out_b.content, "hello from the sandbox");
+    assert_eq!(fx.tool_call_count(), 1);
+
+    manager.shutdown().await;
+}

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     rss_bytes: Arc<AtomicU64>,
+    active_arena_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
     runtime: Option<Runtime>,
 }
@@ -134,6 +135,12 @@ impl EngineHandle {
         self.rss_bytes() as f64 / (1024.0 * 1024.0)
     }
 
+    /// Returns the number of currently active Arena runs tracked in memory.
+    #[must_use]
+    pub fn active_arena_count(&self) -> usize {
+        self.active_arena_count.load(Ordering::SeqCst)
+    }
+
     /// Cancels active work and shuts down background tasks cleanly.
     pub fn shutdown(mut self) {
         self.shutdown_token.cancel();
@@ -162,6 +169,7 @@ struct EngineState {
     shutdown: CancellationToken,
     active_streams: Mutex<HashMap<ConversationId, (MessageId, CancellationToken)>>,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
+    active_arena_count: Arc<AtomicUsize>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     rss_bytes: Arc<AtomicU64>,
 }
@@ -169,6 +177,23 @@ struct EngineState {
 struct ArenaRun {
     session: ArenaSession,
     cancel: CancellationToken,
+    remaining_columns: usize,
+}
+
+/// RAII cleanup guard ensuring every spawned Arena column task always decrements
+/// `remaining_columns` and removes the finished session from `active_arenas`.
+struct ArenaColumnGuard {
+    state: Arc<EngineState>,
+    session_id: ArenaSessionId,
+    finished: bool,
+}
+
+impl Drop for ArenaColumnGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.state.decrement_arena_column(self.session_id);
+        }
+    }
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -206,6 +231,7 @@ impl ShaleEngine {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
+        let active_arena_count = Arc::new(AtomicUsize::new(0));
 
         let state = Arc::new(EngineState {
             store,
@@ -216,6 +242,7 @@ impl ShaleEngine {
             shutdown: shutdown.clone(),
             active_streams: Mutex::new(HashMap::new()),
             active_arenas: Mutex::new(HashMap::new()),
+            active_arena_count: Arc::clone(&active_arena_count),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             rss_bytes: Arc::clone(&rss_bytes),
         });
@@ -246,6 +273,7 @@ impl ShaleEngine {
         let handle = EngineHandle {
             cmd_tx,
             rss_bytes,
+            active_arena_count,
             shutdown_token: shutdown,
             runtime: None,
         };
@@ -279,11 +307,44 @@ impl EngineState {
         });
     }
 
+    fn sync_active_arena_count(&self, count: usize) {
+        self.active_arena_count.store(count, Ordering::SeqCst);
+    }
+
+    fn cancel_all_active_arenas(&self) -> usize {
+        let Ok(guard) = self.active_arenas.lock() else {
+            return 0;
+        };
+        let mut count = 0;
+        for run in guard.values() {
+            if !run.cancel.is_cancelled() {
+                run.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn decrement_arena_column(&self, session_id: ArenaSessionId) {
+        if let Ok(mut arenas) = self.active_arenas.lock() {
+            let remove = if let Some(run) = arenas.get_mut(&session_id) {
+                run.remaining_columns = run.remaining_columns.saturating_sub(1);
+                run.remaining_columns == 0
+            } else {
+                false
+            };
+            if remove {
+                arenas.remove(&session_id);
+            }
+            self.sync_active_arena_count(arenas.len());
+        }
+    }
+
     fn cancel_conversation_stream(
         &self,
         conversation_id: ConversationId,
         only_msg: Option<MessageId>,
-    ) {
+    ) -> bool {
         if let Ok(mut guard) = self.active_streams.lock() {
             let should_remove = match guard.get(&conversation_id) {
                 Some((active_msg, _)) => only_msg.is_none_or(|target| target == *active_msg),
@@ -291,8 +352,10 @@ impl EngineState {
             };
             if should_remove && let Some((_, token)) = guard.remove(&conversation_id) {
                 token.cancel();
+                return true;
             }
         }
+        false
     }
 
     fn register_conversation_stream(
@@ -329,7 +392,7 @@ impl EngineState {
         })
     }
 
-    async fn emit_conversations_loaded(self: &Arc<Self>) {
+    async fn emit_conversations_loaded(self: &Arc<Self>) -> Option<ConversationId> {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations()?;
@@ -339,10 +402,12 @@ impl EngineState {
         .await
         {
             Ok(Ok((conversations, folders))) => {
+                let first_id = conversations.first().map(|c| c.id);
                 self.emit(CoreEvent::ConversationsLoaded {
                     conversations,
                     folders,
                 });
+                first_id
             }
             Ok(Err(err)) => {
                 self.notify(
@@ -350,9 +415,11 @@ impl EngineState {
                     "Storage Error",
                     format!("Failed to load conversations: {err}"),
                 );
+                None
             }
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while loading conversations");
+                None
             }
         }
     }
@@ -525,6 +592,7 @@ async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedRec
         for (_, run) in arenas.drain() {
             run.cancel.cancel();
         }
+        state.sync_active_arena_count(0);
     }
     state.mcp.cancel_all_pending("application shutting down");
     state.mcp.shutdown().await;
@@ -540,8 +608,28 @@ async fn bootstrap(state: &Arc<EngineState>) {
         tracing::info!(repaired, "marked interrupted messages as cancelled");
     }
 
-    // 2. Emit initial conversations, presets, providers, built-in model catalog, and cost summary.
-    state.emit_conversations_loaded().await;
+    // 2. Emit initial conversations (plus the first persisted tree if non-empty),
+    // presets, providers, built-in model catalog, and cost summary.
+    if let Some(first_conv_id) = state.emit_conversations_loaded().await {
+        let store = Arc::clone(&state.store);
+        match tokio::task::spawn_blocking(move || store.load_tree(first_conv_id)).await {
+            Ok(Ok(tree)) => {
+                state.emit(CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree),
+                });
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    conversation_id = %first_conv_id,
+                    "failed to load initial conversation tree during bootstrap"
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading initial conversation");
+            }
+        }
+    }
     state.emit_presets_updated().await;
     state.emit_providers_updated().await;
 
@@ -554,7 +642,25 @@ async fn bootstrap(state: &Arc<EngineState>) {
         state.emit(CoreEvent::ModelsUpdated { provider, models });
     }
 
-    // 3. Register persisted MCP servers and connect enabled servers off the startup path.
+    // 3. Spawn live MCP status/tool watcher, then register and connect persisted MCP servers.
+    {
+        let watch_state = Arc::clone(state);
+        let mut mcp_rx = watch_state.mcp.subscribe_changes();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watch_state.shutdown.cancelled() => break,
+                    res = mcp_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        watch_state.emit_mcp_snapshot();
+                    }
+                }
+            }
+        });
+    }
+
     let store = Arc::clone(&state.store);
     if let Ok(Ok(servers)) = tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
         for cfg in servers {
@@ -675,8 +781,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             message_id,
         } => {
-            state.cancel_conversation_stream(conversation_id, message_id);
-            state.mcp.cancel_all_pending("generation stopped");
+            handle_stop_generation(state, conversation_id, message_id).await;
         }
         AppCommand::RunArena { prompt, targets } => {
             handle_run_arena(state, prompt, targets).await;
@@ -752,7 +857,15 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             let store = Arc::clone(&state.store);
             match tokio::task::spawn_blocking(move || {
-                store.rename_conversation(conversation_id, &title)?;
+                match store.rename_conversation(conversation_id, &title) {
+                    Ok(()) => {}
+                    Err(shale_store::StoreError::NotFound { .. }) => {
+                        let mut conv = Conversation::new(title);
+                        conv.id = conversation_id;
+                        store.create_conversation(&conv)?;
+                    }
+                    Err(err) => return Err(err),
+                }
                 store.get_conversation(conversation_id)
             })
             .await
@@ -773,6 +886,9 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::DeleteConversation { conversation_id } => {
             state.cancel_conversation_stream(conversation_id, None);
+            state
+                .mcp
+                .cancel_pending_for_conversation(conversation_id, "conversation deleted");
             let store = Arc::clone(&state.store);
             match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id))
                 .await
@@ -798,7 +914,16 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             let store = Arc::clone(&state.store);
             match tokio::task::spawn_blocking(move || {
-                store.set_conversation_pinned(conversation_id, pinned)?;
+                match store.set_conversation_pinned(conversation_id, pinned) {
+                    Ok(()) => {}
+                    Err(shale_store::StoreError::NotFound { .. }) => {
+                        let mut conv = Conversation::new("New Chat");
+                        conv.id = conversation_id;
+                        conv.pinned = pinned;
+                        store.create_conversation(&conv)?;
+                    }
+                    Err(err) => return Err(err),
+                }
                 store.get_conversation(conversation_id)
             })
             .await
@@ -976,9 +1101,19 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 }
             });
         }
-        AppCommand::SaveProviderConfig { config } => {
+        AppCommand::SaveProviderConfig { mut config } => {
             let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || store.upsert_provider_config(&config)).await {
+            match tokio::task::spawn_blocking(move || {
+                let existing = store.list_provider_configs()?;
+                if !existing.iter().any(|c| c.id == config.id)
+                    && let Some(matched) = existing.iter().find(|c| c.kind == config.kind)
+                {
+                    config.id = matched.id;
+                }
+                store.upsert_provider_config(&config)
+            })
+            .await
+            {
                 Ok(Ok(())) => {
                     state.emit_providers_updated().await;
                 }
@@ -1141,6 +1276,61 @@ async fn handle_create_conversation(
     }
 }
 
+async fn handle_stop_generation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: Option<MessageId>,
+) {
+    let cancelled_stream = state.cancel_conversation_stream(conversation_id, message_id);
+    state
+        .mcp
+        .cancel_pending_for_conversation(conversation_id, "generation stopped");
+
+    if cancelled_stream {
+        return;
+    }
+
+    // Reconcile any interrupted Streaming/Pending rows in SQLite so none remain stuck.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(reconciled)) = tokio::task::spawn_blocking(move || {
+        let mut updated = Vec::new();
+        let tree = match store.load_tree(conversation_id) {
+            Ok(tree) => tree,
+            Err(shale_store::StoreError::NotFound { .. }) => return Ok(updated),
+            Err(err) => return Err(err),
+        };
+        for msg in tree.all_messages() {
+            let matches_target = message_id.is_none_or(|target| target == msg.id);
+            if matches_target
+                && matches!(
+                    msg.status,
+                    MessageStatus::Streaming | MessageStatus::Pending
+                )
+            {
+                store.update_message_status(msg.id, &MessageStatus::Cancelled)?;
+                updated.push((msg.id, msg.usage, msg.latency));
+            }
+        }
+        Ok::<_, shale_store::StoreError>(updated)
+    })
+    .await
+    {
+        for (mid, usage, latency) in reconciled {
+            state.emit(CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: mid,
+                usage,
+                latency,
+                status: MessageStatus::Cancelled,
+            });
+        }
+    }
+
+    if message_id.is_none() {
+        state.cancel_all_active_arenas();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_message(
     state: &Arc<EngineState>,
@@ -1157,8 +1347,23 @@ async fn handle_send_message(
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
-        let effective_parent = parent_id.or(tree.conversation().active_leaf);
+        let (mut tree, created_conversation) = match store.load_tree(conversation_id) {
+            Ok(tree) => (tree, false),
+            Err(shale_store::StoreError::NotFound { .. }) => {
+                let title =
+                    derive_conversation_title(&content_clone).unwrap_or_else(|| "New Chat".into());
+                let mut conv = Conversation::new(title);
+                conv.id = conversation_id;
+                store.create_conversation(&conv)?;
+                (shale_core::ConversationTree::new(conv), true)
+            }
+            Err(err) => return Err(err),
+        };
+        let effective_parent = if created_conversation {
+            None
+        } else {
+            parent_id.or(tree.conversation().active_leaf)
+        };
 
         let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
         user_msg.attachments = attachments;
@@ -1166,14 +1371,14 @@ async fn handle_send_message(
         store.insert_message(&user_msg)?;
 
         // Auto-title brand new conversations from the first user prompt.
-        let mut title_changed = false;
+        let mut conversations_changed = created_conversation;
         let existing_title = tree.conversation().title.trim();
         if (existing_title.is_empty() || existing_title.eq_ignore_ascii_case("new chat"))
             && let Some(derived) = derive_conversation_title(&user_msg.content)
         {
             tree.conversation_mut().title = derived.clone();
             store.rename_conversation(conversation_id, &derived)?;
-            title_changed = true;
+            conversations_changed = true;
         }
 
         // Snapshot prompt history BEFORE appending the empty assistant placeholder.
@@ -1196,12 +1401,12 @@ async fn handle_send_message(
             user_msg,
             assistant_msg,
             history,
-            title_changed,
+            conversations_changed,
         ))
     })
     .await;
 
-    let (conv, user_msg, assistant_msg, history, title_changed) = match prep {
+    let (conv, user_msg, assistant_msg, history, conversations_changed) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -1226,7 +1431,7 @@ async fn handle_send_message(
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-    if title_changed {
+    if conversations_changed {
         state.emit_conversations_loaded().await;
     }
 
@@ -1404,18 +1609,43 @@ fn spawn_assistant_stream(
     state.register_conversation_stream(conversation_id, message_id, cancel.clone());
 
     tokio::spawn(async move {
+        let overall_started = Instant::now();
+        let mut first_token_ms: Option<u64> = None;
+        let mut total_usage: Option<TokenUsage> = None;
+
+        if cancel.is_cancelled() {
+            finalize_cancelled(
+                &state,
+                &mut assistant_msg,
+                total_usage,
+                first_token_ms,
+                overall_started,
+            )
+            .await;
+            state.finish_conversation_stream(conversation_id, message_id);
+            return;
+        }
+
         let client = match state.resolve_provider_client(provider_kind).await {
             Ok((_, c)) => c,
             Err(err) => {
-                persist_and_emit_stream_error(&state, &mut assistant_msg, err).await;
+                if cancel.is_cancelled() {
+                    finalize_cancelled(
+                        &state,
+                        &mut assistant_msg,
+                        total_usage,
+                        first_token_ms,
+                        overall_started,
+                    )
+                    .await;
+                } else {
+                    persist_and_emit_stream_error(&state, &mut assistant_msg, err).await;
+                }
                 state.finish_conversation_stream(conversation_id, message_id);
                 return;
             }
         };
 
-        let overall_started = Instant::now();
-        let mut first_token_ms: Option<u64> = None;
-        let mut total_usage: Option<TokenUsage> = None;
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -1455,8 +1685,19 @@ fn spawn_assistant_stream(
                     return;
                 }
                 Err(err) => {
-                    persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
+                    if cancel.is_cancelled() {
+                        finalize_cancelled(
+                            &state,
+                            &mut assistant_msg,
+                            total_usage,
+                            first_token_ms,
+                            overall_started,
+                        )
                         .await;
+                    } else {
+                        persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
+                            .await;
+                    }
                     state.finish_conversation_stream(conversation_id, message_id);
                     return;
                 }
@@ -1486,7 +1727,15 @@ fn spawn_assistant_stream(
                 });
             }
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    next_item = stream.next() => match next_item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 match item {
                     Ok(CoalescedEvent::Delta(delta)) => {
                         if first_token_ms.is_none()
@@ -1564,8 +1813,23 @@ fn spawn_assistant_stream(
                         return;
                     }
                     Err(err) => {
-                        persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
+                        if cancel.is_cancelled() {
+                            finalize_cancelled(
+                                &state,
+                                &mut assistant_msg,
+                                combine_usage(total_usage, round_usage),
+                                first_token_ms,
+                                overall_started,
+                            )
                             .await;
+                        } else {
+                            persist_and_emit_stream_error(
+                                &state,
+                                &mut assistant_msg,
+                                err.to_string(),
+                            )
+                            .await;
+                        }
                         state.finish_conversation_stream(conversation_id, message_id);
                         return;
                     }
@@ -1618,6 +1882,10 @@ fn spawn_assistant_stream(
             // Execute requested MCP tool calls behind explicit Pending -> Approved/Denied gate.
             let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
             for (provider_call_id, wire_name, arguments, _provider_state) in pending_calls {
+                if cancel.is_cancelled() {
+                    break;
+                }
+
                 let Some(tool_ref) = chat_req.resolve_tool(&wire_name) else {
                     let mut failed =
                         ToolCallRecord::pending("unknown", wire_name.clone(), arguments);
@@ -1648,7 +1916,10 @@ fn spawn_assistant_stream(
                 );
                 record.provider_call_id = Some(provider_call_id);
 
-                match state.mcp.request_approval(record.clone()) {
+                match state
+                    .mcp
+                    .request_approval_for_conversation(conversation_id, record.clone())
+                {
                     Ok(tc_id) => {
                         let idx = assistant_msg.tool_calls.len();
                         assistant_msg.tool_calls.push(record.clone());
@@ -1699,6 +1970,9 @@ fn spawn_assistant_stream(
                             tool_call: completed.clone(),
                         });
                         round_records.push(completed);
+                        if cancel.is_cancelled() {
+                            break;
+                        }
                     }
                     Err(err) => {
                         record.approval = ToolApprovalState::Denied {
@@ -1718,8 +1992,24 @@ fn spawn_assistant_stream(
                             tool_call: record.clone(),
                         });
                         round_records.push(record);
+                        if cancel.is_cancelled() {
+                            break;
+                        }
                     }
                 }
+            }
+
+            if cancel.is_cancelled() {
+                finalize_cancelled(
+                    &state,
+                    &mut assistant_msg,
+                    total_usage,
+                    first_token_ms,
+                    overall_started,
+                )
+                .await;
+                state.finish_conversation_stream(conversation_id, message_id);
+                return;
             }
 
             // Append this round's assistant + tool_call results into in-memory history
@@ -1820,6 +2110,9 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
         return;
     }
 
+    // Cancel any previously streaming Arena run before starting a new one.
+    state.cancel_all_active_arenas();
+
     let columns: Vec<ArenaColumn> = targets
         .iter()
         .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
@@ -1852,8 +2145,10 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
             ArenaRun {
                 session: session.clone(),
                 cancel: cancel.clone(),
+                remaining_columns: targets.len(),
             },
         );
+        state.sync_active_arena_count(guard.len());
     }
 
     state.emit(CoreEvent::ArenaStarted {
@@ -1880,9 +2175,35 @@ async fn run_arena_column(
     target: ArenaTarget,
     cancel: CancellationToken,
 ) {
+    let mut guard = ArenaColumnGuard {
+        state: Arc::clone(&state),
+        session_id,
+        finished: false,
+    };
+
+    if cancel.is_cancelled() {
+        finish_arena_column(
+            &state,
+            session_id,
+            column_index,
+            None,
+            None,
+            None,
+            MessageStatus::Cancelled,
+            &mut guard,
+        )
+        .await;
+        return;
+    }
+
     let client = match state.resolve_provider_client(target.provider_kind).await {
         Ok((_, c)) => c,
         Err(err) => {
+            let status = if cancel.is_cancelled() {
+                MessageStatus::Cancelled
+            } else {
+                MessageStatus::Error(err)
+            };
             finish_arena_column(
                 &state,
                 session_id,
@@ -1890,12 +2211,28 @@ async fn run_arena_column(
                 None,
                 None,
                 None,
-                MessageStatus::Error(err),
+                status,
+                &mut guard,
             )
             .await;
             return;
         }
     };
+
+    if cancel.is_cancelled() {
+        finish_arena_column(
+            &state,
+            session_id,
+            column_index,
+            None,
+            None,
+            None,
+            MessageStatus::Cancelled,
+            &mut guard,
+        )
+        .await;
+        return;
+    }
 
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
@@ -1913,11 +2250,17 @@ async fn run_arena_column(
                 None,
                 None,
                 MessageStatus::Cancelled,
+                &mut guard,
             )
             .await;
             return;
         }
         Err(err) => {
+            let status = if cancel.is_cancelled() {
+                MessageStatus::Cancelled
+            } else {
+                MessageStatus::Error(err.to_string())
+            };
             finish_arena_column(
                 &state,
                 session_id,
@@ -1925,7 +2268,8 @@ async fn run_arena_column(
                 None,
                 None,
                 None,
-                MessageStatus::Error(err.to_string()),
+                status,
+                &mut guard,
             )
             .await;
             return;
@@ -1942,7 +2286,15 @@ async fn run_arena_column(
     let mut final_latency = None;
     let mut final_cost = None;
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            next_item = stream.next() => match next_item {
+                Some(item) => item,
+                None => break,
+            },
+        };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
                 if let Ok(mut arenas) = state.active_arenas.lock()
@@ -1981,11 +2333,17 @@ async fn run_arena_column(
                     final_latency,
                     final_cost,
                     MessageStatus::Cancelled,
+                    &mut guard,
                 )
                 .await;
                 return;
             }
             Err(err) => {
+                let status = if cancel.is_cancelled() {
+                    MessageStatus::Cancelled
+                } else {
+                    MessageStatus::Error(err.to_string())
+                };
                 finish_arena_column(
                     &state,
                     session_id,
@@ -1993,7 +2351,8 @@ async fn run_arena_column(
                     final_usage,
                     final_latency,
                     final_cost,
-                    MessageStatus::Error(err.to_string()),
+                    status,
+                    &mut guard,
                 )
                 .await;
                 return;
@@ -2024,10 +2383,12 @@ async fn run_arena_column(
         Some(latency),
         final_cost,
         status,
+        &mut guard,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_arena_column(
     state: &Arc<EngineState>,
     session_id: ArenaSessionId,
@@ -2036,19 +2397,35 @@ async fn finish_arena_column(
     latency: Option<ResponseLatency>,
     cost_usd: Option<f64>,
     status: MessageStatus,
+    guard: &mut ArenaColumnGuard,
 ) {
     let snapshot = {
         state.active_arenas.lock().ok().and_then(|mut arenas| {
-            let run = arenas.get_mut(&session_id)?;
-            if let Some(col) = run.session.columns.get_mut(column_index) {
-                col.usage = usage;
-                col.latency = latency;
-                col.cost_usd = cost_usd;
-                col.status = status.clone();
+            let mut should_remove = false;
+            let snap = if let Some(run) = arenas.get_mut(&session_id) {
+                if let Some(col) = run.session.columns.get_mut(column_index) {
+                    col.usage = usage;
+                    col.latency = latency;
+                    col.cost_usd = cost_usd;
+                    col.status = status.clone();
+                }
+                run.remaining_columns = run.remaining_columns.saturating_sub(1);
+                let all_terminal = run.session.columns.iter().all(|c| {
+                    !matches!(c.status, MessageStatus::Pending | MessageStatus::Streaming)
+                });
+                should_remove = run.remaining_columns == 0 || all_terminal;
+                Some(run.session.clone())
+            } else {
+                None
+            };
+            if should_remove {
+                arenas.remove(&session_id);
             }
-            Some(run.session.clone())
+            state.sync_active_arena_count(arenas.len());
+            snap
         })
     };
+    guard.finished = true;
 
     if let Some(sess) = snapshot {
         let store = Arc::clone(&state.store);
@@ -2122,38 +2499,87 @@ async fn handle_promote_quick_ask(
     model_id: String,
 ) {
     let store = Arc::clone(&state.store);
+    let should_stream = response.trim().is_empty();
+    let model_clone = model_id.clone();
+
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
         let conv = Conversation::new(title);
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
-        let u_id = tree.insert_message(Message::user(conv_id, None, prompt))?;
-        if !response.is_empty() {
+        let user_msg = Message::user(conv_id, None, prompt);
+        let u_id = tree.insert_message(user_msg.clone())?;
+
+        let stream_payload = if should_stream {
+            let params = store
+                .get_setting(ACTIVE_PRESET_SETTING_KEY)?
+                .and_then(|raw| raw.parse::<PresetId>().ok())
+                .and_then(|pid| {
+                    store
+                        .list_presets()
+                        .ok()?
+                        .into_iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| {
+                            let mut params = p.default_params;
+                            if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty()
+                            {
+                                params.system_prompt = Some(p.system_prompt);
+                            }
+                            params
+                        })
+                })
+                .unwrap_or_default();
+            let assistant_msg = Message::assistant(
+                conv_id,
+                Some(u_id),
+                provider,
+                model_clone,
+                "",
+                MessageStatus::Streaming,
+            );
+            tree.insert_message(assistant_msg.clone())?;
+            Some((conv_id, assistant_msg, vec![user_msg], params))
+        } else {
             tree.insert_message(Message::assistant(
                 conv_id,
                 Some(u_id),
                 provider,
-                model_id,
+                model_clone,
                 response,
                 MessageStatus::Complete,
             ))?;
-        }
+            None
+        };
+
         store.save_tree(&tree)?;
-        Ok::<_, shale_store::StoreError>(tree)
+        Ok::<_, shale_store::StoreError>((tree, stream_payload))
     })
     .await;
 
     match res {
-        Ok(Ok(tree)) => {
+        Ok(Ok((tree, stream_payload))) => {
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
             state.emit_conversations_loaded().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Promoted to Chat",
-                "Quick Ask exchange saved as a conversation.",
-            );
+            if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
+                spawn_assistant_stream(
+                    Arc::clone(state),
+                    conv_id,
+                    assistant_msg,
+                    history,
+                    provider,
+                    model_id,
+                    params,
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "Promoted to Chat",
+                    "Quick Ask exchange saved as a conversation.",
+                );
+            }
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Promote Failed", format!("{err}"));

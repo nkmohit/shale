@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use shale_core::{
-    McpServerConfig, McpServerStatus, McpToolSpec, ToolCallId, ToolCallOutput, ToolCallRecord,
+    ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, ToolCallId, ToolCallOutput,
+    ToolCallRecord,
 };
 use tokio::sync::watch;
 
@@ -258,7 +259,7 @@ impl McpManager {
         self.inner.bump();
         match outcome {
             Ok(Some((client, true))) => {
-                self.forward_changes(&client);
+                self.forward_changes(server_id.to_owned(), &client);
                 Ok(())
             }
             Ok(Some((client, false))) => {
@@ -321,12 +322,31 @@ impl McpManager {
         }
     }
 
-    fn forward_changes(&self, client: &Arc<McpClient>) {
+    fn forward_changes(&self, server_id: String, client: &Arc<McpClient>) {
         let mut rx = client.subscribe();
+        if let Some(reason) = client.closed_reason() {
+            self.inner
+                .gate
+                .cancel_where(&format!("server disconnected: {reason}"), |r| {
+                    r.server_id == server_id
+                });
+            self.inner.bump();
+            return;
+        }
         let inner = Arc::downgrade(&self.inner);
+        let weak_client = Arc::downgrade(client);
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else { break };
+                if let Some(client) = weak_client.upgrade()
+                    && let Some(reason) = client.closed_reason()
+                {
+                    inner
+                        .gate
+                        .cancel_where(&format!("server disconnected: {reason}"), |r| {
+                            r.server_id == server_id
+                        });
+                }
                 inner.bump();
             }
         });
@@ -495,6 +515,19 @@ impl McpManager {
         self.inner.gate.register(record)
     }
 
+    /// Registers a model-initiated call as `Pending`, scoped to `conversation_id`
+    /// so stopping generation in one conversation never cancels pending calls in another.
+    pub fn request_approval_for_conversation(
+        &self,
+        conversation_id: ConversationId,
+        record: ToolCallRecord,
+    ) -> Result<ToolCallId, ApprovalError> {
+        self.callable_client(&record.server_id, &record.tool_name)?;
+        self.inner
+            .gate
+            .register_for_conversation(Some(conversation_id), record)
+    }
+
     /// `Pending → Approved`. Rejects unknown or already-decided ids.
     pub fn approve(&self, tool_call_id: ToolCallId) -> Result<ToolCallRecord, ApprovalError> {
         self.inner.gate.approve(tool_call_id)
@@ -509,9 +542,21 @@ impl McpManager {
         self.inner.gate.deny(tool_call_id, reason)
     }
 
-    /// Denies every still-pending call (e.g. generation stopped).
+    /// Denies every still-pending call (e.g. application shutdown).
     pub fn cancel_all_pending(&self, reason: &str) -> usize {
         self.inner.gate.cancel_all_pending(reason)
+    }
+
+    /// Denies every still-pending call scoped to `conversation_id`, leaving
+    /// pending calls in all other conversations untouched.
+    pub fn cancel_pending_for_conversation(
+        &self,
+        conversation_id: ConversationId,
+        reason: &str,
+    ) -> usize {
+        self.inner
+            .gate
+            .cancel_pending_for_conversation(conversation_id, reason)
     }
 
     /// Waits for the user's decision on `tool_call_id` and acts on it.

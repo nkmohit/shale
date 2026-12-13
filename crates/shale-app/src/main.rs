@@ -16,8 +16,7 @@ use shale_app::{
 use shale_core::AppCommand;
 use shale_store::Store;
 use shale_ui::{
-    CommandCallback, ShaleRootView, ShaleUiState, apply_shale_dark, demo_showcase_state,
-    register_keybindings,
+    CommandCallback, ShaleRootView, ShaleUiState, apply_shale_dark, register_keybindings,
 };
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
@@ -86,7 +85,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
-    let demo_seed = config.demo_seed;
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -95,11 +93,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             register_keybindings(cx);
             apply_shale_dark(cx);
 
-            let mut initial_state = if demo_seed {
-                demo_showcase_state()
-            } else {
-                ShaleUiState::default()
-            };
+            let mut initial_state = ShaleUiState::default();
             let initial_rss = rss_atomic.load(Ordering::Relaxed);
             if initial_rss > 0 {
                 initial_state.perf.rss_mb = (initial_rss as f64 / (1024.0 * 1024.0)) as f32;

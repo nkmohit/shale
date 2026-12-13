@@ -127,9 +127,12 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
     a2_alt.latency = Some(ResponseLatency::from_metrics(164, 1_240, 96));
     tree.insert_message(a2_alt)
         .map_err(shale_store::StoreError::from)?;
+    let now = chrono::Utc::now();
+    tree.conversation_mut().created_at = now - chrono::Duration::minutes(10);
+    tree.conversation_mut().updated_at = now;
     store.save_tree(&tree)?;
 
-    // 2. Second pinned local-model conversation
+    // 2. Second pinned local-model conversation (older updated_at so flagship opens first)
     let mut local_conv = Conversation::new("Local Ollama Quantization Tradeoffs");
     local_conv.pinned = true;
     let local_id = local_conv.id;
@@ -159,6 +162,8 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
     local_tree
         .insert_message(la1)
         .map_err(shale_store::StoreError::from)?;
+    local_tree.conversation_mut().created_at = now - chrono::Duration::minutes(20);
+    local_tree.conversation_mut().updated_at = now - chrono::Duration::minutes(5);
     store.save_tree(&local_tree)?;
 
     Ok(2)
