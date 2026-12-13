@@ -5,24 +5,23 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px, rgba,
+    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::AppCommand;
 
-use crate::state::AppMode;
-use crate::theme::{ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark};
+use crate::theme::{
+    ShalePalette, kbd_chip, platform_shortcut, popover_shadow, provider_dot, shale_strata_mark,
+    tabular_mono_features,
+};
 use crate::views::ShaleRootView;
-use crate::views::thread::{build_markdown_style, code_block_copy_actions};
+use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
@@ -34,27 +33,31 @@ impl ShaleRootView {
         let provider = qa.provider;
         let response_text = qa.response.clone();
         let is_streaming = qa.is_streaming;
+        let is_focused = self
+            .quick_ask_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let latency_label = qa
             .latency
             .map(|l| format!("{}ms · {:.0} tok/s", l.ttft_ms, l.tokens_per_sec));
-
-        let card_shadow = if p.is_dark {
-            vec![box_shadow(0., 24., 64., 0., rgba(0x00_00_00_78).into())]
-        } else {
-            vec![box_shadow(0., 24., 64., 0., rgba(0x00_00_00_22).into())]
-        };
 
         v_flex()
             .id("shale-quick-ask-card")
             .test_support()
             .aria_label("Quick Ask")
-            .w(px(680.))
+            .w_full()
+            .max_w(px(680.))
+            .mx(px(16.))
             .rounded(px(12.))
             .bg(p.popover)
             .border_1()
-            .border_color(p.border)
-            .shadow(card_shadow)
+            .border_color(if is_focused { p.primary } else { p.border })
+            .shadow(popover_shadow(p))
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 // Large Spotlight input row (56px)
                 h_flex()
@@ -83,12 +86,16 @@ impl ShaleRootView {
                             .border_color(p.border_subtle)
                             .items_center()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .child(provider_dot(provider, cx))
                             .child(
                                 div()
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
+                                    .whitespace_nowrap()
                                     .child(model_id),
                             ),
                     )
@@ -121,13 +128,17 @@ impl ShaleRootView {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.tertiary)
+                                                    .whitespace_nowrap()
                                                     .child("ANSWER"),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .font_family(mono.clone())
+                                                    .font_features(tabular_mono_features())
                                                     .text_color(p.tertiary)
+                                                    .whitespace_nowrap()
                                                     .child(lat),
                                             ),
                                     )
@@ -135,6 +146,7 @@ impl ShaleRootView {
                                 .child(
                                     TextView::markdown("quick-ask-md", response_text)
                                         .style(build_markdown_style(p))
+                                        .blockquote_style(build_blockquote_style(p))
                                         .selectable(true)
                                         .stream_fade(is_streaming)
                                         .code_block_actions(code_block_copy_actions),
@@ -152,20 +164,26 @@ impl ShaleRootView {
                     .border_color(p.border_subtle)
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
+                    .overflow_hidden()
                     .child(
                         h_flex()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .items_center()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 h_flex()
                                     .gap(px(4.))
                                     .items_center()
+                                    .flex_shrink_0()
                                     .child(kbd_chip("Esc", cx))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
+                                            .whitespace_nowrap()
                                             .child("Dismiss"),
                                     ),
                             )
@@ -176,23 +194,7 @@ impl ShaleRootView {
                                     .icon(IconName::ExternalLink)
                                     .label("Promote to chat")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let qa = this.state.quick_ask.clone();
-                                        let prompt = {
-                                            let typed =
-                                                this.quick_ask_input.read(cx).value().to_string();
-                                            if typed.trim().is_empty() {
-                                                qa.prompt
-                                            } else {
-                                                typed
-                                            }
-                                        };
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt,
-                                            response: qa.response,
-                                            provider: qa.provider,
-                                            model_id: qa.model_id,
-                                        });
-                                        this.set_mode(AppMode::Chat, window, cx);
+                                        this.promote_quick_ask(window, cx);
                                     })),
                             )
                             .child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
@@ -203,7 +205,7 @@ impl ShaleRootView {
                                     .icon(IconName::LayoutDashboard)
                                     .label("Open in Arena")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_mode(AppMode::Arena, window, cx);
+                                        this.open_quick_ask_in_arena(window, cx);
                                     })),
                             )
                             .child(kbd_chip(platform_shortcut("⌘⇧A", "Ctrl+Shift+A"), cx)),
@@ -212,20 +214,26 @@ impl ShaleRootView {
                         h_flex()
                             .gap(px(5.))
                             .items_center()
+                            .flex_shrink_0()
                             .child(Icon::new(IconName::Cpu).xsmall().text_color(p.success))
                             .child(
                                 div()
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
                                     .text_color(p.muted_foreground)
+                                    .whitespace_nowrap()
                                     .child(format!("Local · {}", provider.display_name())),
                             )
                             .into_any_element()
                     } else {
                         div()
                             .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono)
                             .text_color(p.tertiary)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
                             .child(provider.display_name())
                             .into_any_element()
                     }),
@@ -238,22 +246,23 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let backdrop: gpui_kit::Hsla = if p.is_dark {
-            rgba(0x00_00_00_8C).into()
-        } else {
-            rgba(0x0F_10_13_40).into()
-        };
 
         div()
             .id("shale-quick-ask-overlay")
             .test_support()
             .aria_label("Quick Ask overlay")
             .size_full()
-            .bg(backdrop)
+            .bg(p.overlay_backdrop())
             .flex()
             .justify_center()
             .items_start()
             .pt(px(110.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_quick_ask(window, cx);
+                }),
+            )
             .child(self.render_quick_ask_card(window, cx))
     }
 }

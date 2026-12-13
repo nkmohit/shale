@@ -1,4 +1,4 @@
-//! Sticky detached floating chat composer with auto-growing textarea, attachments, and toolbar.
+//! Sticky detached floating chat composer with slash-command picker, knowledge pill, attachments, and toolbar.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -7,18 +7,21 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, rgba,
+    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px, rgba,
 };
 
-use crate::state::AppMode;
-use crate::theme::{ShalePalette, format_bytes, format_number, platform_shortcut, provider_dot};
+use crate::state::{AppMode, SendMode, filtered_slash_commands};
+use crate::theme::{
+    ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip, platform_shortcut,
+    popover_shadow, provider_dot, tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
     pub(crate) fn render_composer(
         &self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
@@ -27,6 +30,15 @@ impl ShaleRootView {
         let has_text = !text_value.trim().is_empty();
         let tok_est = self.state.composer_token_estimate(&text_value);
         let is_streaming = self.state.is_streaming();
+        let is_focused = self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let center_w = self.estimated_center_width(window);
+        let compact_toolbar = center_w < 600.0;
+        let ultra_compact_toolbar = center_w < 520.0;
+
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
         let preset_name = self
@@ -34,21 +46,162 @@ impl ShaleRootView {
             .active_preset()
             .map(|pr| pr.name.clone())
             .unwrap_or_else(|| "General".into());
-        let preset_slot = self
-            .state
-            .active_preset()
-            .and_then(|pr| pr.hotkey_slot)
-            .map(|s| {
-                if cfg!(target_os = "macos") {
-                    format!("⌘{s}")
-                } else {
-                    format!("Ctrl+{s}")
-                }
-            });
+        let preset_slot = (!compact_toolbar)
+            .then(|| {
+                self.state
+                    .active_preset()
+                    .and_then(|pr| pr.hotkey_slot)
+                    .map(|s| {
+                        if cfg!(target_os = "macos") {
+                            format!("⌘{s}")
+                        } else {
+                            format!("Ctrl+{s}")
+                        }
+                    })
+            })
+            .flatten();
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_enabled = self.state.mcp_enabled_in_composer;
         let attachments = self.state.composer_attachments.clone();
+        let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
+
+        // Floating Slash Command Picker (`/`)
+        let slash_commands = if self.state.slash_menu_open {
+            filtered_slash_commands(&text_value)
+        } else {
+            Vec::new()
+        };
+        let slash_selected = if slash_commands.is_empty() {
+            0
+        } else {
+            self.state.slash_menu_selected.min(slash_commands.len() - 1)
+        };
+
+        let slash_menu = (!slash_commands.is_empty()).then(|| {
+            let mut list = v_flex().w_full().py(px(6.));
+            for (idx, cmd) in slash_commands.iter().enumerate() {
+                let is_sel = idx == slash_selected;
+                let cmd_name = cmd.name;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("slash-cmd-{idx}")))
+                        .test_support()
+                        .aria_label(cmd_name)
+                        .relative()
+                        .cursor_pointer()
+                        .h(px(34.))
+                        .mx(px(6.))
+                        .pl(px(12.))
+                        .pr(px(10.))
+                        .rounded(px(6.))
+                        .when(is_sel, |this| this.bg(p.elevated))
+                        .hover(|s| s.bg(p.sidebar_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.state.slash_menu_selected = idx;
+                            this.apply_selected_slash_command(window, cx);
+                        }))
+                        .when(is_sel, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(7.))
+                                    .w(px(3.))
+                                    .h(px(20.))
+                                    .rounded_full()
+                                    .bg(p.primary),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap(px(10.))
+                                .items_center()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_family(mono.clone())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_sel { p.primary } else { p.foreground })
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .child(cmd.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted_foreground)
+                                        .truncate()
+                                        .child(cmd.description),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child(cmd.category),
+                        ),
+                );
+            }
+
+            v_flex()
+                .id("shale-slash-menu")
+                .test_support()
+                .aria_label("Slash commands")
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .mb(px(6.))
+                .rounded(px(10.))
+                .bg(p.popover)
+                .border_1()
+                .border_color(p.border)
+                .shadow(popover_shadow(p))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .bg(p.surface)
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .child("SLASH COMMANDS"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(kbd_chip("↑↓", cx))
+                                .child(kbd_chip("Tab", cx))
+                                .child(kbd_chip("Esc", cx)),
+                        ),
+                )
+                .child(list)
+        });
 
         let mut card = v_flex()
             .id("shale-composer-card")
@@ -58,15 +211,16 @@ impl ShaleRootView {
             .rounded(px(10.))
             .bg(p.popover)
             .border_1()
-            .border_color(if editing_id.is_some() {
-                p.primary.opacity(0.65)
+            .border_color(if is_focused || editing_id.is_some() {
+                p.primary
             } else {
                 p.input_border
             })
-            .when(!p.is_dark, |this| {
+            .when(is_focused, |this| this.shadow(focus_ring_shadow(p)))
+            .when(!is_focused && !p.is_dark, |this| {
                 this.shadow(vec![
-                    box_shadow(0., 1., 2., 0., rgba(0x00_00_00_0D).into()),
-                    box_shadow(0., 8., 24., 0., rgba(0x00_00_00_0F).into()),
+                    box_shadow(0., 1., 2., 0., rgba(0x28_2F_66_0D).into()),
+                    box_shadow(0., 8., 24., 0., rgba(0x28_2F_66_0F).into()),
                 ])
             });
 
@@ -80,17 +234,22 @@ impl ShaleRootView {
                     .border_color(p.border_subtle)
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         h_flex()
                             .gap(px(6.))
                             .items_center()
+                            .min_w_0()
                             .child(Icon::new(IconName::Undo2).xsmall().text_color(p.primary))
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.primary)
-                                    .child("Editing message on a new branch"),
+                                    .truncate()
+                                    .child(
+                                        "Editing starts a new branch — earlier replies stay safe",
+                                    ),
                             ),
                     )
                     .child(
@@ -108,8 +267,66 @@ impl ShaleRootView {
             );
         }
 
-        if !attachments.is_empty() {
+        // Context chips: local knowledge folder pill + attached files
+        if !attachments.is_empty() || !knowledge_folders.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
+            for (idx, folder) in knowledge_folders.into_iter().enumerate() {
+                let enabled = folder.enabled;
+                let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
+                chip_row =
+                    chip_row.child(
+                        h_flex()
+                            .id(SharedString::from(format!("composer-knowledge-{idx}")))
+                            .test_support()
+                            .aria_label(pill_text.clone())
+                            .cursor_pointer()
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .bg(if enabled {
+                                p.primary.opacity(0.12)
+                            } else {
+                                p.elevated
+                            })
+                            .border_1()
+                            .border_color(if enabled {
+                                p.primary.opacity(0.38)
+                            } else {
+                                p.border_subtle
+                            })
+                            .items_center()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
+                                    f.enabled = !f.enabled;
+                                }
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::FolderOpen).xsmall().text_color(
+                                if enabled {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(if enabled {
+                                        p.primary
+                                    } else {
+                                        p.muted_foreground
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(pill_text),
+                            ),
+                    );
+            }
             for (idx, att) in attachments.into_iter().enumerate() {
                 let att_id = att.id;
                 let size_str = format_bytes(att.size_bytes);
@@ -128,6 +345,8 @@ impl ShaleRootView {
                         .border_1()
                         .border_color(p.border_subtle)
                         .items_center()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
                         .child(
                             Icon::new(IconName::FileText)
                                 .xsmall()
@@ -137,13 +356,17 @@ impl ShaleRootView {
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.foreground)
+                                .whitespace_nowrap()
                                 .child(name),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
                                 .text_color(p.tertiary)
+                                .whitespace_nowrap()
                                 .child(size_str),
                         )
                         .child(
@@ -181,12 +404,15 @@ impl ShaleRootView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .min_w_0()
                     .child(
                         // Left controls: model picker, preset pill, MCP toggle
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap(px(6.))
                             .items_center()
-                            .min_w_0()
                             .child(
                                 div()
                                     .id("composer-model-picker")
@@ -201,6 +427,8 @@ impl ShaleRootView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.cycle_model();
                                         cx.notify();
@@ -210,8 +438,15 @@ impl ShaleRootView {
                                         div()
                                             .text_size(px(12.))
                                             .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
                                             .text_color(p.foreground)
-                                            .max_w(px(150.))
+                                            .max_w(px(if ultra_compact_toolbar {
+                                                92.
+                                            } else if compact_toolbar {
+                                                118.
+                                            } else {
+                                                150.
+                                            }))
                                             .truncate()
                                             .child(model_label),
                                     )
@@ -234,21 +469,29 @@ impl ShaleRootView {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_command_palette(window, cx);
                                     }))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
+                                            .max_w(px(if compact_toolbar { 84. } else { 132. }))
+                                            .truncate()
                                             .child(preset_name),
                                     )
                                     .when_some(preset_slot, |this, slot| {
                                         this.child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .font_family(mono.clone())
+                                                .font_features(tabular_mono_features())
                                                 .text_color(p.tertiary)
+                                                .whitespace_nowrap()
                                                 .child(slot),
                                         )
                                     }),
@@ -256,6 +499,12 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-mcp-toggle")
+                                    .test_support()
+                                    .aria_label(if mcp_enabled {
+                                        format!("MCP tools enabled ({mcp_count})")
+                                    } else {
+                                        "MCP tools disabled".into()
+                                    })
                                     .cursor_pointer()
                                     .h(px(26.))
                                     .px(px(8.))
@@ -271,10 +520,10 @@ impl ShaleRootView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.mcp_enabled_in_composer =
-                                            !this.state.mcp_enabled_in_composer;
-                                        cx.notify();
+                                        this.toggle_composer_mcp(cx);
                                     }))
                                     .child(Icon::new(IconName::Cpu).xsmall().text_color(
                                         if mcp_enabled {
@@ -292,6 +541,7 @@ impl ShaleRootView {
                                             } else {
                                                 p.muted_foreground
                                             })
+                                            .whitespace_nowrap()
                                             .child("MCP"),
                                     )
                                     .child(
@@ -308,34 +558,44 @@ impl ShaleRootView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.))
                                             .font_family(mono.clone())
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_features(tabular_mono_features())
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(if mcp_enabled {
                                                 p.primary
                                             } else {
                                                 p.muted_foreground
                                             })
-                                            .child(format!("{mcp_count}")),
+                                            .whitespace_nowrap()
+                                            .child(if mcp_enabled {
+                                                format!("{mcp_count}")
+                                            } else {
+                                                "Off".into()
+                                            }),
                                     ),
                             ),
                     )
                     .child(
                         // Right controls: Arena launch, token estimate, Send/Stop button
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
-                            .child(
-                                Button::new("composer-arena-btn")
+                            .child({
+                                let mut btn = Button::new("composer-arena-btn")
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::LayoutDashboard)
-                                    .label("Arena")
+                                    .tooltip("Compare in 4-model Arena")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_mode(AppMode::Arena, window, cx);
-                                    })),
-                            )
+                                    }));
+                                if !ultra_compact_toolbar {
+                                    btn = btn.label("Arena");
+                                }
+                                btn
+                            })
                             .when(tok_est > 0, |this| {
                                 let label = format!("~{} tok", format_number(tok_est as u64));
                                 this.child(
@@ -344,8 +604,12 @@ impl ShaleRootView {
                                         .test_support()
                                         .aria_label(label.clone())
                                         .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
                                         .text_color(p.tertiary)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
                                         .child(label),
                                 )
                             })
@@ -362,6 +626,7 @@ impl ShaleRootView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .flex_shrink_0()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_generation(cx);
                                     }))
@@ -384,6 +649,7 @@ impl ShaleRootView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .flex_shrink_0()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_composer(window, cx);
                                     }))
@@ -399,6 +665,20 @@ impl ShaleRootView {
                     ),
             );
 
+        let send_hint = match self.state.send_mode {
+            SendMode::EnterSends => format!(
+                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
+                platform_shortcut("⌘.", "Ctrl+."),
+                platform_shortcut("⌘/", "Ctrl+/"),
+            ),
+            SendMode::ModEnterSends => format!(
+                "{} send  ·  ↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
+                platform_shortcut("⌘↵", "Ctrl+↵"),
+                platform_shortcut("⌘.", "Ctrl+."),
+                platform_shortcut("⌘/", "Ctrl+/"),
+            ),
+        };
+
         v_flex()
             .w_full()
             .px(px(24.))
@@ -407,18 +687,20 @@ impl ShaleRootView {
             .gap(px(5.))
             .flex_shrink_0()
             .bg(p.background)
+            .when_some(slash_menu, |this, menu| this.child(menu))
             .child(card)
             .child(
                 div()
+                    .id("composer-footer-hint")
+                    .test_support()
+                    .aria_label(send_hint.clone())
                     .w_full()
                     .text_center()
                     .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.tertiary)
-                    .child(format!(
-                        "↵ send  ·  ⇧↵ newline  ·  {} stop  ·  {} commands",
-                        platform_shortcut("⌘.", "Ctrl+."),
-                        platform_shortcut("⌘K", "Ctrl+K"),
-                    )),
+                    .truncate()
+                    .child(send_hint),
             )
     }
 }

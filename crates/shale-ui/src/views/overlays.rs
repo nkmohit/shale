@@ -1,20 +1,21 @@
-//! Modal overlays: Command Palette (`Cmd/Ctrl-K`) and Global FTS5 Search (`Cmd/Ctrl-Shift-F`).
+//! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, rgba,
+    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px,
 };
-use shale_core::{AppCommand, Role, SearchHit};
+use shale_core::{AppCommand, Role, SearchHit, ShaleThemeTokens, ThemeAppearance};
 
-use crate::state::{AppMode, SettingsTab, relative_time_short, search_hit_has_code};
-use crate::theme::{ShalePalette, kbd_chip, platform_shortcut};
+use crate::state::{AppMode, SendMode, SettingsTab, relative_time_short, search_hit_has_code};
+use crate::theme::{
+    ShalePalette, builtin_all_themes, kbd_chip, platform_shortcut, popover_shadow,
+    tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 
 #[derive(Clone)]
@@ -33,9 +34,10 @@ pub(crate) enum PaletteAction {
     OpenArena,
     OpenQuickAsk,
     OpenGlobalSearch,
+    OpenKeyboardCheatSheet,
     OpenSettings(SettingsTab),
     ToggleSidebar,
-    SetThemeDark(bool),
+    ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
     SelectPreset(shale_core::PresetId),
@@ -65,8 +67,8 @@ impl ShaleRootView {
             PaletteEntry {
                 group: "SUGGESTED",
                 icon: IconName::Search,
-                label: "Search all conversations (FTS5)".into(),
-                subtitle: Some("Instant full-text search across SQLite".into()),
+                label: "Search conversations".into(),
+                subtitle: Some("Instant full-text search across all chats".into()),
                 shortcut: Some(platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
                 action: PaletteAction::OpenGlobalSearch,
             },
@@ -77,6 +79,14 @@ impl ShaleRootView {
                 subtitle: Some("Spotlight floating prompt".into()),
                 shortcut: Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
                 action: PaletteAction::OpenQuickAsk,
+            },
+            PaletteEntry {
+                group: "ACTIONS",
+                icon: IconName::Info,
+                label: "Keyboard Shortcuts".into(),
+                subtitle: Some("Show two-column shortcut reference".into()),
+                shortcut: Some(platform_shortcut("⌘/", "Ctrl+/")),
+                action: PaletteAction::OpenKeyboardCheatSheet,
             },
             PaletteEntry {
                 group: "ACTIONS",
@@ -129,23 +139,44 @@ impl ShaleRootView {
             });
         }
 
-        entries.push(PaletteEntry {
-            group: "THEMES",
-            icon: IconName::Moon,
-            label: "Theme: Shale Dark".into(),
-            subtitle: Some("Cool stone + Shale Indigo".into()),
-            shortcut: None,
-            action: PaletteAction::SetThemeDark(true),
-        });
-        entries.push(PaletteEntry {
-            group: "THEMES",
-            icon: IconName::Sun,
-            label: "Theme: Shale Light".into(),
-            subtitle: Some("Warm paper stone".into()),
-            shortcut: None,
-            action: PaletteAction::SetThemeDark(false),
-        });
+        // All 6 built-in themes + any user-imported Zed themes
+        for theme in builtin_all_themes() {
+            let is_dark = theme.appearance == ThemeAppearance::Dark;
+            let subtitle = match theme.name.as_str() {
+                "Shale Dark" => "Cool slate + Shale Indigo",
+                "Shale Light" => "Unified warm paper stone",
+                "Catppuccin Mocha" => "Cozy dark violet-slate",
+                "Gruvbox Dark" => "Warm retro espresso",
+                "Tokyo Night" => "Midnight neon slate",
+                "Rosé Pine Dawn" => "Soft warm morning light",
+                _ if is_dark => "Dark palette",
+                _ => "Light palette",
+            };
+            entries.push(PaletteEntry {
+                group: "THEMES",
+                icon: if is_dark {
+                    IconName::Moon
+                } else {
+                    IconName::Sun
+                },
+                label: format!("Theme: {}", theme.name),
+                subtitle: Some(subtitle.into()),
+                shortcut: None,
+                action: PaletteAction::ApplyTheme(theme),
+            });
+        }
+        for theme in &self.state.custom_themes {
+            entries.push(PaletteEntry {
+                group: "THEMES",
+                icon: IconName::Palette,
+                label: format!("Theme: {}", theme.name),
+                subtitle: Some("Imported Zed theme".into()),
+                shortcut: None,
+                action: PaletteAction::ApplyTheme(theme.clone()),
+            });
+        }
 
+        let limit = if query.is_empty() { 10 } else { 14 };
         entries
             .into_iter()
             .filter(|e| {
@@ -156,7 +187,7 @@ impl ShaleRootView {
                         .as_deref()
                         .is_some_and(|s| s.to_lowercase().contains(&query))
             })
-            .take(9)
+            .take(limit)
             .collect()
     }
 
@@ -251,11 +282,6 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let backdrop: gpui_kit::Hsla = if p.is_dark {
-            rgba(0x00_00_00_8C).into()
-        } else {
-            rgba(0x0F_10_13_40).into()
-        };
         let filtered = self.filtered_palette_entries(cx);
         let selected_idx = if filtered.is_empty() {
             0
@@ -285,9 +311,10 @@ impl ShaleRootView {
                             .px(px(14.))
                             .pt(if idx == 0 { px(4.) } else { px(10.) })
                             .pb(px(4.))
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
+                            .whitespace_nowrap()
                             .child(entry.group),
                     );
                 }
@@ -370,13 +397,13 @@ impl ShaleRootView {
             .aria_label("Command palette")
             .absolute()
             .inset_0()
-            .bg(backdrop)
+            .bg(p.overlay_backdrop())
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(100.))
+            .pt(px(96.))
             .on_mouse_down(
-                gpui_kit::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.state.command_palette_open = false;
                     this.focus_handle.focus(window, cx);
@@ -386,20 +413,16 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("palette-modal-card")
-                    .w(px(620.))
+                    .w_full()
+                    .max_w(px(620.))
+                    .mx(px(16.))
                     .rounded(px(12.))
                     .bg(p.popover)
                     .border_1()
                     .border_color(p.border)
-                    .shadow(vec![box_shadow(
-                        0.,
-                        24.,
-                        64.,
-                        0.,
-                        rgba(0x00_00_00_78).into(),
-                    )])
+                    .shadow(popover_shadow(p))
                     .overflow_hidden()
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
@@ -416,7 +439,7 @@ impl ShaleRootView {
                                     .text_color(p.muted_foreground),
                             )
                             .child(
-                                div().flex_1().child(
+                                div().flex_1().min_w_0().child(
                                     Input::new(&self.palette_input)
                                         .id("palette-search-input")
                                         .appearance(false)
@@ -451,28 +474,36 @@ impl ShaleRootView {
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("navigate"),
                                     )
                                     .child(kbd_chip("↵", cx))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("run"),
                                     )
                                     .child(kbd_chip("Esc", cx))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("close"),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.tertiary)
+                                    .whitespace_nowrap()
                                     .child("Shale Command Palette"),
                             ),
                     ),
@@ -486,11 +517,6 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let backdrop: gpui_kit::Hsla = if p.is_dark {
-            rgba(0x00_00_00_8C).into()
-        } else {
-            rgba(0x0F_10_13_40).into()
-        };
         let role_filter = self.state.global_search_role_filter;
         let has_code_only = self.state.global_search_has_code_only;
         let elapsed_ms = self.state.search_elapsed_ms;
@@ -512,6 +538,8 @@ impl ShaleRootView {
             .px(px(9.))
             .rounded_full()
             .border_1()
+            .whitespace_nowrap()
+            .flex_shrink_0()
             .when(all_active, |this| {
                 this.bg(p.primary.opacity(0.14))
                     .border_color(p.primary.opacity(0.45))
@@ -547,6 +575,8 @@ impl ShaleRootView {
                     .px(px(9.))
                     .rounded_full()
                     .border_1()
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
                     .when(active, |this| {
                         this.bg(p.primary.opacity(0.14))
                             .border_color(p.primary.opacity(0.45))
@@ -585,6 +615,8 @@ impl ShaleRootView {
             .gap(px(5.))
             .rounded_full()
             .border_1()
+            .whitespace_nowrap()
+            .flex_shrink_0()
             .when(has_code_only, |this| {
                 this.bg(p.primary.opacity(0.14))
                     .border_color(p.primary.opacity(0.45))
@@ -678,22 +710,31 @@ impl ShaleRootView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
+                                .min_w_0()
                                 .child(
                                     h_flex()
                                         .gap(px(6.))
                                         .items_center()
+                                        .min_w_0()
                                         .child(
                                             div()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.foreground)
+                                                .truncate()
                                                 .child(hit.conversation_title.clone()),
                                         )
                                         .child(
                                             Tag::custom(p.elevated, p.muted_foreground, p.border)
                                                 .outline()
                                                 .small()
-                                                .child(role_label),
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .whitespace_nowrap()
+                                                        .child(role_label),
+                                                ),
                                         )
                                         .when(has_code, |this| {
                                             this.child(
@@ -704,15 +745,25 @@ impl ShaleRootView {
                                                 )
                                                 .outline()
                                                 .small()
-                                                .child("Code"),
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .whitespace_nowrap()
+                                                        .child("Code"),
+                                                ),
                                             )
                                         }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
                                         .text_color(p.tertiary)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
                                         .child(rel),
                                 ),
                         )
@@ -729,13 +780,13 @@ impl ShaleRootView {
             .aria_label("Global search")
             .absolute()
             .inset_0()
-            .bg(backdrop)
+            .bg(p.overlay_backdrop())
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(90.))
+            .pt(px(88.))
             .on_mouse_down(
-                gpui_kit::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.state.global_search_open = false;
                     this.focus_handle.focus(window, cx);
@@ -745,20 +796,16 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("global-search-card")
-                    .w(px(740.))
+                    .w_full()
+                    .max_w(px(740.))
+                    .mx(px(16.))
                     .rounded(px(12.))
                     .bg(p.popover)
                     .border_1()
                     .border_color(p.border)
-                    .shadow(vec![box_shadow(
-                        0.,
-                        24.,
-                        64.,
-                        0.,
-                        rgba(0x00_00_00_78).into(),
-                    )])
+                    .shadow(popover_shadow(p))
                     .overflow_hidden()
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
@@ -771,11 +818,11 @@ impl ShaleRootView {
                             .items_center()
                             .child(Icon::new(IconName::Search).small().text_color(p.primary))
                             .child(
-                                div().flex_1().child(
+                                div().flex_1().min_w_0().child(
                                     Input::new(&self.global_search_input)
                                         .id("global-search-input")
                                         .appearance(false)
-                                        .aria_label("Search messages across SQLite FTS5"),
+                                        .aria_label("Search all conversations"),
                                 ),
                             )
                             .child(
@@ -784,8 +831,12 @@ impl ShaleRootView {
                                     .test_support()
                                     .aria_label(hits_count_label.clone())
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.tertiary)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .child(hits_count_label),
                             )
                             .child(kbd_chip("Esc", cx)),
@@ -798,6 +849,7 @@ impl ShaleRootView {
                             .border_b_1()
                             .border_color(p.border_subtle)
                             .items_center()
+                            .flex_wrap()
                             .child(all_pill)
                             .child(role_pill("search-filter-user", "User", Role::User, cx))
                             .child(role_pill(
@@ -834,30 +886,224 @@ impl ShaleRootView {
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("navigate"),
                                     )
                                     .child(kbd_chip("↵", cx))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("jump to message"),
                                     )
                                     .child(kbd_chip("Esc", cx))
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("close"),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.tertiary)
-                                    .child("SQLite FTS5 Search"),
+                                    .whitespace_nowrap()
+                                    .child("Full-text search"),
                             ),
+                    ),
+            )
+    }
+
+    /// Renders the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`) reflecting active `SendMode`.
+    pub(crate) fn render_keyboard_cheatsheet(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = ShalePalette::from_app(cx);
+        let (send_key, newline_key) = match self.state.send_mode {
+            SendMode::EnterSends => ("↵", "⇧↵"),
+            SendMode::ModEnterSends => (platform_shortcut("⌘↵", "Ctrl+↵"), "↵"),
+        };
+
+        let render_group =
+            |title: &'static str, rows: &[(&'static str, &'static str)], cx: &Context<Self>| {
+                let mut col = v_flex().gap(px(6.)).child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.tertiary)
+                        .whitespace_nowrap()
+                        .child(title),
+                );
+                for &(label, key) in rows {
+                    col = col.child(
+                        h_flex()
+                            .h(px(26.))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.foreground)
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(kbd_chip(key, cx)),
+                    );
+                }
+                col
+            };
+
+        let nav_rows = [
+            ("Command Palette", platform_shortcut("⌘K", "Ctrl+K")),
+            ("Search All Chats", platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
+            ("Find in Chat", platform_shortcut("⌘F", "Ctrl+F")),
+            ("Toggle Sidebar", platform_shortcut("⌘B", "Ctrl+B")),
+            ("Toggle Inspector", platform_shortcut("⌘I", "Ctrl+I")),
+            ("Settings", platform_shortcut("⌘,", "Ctrl+,")),
+            ("Keyboard Shortcuts", platform_shortcut("⌘/", "Ctrl+/")),
+        ];
+        let composer_rows = [
+            ("Send Prompt", send_key),
+            ("Insert Newline", newline_key),
+            ("Slash Commands", "/"),
+            ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
+            ("New Chat", platform_shortcut("⌘N", "Ctrl+N")),
+        ];
+        let arena_rows = [
+            ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
+            ("4-Model Arena", platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
+            (
+                "Quick Ask Spotlight",
+                platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space"),
+            ),
+            ("Switch Preset 1–5", platform_shortcut("⌘1–5", "Ctrl+1–5")),
+        ];
+        let view_rows = [
+            ("Zoom In", platform_shortcut("⌘+", "Ctrl++")),
+            ("Zoom Out", platform_shortcut("⌘-", "Ctrl+-")),
+            ("Reset Font Size", platform_shortcut("⌘0", "Ctrl+0")),
+            ("Performance Chip", platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
+            ("Dismiss Overlay", "Esc"),
+        ];
+
+        div()
+            .id("shale-keyboard-cheatsheet")
+            .test_support()
+            .aria_label("Keyboard shortcuts")
+            .absolute()
+            .inset_0()
+            .bg(p.overlay_backdrop())
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(88.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.state.keyboard_cheatsheet_open = false;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("cheatsheet-modal-card")
+                    .w_full()
+                    .max_w(px(680.))
+                    .mx(px(16.))
+                    .rounded(px(12.))
+                    .bg(p.popover)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(popover_shadow(p))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .h(px(46.))
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::Info)
+                                            .small()
+                                            .text_color(p.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child("Keyboard Shortcuts"),
+                                    ),
+                            )
+                            .child(kbd_chip("Esc", cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(18.))
+                            .gap(px(24.))
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(16.))
+                                    .child(render_group("NAVIGATION", &nav_rows, cx))
+                                    .child(render_group("COMPOSER", &composer_rows, cx)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(16.))
+                                    .child(render_group("BRANCHING & ARENA", &arena_rows, cx))
+                                    .child(render_group("APPEARANCE & ZOOM", &view_rows, cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(32.))
+                            .px(px(16.))
+                            .bg(p.surface)
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.tertiary)
+                                    .child(match self.state.send_mode {
+                                        SendMode::EnterSends => {
+                                            "Send mode: Enter sends (change in Settings → General)"
+                                        }
+                                        SendMode::ModEnterSends => {
+                                            "Send mode: Cmd/Ctrl+Enter sends (change in Settings → General)"
+                                        }
+                                    }),
+                            )
+                            .child(kbd_chip(platform_shortcut("⌘/", "Ctrl+/"), cx)),
                     ),
             )
     }
@@ -874,6 +1120,9 @@ impl ShaleRootView {
             PaletteAction::OpenArena => self.set_mode(AppMode::Arena, window, cx),
             PaletteAction::OpenQuickAsk => self.set_mode(AppMode::QuickAsk, window, cx),
             PaletteAction::OpenGlobalSearch => self.open_global_search(window, cx),
+            PaletteAction::OpenKeyboardCheatSheet => {
+                self.state.keyboard_cheatsheet_open = true;
+            }
             PaletteAction::OpenSettings(tab) => {
                 self.state.settings_tab = tab;
                 self.set_mode(AppMode::Settings, window, cx);
@@ -881,7 +1130,7 @@ impl ShaleRootView {
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
             }
-            PaletteAction::SetThemeDark(dark) => self.set_theme_dark(dark, cx),
+            PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.state.mode = AppMode::Chat;
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
@@ -897,7 +1146,7 @@ impl ShaleRootView {
                     .find(|p| p.id == preset_id)
                     .cloned()
                 {
-                    self.state.apply_preset(&preset);
+                    self.apply_preset_and_sync(&preset, window, cx);
                     self.emit_command(AppCommand::SelectPreset { preset_id });
                 }
             }
@@ -909,44 +1158,65 @@ impl ShaleRootView {
     }
 }
 
-/// Renders a search hit snippet with case-insensitive inline highlights for the active query.
-fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> impl IntoElement {
+/// Parses a search snippet into `(text, is_highlighted)` segments.
+///
+/// Handles `<mark>...</mark>` tags emitted by full-text search without ever leaking raw tags,
+/// and falls back to case-insensitive `query` matching when no `<mark>` markers are present.
+#[must_use]
+pub fn parse_highlighted_snippet(snippet: &str, query: &str) -> Vec<(String, bool)> {
     let cleaned = snippet.replace('\n', " ");
+
+    if cleaned.contains("<mark>") || cleaned.contains("</mark>") {
+        let mut segments = Vec::new();
+        let mut rest = cleaned.as_str();
+        while let Some(open_idx) = rest.find("<mark>") {
+            let before = &rest[..open_idx];
+            if !before.is_empty() {
+                let stripped = before.replace("</mark>", "");
+                if !stripped.is_empty() {
+                    segments.push((stripped, false));
+                }
+            }
+            let after_open = &rest[open_idx + "<mark>".len()..];
+            if let Some(close_idx) = after_open.find("</mark>") {
+                let marked = &after_open[..close_idx];
+                if !marked.is_empty() {
+                    segments.push((marked.to_owned(), true));
+                }
+                rest = &after_open[close_idx + "</mark>".len()..];
+            } else {
+                let tail = after_open.replace("<mark>", "");
+                if !tail.is_empty() {
+                    segments.push((tail, true));
+                }
+                rest = "";
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            let stripped = rest.replace("</mark>", "").replace("<mark>", "");
+            if !stripped.is_empty() {
+                segments.push((stripped, false));
+            }
+        }
+        return segments;
+    }
+
     let needle = query.trim();
     if needle.is_empty() {
-        return div()
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(p.muted_foreground)
-            .child(cleaned);
+        return vec![(cleaned, false)];
     }
 
     let lower_text = cleaned.to_lowercase();
     let lower_needle = needle.to_lowercase();
-    if lower_needle.is_empty() || !lower_text.contains(&lower_needle) {
-        return div()
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(p.muted_foreground)
-            .child(cleaned);
+    if lower_needle.is_empty()
+        || !lower_text.contains(&lower_needle)
+        || lower_text.len() != cleaned.len()
+    {
+        return vec![(cleaned, false)];
     }
 
-    // Only slice along valid UTF-8 boundaries when lengths align cleanly (ASCII/same-byte-length case fold).
-    if lower_text.len() != cleaned.len() {
-        return div()
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(p.muted_foreground)
-            .child(cleaned);
-    }
-
-    let mut row = h_flex()
-        .flex_wrap()
-        .items_center()
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(p.muted_foreground);
-
+    let mut segments = Vec::new();
     let mut cursor = 0usize;
     let needle_len = lower_needle.len();
     while let Some(rel_pos) = lower_text.get(cursor..).and_then(|s| s.find(&lower_needle)) {
@@ -958,23 +1228,47 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
         if start > cursor
             && let Some(before) = cleaned.get(cursor..start)
         {
-            row = row.child(div().child(before.to_owned()));
+            segments.push((before.to_owned(), false));
         }
-        row = row.child(
-            div()
-                .px(px(3.))
-                .rounded(px(3.))
-                .bg(p.primary.opacity(0.22))
-                .text_color(p.foreground)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(matched.to_owned()),
-        );
+        segments.push((matched.to_owned(), true));
         cursor = end;
     }
     if let Some(tail) = cleaned.get(cursor..)
         && !tail.is_empty()
     {
-        row = row.child(div().child(tail.to_owned()));
+        segments.push((tail.to_owned(), false));
+    }
+    segments
+}
+
+/// Renders a search hit snippet with styled Indigo-bordered highlight spans (never raw `<mark>` tags).
+fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> impl IntoElement {
+    let segments = parse_highlighted_snippet(snippet, query);
+
+    let mut row = h_flex()
+        .flex_wrap()
+        .items_center()
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(p.muted_foreground);
+
+    for (seg, is_match) in segments {
+        if is_match {
+            row = row.child(
+                div()
+                    .px(px(3.))
+                    .rounded(px(3.))
+                    .bg(p.primary.opacity(0.20))
+                    .border_1()
+                    .border_color(p.primary.opacity(0.45))
+                    .text_color(p.foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .child(seg),
+            );
+        } else {
+            row = row.child(div().child(seg));
+        }
     }
     row
 }

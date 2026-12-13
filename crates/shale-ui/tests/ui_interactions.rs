@@ -987,3 +987,680 @@ fn ten_thousand_message_layout_and_scroll_stress_latency(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn global_search_mark_tag_parsing_strips_raw_tags_and_highlights_matches(cx: &mut TestAppContext) {
+    // Pure unit assertions: raw `<mark>` and `</mark>` must NEVER leak into rendered text segments
+    let segs = shale_ui::parse_highlighted_snippet(
+        "Fast <mark>virtualized</mark> scrolling with <mark>SumTree</mark>.",
+        "virtualized",
+    );
+    assert_eq!(
+        segs,
+        vec![
+            ("Fast ".into(), false),
+            ("virtualized".into(), true),
+            (" scrolling with ".into(), false),
+            ("SumTree".into(), true),
+            (".".into(), false),
+        ]
+    );
+    assert!(
+        segs.iter()
+            .all(|(s, _)| !s.contains("<mark>") && !s.contains("</mark>"))
+    );
+
+    // Unclosed or stray tags also stripped safely without panicking
+    let stray = shale_ui::parse_highlighted_snippet("stray </mark> and <mark>unclosed", "q");
+    assert!(
+        stray
+            .iter()
+            .all(|(s, _)| !s.contains("<mark>") && !s.contains("</mark>"))
+    );
+
+    // Full headless render with `<mark>` hits in demo_showcase_state
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("shale-global-search").is_some());
+        assert!(window.try_find("search-hit-0").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn six_builtin_themes_switch_live_in_appearance_and_command_palette(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("mode-settings", cx);
+        window.click("settings-nav-Appearance", cx);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Appearance);
+        assert!(window.try_find("settings-appearance-view").is_some());
+
+        let expected = [
+            ("theme-tile-light", "Shale Light", false),
+            ("theme-tile-catppuccin-mocha", "Catppuccin Mocha", true),
+            ("theme-tile-gruvbox-dark", "Gruvbox Dark", true),
+            ("theme-tile-tokyo-night", "Tokyo Night", true),
+            ("theme-tile-rose-pine-dawn", "Rosé Pine Dawn", false),
+            ("theme-tile-dark", "Shale Dark", true),
+        ];
+
+        let mut prev_bg = cx.theme().background;
+        for (tile_id, name, is_dark) in expected {
+            window.click(tile_id, cx);
+            assert_eq!(view.read(cx).state().active_theme_name, name);
+            assert_eq!(view.read(cx).state().is_dark, is_dark);
+            assert_eq!(cx.theme().is_dark(), is_dark);
+            assert_ne!(
+                cx.theme().background,
+                prev_bg,
+                "expected background color change for theme {name}"
+            );
+            prev_bg = cx.theme().background;
+        }
+
+        // Also switch to Tokyo Night via Command Palette (`Cmd/Ctrl-K`)
+        window.press(&mod_shortcut("k"), cx);
+        let pal_input = view.read(cx).palette_input().clone();
+        pal_input.update(cx, |s, cx| s.set_value("Tokyo Night", window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_slash_command_picker_filters_navigates_and_applies_prompt_or_action(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().slash_menu_open);
+
+        // Typing leading `/` opens the inline floating slash command menu
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("/rev", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("shale-slash-menu").is_some());
+        assert!(window.try_find("slash-cmd-0").is_some());
+
+        // Pressing Tab applies `/review` prompt template and closes menu
+        window.press("tab", cx);
+        assert!(!view.read(cx).state().slash_menu_open);
+        assert!(
+            composer
+                .read(cx)
+                .value()
+                .contains("Review this code for bugs"),
+            "expected /review template in composer"
+        );
+
+        // Typing `/arena` and pressing Enter switches to Arena mode
+        composer.update(cx, |s, cx| s.set_value("/arena", window, cx));
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+
+        // Return to Chat, open `/` menu and press Escape to dismiss without applying
+        window.click("mode-chat", cx);
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("/", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("down", cx);
+        assert_eq!(view.read(cx).state().slash_menu_selected, 1);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().slash_menu_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn keyboard_cheatsheet_modal_opens_reflects_send_mode_and_dismisses(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+
+        // Open via Cmd/Ctrl-/ shortcut
+        window.press(&mod_shortcut("/"), cx);
+        assert!(view.read(cx).state().keyboard_cheatsheet_open);
+        assert!(window.try_find("shale-keyboard-cheatsheet").is_some());
+
+        // Dismiss via Escape
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+        assert!(window.try_find("shale-keyboard-cheatsheet").is_none());
+
+        // Toggle via TitleBar shortcut icon button
+        window.click("toggle-shortcuts", cx);
+        assert!(view.read(cx).state().keyboard_cheatsheet_open);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn send_mode_toggle_updates_composer_behavior_and_footer_hint(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_ui::SendMode::EnterSends
+        );
+        let hint_enter = window
+            .find("composer-footer-hint")
+            .label()
+            .expect("footer hint")
+            .to_owned();
+        assert!(hint_enter.contains("↵ send"));
+
+        // Open Settings -> General and switch to Cmd/Ctrl+Enter sends
+        window.click("mode-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.click("send-mode-mod-enter", cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_ui::SendMode::ModEnterSends
+        );
+
+        // Return to Chat and verify composer hint dynamically reflects ModEnterSends
+        window.click("mode-chat", cx);
+        let hint_mod = window
+            .find("composer-footer-hint")
+            .label()
+            .expect("updated footer hint")
+            .to_owned();
+        assert!(hint_mod.contains("↵ newline"));
+        assert_ne!(hint_enter, hint_mod);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn compact_density_and_ui_font_scale_zoom_apply_live(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().compact_density);
+        assert_eq!(f32::from(cx.theme().font_size), 14.0);
+
+        // Open Settings -> General, click 16px font button & compact density switch
+        window.click("mode-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.click("font-size-16", cx);
+        assert_eq!(f32::from(cx.theme().font_size), 16.0);
+
+        // Zoom In (+1px -> 17px), Zoom Out (-1px -> 16px), Zoom Reset (14px)
+        window.press(&mod_shortcut("="), cx);
+        assert_eq!(f32::from(cx.theme().font_size), 17.0);
+        window.press(&mod_shortcut("-"), cx);
+        assert_eq!(f32::from(cx.theme().font_size), 16.0);
+        window.press(&mod_shortcut("0"), cx);
+        assert_eq!(f32::from(cx.theme().font_size), 14.0);
+
+        // Enable compact density and re-render Chat + Sidebar + Inspector without panic
+        view.update(cx, |v, cx| {
+            v.state_mut().compact_density = true;
+            cx.notify();
+        });
+        window.click("mode-chat", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().compact_density);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cost_30d = view
+            .read(cx)
+            .state()
+            .displayed_cost_summary()
+            .total_cost_usd;
+        let label_30d = window
+            .find("cost-total-value")
+            .label()
+            .expect("30d label")
+            .to_owned();
+
+        window.click("cost-period-7d", cx);
+        let cost_7d = view
+            .read(cx)
+            .state()
+            .displayed_cost_summary()
+            .total_cost_usd;
+        let label_7d = window
+            .find("cost-total-value")
+            .label()
+            .expect("7d label")
+            .to_owned();
+        assert!(
+            cost_7d < cost_30d,
+            "7d cost should be smaller than 30d cost"
+        );
+        assert_ne!(label_7d, label_30d);
+
+        window.click("cost-period-All", cx);
+        let cost_all = view
+            .read(cx)
+            .state()
+            .displayed_cost_summary()
+            .total_cost_usd;
+        let label_all = window
+            .find("cost-total-value")
+            .label()
+            .expect("All label")
+            .to_owned();
+        assert!(cost_all > cost_30d, "All-time cost should exceed 30d cost");
+        assert_ne!(label_all, label_30d);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let req_count = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::RequestCostSummary))
+        .count();
+    assert!(req_count >= 2);
+}
+
+#[gpui_kit::test]
+fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_enabled_in_composer);
+        assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
+
+        // Toggle MCP tools OFF -> disables active servers and emits SaveMcpServer(enabled=false)
+        window.click("composer-mcp-toggle", cx);
+        assert!(!view.read(cx).state().mcp_enabled_in_composer);
+        assert_eq!(view.read(cx).state().connected_mcp_tool_count(), 0);
+
+        // Toggle MCP tools ON -> restores previously enabled servers
+        window.click("composer-mcp-toggle", cx);
+        assert!(view.read(cx).state().mcp_enabled_in_composer);
+        assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
+
+        // Add `read_file` to always_allow_tools and deliver ToolApprovalRequested -> auto-approved!
+        let conv_id = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .unwrap()
+            .conversation()
+            .id;
+        let msg_id = view.read(cx).state().active_messages().last().unwrap().id;
+        let tool_call = shale_core::ToolCallRecord::pending(
+            "filesystem",
+            "read_file",
+            serde_json::json!({"path": "README.md"}),
+        );
+        let tc_id = tool_call.id;
+        view.update(cx, |v, cx| {
+            v.state_mut().always_allow_tools.insert("read_file".into());
+            v.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    tool_call,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveMcpServer { config } if !config.enabled
+        )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Default state starts with local_ollama_detected = false (#29)
+        assert!(!view.read(cx).state().local_ollama_detected);
+
+        // ProvidersUpdated syncs custom Ollama base URL into provider_url_inputs (#29)
+        let mut custom_providers = shale_core::ProviderConfig::default_configs();
+        if let Some(ol) = custom_providers
+            .iter_mut()
+            .find(|p| p.kind == ProviderKind::Ollama)
+        {
+            ol.base_url = "http://127.0.0.1:22434".into();
+        }
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ProvidersUpdated {
+                    providers: custom_providers,
+                    configured_keys: vec![],
+                },
+                window,
+                cx,
+            );
+        });
+        let url_val = view
+            .read(cx)
+            .provider_url_input(ProviderKind::Ollama)
+            .expect("ollama url input")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(url_val, "http://127.0.0.1:22434");
+
+        // ModelsUpdated for Ollama flips local_ollama_detected to true
+        let ollama_model = shale_core::ModelInfo {
+            id: "llama3.3:70b".into(),
+            display_name: "Llama 3.3 70B".into(),
+            provider_kind: ProviderKind::Ollama,
+            context_window: 131_072,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider: ProviderKind::Ollama,
+                    models: vec![ollama_model],
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(view.read(cx).state().local_ollama_detected);
+
+        // Hotkey preset selection syncs temp_slider, top_p_slider, and max_tokens_input (#29)
+        window.press(&mod_shortcut("2"), cx);
+        let expected_temp = view
+            .read(cx)
+            .state()
+            .model_params
+            .temperature
+            .unwrap_or(0.7);
+        let slider_temp = view.read(cx).temp_slider().read(cx).value().end();
+        assert!((slider_temp - expected_temp).abs() < 0.01);
+
+        // Bootstrap ThemesImported must NOT clobber the active theme (#29)
+        let active_before = view.read(cx).state().active_theme_name.clone();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ThemesImported {
+                    themes: vec![shale_core::ShaleThemeTokens::gruvbox_dark()],
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).state().active_theme_name, active_before);
+        assert_eq!(view.read(cx).state().custom_themes.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, shale_ui::ShaleUiState::default());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().active_tree.is_none());
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Explain Rust Pin<T> invariants", window, cx);
+        });
+        window.render_frame(cx);
+
+        // Clicking Send with no persisted conversation emits CreateConversation (NOT phantom SendMessage)
+        window.click("composer-send-btn", cx);
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            );
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+                "must not emit SendMessage with an unpersisted phantom ConversationId"
+            );
+        }
+
+        // Once engine responds with ConversationLoaded containing real persisted ID, SendMessage flushes
+        let persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
+        let persisted_id = persisted_conv.id;
+        let persisted_tree = shale_core::ConversationTree::new(persisted_conv);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(persisted_tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendMessage { conversation_id, content, .. }
+            if *conversation_id == persisted_id && content.contains("Pin<T>")
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::QuickAsk;
+    state.quick_ask.prompt = "Compare B-trees and LSM trees".into();
+    state.quick_ask.response.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open in Arena transfers Quick Ask prompt into Arena composer (#29)
+        window.click("quick-ask-arena", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert_eq!(
+            view.read(cx)
+                .arena_composer_input()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "Compare B-trees and LSM trees"
+        );
+
+        // Re-open Quick Ask with empty response and click Promote -> transitions to Chat & starts generation
+        window.click("mode-quick-ask", cx);
+        window.click("quick-ask-promote", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(view.read(cx).state().pending_send.is_some());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
+    // Plain-text Markdown stripper verification
+    let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");
+    assert_eq!(plain, "Heading\nBold code text");
+
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(220.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Clicking `[1]` citation pill expands Sources (2) drawer
+        assert!(window.try_find("sources-drawer-panel").is_none());
+        window.click("citation-pill-1", cx);
+        assert!(window.try_find("sources-drawer-panel").is_some());
+
+        // Clicking Sources toggle collapses it cleanly
+        window.click("sources-drawer-toggle", cx);
+        assert!(window.try_find("sources-drawer-panel").is_none());
+
+        // Settings -> Providers quick-add Groq preset updates OpenAI-Compatible base URL
+        window.click("mode-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        window.click("provider-preset-groq", cx);
+        let compat_url = view
+            .read(cx)
+            .provider_url_input(ProviderKind::OpenAiCompatible)
+            .expect("compat url")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(compat_url, "https://api.groq.com/openai/v1");
+
+        // Settings -> General manual privacy-first Check for updates button
+        window.click("settings-nav-General", cx);
+        window.click("settings-check-updates-btn", cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .update_check_status
+                .as_deref()
+                .is_some_and(|s| s.contains("up to date"))
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveProviderConfig { config }
+        if config.kind == ProviderKind::OpenAiCompatible && config.base_url.contains("groq.com")
+    )));
+}
+
+#[gpui_kit::test]
+fn responsive_layout_at_1024x700_and_900x600_auto_collapses_inspector(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    for (w, h) in [(1024.0_f32, 700.0_f32), (900.0_f32, 600.0_f32)] {
+        let mut content = None;
+        let handle = cx.open_window(size(px(w), px(h)), |window, cx| {
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| {}), window, cx)
+            });
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = content.expect("root view mounted");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Inspector auto-collapses below 1180px so chat pane stays roomy (#30)
+            assert!(window.try_find("shale-inspector").is_none());
+            assert!(window.try_find("shale-thread-pane").is_some());
+
+            // User can still explicitly toggle Inspector open if desired
+            window.click("toggle-inspector", cx);
+            assert!(window.try_find("shale-inspector").is_some());
+            window.click("toggle-inspector", cx);
+            assert!(window.try_find("shale-inspector").is_none());
+
+            // Cycle Arena, Settings (Usage & Cost, Providers, Appearance), Quick Ask, Empty State
+            window.click("mode-arena", cx);
+            assert!(window.try_find("shale-arena-view").is_some());
+
+            window.click("mode-settings", cx);
+            window.click("settings-nav-Usage & Cost", cx);
+            assert!(window.try_find("settings-usage-cost").is_some());
+            window.click("settings-nav-Providers", cx);
+            window.click("settings-nav-Appearance", cx);
+            assert!(window.try_find("settings-appearance-view").is_some());
+
+            window.click("mode-quick-ask", cx);
+            assert!(window.try_find("shale-quick-ask-card").is_some());
+            window.press("escape", cx);
+
+            // Empty state renders cleanly at compact widths
+            view.update(cx, |v, cx| {
+                v.state_mut().active_tree = None;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("shale-empty-state").is_some());
+        })
+        .unwrap();
+    }
+}

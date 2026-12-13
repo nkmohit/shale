@@ -1,4 +1,4 @@
-//! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, and MCP approval cards.
+//! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, citations, and MCP cards.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -8,21 +8,22 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, Overflow,
     ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement, Styled as _, Window,
-    canvas, div, point, prelude::*, px, rgba,
+    canvas, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
     ToolCallRecord, estimate_cost_for_model,
 };
 
+use crate::state::{estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
-    ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot_color,
-    provider_short_badge,
+    ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow,
+    provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 
@@ -96,12 +97,6 @@ impl ShaleRootView {
             String::new()
         };
 
-        let shadow = if p.is_dark {
-            vec![box_shadow(0., 10., 28., 0., rgba(0x0000_0064).into())]
-        } else {
-            vec![box_shadow(0., 6., 20., 0., rgba(0x0000_0018).into())]
-        };
-
         h_flex()
             .id("shale-in-chat-find")
             .test_support()
@@ -116,7 +111,7 @@ impl ShaleRootView {
             .bg(p.popover)
             .border_1()
             .border_color(p.border)
-            .shadow(shadow)
+            .shadow(popover_shadow(p))
             .items_center()
             .child(
                 Icon::new(IconName::Search)
@@ -140,7 +135,11 @@ impl ShaleRootView {
                         .aria_label(counter_label.clone())
                         .px(px(4.))
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .font_family(mono)
+                        .font_features(tabular_mono_features())
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
                         .text_color(if total > 0 {
                             p.muted_foreground
                         } else {
@@ -219,8 +218,18 @@ fn render_message_row(
                 .map(|tc| tc.id)
         });
         let reasoning_open = root.state.expanded_reasoning.contains(&msg.id);
+        let sources_open = root.state.expanded_sources.contains(&msg.id);
+        let citations = root
+            .state
+            .message_citations
+            .get(&msg.id)
+            .cloned()
+            .unwrap_or_default();
         let copied = root.state.copied_message_id == Some(msg.id);
+        let copied_plain = root.state.copied_plain_message_id == Some(msg.id);
         let highlighted = root.state.highlighted_message_id == Some(msg.id);
+        let compact = root.state.compact_density;
+        let show_timestamps = root.state.show_timestamps;
         let sparkline_samples = if matches!(
             msg.status,
             MessageStatus::Pending | MessageStatus::Streaming
@@ -240,8 +249,13 @@ fn render_message_row(
             is_first_branched,
             first_pending_call_id,
             reasoning_open,
+            sources_open,
+            citations,
             copied,
+            copied_plain,
             highlighted,
+            compact,
+            show_timestamps,
             sparkline_samples,
             expanded_outputs,
             always_allow,
@@ -257,8 +271,13 @@ fn render_message_row(
         is_first_branched,
         first_pending_call_id,
         reasoning_open,
+        sources_open,
+        citations,
         copied,
+        copied_plain,
         highlighted,
+        compact,
+        show_timestamps,
         sparkline_samples,
         expanded_outputs,
         always_allow,
@@ -286,6 +305,7 @@ fn render_message_row(
             .flex()
             .items_center()
             .justify_center()
+            .flex_shrink_0()
             .child(
                 Icon::new(IconName::CircleUser)
                     .xsmall()
@@ -304,7 +324,8 @@ fn render_message_row(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.5))
+            .flex_shrink_0()
+            .text_size(px(11.))
             .font_family(mono.clone())
             .font_weight(FontWeight::BOLD)
             .text_color(dot)
@@ -328,13 +349,15 @@ fn render_message_row(
             .small()
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
+                    .whitespace_nowrap()
                     .child(kind.display_name().to_lowercase()),
             )
     });
 
-    // Assistant telemetry strip
+    // Assistant telemetry strip (tabular mono >= 11px Medium)
     let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
     if is_assistant && is_streaming {
         let current_tps = sparkline_samples
@@ -353,23 +376,31 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.primary.opacity(0.28))
                     .items_center()
+                    .flex_shrink_0()
                     .child(render_sparkline(sparkline_samples, p.primary))
                     .child(
                         div()
                             .text_size(px(11.))
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.primary)
+                            .whitespace_nowrap()
                             .child(format!("{current_tps:.0} tok/s")),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .font_family(mono.clone())
-                    .text_color(p.tertiary)
-                    .child(timestamp),
-            );
+            .when(show_timestamps, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.tertiary)
+                        .whitespace_nowrap()
+                        .child(timestamp.clone()),
+                )
+            });
     } else if is_assistant {
         let mut parts: Vec<String> = Vec::new();
         if let Some(lat) = msg.latency {
@@ -388,24 +419,35 @@ fn render_message_row(
             telemetry = telemetry.child(
                 div()
                     .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
+                    .font_features(tabular_mono_features())
                     .text_color(p.tertiary)
+                    .whitespace_nowrap()
                     .child(parts.join(" · ")),
             );
         }
+        if show_timestamps {
+            telemetry = telemetry.child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(mono.clone())
+                    .font_features(tabular_mono_features())
+                    .text_color(p.tertiary)
+                    .whitespace_nowrap()
+                    .child(timestamp),
+            );
+        }
+    } else if show_timestamps {
         telemetry = telemetry.child(
             div()
                 .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .font_family(mono.clone())
+                .font_features(tabular_mono_features())
                 .text_color(p.tertiary)
-                .child(timestamp),
-        );
-    } else {
-        telemetry = telemetry.child(
-            div()
-                .text_size(px(11.))
-                .font_family(mono.clone())
-                .text_color(p.tertiary)
+                .whitespace_nowrap()
                 .child(timestamp),
         );
     }
@@ -416,6 +458,7 @@ fn render_message_row(
         .items_center()
         .justify_between()
         .gap(px(8.))
+        .min_w_0()
         .child(
             h_flex()
                 .gap(px(8.))
@@ -427,6 +470,7 @@ fn render_message_row(
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.foreground)
+                        .truncate()
                         .child(role_name),
                 )
                 .when_some(provider_tag, |this, tag| this.child(tag)),
@@ -454,7 +498,10 @@ fn render_message_row(
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(mono.clone())
+                    .font_features(tabular_mono_features())
                     .text_color(p.muted_foreground)
                     .hover(|s| s.text_color(p.foreground))
                     .on_click(move |_, _, cx| {
@@ -492,16 +539,216 @@ fn render_message_row(
             })
     });
 
-    // Body content: render both user and assistant messages via TextView Markdown
-    // so inline code spans (`crates/shale-core/Cargo.toml`) render cleanly without raw backticks.
+    // Body content with hanging blockquote craft
     let md_style = build_markdown_style(p);
+    let bq_style = build_blockquote_style(p);
     let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
     let body_el = TextView::markdown(md_id, msg.content.clone())
         .style(md_style)
+        .blockquote_style(bq_style)
         .selectable(true)
         .stream_fade(is_assistant && is_streaming)
         .code_block_actions(code_block_copy_actions)
         .into_any_element();
+
+    // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
+    let sources_block = (!citations.is_empty()).then(|| {
+        let count = citations.len();
+        let view_toggle = view.clone();
+        let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
+        pill_row = pill_row.child(
+            div()
+                .id(if ix == 1 {
+                    gpui_kit::ElementId::from("sources-drawer-toggle")
+                } else {
+                    ("sources-drawer-toggle", ix).into()
+                })
+                .test_support()
+                .aria_label(format!("Sources ({count})"))
+                .cursor_pointer()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .bg(if sources_open {
+                    p.primary.opacity(0.14)
+                } else {
+                    p.elevated
+                })
+                .border_1()
+                .border_color(if sources_open {
+                    p.primary.opacity(0.45)
+                } else {
+                    p.border_subtle
+                })
+                .hover(|s| s.bg(p.sidebar_hover))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .on_click(move |_, _, cx| {
+                    view_toggle.update(cx, |this, cx| {
+                        if !this.state.expanded_sources.remove(&msg_id) {
+                            this.state.expanded_sources.insert(msg_id);
+                        }
+                        this.scroller.update(cx, |s, cx| {
+                            s.remeasure_items(ix..ix + 1, cx);
+                        });
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Icon::new(if sources_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(if sources_open {
+                        p.primary
+                    } else {
+                        p.muted_foreground
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(if sources_open {
+                            p.primary
+                        } else {
+                            p.foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(format!("Sources ({count})")),
+                ),
+        );
+
+        for cite in &citations {
+            let cite_idx = cite.index;
+            let view_pill = view.clone();
+            pill_row = pill_row.child(
+                div()
+                    .id(if ix == 1 && cite_idx == 1 {
+                        gpui_kit::ElementId::from("citation-pill-1")
+                    } else {
+                        ("citation-pill", ix * 32 + cite_idx).into()
+                    })
+                    .test_support()
+                    .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .cursor_pointer()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .bg(p.primary.opacity(0.14))
+                    .border_1()
+                    .border_color(p.primary.opacity(0.35))
+                    .hover(|s| s.bg(p.primary.opacity(0.22)))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .on_click(move |_, _, cx| {
+                        view_pill.update(cx, |this, cx| {
+                            this.state.expanded_sources.insert(msg_id);
+                            this.scroller.update(cx, |s, cx| {
+                                s.remeasure_items(ix..ix + 1, cx);
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .text_color(p.primary)
+                            .child(format!("[{cite_idx}]")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .text_color(p.muted_foreground)
+                            .max_w(px(180.))
+                            .truncate()
+                            .child(format!("{}:{}", cite.path, cite.line)),
+                    ),
+            );
+        }
+
+        let mut drawer = v_flex().w_full().gap(px(6.)).child(pill_row);
+        if sources_open {
+            let mut list = v_flex()
+                .id(if ix == 1 {
+                    gpui_kit::ElementId::from("sources-drawer-panel")
+                } else {
+                    ("sources-drawer-panel", ix).into()
+                })
+                .test_support()
+                .aria_label("Cited sources")
+                .w_full()
+                .rounded(px(8.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden();
+            for (c_ix, cite) in citations.iter().enumerate() {
+                list = list.child(
+                    v_flex()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(3.))
+                        .when(c_ix > 0, |this| {
+                            this.border_t_1().border_color(p.border_subtle)
+                        })
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(p.primary.opacity(0.16))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .text_color(p.primary)
+                                        .whitespace_nowrap()
+                                        .child(format!("[{}]", cite.index)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .text_color(p.foreground)
+                                        .truncate()
+                                        .child(format!("{}:{}", cite.path, cite.line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(p.muted_foreground)
+                                .child(cite.excerpt.clone()),
+                        ),
+                );
+            }
+            drawer = drawer.child(list);
+        }
+        drawer
+    });
 
     // Error banner if message failed
     let error_banner = match &msg.status {
@@ -551,8 +798,16 @@ fn render_message_row(
         ));
     }
 
-    // Action row (branch switcher `< 2/3 >`, copy, retry, edit & branch, fork)
-    let mut actions_row = h_flex().h(px(24.)).w_full().items_center().gap(px(6.));
+    // Action row (branch switcher `< 2/3 >`, copy markdown, copy plain, retry, edit & branch, fork, word/token count)
+    let mut actions_row = h_flex()
+        .min_h(px(24.))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .flex_wrap();
+
+    let mut left_actions = h_flex().items_center().gap(px(4.)).flex_wrap();
 
     if sib_total > 1 {
         let view_prev = view.clone();
@@ -568,7 +823,7 @@ fn render_message_row(
             ("branch-next", ix).into()
         };
 
-        actions_row = actions_row.child(
+        left_actions = left_actions.child(
             h_flex()
                 .h(px(22.))
                 .px(px(4.))
@@ -578,6 +833,7 @@ fn render_message_row(
                 .border_1()
                 .border_color(p.border_subtle)
                 .items_center()
+                .flex_shrink_0()
                 .child(
                     Button::new(prev_id)
                         .ghost()
@@ -602,8 +858,11 @@ fn render_message_row(
                         .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
                         .px(px(4.))
                         .text_size(px(11.))
-                        .font_family(mono)
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
                         .text_color(p.foreground)
+                        .whitespace_nowrap()
                         .child(format!("{}/{}", sib_idx + 1, sib_total)),
                 )
                 .child(
@@ -624,7 +883,7 @@ fn render_message_row(
 
     let copy_text = msg.content.clone();
     let view_copy = view.clone();
-    actions_row = actions_row.child(
+    left_actions = left_actions.child(
         Button::new(("msg-copy", ix))
             .ghost()
             .xsmall()
@@ -633,19 +892,43 @@ fn render_message_row(
             } else {
                 IconName::Copy
             })
-            .tooltip("Copy message")
+            .label(if copied { "Copied" } else { "Copy" })
+            .tooltip("Copy Markdown")
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()));
                 view_copy.update(cx, |this, cx| {
                     this.state.copied_message_id = Some(msg_id);
+                    this.state.copied_plain_message_id = None;
                     cx.notify();
                 });
             }),
     );
 
     if is_assistant {
+        let plain_text = strip_markdown_plain(&msg.content);
+        let view_copy_plain = view.clone();
+        left_actions = left_actions.child(
+            Button::new(("msg-copy-plain", ix))
+                .ghost()
+                .xsmall()
+                .label(if copied_plain {
+                    "Copied plain"
+                } else {
+                    "Copy plain"
+                })
+                .tooltip("Copy plain text without Markdown formatting")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(plain_text.clone()));
+                    view_copy_plain.update(cx, |this, cx| {
+                        this.state.copied_plain_message_id = Some(msg_id);
+                        this.state.copied_message_id = None;
+                        cx.notify();
+                    });
+                }),
+        );
+
         let view_regen = view.clone();
-        actions_row = actions_row.child(
+        left_actions = left_actions.child(
             Button::new(("msg-regen", ix))
                 .ghost()
                 .xsmall()
@@ -663,12 +946,31 @@ fn render_message_row(
                     });
                 }),
         );
+
+        let view_fork = view.clone();
+        left_actions = left_actions.child(
+            Button::new(("msg-fork", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .label("Fork")
+                .tooltip("Fork new conversation from here")
+                .on_click(move |_, _, cx| {
+                    view_fork.update(cx, |this, _cx| {
+                        this.emit_command(AppCommand::ForkConversation {
+                            conversation_id: conv_id,
+                            pivot_message_id: msg_id,
+                            new_title: None,
+                        });
+                    });
+                }),
+        );
     }
 
     if is_user {
         let view_edit = view.clone();
         let content_for_edit = msg.content.clone();
-        actions_row = actions_row.child(
+        left_actions = left_actions.child(
             Button::new(("msg-edit-branch", ix))
                 .ghost()
                 .xsmall()
@@ -687,32 +989,64 @@ fn render_message_row(
         );
     }
 
+    actions_row = actions_row.child(left_actions);
+
+    if is_assistant && !msg.content.trim().is_empty() {
+        let words = word_count(&msg.content);
+        let toks = msg
+            .usage
+            .map(|u| u.output_tokens as usize)
+            .unwrap_or_else(|| estimate_tokens(&msg.content));
+        actions_row = actions_row.child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(mono)
+                .font_features(tabular_mono_features())
+                .text_color(p.tertiary)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(format!("{words} words · {toks} tok")),
+        );
+    }
+
     let inner = v_flex()
         .w_full()
         .max_w(px(760.))
         .mx_auto()
-        .gap(px(8.))
+        .gap(if compact { px(5.) } else { px(8.) })
         .child(header)
         .when_some(reasoning_block, |this, block| this.child(block))
         .when(!msg.tool_calls.is_empty(), |this| this.child(tool_cards))
         .child(body_el)
+        .when_some(sources_block, |this, src| this.child(src))
         .when_some(error_banner, |this, err| this.child(err))
         .when(sib_total > 1 || is_last || is_user, |this| {
             this.child(div().pt(px(2.)).child(actions_row))
         });
 
+    let user_py = if compact { px(10.) } else { px(16.) };
+    let asst_py = if compact { px(12.) } else { px(20.) };
+
+    // Unified px(24.) matching Composer outer padding
     div()
         .id(("msg-row", ix))
         .w_full()
-        .px(px(28.))
+        .px(px(24.))
         .when(is_user, |this| {
-            this.py(px(16.))
+            this.py(user_py)
                 .bg(p.muted)
                 .border_t_1()
                 .border_b_1()
                 .border_color(p.border_subtle)
         })
-        .when(!is_user, |this| this.py(px(20.)).bg(p.background))
+        .when(!is_user, |this| this.py(asst_py).bg(p.background))
         .when(highlighted, |this| this.bg(p.primary.opacity(0.12)))
         .child(inner)
         .into_any_element()
@@ -743,19 +1077,37 @@ fn render_tool_call_card(
             Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
                 .outline()
                 .small()
-                .child("Pending approval")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Pending approval"),
+                )
         }
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
                 .small()
-                .child("Approved")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Approved"),
+                )
         }
         ToolApprovalState::Denied { .. } => {
             Tag::custom(p.danger.opacity(0.14), p.danger, p.danger.opacity(0.45))
                 .outline()
                 .small()
-                .child("Denied")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Denied"),
+                )
         }
     };
 
@@ -798,10 +1150,12 @@ fn render_tool_call_card(
                 .border_color(p.border_subtle)
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .child(
                     h_flex()
                         .gap(px(6.))
                         .items_center()
+                        .min_w_0()
                         .child(Icon::new(IconName::SquareTerminal).small().text_color(
                             if is_pending {
                                 p.warning
@@ -813,6 +1167,7 @@ fn render_tool_call_card(
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.muted_foreground)
+                                .whitespace_nowrap()
                                 .child(tc.server_id.clone()),
                         )
                         .child(div().text_size(px(12.)).text_color(p.tertiary).child("/"))
@@ -822,13 +1177,14 @@ fn render_tool_call_card(
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
+                                .truncate()
                                 .child(tc.tool_name.clone()),
                         ),
                 )
                 .child(state_tag),
         )
         .child(
-            // Syntax-colored pretty JSON arguments inset (no leading blank line)
+            // Syntax-colored pretty JSON arguments inset (horizontally scrollable)
             div()
                 .px(px(10.))
                 .pt(px(8.))
@@ -843,6 +1199,7 @@ fn render_tool_call_card(
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
+                    .flex_wrap()
                     .child(
                         Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
                             .small()
@@ -864,6 +1221,7 @@ fn render_tool_call_card(
                         h_flex()
                             .gap(px(8.))
                             .items_center()
+                            .flex_shrink_0()
                             .child(
                                 Button::new(deny_id)
                                     .ghost()
@@ -920,7 +1278,9 @@ fn render_tool_call_card(
                             .items_center()
                             .gap(px(5.))
                             .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
                             .on_click(move |_, _, cx| {
                                 view_output.update(cx, |this, cx| {
@@ -946,6 +1306,9 @@ fn render_tool_call_card(
                     .when(output_open, |el| {
                         el.child(
                             div()
+                                .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
+                                .w_full()
+                                .overflow_x_scroll()
                                 .px(px(10.))
                                 .py(px(8.))
                                 .rounded(px(6.))
@@ -1023,9 +1386,11 @@ pub fn code_block_copy_actions(
         .px(px(4.))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
                 .text_color(p.muted_foreground)
+                .whitespace_nowrap()
                 .child(lang),
         )
         .child(
@@ -1040,14 +1405,16 @@ pub fn code_block_copy_actions(
         )
 }
 
-/// Renders pretty-printed JSON with clean Shale syntax colors and zero leading blank line.
+/// Renders pretty-printed JSON with clean Shale syntax colors and horizontal scroll support.
 fn render_syntax_json_box(
     json_text: &str,
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
     let mut box_el = v_flex()
+        .id("mcp-json-args-scroll")
         .w_full()
+        .overflow_x_scroll()
         .px(px(12.))
         .py(px(8.))
         .rounded(px(6.))
@@ -1088,17 +1455,39 @@ fn render_syntax_json_box(
             h_flex()
                 .w_full()
                 .items_center()
+                .whitespace_nowrap()
                 .child(div().whitespace_nowrap().child(indent.to_owned()))
-                .child(div().text_color(p.syntax_key).child(key.to_owned()))
-                .child(div().text_color(p.syntax_punct).child(": "))
-                .child(div().text_color(val_color).child(val_core.to_owned()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(p.syntax_key)
+                        .child(key.to_owned()),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(p.syntax_punct)
+                        .child(": "),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(val_color)
+                        .child(val_core.to_owned()),
+                )
                 .when(!trailing_comma.is_empty(), |el| {
-                    el.child(div().text_color(p.syntax_punct).child(trailing_comma))
+                    el.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_color(p.syntax_punct)
+                            .child(trailing_comma),
+                    )
                 })
                 .into_any_element()
         } else {
             div()
                 .w_full()
+                .whitespace_nowrap()
                 .text_color(p.syntax_punct)
                 .child(line.to_owned())
                 .into_any_element()
@@ -1146,6 +1535,17 @@ pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+}
+
+/// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
+#[must_use]
+pub fn build_blockquote_style(p: ShalePalette) -> StyleRefinement {
+    StyleRefinement::default()
+        .border_l_2()
+        .border_color(p.primary.opacity(0.55))
+        .pl(px(14.))
+        .ml(px(-2.))
+        .text_color(p.muted_foreground)
 }
 
 fn friendly_model_name(model_id: &str) -> String {

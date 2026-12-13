@@ -25,6 +25,10 @@ gpui_kit::actions!(
         DismissOverlay,
         ToggleTheme,
         TogglePerfChip,
+        ToggleKeyboardCheatSheet,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
     ]
 );
 
@@ -54,6 +58,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, ctx),
         KeyBinding::new("cmd-i", ToggleInspector, ctx),
         KeyBinding::new("cmd-shift-p", TogglePerfChip, ctx),
+        KeyBinding::new("cmd-/", ToggleKeyboardCheatSheet, ctx),
+        KeyBinding::new("cmd-=", ZoomIn, ctx),
+        KeyBinding::new("cmd-+", ZoomIn, ctx),
+        KeyBinding::new("cmd--", ZoomOut, ctx),
+        KeyBinding::new("cmd-0", ZoomReset, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
     ]);
 
@@ -77,6 +86,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
         KeyBinding::new("ctrl-i", ToggleInspector, ctx),
         KeyBinding::new("ctrl-shift-p", TogglePerfChip, ctx),
+        KeyBinding::new("ctrl-/", ToggleKeyboardCheatSheet, ctx),
+        KeyBinding::new("ctrl-=", ZoomIn, ctx),
+        KeyBinding::new("ctrl-+", ZoomIn, ctx),
+        KeyBinding::new("ctrl--", ZoomOut, ctx),
+        KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
     ]);
 }
