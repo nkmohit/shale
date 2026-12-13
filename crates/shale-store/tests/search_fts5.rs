@@ -1,0 +1,290 @@
+use std::sync::Arc;
+
+use shale_core::{
+    Attachment, AttachmentId, AttachmentKind, Conversation, Message, MessageStatus, ProviderKind,
+};
+use shale_store::{MemorySecretStore, SNIPPET_CLOSE, SNIPPET_OPEN, Store};
+
+fn mem_store() -> Store {
+    Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap()
+}
+
+#[test]
+fn fts5_search_ranking_snippets_stemming_and_trigger_sync() {
+    let store = mem_store();
+    let c1 = Conversation::new("Rust Ownership");
+    let c2 = Conversation::new("Database Tuning");
+    store.create_conversation(&c1).unwrap();
+    store.create_conversation(&c2).unwrap();
+
+    let m1 = Message::user(
+        c1.id,
+        None,
+        "Borrowing in Rust prevents data races while running concurrently.",
+    );
+    let m2 = Message::assistant(
+        c1.id,
+        Some(m1.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Rust ownership rules make Rust borrowing safe and fast without a garbage collector.",
+        MessageStatus::Complete,
+    );
+    let m3 = Message::user(
+        c2.id,
+        None,
+        "SQLite WAL mode and FTS5 porter stemming speed up full-text queries.",
+    );
+    let m1_id = m1.id;
+    let m3_id = m3.id;
+    store.insert_messages(&[m1, m2, m3]).unwrap();
+
+    // Multi-term match + BM25 ranking + snippet highlighting
+    let (hits, _elapsed) = store.search_messages("Rust borrowing", 10).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].conversation_title, "Rust Ownership");
+    assert!(hits[0].snippet.contains(SNIPPET_OPEN));
+    assert!(hits[0].snippet.contains(SNIPPET_CLOSE));
+
+    // Porter stemming: "run" matches "running"
+    let (stem_hits, _) = store.search_messages("run", 10).unwrap();
+    assert_eq!(stem_hits.len(), 1);
+    assert_eq!(stem_hits[0].message_id, m1_id);
+
+    // Prefix search
+    let (prefix_hits, _) = store.search_messages("concurr*", 10).unwrap();
+    assert_eq!(prefix_hits.len(), 1);
+    assert_eq!(prefix_hits[0].message_id, m1_id);
+
+    // UPDATE trigger sync: old term removed, new term indexed.
+    store
+        .update_message_content(
+            m3_id,
+            "Completely replaced text about Vulkan shaders.",
+            None,
+        )
+        .unwrap();
+    assert!(store.search_messages("SQLite", 10).unwrap().0.is_empty());
+    let (updated_hits, _) = store.search_messages("Vulkan shaders", 10).unwrap();
+    assert_eq!(updated_hits.len(), 1);
+    assert_eq!(updated_hits[0].message_id, m3_id);
+
+    // DELETE cascade trigger sync: deleting conversation removes FTS rows.
+    assert!(store.delete_conversation(c1.id).unwrap());
+    assert!(store.search_messages("borrowing", 10).unwrap().0.is_empty());
+}
+
+#[test]
+fn fts5_never_indexes_attachment_base64_blobs() {
+    let store = mem_store();
+    let conv = Conversation::new("Image Chat");
+    store.create_conversation(&conv).unwrap();
+
+    let mut msg = Message::user(conv.id, None, "Please inspect this diagram.");
+    msg.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "diagram.png".into(),
+        mime_type: "image/png".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 1024,
+        path: None,
+        data_base64: Some("UNIQUEBASE64NEEDLEXYZ987654321".into()),
+    });
+    store.insert_message(&msg).unwrap();
+
+    // Content matches, base64 blob does NOT.
+    assert_eq!(store.search_messages("diagram", 10).unwrap().0.len(), 1);
+    assert!(
+        store
+            .search_messages("UNIQUEBASE64NEEDLEXYZ987654321", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    // Summary preview also never touches base64 data.
+    let summaries = store.list_conversations().unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert!(
+        !summaries[0]
+            .preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("UNIQUEBASE64NEEDLEXYZ987654321")
+    );
+}
+
+#[test]
+fn fts5_punctuation_and_operators_never_trigger_syntax_errors() {
+    let store = mem_store();
+    let conv = Conversation::new("Edge Cases");
+    store.create_conversation(&conv).unwrap();
+    store
+        .insert_message(&Message::user(
+            conv.id,
+            None,
+            "Testing foo-bar, std::vec::Vec, OR, NEAR, and quotes \"hello\".",
+        ))
+        .unwrap();
+
+    let tricky_queries = [
+        "",
+        "   ",
+        "\"foo\"",
+        "\"unbalanced quote",
+        "\"\"",
+        "a-b",
+        "foo-bar",
+        "-foo",
+        "+foo",
+        "^foo",
+        "*",
+        "***",
+        "foo*",
+        "foo***",
+        "\"foo bar\"*",
+        "a:b",
+        "content:foo",
+        "conversation_id:123",
+        "std::vec::Vec",
+        "OR",
+        "AND",
+        "NOT",
+        "foo OR bar",
+        "NEAR(",
+        "NEAR(foo bar, 5)",
+        "()",
+        "((()))",
+        "\"\" \"\"",
+        "\0\t\r\n",
+        "'; DROP TABLE messages; --",
+        "foo\"bar\"baz",
+        "café 日本語",
+    ];
+
+    for q in tricky_queries {
+        let res = store.search_messages(q, 20);
+        assert!(res.is_ok(), "query {q:?} failed: {:?}", res.err());
+    }
+
+    // Verify hyphenated and colon-separated terms actually match!
+    assert_eq!(store.search_messages("foo-bar", 10).unwrap().0.len(), 1);
+    assert_eq!(
+        store.search_messages("std::vec::Vec", 10).unwrap().0.len(),
+        1
+    );
+    assert_eq!(store.search_messages("OR", 10).unwrap().0.len(), 1);
+    assert_eq!(store.search_messages("NEAR(", 10).unwrap().0.len(), 1);
+}
+
+#[test]
+fn fts5_search_performance_smoke_10k_messages() {
+    let store = mem_store();
+    let topics = [
+        "distributed consensus raft paxos replication log",
+        "vulkan compute shader pipeline descriptor memory barrier",
+        "sqlite wal checkpoint fts5 inverted index bm25 ranking",
+        "rust async tokio futures pin stream cancellation token",
+        "typescript react hydration virtual dom reconciliation",
+    ];
+
+    for c_idx in 0..200 {
+        let conv = Conversation::new(format!("Chat {c_idx}"));
+        store.create_conversation(&conv).unwrap();
+        let mut msgs = Vec::with_capacity(50);
+        for m_idx in 0..50 {
+            let topic = topics[(c_idx + m_idx) % topics.len()];
+            let content = if c_idx == 137 && m_idx == 25 {
+                format!("Rare needle xylophone_quantum_42 in {topic}")
+            } else {
+                format!("Message {m_idx} in chat {c_idx}: discussing {topic} details.")
+            };
+            msgs.push(Message::user(conv.id, None, content));
+        }
+        store.insert_messages(&msgs).unwrap();
+    }
+    assert_eq!(store.count_messages().unwrap(), 10_000);
+
+    // Rare term search
+    let (rare_hits, rare_ms) = store.search_messages("xylophone_quantum_42", 20).unwrap();
+    assert_eq!(rare_hits.len(), 1);
+    assert!(rare_ms < 50, "rare query took {rare_ms}ms");
+
+    // Common multi-term search matching thousands of rows
+    let (common_hits, common_ms) = store.search_messages("sqlite fts5 ranking", 50).unwrap();
+    assert_eq!(common_hits.len(), 50);
+    assert!(common_ms < 100, "common query took {common_ms}ms");
+}
+
+#[test]
+#[ignore = "100k-message latency benchmark (run with --ignored --nocapture)"]
+fn fts5_search_latency_100k_messages_under_50ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("bench100k.db"),
+        Arc::new(MemorySecretStore::new()),
+    )
+    .unwrap();
+
+    let vocab = [
+        "rust", "sqlite", "vulkan", "shader", "tokio", "async", "memory", "kernel", "mutex",
+        "channel", "parser", "stream", "token", "branch", "commit", "schema", "index", "query",
+        "latency", "frame", "render", "widget", "layout", "theme", "prompt", "context", "vector",
+        "matrix", "cache", "buffer", "socket", "header",
+    ];
+    let mut state: u64 = 0x54a1_e000_cafe_babe;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for c_idx in 0..2_000 {
+        let conv = Conversation::new(format!("Bench Chat {c_idx}"));
+        store.create_conversation(&conv).unwrap();
+        let mut msgs = Vec::with_capacity(50);
+        for m_idx in 0..50 {
+            let mut body = String::with_capacity(140);
+            for w in 0..14 {
+                if w > 0 {
+                    body.push(' ');
+                }
+                let word = vocab[(next_u64() as usize) % vocab.len()];
+                body.push_str(word);
+            }
+            if c_idx == 1_234 && m_idx == 33 {
+                body.push_str(" rare_obsidian_needle_99");
+            }
+            msgs.push(Message::user(conv.id, None, body));
+        }
+        store.insert_messages(&msgs).unwrap();
+    }
+    assert_eq!(store.count_messages().unwrap(), 100_000);
+
+    // Warmup
+    for _ in 0..5 {
+        let _ = store.search_messages("sqlite index query", 50).unwrap();
+    }
+
+    let queries = [
+        "rare_obsidian_needle_99",
+        "sqlite index query",
+        "vulkan shader frame",
+        "rust tokio stream",
+        "mutex channel buffer",
+    ];
+    let mut times = Vec::new();
+    for i in 0..50 {
+        let q = queries[i % queries.len()];
+        let (hits, ms) = store.search_messages(q, 50).unwrap();
+        assert!(!hits.is_empty());
+        times.push(ms);
+    }
+    times.sort_unstable();
+    let p50 = times[times.len() / 2];
+    let p95 = times[(times.len() * 95) / 100];
+    let max = *times.last().unwrap();
+    eprintln!("100k FTS5 search: p50={p50}ms p95={p95}ms max={max}ms");
+    assert!(p50 < 50, "p50={p50}ms exceeded 50ms budget");
+}
