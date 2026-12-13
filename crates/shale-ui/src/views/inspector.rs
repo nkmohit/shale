@@ -1,0 +1,655 @@
+//! Right 320px collapsible Inspector with Model Parameters, Session Usage, MCP Servers, and Branch Tree Map.
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::Slider;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, prelude::*, px, relative,
+};
+use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role, estimate_cost_for_model};
+
+use crate::theme::{ShalePalette, format_number, format_usd};
+use crate::views::ShaleRootView;
+
+impl ShaleRootView {
+    pub(crate) fn render_inspector(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.state.inspector_collapsed {
+            return div()
+                .id("shale-inspector-collapsed")
+                .test_support()
+                .aria_label("Inspector collapsed")
+                .into_any_element();
+        }
+
+        let p = ShalePalette::from_app(cx);
+        let mono = cx.theme().mono_font_family.clone();
+
+        let temp = self.state.model_params.temperature.unwrap_or(0.7);
+        let top_p = self.state.model_params.top_p.unwrap_or(0.95);
+        let effort = self.state.model_params.reasoning_effort;
+        let system_prompt = self
+            .state
+            .model_params
+            .system_prompt
+            .as_deref()
+            .unwrap_or("Default assistant system prompt.");
+
+        let section_header = |title: &'static str, right: Option<String>| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .pb(px(8.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.tertiary)
+                        .child(title),
+                )
+                .when_some(right, |this, r| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family(mono.clone())
+                            .text_color(p.muted_foreground)
+                            .child(r),
+                    )
+                })
+        };
+
+        // 1. Model Parameters
+        let effort_btn =
+            |label: &'static str, target: Option<ReasoningEffort>, cx: &mut Context<Self>| {
+                let active = effort == target;
+                div()
+                    .id(gpui_kit::SharedString::from(format!("effort-{label}")))
+                    .cursor_pointer()
+                    .flex_1()
+                    .h(px(22.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .when(active, |this| {
+                        this.bg(p.background)
+                            .border_1()
+                            .border_color(p.input_border)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |this| {
+                        this.text_color(p.muted_foreground)
+                            .hover(|s| s.text_color(p.foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.model_params.reasoning_effort = target;
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+
+        let params_section = v_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(14.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(section_header("MODEL PARAMETERS", None))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child("Temperature"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family(mono.clone())
+                                    .text_color(p.foreground)
+                                    .child(format!("{temp:.2}")),
+                            ),
+                    )
+                    .child(Slider::new(&self.temp_slider).horizontal()),
+            )
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child("Top-p"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family(mono.clone())
+                                    .text_color(p.foreground)
+                                    .child(format!("{top_p:.2}")),
+                            ),
+                    )
+                    .child(Slider::new(&self.top_p_slider).horizontal()),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("Max tokens"),
+                    )
+                    .child(
+                        div().w(px(96.)).child(
+                            Input::new(&self.max_tokens_input)
+                                .id("inspector-max-tokens")
+                                .small()
+                                .aria_label("Max output tokens"),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("Reasoning effort"),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(26.))
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(6.))
+                            .bg(p.elevated)
+                            .child(effort_btn("Off", None, cx))
+                            .child(effort_btn("Low", Some(ReasoningEffort::Low), cx))
+                            .child(effort_btn("Med", Some(ReasoningEffort::Medium), cx))
+                            .child(effort_btn("High", Some(ReasoningEffort::High), cx)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("System prompt"),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.muted)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(p.muted_foreground)
+                            .line_clamp(3)
+                            .child(system_prompt.to_owned()),
+                    ),
+            );
+
+        // 2. Session Usage
+        let usage = self
+            .state
+            .active_tree
+            .as_ref()
+            .map(shale_core::ConversationTree::active_path_usage)
+            .unwrap_or_default();
+        let total_tokens = usage.total_tokens();
+        let session_cost = estimate_cost_for_model(
+            self.state.active_provider,
+            &self.state.active_model_id,
+            &usage,
+        )
+        .unwrap_or(0.0);
+        let ctx_window = self
+            .state
+            .active_model_info()
+            .map_or(200_000, |m| u64::from(m.context_window));
+        let ctx_pct = ((total_tokens as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
+        let uncached_in = usage.input_tokens.saturating_sub(usage.cached_tokens);
+        let bar_denom = total_tokens.max(1) as f32;
+        let in_ratio = (uncached_in as f32 / bar_denom).clamp(0.0, 1.0);
+        let out_ratio = (usage.output_tokens as f32 / bar_denom).clamp(0.0, 1.0);
+        let cache_ratio = (usage.cached_tokens as f32 / bar_denom).clamp(0.0, 1.0);
+
+        let usage_section = v_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(14.))
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(section_header("SESSION USAGE", None))
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_family(mono.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child(format!("{} tok", format_number(total_tokens))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_family(mono.clone())
+                            .text_color(p.muted_foreground)
+                            .child(format_usd(session_cost)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(p.border_subtle)
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(in_ratio)).bg(p.primary))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(out_ratio))
+                            .bg(p.primary.opacity(0.55)),
+                    )
+                    .child(div().h_full().w(relative(cache_ratio)).bg(p.success)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(usage_legend_row(
+                        "Input",
+                        format_number(usage.input_tokens),
+                        p.primary,
+                        p,
+                        mono.clone(),
+                    ))
+                    .child(usage_legend_row(
+                        "Output",
+                        format_number(usage.output_tokens),
+                        p.primary.opacity(0.55),
+                        p,
+                        mono.clone(),
+                    ))
+                    .child(usage_legend_row(
+                        "Cached",
+                        format_number(usage.cached_tokens),
+                        p.success,
+                        p,
+                        mono.clone(),
+                    )),
+            )
+            .child(
+                div()
+                    .pt(px(2.))
+                    .text_size(px(11.))
+                    .font_family(mono.clone())
+                    .text_color(p.tertiary)
+                    .child(format!(
+                        "{ctx_pct:.1}% of {}k context window",
+                        ctx_window / 1000
+                    )),
+            );
+
+        // 3. MCP Servers
+        let mut mcp_section = v_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(14.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(section_header(
+                "MCP SERVERS",
+                Some(format!("{} tools", self.state.connected_mcp_tool_count())),
+            ));
+
+        for (idx, (cfg, status)) in self.state.mcp_servers.iter().enumerate() {
+            let dot_color = match status {
+                McpServerStatus::Connected { .. } => p.success,
+                McpServerStatus::Connecting => p.warning,
+                McpServerStatus::Error(_) => p.danger,
+                McpServerStatus::Disconnected => p.tertiary,
+            };
+            let tool_text = match status {
+                McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
+                McpServerStatus::Connecting => "connecting".into(),
+                McpServerStatus::Error(_) => "error".into(),
+                McpServerStatus::Disconnected => "off".into(),
+            };
+            let server_id = cfg.id.clone();
+            let enabled = cfg.enabled;
+            let name = cfg.name.clone();
+            mcp_section = mcp_section.child(
+                h_flex()
+                    .h(px(30.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .gap(px(7.))
+                            .items_center()
+                            .min_w_0()
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.foreground)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_family(mono.clone())
+                                    .text_color(p.tertiary)
+                                    .child(tool_text),
+                            ),
+                    )
+                    .child(
+                        Switch::new(("inspector-mcp-switch", idx))
+                            .small()
+                            .checked(enabled)
+                            .on_change(cx.listener(move |this, checked, _, cx| {
+                                if let Some((srv, _)) = this
+                                    .state
+                                    .mcp_servers
+                                    .iter_mut()
+                                    .find(|(c, _)| c.id == server_id)
+                                {
+                                    srv.enabled = *checked;
+                                    let updated = srv.clone();
+                                    this.emit_command(AppCommand::SaveMcpServer {
+                                        config: updated,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        // 4. Branch Tree Map (bounded iterative traversal so 10,000+ deep trees never overflow stack)
+        let (subtree_nodes, fork_count) = self
+            .state
+            .active_tree
+            .as_ref()
+            .map(|tree| bounded_branch_map(tree, 40))
+            .unwrap_or_default();
+        let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
+
+        let mut branch_section =
+            v_flex()
+                .w_full()
+                .px(px(16.))
+                .py(px(14.))
+                .gap(px(3.))
+                .child(section_header(
+                    "BRANCH MAP",
+                    Some(if fork_count == 1 {
+                        "1 fork".into()
+                    } else {
+                        format!("{fork_count} forks")
+                    }),
+                ));
+
+        if subtree_nodes.is_empty() {
+            branch_section = branch_section.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.tertiary)
+                    .child("No messages yet."),
+            );
+        } else {
+            for (idx, node) in subtree_nodes.into_iter().take(40).enumerate() {
+                let node_id = node.message_id;
+                let indent = (node.depth.min(6) as f32) * 14.0;
+                let is_active = node.is_on_active_path;
+                let is_leaf = node.is_active_leaf;
+                let is_user = node.role == Role::User;
+                let preview = node.preview.clone();
+                let branch_tag = if node.sibling_count > 1 {
+                    Some(format!("{}/{}", node.sibling_index + 1, node.sibling_count))
+                } else {
+                    None
+                };
+
+                branch_section = branch_section.child(
+                    div()
+                        .id(("branch-map-node", idx))
+                        .cursor_pointer()
+                        .h(px(24.))
+                        .pl(px(indent))
+                        .pr(px(6.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(p.sidebar_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(cid) = conv_id {
+                                this.select_branch_node(cid, node_id, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .when(is_leaf, |this| this.bg(p.primary.opacity(0.25)))
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded_full()
+                                        .when(is_user, |this| {
+                                            this.border_1().border_color(if is_active {
+                                                p.primary
+                                            } else {
+                                                p.muted_foreground
+                                            })
+                                        })
+                                        .when(!is_user, |this| {
+                                            this.bg(if is_active {
+                                                p.primary
+                                            } else {
+                                                p.muted_foreground
+                                            })
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(if is_active {
+                                    p.foreground
+                                } else {
+                                    p.muted_foreground
+                                })
+                                .when(is_leaf, |this| this.font_weight(FontWeight::MEDIUM))
+                                .child(preview),
+                        )
+                        .when_some(branch_tag, |this, tag| {
+                            this.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_family(mono.clone())
+                                    .text_color(if is_active { p.primary } else { p.tertiary })
+                                    .child(tag),
+                            )
+                        }),
+                );
+            }
+        }
+
+        v_flex()
+            .id("shale-inspector")
+            .test_support()
+            .aria_label("Inspector panel")
+            .w(px(320.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.surface)
+            .border_l_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Inspector"),
+                    )
+                    .child(
+                        Button::new("inspector-close-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelRightClose)
+                            .accessibility_label("Close inspector")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.inspector_collapsed = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    v_flex()
+                        .id("inspector-scroll")
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .child(params_section)
+                        .child(usage_section)
+                        .child(mcp_section)
+                        .child(branch_section),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+fn bounded_branch_map(
+    tree: &shale_core::ConversationTree,
+    limit: usize,
+) -> (Vec<shale_core::SubtreeNode>, usize) {
+    if tree.len() <= 200 {
+        let nodes = tree.subtree_map();
+        let forks = nodes
+            .iter()
+            .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
+            .count();
+        return (nodes, forks);
+    }
+
+    let active_leaf = tree.conversation().active_leaf;
+    let active_path = tree.current_active_path();
+    let start = active_path.len().saturating_sub(limit);
+    let mut nodes = Vec::with_capacity(limit);
+    let mut forks = 0usize;
+    for (offset, msg) in active_path[start..].iter().enumerate() {
+        let (sib_idx, sib_total, _) = tree.siblings(msg.id);
+        if sib_total > 1 {
+            forks += sib_total - 1;
+        }
+        let preview = msg
+            .content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(56)
+            .collect();
+        nodes.push(shale_core::SubtreeNode {
+            message_id: msg.id,
+            parent_id: msg.parent_id,
+            role: msg.role,
+            preview,
+            depth: offset.min(6),
+            sibling_index: sib_idx,
+            sibling_count: sib_total,
+            is_on_active_path: true,
+            is_active_leaf: active_leaf == Some(msg.id),
+            model_id: msg.model_id.clone(),
+            status: msg.status.clone(),
+            children: tree.children_of(Some(msg.id)).to_vec(),
+        });
+    }
+    (nodes, forks)
+}
+
+fn usage_legend_row(
+    label: &'static str,
+    value: String,
+    dot_color: gpui_kit::Hsla,
+    p: ShalePalette,
+    mono: gpui_kit::SharedString,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.muted_foreground)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_family(mono)
+                .text_color(p.foreground)
+                .child(value),
+        )
+}
