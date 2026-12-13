@@ -12,12 +12,16 @@ pub mod views;
 
 pub use actions::register_keybindings;
 pub use state::{
-    AppMode, CommandCallback, CoreEventEffect, PerfMetrics, QuickAskState, SettingsTab,
-    ShaleUiState, ToastMessage, benchmark_10k_state, demo_showcase_state,
+    AppMode, BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,
+    KnowledgeCitation, KnowledgeFolder, PendingSend, PerfMetrics, ProviderPreset, QuickAskState,
+    SendMode, SettingsTab, ShaleUiState, SlashCommand, ToastMessage, benchmark_10k_state,
+    demo_showcase_state, filtered_slash_commands, strip_markdown_plain, word_count,
 };
 pub use theme::{
-    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme, apply_zed_theme_json,
-    kbd_chip, provider_dot, provider_dot_color, shale_dark_tokens, shale_light_tokens,
-    shale_strata_mark,
+    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme,
+    apply_shale_theme_with_scale, apply_ui_font_scale, apply_zed_theme_json, builtin_all_themes,
+    focus_ring_shadow, kbd_chip, mono_telemetry, popover_shadow, provider_dot, provider_dot_color,
+    shale_dark_tokens, shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
 pub use views::ShaleRootView;
+pub use views::overlays::parse_highlighted_snippet;

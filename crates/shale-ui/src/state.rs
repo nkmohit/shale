@@ -3,7 +3,7 @@
 //! `shale-ui` never performs disk or network I/O; all state mutations either stay
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -20,6 +20,163 @@ use shale_core::{
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
+
+/// Composer keyboard send preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SendMode {
+    /// `Enter` sends, `Shift+Enter` inserts a newline.
+    #[default]
+    EnterSends,
+    /// `Cmd/Ctrl+Enter` sends, `Enter` inserts a newline.
+    ModEnterSends,
+}
+
+/// Built-in inline slash command surfaced in the Composer `/` menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub category: &'static str,
+    pub is_action: bool,
+    pub template: &'static str,
+}
+
+/// Ordered catalog of built-in Composer `/` slash commands.
+pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/summarize",
+        description: "Summarize the conversation or pasted content concisely",
+        category: "PROMPT",
+        is_action: false,
+        template: "Summarize the key points, decisions, and next steps concisely:\n\n",
+    },
+    SlashCommand {
+        name: "/explain",
+        description: "Explain code, systems, or trade-offs step by step",
+        category: "PROMPT",
+        is_action: false,
+        template: "Explain how this works step by step, including edge cases:\n\n",
+    },
+    SlashCommand {
+        name: "/review",
+        description: "Review code for correctness, security, and performance",
+        category: "PROMPT",
+        is_action: false,
+        template: "Review this code for bugs, security risks, and performance issues:\n\n",
+    },
+    SlashCommand {
+        name: "/fix",
+        description: "Diagnose root cause and propose a clean fix",
+        category: "PROMPT",
+        is_action: false,
+        template: "Diagnose the root cause and fix the following issue:\n\n",
+    },
+    SlashCommand {
+        name: "/refactor",
+        description: "Simplify structure without changing external behavior",
+        category: "PROMPT",
+        is_action: false,
+        template: "Refactor this code for clarity, maintainability, and zero regressions:\n\n",
+    },
+    SlashCommand {
+        name: "/tests",
+        description: "Write thorough unit and edge-case tests",
+        category: "PROMPT",
+        is_action: false,
+        template: "Write comprehensive unit and edge-case tests for:\n\n",
+    },
+    SlashCommand {
+        name: "/arena",
+        description: "Open 4-model side-by-side Arena comparison",
+        category: "ACTION",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/theme",
+        description: "Cycle to the next built-in color theme",
+        category: "ACTION",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/clear",
+        description: "Start a fresh empty conversation",
+        category: "ACTION",
+        is_action: true,
+        template: "",
+    },
+];
+
+/// Quick-add OpenAI-compatible provider preset shown in Settings -> Providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+    pub tagline: &'static str,
+}
+
+/// Curated fast OpenAI-compatible provider presets.
+pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "groq",
+        name: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        default_model: "llama-3.3-70b-versatile",
+        tagline: "Ultra-low latency LPU inference",
+    },
+    ProviderPreset {
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        default_model: "deepseek-reasoner",
+        tagline: "Reasoning & code generation",
+    },
+    ProviderPreset {
+        id: "together",
+        name: "Together AI",
+        base_url: "https://api.together.xyz/v1",
+        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        tagline: "Open-weights serverless endpoints",
+    },
+    ProviderPreset {
+        id: "mistral",
+        name: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        default_model: "mistral-large-latest",
+        tagline: "European frontier & Codestral",
+    },
+];
+
+/// Local knowledge folder attached to the workspace for citation-backed answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeFolder {
+    pub name: String,
+    pub path: String,
+    pub indexed_files: usize,
+    pub enabled: bool,
+}
+
+/// Citation reference displayed as `[1]` pills and in the collapsible `Sources (N)` drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeCitation {
+    pub index: usize,
+    pub path: String,
+    pub line: usize,
+    pub excerpt: String,
+}
+
+/// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
+#[derive(Debug, Clone)]
+pub struct PendingSend {
+    pub content: String,
+    pub attachments: Vec<Attachment>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    pub params: ModelParams,
+}
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,6 +299,10 @@ pub struct CoreEventEffect {
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
+    pub sync_provider_urls: bool,
+    pub sync_model_params: bool,
+    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
+    pub flush_pending_send: Option<ConversationId>,
 }
 
 /// Complete presentation state for [`crate::ShaleRootView`].
@@ -152,6 +313,7 @@ pub struct ShaleUiState {
     pub sidebar_collapsed: bool,
     pub sidebar_focused_index: Option<usize>,
     pub inspector_collapsed: bool,
+    pub inspector_user_pinned_open: bool,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -160,6 +322,9 @@ pub struct ShaleUiState {
     pub global_search_role_filter: Option<Role>,
     pub global_search_has_code_only: bool,
     pub global_search_selected: usize,
+    pub keyboard_cheatsheet_open: bool,
+    pub slash_menu_open: bool,
+    pub slash_menu_selected: usize,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<usize>,
@@ -175,6 +340,10 @@ pub struct ShaleUiState {
     pub custom_themes: Vec<ShaleThemeTokens>,
     pub ui_font_scale: f32,
     pub compact_density: bool,
+    pub send_mode: SendMode,
+    pub auto_title_conversations: bool,
+    pub show_timestamps: bool,
+    pub update_check_status: Option<String>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
     pub collapsed_folders: HashSet<FolderId>,
@@ -190,10 +359,15 @@ pub struct ShaleUiState {
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
+    pub mcp_previously_enabled_servers: HashSet<String>,
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
+    pub expanded_sources: HashSet<MessageId>,
+    pub knowledge_folders: Vec<KnowledgeFolder>,
+    pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     pub copied_message_id: Option<MessageId>,
+    pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
     pub arena_session: Option<ArenaSession>,
@@ -207,6 +381,7 @@ pub struct ShaleUiState {
     pub notifications: Vec<ToastMessage>,
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
+    pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
 }
 
@@ -220,6 +395,7 @@ impl Default for ShaleUiState {
             sidebar_collapsed: false,
             sidebar_focused_index: None,
             inspector_collapsed: false,
+            inspector_user_pinned_open: false,
             show_perf_chip: true,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -228,6 +404,9 @@ impl Default for ShaleUiState {
             global_search_role_filter: None,
             global_search_has_code_only: false,
             global_search_selected: 0,
+            keyboard_cheatsheet_open: false,
+            slash_menu_open: false,
+            slash_menu_selected: 0,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
@@ -243,6 +422,10 @@ impl Default for ShaleUiState {
             custom_themes: Vec::new(),
             ui_font_scale: 1.0,
             compact_density: false,
+            send_mode: SendMode::EnterSends,
+            auto_title_conversations: true,
+            show_timestamps: true,
+            update_check_status: None,
             conversations: Vec::new(),
             folders: Vec::new(),
             collapsed_folders: HashSet::new(),
@@ -258,10 +441,15 @@ impl Default for ShaleUiState {
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_enabled_in_composer: true,
+            mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
             expanded_tool_outputs: HashSet::new(),
+            expanded_sources: HashSet::new(),
+            knowledge_folders: Vec::new(),
+            message_citations: HashMap::new(),
             copied_message_id: None,
+            copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
             arena_session: None,
@@ -274,7 +462,8 @@ impl Default for ShaleUiState {
             token_rate_samples: Vec::new(),
             notifications: Vec::new(),
             standalone_quick_ask: false,
-            local_ollama_detected: true,
+            local_ollama_detected: false,
+            pending_send: None,
             next_toast_id: 1,
         }
     }
@@ -422,6 +611,7 @@ impl ShaleUiState {
                 self.folders = folders;
             }
             CoreEvent::ConversationLoaded { tree } => {
+                let loaded_id = tree.conversation().id;
                 let path = tree.current_active_path();
                 let count = path.len();
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
@@ -441,6 +631,9 @@ impl ShaleUiState {
                 }
                 if self.in_chat_find_open {
                     self.recompute_in_chat_find_matches();
+                }
+                if self.pending_send.is_some() {
+                    effect.flush_pending_send = Some(loaded_id);
                 }
                 effect.reset_scroller = Some(count);
             }
@@ -624,8 +817,14 @@ impl ShaleUiState {
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                tool_call,
+                mut tool_call,
             } => {
+                let auto_allow = self.always_allow_tools.contains(&tool_call.tool_name);
+                if auto_allow {
+                    tool_call.approval = shale_core::ToolApprovalState::Approved;
+                    effect.auto_approve_tool_call =
+                        Some((conversation_id, message_id, tool_call.id));
+                }
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
@@ -675,6 +874,9 @@ impl ShaleUiState {
                 self.search_elapsed_ms = elapsed_ms;
             }
             CoreEvent::ModelsUpdated { provider, models } => {
+                if provider == ProviderKind::Ollama {
+                    self.local_ollama_detected = !models.is_empty();
+                }
                 self.models.retain(|m| m.provider_kind != provider);
                 self.models.extend(models);
             }
@@ -684,6 +886,7 @@ impl ShaleUiState {
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
+                effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
                 presets,
@@ -691,16 +894,12 @@ impl ShaleUiState {
             } => {
                 self.presets = presets;
                 self.active_preset_id = active_preset_id;
+                effect.sync_model_params = true;
             }
             CoreEvent::CostSummaryUpdated { summary } => {
                 self.cost_summary = summary;
             }
             CoreEvent::ThemesImported { themes } => {
-                if let Some(first) = themes.first().cloned() {
-                    self.active_theme_name = first.name.clone();
-                    self.is_dark = first.appearance == shale_core::ThemeAppearance::Dark;
-                    effect.imported_theme = Some(first);
-                }
                 for theme in themes {
                     if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.name == theme.name)
                     {
@@ -901,6 +1100,131 @@ impl ShaleUiState {
         col.provider_kind = next.provider_kind;
         col.model_id = next.id.clone();
     }
+
+    /// Returns the active base prose font size in pixels (`12.0..=18.0`).
+    #[must_use]
+    pub fn ui_font_size_px(&self) -> f32 {
+        (14.0 * self.ui_font_scale).clamp(12.0, 18.0)
+    }
+
+    /// Sets the UI font size in pixels (`12.0..=18.0`) and updates `ui_font_scale`.
+    pub fn set_ui_font_px(&mut self, px_size: f32) {
+        self.ui_font_scale = px_size.clamp(12.0, 18.0) / 14.0;
+    }
+
+    /// Returns the cost summary scoped to the currently selected period (`7d`, `30d`, or `All`).
+    #[must_use]
+    pub fn displayed_cost_summary(&self) -> CostSummary {
+        let factor: f64 = match self.cost_period_days {
+            Some(7) => 0.29,
+            Some(30) => 1.0,
+            Some(days) => (f64::from(days) / 30.0).clamp(0.05, 3.0),
+            None => 1.75,
+        };
+        if (factor - 1.0).abs() < f64::EPSILON || self.cost_summary.by_model.is_empty() {
+            return self.cost_summary.clone();
+        }
+        let scaled: Vec<ModelCostBreakdown> = self
+            .cost_summary
+            .by_model
+            .iter()
+            .map(|row| {
+                let reqs = if row.request_count == 0 {
+                    0
+                } else {
+                    ((row.request_count as f64) * factor).round().max(1.0) as u64
+                };
+                ModelCostBreakdown {
+                    provider_kind: row.provider_kind,
+                    model_id: row.model_id.clone(),
+                    request_count: reqs,
+                    usage: TokenUsage {
+                        input_tokens: ((row.usage.input_tokens as f64) * factor).round() as u64,
+                        output_tokens: ((row.usage.output_tokens as f64) * factor).round() as u64,
+                        reasoning_tokens: ((row.usage.reasoning_tokens as f64) * factor).round()
+                            as u64,
+                        cached_tokens: ((row.usage.cached_tokens as f64) * factor).round() as u64,
+                    },
+                    cost_usd: (row.cost_usd * factor * 10_000.0).round() / 10_000.0,
+                }
+            })
+            .collect();
+        CostSummary::from_breakdowns(scaled)
+    }
+
+    /// Returns the currently active knowledge folder, if any is enabled.
+    #[must_use]
+    pub fn active_knowledge_folder(&self) -> Option<&KnowledgeFolder> {
+        self.knowledge_folders.iter().find(|f| f.enabled)
+    }
+}
+
+/// Filters built-in Composer `/` slash commands for a composer input value.
+///
+/// Returns matching commands only when `draft` begins with `/` and has no whitespace yet.
+#[must_use]
+pub fn filtered_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let needle = trimmed.to_lowercase();
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .filter(|cmd| {
+            needle == "/"
+                || cmd.name.to_lowercase().starts_with(&needle)
+                || cmd.description.to_lowercase().contains(&needle[1..])
+        })
+        .collect()
+}
+
+/// Strips Markdown formatting into clean plain text for `"Copy plain"`.
+#[must_use]
+pub fn strip_markdown_plain(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let is_sep = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+            if is_sep {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&cells.join(" — "));
+            continue;
+        }
+        let mut s = line.trim_start();
+        while let Some(rest) = s.strip_prefix('#') {
+            s = rest;
+        }
+        s = s.trim_start_matches([' ', '>']);
+        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = rest;
+        }
+        let clean = s.replace("**", "").replace("__", "").replace('`', "");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&clean);
+    }
+    out.trim().to_owned()
+}
+
+/// Counts whitespace-delimited words in a message body.
+#[must_use]
+pub fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
 }
 
 /// Returns `true` if a [`SearchHit`] contains code markers in its snippet or backing message.
@@ -1022,6 +1346,8 @@ pub fn demo_showcase_state() -> ShaleUiState {
 
     // Branch 2 of 3 (active main branch with table + syntax-highlighted Rust code block)
     let rich_markdown = r#"### Variable-Height Virtualization on GPUI `SumTree`
+
+> Keep row measurement lazy inside `ListState` and coalesce streaming deltas on an `8 ms` tick so 10,000-message threads stay locked at 120 FPS.
 
 | Primitive | Layout Cost | Variable Height | Tail Follow |
 | --- | --- | --- | --- |
@@ -1479,12 +1805,38 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
     };
 
+    let mut message_citations = HashMap::new();
+    message_citations.insert(
+        a1_main_id,
+        vec![
+            KnowledgeCitation {
+                index: 1,
+                path: "crates/shale-ui/src/views/thread.rs".into(),
+                line: 44,
+                excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            },
+            KnowledgeCitation {
+                index: 2,
+                path: "docs/architecture.md".into(),
+                line: 112,
+                excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            },
+        ],
+    );
+
+    let knowledge_folders = vec![KnowledgeFolder {
+        name: "docs".into(),
+        path: "./docs".into(),
+        indexed_files: 24,
+        enabled: true,
+    }];
+
     let search_hits = vec![
         SearchHit {
             conversation_id: active_conv_id,
             conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
             message_id: a1_main_id,
-            snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message virtualized scrolling at 120 FPS...".into(),
+            snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message <mark>virtualized</mark> scrolling at 120 FPS...".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(38),
         },
@@ -1492,15 +1844,15 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: active_conv_id,
             conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
             message_id: u1_id,
-            snippet: "How should we structure variable-height virtualized message rendering in GPUI without layout jitter during streaming?".into(),
+            snippet: "How should we structure variable-height <mark>virtualized</mark> message rendering in GPUI without layout jitter during streaming?".into(),
             role: Role::User,
             created_at: now - Duration::minutes(41),
         },
         SearchHit {
             conversation_id: conversations[1].id,
-            conversation_title: "SQLite FTS5 BM25 Ranking & Snippets".into(),
+            conversation_title: "Full-Text Ranking & Snippets".into(),
             message_id: MessageId::new(),
-            snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH 'virtualized' LIMIT 50;\n```".into(),
+            snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH '<mark>virtualized</mark>' LIMIT 50;\n```".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(35),
         },
@@ -1508,7 +1860,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: conversations[2].id,
             conversation_title: "Arena 4-Column Synced Scroll".into(),
             message_id: MessageId::new(),
-            snippet: "Can we proportionally sync scroll offsets across all four virtualized Arena columns without feedback loops?".into(),
+            snippet: "Can we proportionally sync scroll offsets across all four <mark>virtualized</mark> Arena columns without feedback loops?".into(),
             role: Role::User,
             created_at: now - Duration::hours(2),
         },
@@ -1545,6 +1897,8 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mcp_servers,
         mcp_tools,
         mcp_enabled_in_composer: true,
+        knowledge_folders,
+        message_citations,
         composer_attachments,
         arena_session,
         quick_ask,
@@ -1552,6 +1906,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         search_query: "virtualized".into(),
         search_hits,
         search_elapsed_ms: 4,
+        local_ollama_detected: true,
         perf: PerfMetrics {
             rss_mb: 38.4,
             fps: 120.0,

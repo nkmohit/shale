@@ -13,7 +13,10 @@ use gpui_kit::{
 use shale_core::{AppCommand, ConversationSummary};
 
 use crate::state::{AppMode, SettingsTab, relative_time_short};
-use crate::theme::{ShalePalette, format_usd, kbd_chip, platform_shortcut, shale_strata_mark};
+use crate::theme::{
+    ShalePalette, focus_ring_shadow, format_usd, kbd_chip, platform_shortcut, shale_strata_mark,
+    tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
@@ -24,6 +27,12 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let compact = self.state.compact_density;
+        let row_h = if compact { px(24.) } else { px(30.) };
+        let folder_h = if compact { px(24.) } else { px(28.) };
+        let section_pt = if compact { px(10.) } else { px(14.) };
+        let active_bar_top = if compact { px(4.) } else { px(6.) };
+        let active_bar_h = if compact { px(16.) } else { px(18.) };
 
         if self.state.sidebar_collapsed {
             return v_flex()
@@ -60,8 +69,8 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Search)
-                                .accessibility_label("Global search")
-                                .tooltip("Global search")
+                                .accessibility_label("Search all chats")
+                                .tooltip("Search all chats")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_global_search(window, cx);
                                 })),
@@ -131,14 +140,16 @@ impl ShaleRootView {
             }
         }
 
+        // Single 12px left edge across brand, search, section labels, folders, and thread rows.
         let render_section_label = |label: &'static str| {
             div()
                 .px(px(12.))
-                .pt(px(14.))
+                .pt(section_pt)
                 .pb(px(4.))
-                .text_size(px(10.5))
+                .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.tertiary)
+                .whitespace_nowrap()
                 .child(label)
         };
 
@@ -161,17 +172,17 @@ impl ShaleRootView {
                     .aria_label(title.clone())
                     .relative()
                     .cursor_pointer()
-                    .h(px(30.))
+                    .h(row_h)
                     .mx(px(6.))
-                    .pl(px(12.))
-                    .pr(px(8.))
+                    .px(px(6.))
                     .rounded(px(6.))
                     .border_1()
                     .border_color(if is_kbd_focused {
-                        p.ring.opacity(0.65)
+                        p.primary
                     } else {
                         gpui_kit::transparent_black()
                     })
+                    .when(is_kbd_focused, |this| this.shadow(focus_ring_shadow(p)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -211,9 +222,9 @@ impl ShaleRootView {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(5.))
+                                .top(active_bar_top)
                                 .w(px(3.))
-                                .h(px(18.))
+                                .h(active_bar_h)
                                 .rounded_full()
                                 .bg(p.primary),
                         )
@@ -237,8 +248,11 @@ impl ShaleRootView {
                     } else {
                         div()
                             .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.tertiary)
+                            .whitespace_nowrap()
                             .flex_shrink_0()
                             .child(rel)
                             .into_any_element()
@@ -275,9 +289,9 @@ impl ShaleRootView {
                     div()
                         .id(("sidebar-folder", folder_id.as_uuid().as_u128() as usize))
                         .cursor_pointer()
-                        .h(px(28.))
+                        .h(folder_h)
                         .mx(px(6.))
-                        .px(px(8.))
+                        .px(px(6.))
                         .rounded(px(6.))
                         .hover(|s| s.bg(p.sidebar_hover))
                         .flex()
@@ -315,8 +329,12 @@ impl ShaleRootView {
                         .child(
                             div()
                                 .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
                                 .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
                                 .child(format!("{count}")),
                         ),
                 );
@@ -357,7 +375,7 @@ impl ShaleRootView {
             }
         }
 
-        let spend = self.state.cost_summary.total_cost_usd;
+        let spend = self.state.displayed_cost_summary().total_cost_usd;
         let budget = self.state.monthly_budget_usd.max(1.0);
         let ratio = (spend / budget).clamp(0.04, 1.0) as f32;
 
@@ -372,10 +390,12 @@ impl ShaleRootView {
             .border_r_1()
             .border_color(p.border)
             .child(
-                // Brand header (48px)
+                // Brand header (40px + bottom hairline matching Inspector!)
                 h_flex()
-                    .h(px(46.))
+                    .h(px(40.))
                     .px(px(12.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
@@ -386,9 +406,10 @@ impl ShaleRootView {
                             .child(shale_strata_mark(14., p.primary, p.muted_foreground))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
+                                    .whitespace_nowrap()
                                     .child("Shale"),
                             ),
                     )
@@ -405,15 +426,20 @@ impl ShaleRootView {
                     ),
             )
             .child(
-                // Search input (28px)
-                div().px(px(10.)).pb(px(6.)).flex_shrink_0().child(
-                    Input::new(&self.sidebar_search_input)
-                        .id("sidebar-search")
-                        .small()
-                        .prefix(Icon::new(IconName::Search).xsmall().text_color(p.tertiary))
-                        .suffix(kbd_chip(platform_shortcut("⌘⇧F", "Ctrl+Shift+F"), cx))
-                        .aria_label("Filter conversations"),
-                ),
+                // Search input locked to the same 12px left edge
+                div()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .pb(px(6.))
+                    .flex_shrink_0()
+                    .child(
+                        Input::new(&self.sidebar_search_input)
+                            .id("sidebar-search")
+                            .small()
+                            .prefix(Icon::new(IconName::Search).xsmall().text_color(p.tertiary))
+                            .suffix(kbd_chip(platform_shortcut("⌘⇧F", "Ctrl+Shift+F"), cx))
+                            .aria_label("Filter conversations"),
+                    ),
             )
             .child(
                 // Scrollable conversation list
@@ -426,7 +452,7 @@ impl ShaleRootView {
                 ),
             )
             .child(
-                // Footer monthly spend meter + Settings button (60px with pb_3 breathing room)
+                // Footer monthly spend meter + Settings button
                 h_flex()
                     .h(px(60.))
                     .px(px(12.))
@@ -443,6 +469,7 @@ impl ShaleRootView {
                             .id("sidebar-cost-meter")
                             .cursor_pointer()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(4.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.settings_tab = SettingsTab::UsageCost;
@@ -455,15 +482,19 @@ impl ShaleRootView {
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
+                                            .whitespace_nowrap()
                                             .child("This month"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.5))
                                             .font_family(mono)
+                                            .font_features(tabular_mono_features())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
+                                            .whitespace_nowrap()
                                             .child(format_usd(spend)),
                                     ),
                             )

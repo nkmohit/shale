@@ -1,19 +1,33 @@
-//! Shale theme tokens, GPUI `Theme` integration, Zed theme live import, and micro-primitives.
+//! Shale theme tokens, GPUI `Theme` integration, 6 built-in themes, Zed live import, and micro-primitives.
 //!
-//! All colors follow the flat, hairline-driven Shale stone palette with a single
-//! Indigo accent (`#7C8CFF` dark / `#4A55D6` light).
+//! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
+//! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
+//! popover shadows, focus rings, and tabular mono telemetry.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode};
-use gpui_kit::{App, Div, Hsla, SharedString, Styled as _, div, hsla, prelude::*, px, rgb, rgba};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
+use gpui_kit::{
+    App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _, div, hsla,
+    prelude::*, px, rgb, rgba,
+};
 use serde_json::json;
 use shale_core::{
-    CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance, import_zed_theme_json,
+    CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
+    builtin_community_themes, import_zed_theme_json,
 };
 
-/// Returns the default Shale Dark tokens with the Shale Indigo stone palette.
+static TABULAR_MONO_FEATURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1), ("zero".into(), 1)])));
+
+/// Returns OpenType `tnum` + `zero` features for aligned tabular numerals with slashed zeros.
+#[must_use]
+pub fn tabular_mono_features() -> FontFeatures {
+    TABULAR_MONO_FEATURES.clone()
+}
+
+/// Returns the default Shale Dark tokens with the unified cool-slate stone palette.
 #[must_use]
 pub fn shale_dark_tokens() -> ShaleThemeTokens {
     let mut tokens = ShaleThemeTokens::shale_dark();
@@ -25,7 +39,7 @@ pub fn shale_dark_tokens() -> ShaleThemeTokens {
     tokens.border = RgbaColor::rgb(0x25, 0x27, 0x2E);
     tokens.border_subtle = RgbaColor::rgb(0x1D, 0x1F, 0x25);
     tokens.text = RgbaColor::rgb(0xE8, 0xE9, 0xED);
-    tokens.text_muted = RgbaColor::rgb(0x8B, 0x8F, 0x9A);
+    tokens.text_muted = RgbaColor::rgb(0x97, 0x9B, 0xA8);
     tokens.text_accent = RgbaColor::rgb(0x95, 0xA2, 0xFF);
     tokens.accent = RgbaColor::rgb(0x7C, 0x8C, 0xFF);
     tokens.accent_foreground = RgbaColor::rgb(0x0F, 0x10, 0x13);
@@ -35,18 +49,18 @@ pub fn shale_dark_tokens() -> ShaleThemeTokens {
     tokens.error = RgbaColor::rgb(0xF0, 0x6A, 0x6A);
     tokens.syntax.keyword = RgbaColor::rgb(0xB7, 0x9C, 0xFF);
     tokens.syntax.string = RgbaColor::rgb(0x9B, 0xD8, 0xA4);
-    tokens.syntax.comment = RgbaColor::rgb(0x5D, 0x61, 0x6C);
+    tokens.syntax.comment = RgbaColor::rgb(0x7B, 0x80, 0x8E);
     tokens.syntax.function = RgbaColor::rgb(0x8F, 0xB4, 0xFF);
     tokens.syntax.type_name = RgbaColor::rgb(0x6F, 0xD3, 0xC7);
     tokens.syntax.number = RgbaColor::rgb(0xF0, 0xA4, 0x6A);
     tokens.syntax.operator = RgbaColor::rgb(0xA9, 0xAD, 0xB8);
     tokens.syntax.constant = RgbaColor::rgb(0xF2, 0xC2, 0x7B);
     tokens.syntax.variable = RgbaColor::rgb(0xDA, 0xDC, 0xE2);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x7E, 0x83, 0x8F);
+    tokens.syntax.punctuation = RgbaColor::rgb(0x8A, 0x8F, 0x9C);
     tokens
 }
 
-/// Returns the default Shale Light tokens with the warm-neutral paper-stone palette.
+/// Returns the default Shale Light tokens with unified warm-stone ink (`#1B1A17` / `#575651`).
 #[must_use]
 pub fn shale_light_tokens() -> ShaleThemeTokens {
     let mut tokens = ShaleThemeTokens::shale_light();
@@ -57,26 +71,37 @@ pub fn shale_light_tokens() -> ShaleThemeTokens {
     tokens.elevated_surface = RgbaColor::rgb(0xE9, 0xE9, 0xE6);
     tokens.border = RgbaColor::rgb(0xE3, 0xE3, 0xDF);
     tokens.border_subtle = RgbaColor::rgb(0xED, 0xED, 0xEA);
-    tokens.text = RgbaColor::rgb(0x17, 0x18, 0x1C);
-    tokens.text_muted = RgbaColor::rgb(0x63, 0x65, 0x6E);
+    tokens.text = RgbaColor::rgb(0x1B, 0x1A, 0x17);
+    tokens.text_muted = RgbaColor::rgb(0x57, 0x56, 0x51);
     tokens.text_accent = RgbaColor::rgb(0x3B, 0x45, 0xC2);
     tokens.accent = RgbaColor::rgb(0x4A, 0x55, 0xD6);
     tokens.accent_foreground = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
     tokens.selection = RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26);
-    tokens.success = RgbaColor::rgb(0x1F, 0x8F, 0x55);
-    tokens.warning = RgbaColor::rgb(0xB7, 0x79, 0x1F);
-    tokens.error = RgbaColor::rgb(0xD2, 0x3F, 0x3F);
-    tokens.syntax.keyword = RgbaColor::rgb(0x70, 0x46, 0xD6);
-    tokens.syntax.string = RgbaColor::rgb(0x2E, 0x7D, 0x4F);
-    tokens.syntax.comment = RgbaColor::rgb(0x9A, 0x9C, 0xA4);
+    tokens.success = RgbaColor::rgb(0x1D, 0x86, 0x4E);
+    tokens.warning = RgbaColor::rgb(0xA8, 0x6C, 0x18);
+    tokens.error = RgbaColor::rgb(0xC9, 0x37, 0x37);
+    tokens.syntax.keyword = RgbaColor::rgb(0x69, 0x3F, 0xCC);
+    tokens.syntax.string = RgbaColor::rgb(0x28, 0x73, 0x47);
+    tokens.syntax.comment = RgbaColor::rgb(0x6D, 0x6C, 0x66);
     tokens.syntax.function = RgbaColor::rgb(0x30, 0x46, 0xC9);
-    tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x7C, 0x72);
-    tokens.syntax.number = RgbaColor::rgb(0xB8, 0x5A, 0x1C);
-    tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x4D, 0x57);
-    tokens.syntax.constant = RgbaColor::rgb(0xA8, 0x64, 0x12);
-    tokens.syntax.variable = RgbaColor::rgb(0x1E, 0x20, 0x26);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x6B, 0x6E, 0x78);
+    tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x74, 0x6A);
+    tokens.syntax.number = RgbaColor::rgb(0xAE, 0x53, 0x17);
+    tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x49, 0x44);
+    tokens.syntax.constant = RgbaColor::rgb(0x9E, 0x5B, 0x10);
+    tokens.syntax.variable = RgbaColor::rgb(0x1B, 0x1A, 0x17);
+    tokens.syntax.punctuation = RgbaColor::rgb(0x65, 0x64, 0x5E);
     tokens
+}
+
+/// Returns all 6 built-in themes (`Shale Dark`, `Shale Light`, `Catppuccin Mocha`,
+/// `Gruvbox Dark`, `Tokyo Night`, and `Rosé Pine Dawn`) for the 3×2 Appearance grid and Command Palette.
+#[must_use]
+pub fn builtin_all_themes() -> Vec<ShaleThemeTokens> {
+    let mut themes = Vec::with_capacity(6);
+    themes.push(shale_dark_tokens());
+    themes.push(shale_light_tokens());
+    themes.extend(builtin_community_themes());
+    themes
 }
 
 /// Converts a core [`RgbaColor`] to GPUI [`Hsla`].
@@ -121,31 +146,45 @@ pub struct ShalePalette {
 }
 
 impl ShalePalette {
-    /// Derives the Shale palette from the active GPUI theme.
+    /// Derives the Shale palette from the active GPUI theme with WCAG AA `tertiary` contrast.
     #[must_use]
     pub fn from_app(cx: &App) -> Self {
         let t = cx.theme();
         let is_dark = t.is_dark();
+        let default_dark_bg: Hsla = rgb(0x0F_10_13).into();
+        let default_light_bg: Hsla = rgb(0xFF_FF_FF).into();
+
+        // Explicit WCAG AA tertiary tokens:
+        // Dark `#838896` (>= 5.18:1 on surface / 5.35:1 on bg),
+        // Light `#65645E` (>= 5.51:1 on surface / 5.97:1 on bg).
         let tertiary = if is_dark {
-            t.background.blend(t.muted_foreground.opacity(0.62))
+            if approx_hsla_eq(t.background, default_dark_bg) {
+                rgb(0x83_88_96).into()
+            } else {
+                t.background.blend(t.muted_foreground.opacity(0.84))
+            }
+        } else if approx_hsla_eq(t.background, default_light_bg) {
+            rgb(0x65_64_5E).into()
         } else {
-            t.background.blend(t.muted_foreground.opacity(0.60))
+            t.background.blend(t.muted_foreground.opacity(0.86))
         };
+
         let (syntax_key, syntax_string, syntax_number, syntax_punct) = if is_dark {
             (
                 rgb(0x8F_B4_FF).into(),
                 rgb(0x9B_D8_A4).into(),
                 rgb(0xF0_A4_6A).into(),
-                rgb(0x7E_83_8F).into(),
+                rgb(0x8A_8F_9C).into(),
             )
         } else {
             (
                 rgb(0x30_46_C9).into(),
-                rgb(0x2E_7D_4F).into(),
-                rgb(0xB8_5A_1C).into(),
-                rgb(0x6B_6E_78).into(),
+                rgb(0x28_73_47).into(),
+                rgb(0xAE_53_17).into(),
+                rgb(0x65_64_5E).into(),
             )
         };
+
         Self {
             is_dark,
             background: t.background,
@@ -175,6 +214,55 @@ impl ShalePalette {
             syntax_punct,
         }
     }
+
+    /// Returns a hue-consistent modal overlay backdrop color.
+    #[must_use]
+    pub fn overlay_backdrop(self) -> Hsla {
+        if self.is_dark {
+            rgba(0x00_00_00_8C).into()
+        } else {
+            rgba(0x1B_1A_17_40).into()
+        }
+    }
+
+    /// Returns the Indigo-tinted elevation shadow stack for modals, palettes, and floating cards.
+    #[must_use]
+    pub fn popover_shadow(self) -> Vec<BoxShadow> {
+        popover_shadow(self)
+    }
+
+    /// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent.
+    #[must_use]
+    pub fn focus_ring_shadow(self) -> Vec<BoxShadow> {
+        focus_ring_shadow(self)
+    }
+}
+
+fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
+    (a.h - b.h).abs() < 0.01 && (a.s - b.s).abs() < 0.01 && (a.l - b.l).abs() < 0.01
+}
+
+/// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent.
+#[must_use]
+pub fn focus_ring_shadow(p: ShalePalette) -> Vec<BoxShadow> {
+    vec![box_shadow(0., 0., 0., 2., p.primary.opacity(0.35))]
+}
+
+/// Returns Indigo-tinted layered shadows for floating modals, popovers, and Quick Ask.
+#[must_use]
+pub fn popover_shadow(p: ShalePalette) -> Vec<BoxShadow> {
+    if p.is_dark {
+        vec![
+            box_shadow(0., 2., 8., 0., rgba(0x09_0A_14_55).into()),
+            box_shadow(0., 20., 56., -8., rgba(0x16_1B_38_88).into()),
+            box_shadow(0., 0., 0., 1., rgba(0x7C_8C_FF_22).into()),
+        ]
+    } else {
+        vec![
+            box_shadow(0., 2., 6., 0., rgba(0x28_2F_66_10).into()),
+            box_shadow(0., 18., 48., -8., rgba(0x28_2F_66_1C).into()),
+        ]
+    }
 }
 
 /// Applies the built-in Shale Dark theme to GPUI's global [`Theme`].
@@ -187,11 +275,27 @@ pub fn apply_shale_light(cx: &mut App) {
     apply_shale_theme(&shale_light_tokens(), cx);
 }
 
+/// Updates GPUI's global prose & mono font sizes live from a UI scale factor (`12px`–`18px`).
+pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
+    let clamped = scale.clamp(12.0 / 14.0, 18.0 / 14.0);
+    let prose = (14.0 * clamped).clamp(12.0, 18.0);
+    let mono = (13.0 * clamped).clamp(11.0, 17.0);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(prose);
+        theme.mono_font_size = px(mono);
+    });
+}
+
 /// Applies any [`ShaleThemeTokens`] (built-in or Zed-imported) atomically to GPUI's global [`Theme`].
 ///
 /// Follows `gpui-kit`'s mutation contract: calls `Theme::change(mode, None, cx)` first,
 /// then applies all token overrides and syntax highlighting in a single `Theme::update`.
 pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
+    apply_shale_theme_with_scale(tokens, 1.0, cx);
+}
+
+/// Applies any [`ShaleThemeTokens`] with an explicit UI font scale factor (`12px`–`18px`).
+pub fn apply_shale_theme_with_scale(tokens: &ShaleThemeTokens, ui_font_scale: f32, cx: &mut App) {
     let is_dark = tokens.appearance == ThemeAppearance::Dark;
     let mode = if is_dark {
         ThemeMode::Dark
@@ -254,8 +358,8 @@ pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
                     rgb(0xF7_F7_F5).into(),
                     rgb(0xD9_D9_D4).into(),
                     rgba(0x4A_55_D6_80).into(),
-                    rgba(0x17_18_1C_26).into(),
-                    rgba(0x0F_10_13_40).into(),
+                    rgba(0x1B_1A_17_26).into(),
+                    rgba(0x1B_1A_17_40).into(),
                 )
             } else {
                 (
@@ -265,7 +369,7 @@ pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
                     border.blend(fg.opacity(0.10)),
                     accent.opacity(0.50),
                     fg.opacity(0.18),
-                    rgba(0x0F_10_13_40).into(),
+                    rgba(0x1B_1A_17_40).into(),
                 )
             }
         };
@@ -387,8 +491,9 @@ pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
     let highlight_theme = build_highlight_theme(tokens, mode);
     let sans_font = SharedString::from(tokens.typography.sans_font.clone());
     let mono_font = SharedString::from(tokens.typography.mono_font.clone());
-    let font_size = px(tokens.typography.prose_size_px);
-    let mono_size = px(tokens.typography.code_size_px);
+    let clamped_scale = ui_font_scale.clamp(12.0 / 14.0, 18.0 / 14.0);
+    let font_size = px((tokens.typography.prose_size_px * clamped_scale).clamp(12.0, 18.0));
+    let mono_size = px((tokens.typography.code_size_px * clamped_scale).clamp(11.0, 17.0));
 
     Theme::update(cx, |theme| {
         theme.colors = colors;
@@ -472,7 +577,7 @@ pub fn provider_dot_color(kind: ProviderKind, is_dark: bool) -> Hsla {
             if is_dark {
                 rgb(0xE8_E9_ED).into()
             } else {
-                rgb(0x17_18_1C).into()
+                rgb(0x1B_1A_17).into()
             }
         }
         ProviderKind::LmStudio => rgb(0x5A_B8_E8).into(),
@@ -504,7 +609,7 @@ pub fn platform_shortcut(mac: &'static str, non_mac: &'static str) -> &'static s
     }
 }
 
-/// Renders a crisp Shale keycap chip (`18px` height, `11px` mono, keycap bottom hairline).
+/// Renders a crisp Shale keycap chip (`18px` height, `11px` medium tabular mono, nowrap).
 #[must_use]
 pub fn kbd_chip(label: impl Into<SharedString>, cx: &App) -> Div {
     let p = ShalePalette::from_app(cx);
@@ -521,11 +626,28 @@ pub fn kbd_chip(label: impl Into<SharedString>, cx: &App) -> Div {
         .border_1()
         .border_color(p.border)
         .border_b_2()
-        .text_size(px(10.5))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
         .font_family(mono)
+        .font_features(tabular_mono_features())
         .text_color(p.muted_foreground)
+        .whitespace_nowrap()
         .flex_shrink_0()
         .child(label.into())
+}
+
+/// Renders tabular mono telemetry text with slashed zeros (`tnum` + `zero`) and single-line guard.
+#[must_use]
+pub fn mono_telemetry(text: impl Into<SharedString>, cx: &App) -> Div {
+    let mono = cx.theme().mono_font_family.clone();
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .font_family(mono)
+        .font_features(tabular_mono_features())
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(text.into())
 }
 
 /// Renders a 6px circular provider color dot.

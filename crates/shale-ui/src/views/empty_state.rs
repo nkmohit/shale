@@ -1,4 +1,4 @@
-//! Empty-conversation welcome view with Shale strata mark, 2x2 quick cards, and preset chips.
+//! Empty-conversation welcome view with Shale strata mark, responsive 2x2 quick cards, and preset chips.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -9,7 +9,9 @@ use gpui_kit::{
 use shale_core::AppCommand;
 
 use crate::state::{AppMode, SettingsTab};
-use crate::theme::{ShalePalette, kbd_chip, platform_shortcut, shale_strata_mark};
+use crate::theme::{
+    ShalePalette, kbd_chip, platform_shortcut, shale_strata_mark, tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 
 type CardClickHandler = Box<dyn Fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>)>;
@@ -24,6 +26,8 @@ impl ShaleRootView {
         let ollama_detected = self.state.local_ollama_detected;
         let active_preset_id = self.state.active_preset_id;
         let presets = self.state.presets.clone();
+        let center_w = self.estimated_center_width(window);
+        let stack_cards = center_w < 500.0;
 
         let quick_card = |id: &'static str,
                           icon: IconName,
@@ -36,8 +40,9 @@ impl ShaleRootView {
             div()
                 .id(id)
                 .cursor_pointer()
-                .w(px(304.))
-                .h(px(78.))
+                .flex_1()
+                .min_w(px(210.))
+                .min_h(px(78.))
                 .p(px(12.))
                 .rounded(px(8.))
                 .bg(p.background)
@@ -74,15 +79,18 @@ impl ShaleRootView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
+                                .min_w_0()
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap(px(6.))
+                                        .min_w_0()
                                         .child(
                                             div()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.foreground)
+                                                .truncate()
                                                 .child(title),
                                         )
                                         .when(status_dot, |this| {
@@ -91,7 +99,8 @@ impl ShaleRootView {
                                                     .w(px(6.))
                                                     .h(px(6.))
                                                     .rounded_full()
-                                                    .bg(p.success),
+                                                    .bg(p.success)
+                                                    .flex_shrink_0(),
                                             )
                                         }),
                                 )
@@ -188,6 +197,8 @@ impl ShaleRootView {
                     .px(px(10.))
                     .rounded_full()
                     .border_1()
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
                     .when(is_active, |this| {
                         this.bg(p.primary.opacity(0.14))
                             .border_color(p.primary.opacity(0.45))
@@ -202,8 +213,8 @@ impl ShaleRootView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.apply_preset(&preset_clone);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_preset_and_sync(&preset_clone, window, cx);
                         this.emit_command(AppCommand::SelectPreset { preset_id });
                         cx.notify();
                     }))
@@ -211,19 +222,41 @@ impl ShaleRootView {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
                             .child(name),
                     )
                     .when_some(slot_label, |this, sc| {
                         this.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .font_family(cx.theme().mono_font_family.clone())
+                                .font_features(tabular_mono_features())
                                 .text_color(if is_active { p.primary } else { p.tertiary })
+                                .whitespace_nowrap()
                                 .child(sc),
                         )
                     }),
             );
         }
+
+        let cards_grid = if stack_cards {
+            v_flex()
+                .w_full()
+                .pt(px(8.))
+                .gap(px(10.))
+                .child(card1)
+                .child(card2)
+                .child(card3)
+                .child(card4)
+        } else {
+            v_flex()
+                .w_full()
+                .pt(px(8.))
+                .gap(px(12.))
+                .child(h_flex().w_full().gap(px(12.)).child(card1).child(card2))
+                .child(h_flex().w_full().gap(px(12.)).child(card3).child(card4))
+        };
 
         v_flex()
             .id("shale-empty-state")
@@ -231,12 +264,14 @@ impl ShaleRootView {
             .aria_label("New chat welcome")
             .size_full()
             .min_h_0()
+            .min_w_0()
             .bg(p.background)
             .justify_between()
             .child(
                 v_flex()
                     .flex_1()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_center()
                     .px(px(24.))
@@ -245,6 +280,7 @@ impl ShaleRootView {
                         v_flex()
                             .max_w(px(640.))
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap(px(14.))
                             .child(shale_strata_mark(40., p.primary, p.muted_foreground))
@@ -263,17 +299,12 @@ impl ShaleRootView {
                                         div()
                                             .text_size(px(13.))
                                             .text_color(p.muted_foreground)
+                                            .text_center()
                                             .child("Local-first. Any model. Your keys stay in the OS keychain."),
                                     ),
                             )
-                            .child(
-                                v_flex()
-                                    .pt(px(8.))
-                                    .gap(px(12.))
-                                    .child(h_flex().gap(px(12.)).child(card1).child(card2))
-                                    .child(h_flex().gap(px(12.)).child(card3).child(card4)),
-                            )
-                            .child(div().pt(px(8.)).child(preset_row)),
+                            .child(cards_grid)
+                            .child(div().pt(px(8.)).w_full().child(preset_row)),
                     ),
             )
             .child(self.render_composer(window, cx))

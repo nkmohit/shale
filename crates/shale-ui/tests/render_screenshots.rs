@@ -1,7 +1,8 @@
-//! Offscreen Vulkan/Metal screenshot harness rendering 7 deterministic 1440x900 PNGs.
+//! Offscreen Vulkan/Metal screenshot harness rendering 11 deterministic Shale PNGs
+//! (10 at 1440x900 plus 1 responsive 1024x700 compact layout proof).
 //!
 //! Run with:
-//! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render_screenshots`
+//! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v4 cargo test -p shale-ui --test render_screenshots`
 
 extern crate gpui_kit as gpui;
 
@@ -28,7 +29,7 @@ fn main() {
 fn run_screenshots() {
     let out_dir = std::env::var("SHALE_SCREENSHOT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/shale-screenshots"));
+        .unwrap_or_else(|_| PathBuf::from("/tmp/shale-screenshots-v4"));
     std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
     let mut cx = HeadlessAppContext::with_platform(
@@ -41,11 +42,13 @@ fn run_screenshots() {
         register_keybindings(cx);
     });
 
-    // 1. Chat Dark (Hero state)
+    // 1. Chat Dark (Hero state with blockquote, citations, MCP approval, Inspector)
     capture_state(
         &mut cx,
         &out_dir,
         "01_chat_dark.png",
+        1440,
+        900,
         demo_showcase_state(),
         |view, _window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -53,7 +56,7 @@ fn run_screenshots() {
         },
     );
 
-    // 2. Chat Light
+    // 2. Chat Light (Unified warm-stone Light ink & WCAG AA contrast)
     let mut light_state = demo_showcase_state();
     light_state.is_dark = false;
     light_state.active_theme_name = "Shale Light".into();
@@ -61,6 +64,8 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "02_chat_light.png",
+        1440,
+        900,
         light_state,
         |view, _window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -76,6 +81,8 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "03_arena_dark.png",
+        1440,
+        900,
         arena_state,
         |_, _, _| {},
     );
@@ -89,6 +96,8 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "04_empty_dark.png",
+        1440,
+        900,
         empty_state,
         |_, _, _| {},
     );
@@ -100,6 +109,8 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "05_quick_ask_dark.png",
+        1440,
+        900,
         qa_state,
         |_, _, _| {},
     );
@@ -112,6 +123,8 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "06_settings_cost_dark.png",
+        1440,
+        900,
         cost_state,
         |_, _, _| {},
     );
@@ -122,38 +135,95 @@ fn run_screenshots() {
         &mut cx,
         &out_dir,
         "07_command_palette_dark.png",
+        1440,
+        900,
         palette_state,
         |view, window, cx| {
             view.update(cx, |v, cx| v.open_command_palette(window, cx));
         },
     );
 
-    // 8. Global Search Dark (FTS5 highlighted snippets & filter chips)
+    // 8. Global Search Dark (parsed <mark> highlight spans & filter chips)
     let search_state = demo_showcase_state();
     capture_state(
         &mut cx,
         &out_dir,
         "08_global_search_dark.png",
+        1440,
+        900,
         search_state,
         |view, window, cx| {
             view.update(cx, |v, cx| v.open_global_search(window, cx));
         },
     );
 
-    // 9. Settings -> Providers Dark (2-column grid with status dots & masked OS keychain inputs)
-    let mut providers_state = demo_showcase_state();
-    providers_state.mode = AppMode::Settings;
-    providers_state.settings_tab = SettingsTab::Providers;
+    // 9. Settings -> Appearance 6-Theme Interactive Switcher Grid (3x2 live previews + Zed import)
+    let mut appearance_state = demo_showcase_state();
+    appearance_state.mode = AppMode::Settings;
+    appearance_state.settings_tab = SettingsTab::Appearance;
     capture_state(
         &mut cx,
         &out_dir,
-        "09_settings_providers_dark.png",
-        providers_state,
+        "09_settings_appearance_themes_dark.png",
+        1440,
+        900,
+        appearance_state,
         |_, _, _| {},
     );
 
+    // 10. Composer Slash Commands (`/`) + `[1]` Sources Drawer expanded
+    let mut slash_state = demo_showcase_state();
+    if let Some(a1_id) = slash_state.active_messages().get(1).map(|m| m.id) {
+        slash_state.expanded_sources.insert(a1_id);
+    }
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "10_slash_commands_dark.png",
+        1440,
+        900,
+        slash_state,
+        |view, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| {
+                s.scroll_to_offset(
+                    gpui_kit::ListOffset {
+                        item_ix: 1,
+                        offset_in_item: px(120.),
+                    },
+                    cx,
+                );
+            });
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| {
+                s.set_value("/", window, cx);
+                s.focus(window, cx);
+            });
+            view.update(cx, |v, cx| {
+                v.state_mut().slash_menu_open = true;
+                v.state_mut().slash_menu_selected = 2; // highlight /review
+                cx.notify();
+            });
+        },
+    );
+
+    // 11. Responsive Compact Chat at 1024x700 (auto-collapsed Inspector, zero clipping)
+    let compact_state = demo_showcase_state();
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "11_chat_compact_1024x700.png",
+        1024,
+        700,
+        compact_state,
+        |view, _window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+    );
+
     println!(
-        "All 9 Shale screenshots rendered cleanly into {}",
+        "All 11 Shale screenshots rendered cleanly into {}",
         out_dir.display()
     );
 }
@@ -163,6 +233,8 @@ fn capture_state(
     cx: &mut HeadlessAppContext,
     out_dir: &std::path::Path,
     filename: &str,
+    width_px: u32,
+    height_px: u32,
     state: ShaleUiState,
     after_mount: impl FnOnce(
         &gpui_kit::Entity<ShaleRootView>,
@@ -172,11 +244,15 @@ fn capture_state(
 ) {
     let mut view_slot = None;
     let handle = cx
-        .open_window(size(px(1440.), px(900.)), |window, cx| {
-            let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
-            view_slot = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
-        })
+        .open_window(
+            size(px(width_px as f32), px(height_px as f32)),
+            |window, cx| {
+                let view =
+                    cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+                view_slot = Some(view.clone());
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
         .expect("open headless window")
         .into();
 
@@ -203,18 +279,18 @@ fn capture_state(
         .capture_screenshot(handle)
         .expect("offscreen Vulkan/Metal renderer must be available");
     assert!(
-        img.width() >= 1440 && img.width().is_multiple_of(1440),
-        "{filename}: unexpected width {}",
+        img.width() >= width_px && img.width().is_multiple_of(width_px),
+        "{filename}: unexpected width {} (expected multiple of {width_px})",
         img.width()
     );
     assert!(
-        img.height() >= 900 && img.height().is_multiple_of(900),
-        "{filename}: unexpected height {}",
+        img.height() >= height_px && img.height().is_multiple_of(height_px),
+        "{filename}: unexpected height {} (expected multiple of {height_px})",
         img.height()
     );
     assert_eq!(
-        img.width() / 1440,
-        img.height() / 900,
+        img.width() / width_px,
+        img.height() / height_px,
         "{filename}: non-uniform scale factor ({}x{})",
         img.width(),
         img.height()

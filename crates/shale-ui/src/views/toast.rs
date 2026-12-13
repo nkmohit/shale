@@ -2,14 +2,14 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, rgba,
+    Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::NotificationLevel;
 
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, popover_shadow};
 use crate::views::ShaleRootView;
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
@@ -25,12 +25,7 @@ impl ShaleRootView {
         let toasts = &self.state.notifications;
         let start = toasts.len().saturating_sub(MAX_VISIBLE_TOASTS);
         let visible = &toasts[start..];
-
-        let shadow = if p.is_dark {
-            vec![box_shadow(0., 12., 32., 0., rgba(0x0000_0064).into())]
-        } else {
-            vec![box_shadow(0., 8., 24., 0., rgba(0x0000_001A).into())]
-        };
+        let shadow = popover_shadow(p);
 
         let mut stack = v_flex()
             .id("shale-toast-stack")
@@ -39,7 +34,8 @@ impl ShaleRootView {
             .absolute()
             .right(px(16.))
             .bottom(px(16.))
-            .w(px(348.))
+            .w_full()
+            .max_w(px(348.))
             .gap(px(8.));
 
         for (idx, toast) in visible.iter().enumerate() {
@@ -72,7 +68,7 @@ impl ShaleRootView {
                 .items_start()
                 .justify_between()
                 .child(
-                    // Semantic accent left bar
+                    // Semantic accent left bar (3px unified width)
                     div()
                         .absolute()
                         .left(px(4.))

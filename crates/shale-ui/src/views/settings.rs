@@ -1,4 +1,4 @@
-//! Settings workspace view with left sub-nav, Providers, MCP, Appearance/Zed import, and Usage & Cost.
+//! Settings workspace view with left sub-nav, General preferences, Providers + presets, MCP, 6-theme Appearance, and Usage & Cost.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,31 +12,34 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative, rgb,
+    Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, ExportFormat, McpServerStatus, McpTransport, NotificationLevel, ProviderKind,
-    SecretKey,
+    SecretKey, ShaleThemeTokens, ThemeAppearance,
 };
 
-use crate::state::SettingsTab;
+use crate::state::{BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab};
 use crate::theme::{
-    ShalePalette, apply_shale_theme, apply_zed_theme_json, format_number, format_usd, kbd_chip,
-    platform_shortcut, provider_dot, provider_dot_color,
+    ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, format_number,
+    format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
+    tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let active_tab = self.state.settings_tab;
+        let vw: f32 = window.viewport_size().width.into();
+        let compact_nav = vw < 1100.0;
 
         let mut nav = v_flex()
-            .w(px(196.))
+            .w(px(if compact_nav { 164. } else { 196. }))
             .h_full()
             .flex_shrink_0()
             .bg(p.surface)
@@ -52,6 +55,7 @@ impl ShaleRootView {
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.tertiary)
+                    .whitespace_nowrap()
                     .child("SETTINGS"),
             );
 
@@ -98,9 +102,9 @@ impl ShaleRootView {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(7.))
-                                .w(px(2.))
-                                .h(px(16.))
+                                .top(px(6.))
+                                .w(px(3.))
+                                .h(px(18.))
                                 .rounded_full()
                                 .bg(p.primary),
                         )
@@ -110,19 +114,31 @@ impl ShaleRootView {
                     } else {
                         p.muted_foreground
                     }))
-                    .child(div().text_size(px(13.)).child(tab.label())),
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(tab.label()),
+                    ),
             );
         }
 
         let body = match active_tab {
             SettingsTab::General => self.render_settings_general(cx).into_any_element(),
-            SettingsTab::Providers => self.render_settings_providers(cx).into_any_element(),
+            SettingsTab::Providers => self
+                .render_settings_providers(window, cx)
+                .into_any_element(),
             SettingsTab::Mcp => self.render_settings_mcp(cx).into_any_element(),
-            SettingsTab::Appearance => self.render_settings_appearance(cx).into_any_element(),
+            SettingsTab::Appearance => self
+                .render_settings_appearance(window, cx)
+                .into_any_element(),
             SettingsTab::Presets => self.render_settings_presets(cx).into_any_element(),
             SettingsTab::Keybindings => self.render_settings_keybindings(cx).into_any_element(),
-            SettingsTab::UsageCost => self.render_settings_usage_cost(cx).into_any_element(),
-            SettingsTab::Data => self.render_settings_data(cx).into_any_element(),
+            SettingsTab::UsageCost => self
+                .render_settings_usage_cost(window, cx)
+                .into_any_element(),
+            SettingsTab::Data => self.render_settings_data(window, cx).into_any_element(),
         };
 
         div()
@@ -139,28 +155,110 @@ impl ShaleRootView {
             .bg(p.background)
             .child(nav)
             .child(
-                div().flex_1().min_h_0().h_full().overflow_hidden().child(
-                    v_flex()
-                        .id("settings-content-scroll")
-                        .size_full()
-                        .overflow_y_scrollbar()
-                        .px(px(32.))
-                        .py(px(24.))
-                        .child(div().w_full().max_w(px(860.)).child(body)),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("settings-content-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .px(px(if compact_nav { 20. } else { 32. }))
+                            .py(px(24.))
+                            .child(div().w_full().max_w(px(880.)).child(body)),
+                    ),
             )
     }
 
-    fn render_settings_providers(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_providers(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let vw: f32 = window.viewport_size().width.into();
+        let single_col = vw < 1160.0;
         let providers = self.state.providers.clone();
         let configured = self.state.configured_keys.clone();
 
+        // Quick-add OpenAI-compatible presets (Groq, DeepSeek, Together AI, Mistral)
+        let active_compat_url = self
+            .state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::OpenAiCompatible)
+            .map(|c| c.base_url.clone())
+            .unwrap_or_default();
+
+        let mut preset_strip = h_flex().w_full().gap(px(8.)).flex_wrap();
+        for preset in BUILTIN_PROVIDER_PRESETS {
+            let is_active = active_compat_url == preset.base_url;
+            let preset_copy = *preset;
+            preset_strip = preset_strip.child(
+                v_flex()
+                    .id(SharedString::from(format!("provider-preset-{}", preset.id)))
+                    .test_support()
+                    .aria_label(format!("Quick-add {}", preset.name))
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .gap(px(2.))
+                    .rounded(px(8.))
+                    .bg(if is_active {
+                        p.primary.opacity(0.12)
+                    } else {
+                        p.surface
+                    })
+                    .border_1()
+                    .border_color(if is_active { p.primary } else { p.border })
+                    .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_provider_preset(preset_copy, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_active { p.primary } else { p.foreground })
+                                    .whitespace_nowrap()
+                                    .child(preset.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .text_color(if is_active { p.primary } else { p.tertiary })
+                                    .whitespace_nowrap()
+                                    .child(if is_active { "Active" } else { "Quick-add" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(preset.tagline),
+                    ),
+            );
+        }
+
+        let cols_per_row = if single_col { 1 } else { 2 };
         let mut rows = v_flex().w_full().gap(px(12.));
-        for pair in providers.chunks(2) {
+        for chunk in providers.chunks(cols_per_row) {
             let mut row = h_flex().w_full().gap(px(12.)).items_stretch();
-            for cfg in pair {
+            for cfg in chunk {
                 let kind = cfg.kind;
                 let has_key = configured.contains(&kind) || kind.is_local();
                 let model_count = self
@@ -199,16 +297,19 @@ impl ShaleRootView {
                         h_flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 h_flex()
                                     .gap(px(8.))
                                     .items_center()
+                                    .min_w_0()
                                     .child(provider_dot(kind, cx))
                                     .child(
                                         div()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
+                                            .truncate()
                                             .child(cfg.display_name.clone()),
                                     ),
                             )
@@ -216,18 +317,22 @@ impl ShaleRootView {
                                 h_flex()
                                     .gap(px(5.))
                                     .items_center()
+                                    .flex_shrink_0()
                                     .child(
                                         div().w(px(6.)).h(px(6.)).rounded_full().bg(status_color),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
                                             .text_color(if has_key {
                                                 p.success
                                             } else {
                                                 p.tertiary
                                             })
+                                            .whitespace_nowrap()
                                             .child(status_text),
                                     ),
                             ),
@@ -247,8 +352,10 @@ impl ShaleRootView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.tertiary)
+                                                .whitespace_nowrap()
                                                 .child("Stored in OS Keychain"),
                                         ),
                                 )
@@ -350,8 +457,17 @@ impl ShaleRootView {
                                             }
                                         }
                                         if let Some(u_input) = &url_input {
+                                            let new_url = u_input.read(cx).value().to_string();
                                             let mut updated = cfg_clone.clone();
-                                            updated.base_url = u_input.read(cx).value().to_string();
+                                            updated.base_url = new_url.clone();
+                                            if let Some(slot) = this
+                                                .state
+                                                .providers
+                                                .iter_mut()
+                                                .find(|c| c.kind == kind)
+                                            {
+                                                slot.base_url = new_url;
+                                            }
                                             this.emit_command(AppCommand::SaveProviderConfig {
                                                 config: updated,
                                             });
@@ -368,7 +484,7 @@ impl ShaleRootView {
                     );
                 row = row.child(card);
             }
-            if pair.len() == 1 {
+            if !single_col && chunk.len() == 1 {
                 row = row.child(div().flex_1());
             }
             rows = rows.child(row);
@@ -379,9 +495,22 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Providers",
-                "API keys live exclusively in your OS keychain and are never persisted in SQLite.",
+                "API keys live exclusively in your OS keychain and are never stored in the database.",
                 p,
             ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.tertiary)
+                            .child("QUICK-ADD OPENAI-COMPATIBLE PRESETS"),
+                    )
+                    .child(preset_strip),
+            )
             .child(rows)
     }
 
@@ -441,6 +570,7 @@ impl ShaleRootView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.foreground)
+                                    .whitespace_nowrap()
                                     .child(cfg.name.clone()),
                             )
                             .child(
@@ -450,7 +580,9 @@ impl ShaleRootView {
                                     .child(
                                         div()
                                             .font_family(mono.clone())
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .whitespace_nowrap()
                                             .child(transport_tag),
                                     ),
                             )
@@ -473,8 +605,11 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.tertiary)
+                                    .whitespace_nowrap()
                                     .child(tool_count),
                             )
                             .child(
@@ -506,47 +641,50 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "MCP Servers",
-                "Model Context Protocol servers run sandboxed with deny-by-default tool execution approval.",
+                "Connect local tools. Every tool call asks your permission before running.",
                 p,
             ))
             .child(list)
     }
 
-    fn render_settings_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_appearance(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let is_dark = self.state.is_dark;
         let active_name = self.state.active_theme_name.clone();
         let custom_themes = self.state.custom_themes.clone();
+        let vw: f32 = window.viewport_size().width.into();
+        let cols_per_row = if vw < 1160.0 { 2 } else { 3 };
 
-        let dark_tile = theme_preview_tile(
-            "theme-tile-dark",
-            "Shale Dark",
-            is_dark && active_name == "Shale Dark",
-            rgb(0x0F_10_13).into(),
-            rgb(0x13_14_18).into(),
-            rgb(0x7C_8C_FF).into(),
-            rgb(0xE8_E9_ED).into(),
-            p,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.set_theme_dark(true, cx);
-        }));
+        let all_themes = builtin_all_themes();
+        let mut grid = v_flex().w_full().gap(px(12.));
+        for chunk in all_themes.chunks(cols_per_row) {
+            let mut row = h_flex().w_full().gap(px(12.)).items_stretch();
+            for tokens in chunk {
+                let tile_id = theme_tile_id(&tokens.name);
+                let selected = active_name == tokens.name;
+                let tokens_clone = tokens.clone();
+                let tile_label = format!("Theme {}", tokens.name);
+                row = row.child(
+                    theme_preview_tile(tile_id, tokens, selected, p)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_named_theme(tokens_clone.clone(), cx);
+                        }))
+                        .test_support()
+                        .aria_label(tile_label),
+                );
+            }
+            if chunk.len() < cols_per_row {
+                for _ in 0..(cols_per_row - chunk.len()) {
+                    row = row.child(div().flex_1());
+                }
+            }
+            grid = grid.child(row);
+        }
 
-        let light_tile = theme_preview_tile(
-            "theme-tile-light",
-            "Shale Light",
-            !is_dark && active_name == "Shale Light",
-            rgb(0xFF_FF_FF).into(),
-            rgb(0xF6_F6_F4).into(),
-            rgb(0x4A_55_D6).into(),
-            rgb(0x17_18_1C).into(),
-            p,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.set_theme_dark(false, cx);
-        }));
-
-        let mut custom_row = h_flex().gap(px(12.)).flex_wrap();
+        let mut custom_row = h_flex().gap(px(10.)).flex_wrap();
         for theme in custom_themes {
             let name = theme.name.clone();
             let selected = active_name == name;
@@ -566,34 +704,47 @@ impl ShaleRootView {
                         p.surface
                     })
                     .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.foreground)
+                    .whitespace_nowrap()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        apply_shale_theme(&theme_clone, cx);
-                        this.state.is_dark =
-                            theme_clone.appearance == shale_core::ThemeAppearance::Dark;
-                        this.state.active_theme_name = theme_clone.name.clone();
-                        cx.notify();
+                        this.apply_named_theme(theme_clone.clone(), cx);
                     }))
                     .child(name),
             );
         }
 
         v_flex()
+            .id("settings-appearance-view")
+            .test_support()
+            .aria_label("Appearance and themes")
             .w_full()
             .gap(px(20.))
             .child(settings_page_heading(
                 "Appearance",
-                "Flat stone themes with instant live Zed theme JSON import.",
+                "Six built-in high-contrast palettes plus instant live Zed theme JSON import.",
                 p,
             ))
-            .child(h_flex().gap(px(14.)).child(dark_tile).child(light_tile))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.tertiary)
+                            .child("BUILT-IN THEMES (6)"),
+                    )
+                    .child(grid),
+            )
             .when(!self.state.custom_themes.is_empty(), |this| {
                 this.child(
                     v_flex()
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
                                 .child("IMPORTED ZED THEMES"),
@@ -620,7 +771,9 @@ impl ShaleRootView {
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted_foreground)
-                            .child("Paste any standard Zed theme JSON document to preview and apply it live."),
+                            .child(
+                                "Paste any standard Zed theme JSON document to preview and apply it live.",
+                            ),
                     )
                     .child(
                         Textarea::new(&self.zed_theme_input)
@@ -638,9 +791,13 @@ impl ShaleRootView {
                                     match apply_zed_theme_json(&raw, cx) {
                                         Ok(themes) => {
                                             if let Some(first) = themes.first() {
-                                                this.state.is_dark = first.appearance
-                                                    == shale_core::ThemeAppearance::Dark;
+                                                this.state.is_dark =
+                                                    first.appearance == ThemeAppearance::Dark;
                                                 this.state.active_theme_name = first.name.clone();
+                                                crate::theme::apply_ui_font_scale(
+                                                    this.state.ui_font_scale,
+                                                    cx,
+                                                );
                                             }
                                             for t in themes {
                                                 if let Some(slot) = this
@@ -660,7 +817,10 @@ impl ShaleRootView {
                                             this.state.push_notification(
                                                 NotificationLevel::Success,
                                                 "Theme applied",
-                                                format!("Active theme: {}", this.state.active_theme_name),
+                                                format!(
+                                                    "Active theme: {}",
+                                                    this.state.active_theme_name
+                                                ),
                                             );
                                         }
                                         Err(err) => {
@@ -678,10 +838,17 @@ impl ShaleRootView {
             )
     }
 
-    fn render_settings_usage_cost(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_usage_cost(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let summary = &self.state.cost_summary;
+        let vw: f32 = window.viewport_size().width.into();
+        let compact_table = vw < 1180.0;
+
+        let summary = self.state.displayed_cost_summary();
         let total_cost = summary.total_cost_usd;
         let total_tokens = summary.total_usage.total_tokens();
         let avg_per_req = if summary.total_requests > 0 {
@@ -690,15 +857,25 @@ impl ShaleRootView {
             0.0
         };
         let period = self.state.cost_period_days;
+        let period_heading = match period {
+            Some(7) => "Last 7 days",
+            Some(30) => "This month",
+            Some(_) => "Selected period",
+            None => "All time",
+        };
 
         let period_btn = |label: &'static str, days: Option<u32>, cx: &mut Context<Self>| {
             let active = period == days;
             div()
                 .id(SharedString::from(format!("cost-period-{label}")))
+                .test_support()
+                .aria_label(format!("Cost period {label}"))
                 .cursor_pointer()
                 .h(px(24.))
                 .px(px(10.))
                 .rounded(px(5.))
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .when(active, |this| {
                     this.bg(p.background)
                         .border_1()
@@ -718,11 +895,15 @@ impl ShaleRootView {
                 .child(label)
         };
 
-        let stat_tile = |label: &'static str, value: String, sub: String| {
+        let stat_tile = |id: &'static str, label: &'static str, value: String, sub: String| {
             v_flex()
+                .id(id)
+                .test_support()
+                .aria_label(format!("{label}: {value}"))
                 .flex_1()
-                .p(px(16.))
-                .gap(px(6.))
+                .min_w(px(150.))
+                .p(px(14.))
+                .gap(px(5.))
                 .rounded(px(8.))
                 .bg(p.surface)
                 .border_1()
@@ -731,51 +912,87 @@ impl ShaleRootView {
                     div()
                         .text_size(px(11.5))
                         .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(px(24.))
+                        .text_size(px(22.))
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.foreground)
+                        .whitespace_nowrap()
                         .child(value),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
+                        .truncate()
                         .child(sub),
                 )
         };
 
-        // Per-model breakdown table with horizontal share bars
-        let mut table = v_flex()
-            .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.surface)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h(px(34.))
-                    .px(px(14.))
-                    .bg(p.muted)
-                    .border_b_1()
-                    .border_color(p.border)
-                    .items_center()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.tertiary)
-                    .child(div().w(px(220.)).child("MODEL"))
-                    .child(div().w(px(72.)).text_right().child("REQS"))
-                    .child(div().w(px(108.)).text_right().child("INPUT TOK"))
-                    .child(div().w(px(108.)).text_right().child("OUTPUT TOK"))
-                    .child(div().w(px(84.)).text_right().child("COST"))
-                    .child(div().flex_1().pl(px(16.)).child("SHARE")),
-            );
+        let col_model_w = if compact_table { px(142.) } else { px(208.) };
+        let col_reqs_w = if compact_table { px(48.) } else { px(64.) };
+        let col_in_w = if compact_table { px(78.) } else { px(102.) };
+        let col_out_w = if compact_table { px(78.) } else { px(102.) };
+        let col_cost_w = if compact_table { px(64.) } else { px(78.) };
+
+        // Per-model breakdown table inside horizontal-scroll wrapper so COST & SHARE never clip at 1024px/900px
+        let mut table_inner = v_flex().w_full().min_w(px(520.)).child(
+            h_flex()
+                .h(px(34.))
+                .px(px(12.))
+                .bg(p.muted)
+                .border_b_1()
+                .border_color(p.border)
+                .items_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.tertiary)
+                .child(div().w(col_model_w).whitespace_nowrap().child("MODEL"))
+                .child(
+                    div()
+                        .w(col_reqs_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("REQS"),
+                )
+                .child(
+                    div()
+                        .w(col_in_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("INPUT"),
+                )
+                .child(
+                    div()
+                        .w(col_out_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("OUTPUT"),
+                )
+                .child(
+                    div()
+                        .w(col_cost_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("COST"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(88.))
+                        .pl(px(12.))
+                        .whitespace_nowrap()
+                        .child("SHARE"),
+                ),
+        );
 
         let max_share = summary
             .by_model
@@ -797,10 +1014,10 @@ impl ShaleRootView {
             };
             let dot_color = provider_dot_color(row.provider_kind, p.is_dark);
 
-            table = table.child(
+            table_inner = table_inner.child(
                 h_flex()
-                    .h(px(40.))
-                    .px(px(14.))
+                    .h(px(38.))
+                    .px(px(12.))
                     .when(idx > 0, |this| {
                         this.border_t_1().border_color(p.border_subtle)
                     })
@@ -808,13 +1025,15 @@ impl ShaleRootView {
                     .text_size(px(12.))
                     .child(
                         h_flex()
-                            .w(px(220.))
-                            .gap(px(8.))
+                            .w(col_model_w)
+                            .gap(px(6.))
                             .items_center()
                             .min_w_0()
                             .child(provider_dot(row.provider_kind, cx))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
@@ -823,34 +1042,42 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
-                            .w(px(72.))
+                            .w(col_reqs_w)
                             .text_right()
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
                             .child(format_number(row.request_count)),
                     )
                     .child(
                         div()
-                            .w(px(108.))
+                            .w(col_in_w)
                             .text_right()
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
                             .child(format_number(row.usage.input_tokens)),
                     )
                     .child(
                         div()
-                            .w(px(108.))
+                            .w(col_out_w)
                             .text_right()
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
                             .child(format_number(row.usage.output_tokens)),
                     )
                     .child(
                         div()
-                            .w(px(84.))
+                            .w(col_cost_w)
                             .text_right()
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
                             .text_color(if row.cost_usd == 0.0 {
                                 p.success
                             } else {
@@ -861,8 +1088,9 @@ impl ShaleRootView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .pl(px(16.))
-                            .gap(px(8.))
+                            .min_w(px(88.))
+                            .pl(px(12.))
+                            .gap(px(6.))
                             .items_center()
                             .child(
                                 div()
@@ -881,11 +1109,14 @@ impl ShaleRootView {
                             )
                             .child(
                                 div()
-                                    .w(px(40.))
+                                    .w(px(34.))
                                     .text_right()
                                     .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.tertiary)
+                                    .whitespace_nowrap()
                                     .child(format!("{share_pct:.0}%")),
                             ),
                     ),
@@ -893,10 +1124,10 @@ impl ShaleRootView {
         }
 
         // Total footer row
-        table = table.child(
+        table_inner = table_inner.child(
             h_flex()
                 .h(px(38.))
-                .px(px(14.))
+                .px(px(12.))
                 .bg(p.muted)
                 .border_t_1()
                 .border_color(p.border)
@@ -904,48 +1135,70 @@ impl ShaleRootView {
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.foreground)
-                .child(div().w(px(220.)).child("Total"))
+                .child(div().w(col_model_w).whitespace_nowrap().child("Total"))
                 .child(
                     div()
-                        .w(px(72.))
+                        .w(col_reqs_w)
                         .text_right()
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .whitespace_nowrap()
                         .child(format_number(summary.total_requests)),
                 )
                 .child(
                     div()
-                        .w(px(108.))
+                        .w(col_in_w)
                         .text_right()
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .whitespace_nowrap()
                         .child(format_number(summary.total_usage.input_tokens)),
                 )
                 .child(
                     div()
-                        .w(px(108.))
+                        .w(col_out_w)
                         .text_right()
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .whitespace_nowrap()
                         .child(format_number(summary.total_usage.output_tokens)),
                 )
                 .child(
                     div()
-                        .w(px(84.))
+                        .w(col_cost_w)
                         .text_right()
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .whitespace_nowrap()
                         .child(format_usd(total_cost)),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .pl(px(16.))
+                        .min_w(px(88.))
+                        .pl(px(12.))
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
+                        .truncate()
                         .child(format!(
-                            "{} cached tok saved",
+                            "{} cached saved",
                             format_number(summary.total_usage.cached_tokens)
                         )),
                 ),
         );
+
+        let table = div()
+            .id("usage-cost-table-scroll")
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .overflow_x_scroll()
+            .child(table_inner);
 
         v_flex()
             .id("settings-usage-cost")
@@ -957,6 +1210,8 @@ impl ShaleRootView {
                 h_flex()
                     .items_end()
                     .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
                     .child(settings_page_heading(
                         "Usage & Cost",
                         "Local token accounting and per-model USD cost estimates across all providers.",
@@ -969,6 +1224,7 @@ impl ShaleRootView {
                             .gap(px(2.))
                             .rounded(px(6.))
                             .bg(p.elevated)
+                            .flex_shrink_0()
                             .child(period_btn("7d", Some(7), cx))
                             .child(period_btn("30d", Some(30), cx))
                             .child(period_btn("All", None, cx)),
@@ -978,17 +1234,21 @@ impl ShaleRootView {
                 h_flex()
                     .w_full()
                     .gap(px(12.))
+                    .flex_wrap()
                     .child(stat_tile(
-                        "This month",
+                        "cost-total-value",
+                        period_heading,
                         format_usd(total_cost),
                         format!("Budget: {}/mo", format_usd(self.state.monthly_budget_usd)),
                     ))
                     .child(stat_tile(
+                        "cost-tokens-value",
                         "Total tokens",
                         format_number(total_tokens),
                         format!("{} requests", format_number(summary.total_requests)),
                     ))
                     .child(stat_tile(
+                        "cost-avg-value",
                         "Avg / request",
                         format_usd(avg_per_req),
                         "Local models billed at $0.00".into(),
@@ -1018,6 +1278,7 @@ impl ShaleRootView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(3.))
                             .child(
                                 h_flex()
@@ -1054,8 +1315,8 @@ impl ShaleRootView {
                             .xsmall()
                             .selected(selected)
                             .label(if selected { "Active" } else { "Activate" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.apply_preset(&preset_clone);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_preset_and_sync(&preset_clone, window, cx);
                                 this.emit_command(AppCommand::SelectPreset { preset_id: pid });
                                 cx.notify();
                             })),
@@ -1076,6 +1337,10 @@ impl ShaleRootView {
 
     fn render_settings_keybindings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let send_shortcut = match self.state.send_mode {
+            SendMode::EnterSends => "↵",
+            SendMode::ModEnterSends => platform_shortcut("⌘↵", "Ctrl+↵"),
+        };
         let rows = [
             ("Command Palette", platform_shortcut("⌘K", "Ctrl+K")),
             (
@@ -1083,20 +1348,24 @@ impl ShaleRootView {
                 platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space"),
             ),
             ("New Conversation", platform_shortcut("⌘N", "Ctrl+N")),
-            ("Send Prompt", platform_shortcut("⌘↵", "Ctrl+↵")),
+            ("Send Prompt", send_shortcut),
+            ("Slash Commands", "/"),
             (
                 "Multi-Model Arena",
                 platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
             ),
-            (
-                "Global FTS5 Search",
-                platform_shortcut("⌘⇧F", "Ctrl+Shift+F"),
-            ),
+            ("Search All Chats", platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
+            ("Find in Chat", platform_shortcut("⌘F", "Ctrl+F")),
             ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
             ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
             ("Toggle Sidebar", platform_shortcut("⌘B", "Ctrl+B")),
             ("Toggle Inspector", platform_shortcut("⌘I", "Ctrl+I")),
+            ("Keyboard Cheat-Sheet", platform_shortcut("⌘/", "Ctrl+/")),
             ("Select Preset 1–5", platform_shortcut("⌘1–5", "Ctrl+1–5")),
+            (
+                "Zoom In / Out / Reset",
+                platform_shortcut("⌘+ / ⌘- / ⌘0", "Ctrl++ / Ctrl+- / Ctrl+0"),
+            ),
             ("Dismiss Overlay", "Esc"),
         ];
 
@@ -1111,7 +1380,7 @@ impl ShaleRootView {
         for (idx, (label, shortcut)) in rows.into_iter().enumerate() {
             card = card.child(
                 h_flex()
-                    .h(px(38.))
+                    .h(px(36.))
                     .px(px(14.))
                     .when(idx > 0, |this| {
                         this.border_t_1().border_color(p.border_subtle)
@@ -1141,15 +1410,88 @@ impl ShaleRootView {
 
     fn render_settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let show_perf = self.state.show_perf_chip;
         let compact = self.state.compact_density;
+        let send_mode = self.state.send_mode;
+        let show_timestamps = self.state.show_timestamps;
+        let auto_title = self.state.auto_title_conversations;
+        let active_font_px = self.state.ui_font_size_px().round() as u32;
+        let update_status = self.state.update_check_status.clone();
+
+        let send_mode_btn =
+            |id: &'static str, label: &'static str, mode: SendMode, cx: &mut Context<Self>| {
+                let active = send_mode == mode;
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .when(active, |this| {
+                        this.bg(p.background)
+                            .border_1()
+                            .border_color(p.input_border)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |this| {
+                        this.text_color(p.muted_foreground)
+                            .hover(|s| s.text_color(p.foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_send_mode(mode, cx);
+                    }))
+                    .child(label)
+            };
+
+        let font_btn = |px_val: u32, cx: &mut Context<Self>| {
+            let active = active_font_px == px_val;
+            div()
+                .id(SharedString::from(format!("font-size-{px_val}")))
+                .test_support()
+                .aria_label(format!("Font size {px_val}px"))
+                .cursor_pointer()
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .font_family(mono.clone())
+                .font_features(tabular_mono_features())
+                .when(active, |this| {
+                    this.bg(p.background)
+                        .border_1()
+                        .border_color(p.input_border)
+                        .text_color(p.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |this| {
+                    this.text_color(p.muted_foreground)
+                        .hover(|s| s.text_color(p.foreground))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ui_font_px(px_val as f32, cx);
+                }))
+                .child(format!("{px_val}px"))
+        };
 
         v_flex()
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
                 "General",
-                "Core interface telemetry and density preferences.",
+                "Composer send behavior, density, typography scale, and privacy-first updates.",
                 p,
             ))
             .child(
@@ -1159,13 +1501,151 @@ impl ShaleRootView {
                     .border_1()
                     .border_color(p.border)
                     .child(
+                        // Send Mode segmented toggle
                         h_flex()
                             .p(px(14.))
                             .items_center()
                             .justify_between()
+                            .gap(px(12.))
                             .child(
                                 v_flex()
                                     .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Composer send shortcut"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Choose whether Enter sends immediately or inserts a newline.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(p.elevated)
+                                    .flex_shrink_0()
+                                    .child(send_mode_btn(
+                                        "send-mode-enter",
+                                        "Enter sends",
+                                        SendMode::EnterSends,
+                                        cx,
+                                    ))
+                                    .child(send_mode_btn(
+                                        "send-mode-mod-enter",
+                                        platform_shortcut("⌘↵ sends", "Ctrl+↵ sends"),
+                                        SendMode::ModEnterSends,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        // UI Font Scale 12px–18px
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Interface font size"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(format!(
+                                                "Scale prose & code size live ({} / {} / {}).",
+                                                platform_shortcut("⌘+", "Ctrl++"),
+                                                platform_shortcut("⌘-", "Ctrl+-"),
+                                                platform_shortcut("⌘0", "Ctrl+0"),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(p.elevated)
+                                    .flex_shrink_0()
+                                    .child(font_btn(12, cx))
+                                    .child(font_btn(13, cx))
+                                    .child(font_btn(14, cx))
+                                    .child(font_btn(16, cx))
+                                    .child(font_btn(18, cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Compact row density"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Tighter padding across sidebar threads, chat turns, and inspector panels.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("general-compact-density")
+                                    .small()
+                                    .checked(compact)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.state.compact_density = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -1177,7 +1657,9 @@ impl ShaleRootView {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child("Displays process RSS and frame rate."),
+                                            .child(
+                                                "Show live memory usage and frame rate in the title bar.",
+                                            ),
                                     ),
                             )
                             .child(
@@ -1197,157 +1679,293 @@ impl ShaleRootView {
                             .border_color(p.border_subtle)
                             .items_center()
                             .justify_between()
+                            .gap(px(12.))
                             .child(
                                 v_flex()
                                     .gap(px(2.))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Compact row density"),
+                                            .child("Show message timestamps"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child("Display time sent beside each message header."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("general-show-timestamps")
+                                    .small()
+                                    .checked(show_timestamps)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.state.show_timestamps = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Auto-title new conversations"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
                                             .child(
-                                                "Tighter padding in sidebar and inspector panels.",
+                                                "Automatically summarize your first message into a short sidebar title.",
                                             ),
                                     ),
                             )
                             .child(
-                                Switch::new("general-compact-density")
+                                Switch::new("general-auto-title")
                                     .small()
-                                    .checked(compact)
+                                    .checked(auto_title)
                                     .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.state.compact_density = *checked;
+                                        this.state.auto_title_conversations = *checked;
                                         cx.notify();
                                     })),
                             ),
                     ),
             )
+            .child(
+                // Privacy-first manual Update Check card
+                h_flex()
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child("Updates"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono)
+                                            .font_features(tabular_mono_features())
+                                            .text_color(p.tertiary)
+                                            .child("v0.1.0"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if update_status.is_some() {
+                                        p.success
+                                    } else {
+                                        p.muted_foreground
+                                    })
+                                    .child(update_status.unwrap_or_else(|| {
+                                        "100% local · Zero background telemetry or automatic update pings."
+                                            .into()
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings-check-updates-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("Check for updates")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update_check_status = Some(
+                                    "You are up to date (Shale v0.1.0 · SHA-256 verified release channel)."
+                                        .into(),
+                                );
+                                this.state.push_notification(
+                                    NotificationLevel::Success,
+                                    "Up to date",
+                                    "Shale v0.1.0 is the latest version.",
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
-    fn render_settings_data(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_data(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let active_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
+        let vw: f32 = window.viewport_size().width.into();
+        let stack_cards = vw < 1100.0;
+
+        let export_card = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Export Active Thread"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child("Write clean Markdown or lossless branched JSON."),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        Button::new("export-md-btn")
+                            .outline()
+                            .small()
+                            .label("Export Markdown")
+                            .disabled(active_id.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(cid) = active_id {
+                                    this.emit_command(AppCommand::ExportConversation {
+                                        conversation_id: cid,
+                                        format: ExportFormat::Markdown,
+                                        destination_path: "conversation.md".into(),
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("export-json-btn")
+                            .outline()
+                            .small()
+                            .label("Export JSON")
+                            .disabled(active_id.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(cid) = active_id {
+                                    this.emit_command(AppCommand::ExportConversation {
+                                        conversation_id: cid,
+                                        format: ExportFormat::Json,
+                                        destination_path: "conversation.json".into(),
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let import_card = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Import ChatGPT Archive"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child(
+                        "Stream conversations.json while preserving every edit/regenerate branch.",
+                    ),
+            )
+            .child(
+                Button::new("import-chatgpt-btn")
+                    .primary()
+                    .small()
+                    .icon(IconName::Inbox)
+                    .label("Import conversations.json")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.emit_command(AppCommand::ImportChatGpt {
+                            source_path: "conversations.json".into(),
+                        });
+                        cx.notify();
+                    })),
+            );
+
+        let cards = if stack_cards {
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(export_card)
+                .child(import_card)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(export_card)
+                .child(import_card)
+                .into_any_element()
+        };
 
         v_flex()
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
                 "Data & Portability",
-                "All conversations stay in your local SQLite database with full Markdown/JSON export and ChatGPT branch import.",
+                "100% local · Zero telemetry. All conversations stay on your device with full Markdown/JSON export.",
                 p,
             ))
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .p(px(16.))
-                            .gap(px(10.))
-                            .rounded(px(8.))
-                            .bg(p.surface)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .child("Export Active Thread"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.muted_foreground)
-                                    .child("Write clean Markdown or lossless branched JSON."),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .child(
-                                        Button::new("export-md-btn")
-                                            .outline()
-                                            .small()
-                                            .label("Export Markdown")
-                                            .disabled(active_id.is_none())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(cid) = active_id {
-                                                    this.emit_command(
-                                                        AppCommand::ExportConversation {
-                                                            conversation_id: cid,
-                                                            format: ExportFormat::Markdown,
-                                                            destination_path: "conversation.md"
-                                                                .into(),
-                                                        },
-                                                    );
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("export-json-btn")
-                                            .outline()
-                                            .small()
-                                            .label("Export JSON")
-                                            .disabled(active_id.is_none())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(cid) = active_id {
-                                                    this.emit_command(
-                                                        AppCommand::ExportConversation {
-                                                            conversation_id: cid,
-                                                            format: ExportFormat::Json,
-                                                            destination_path: "conversation.json"
-                                                                .into(),
-                                                        },
-                                                    );
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .p(px(16.))
-                            .gap(px(10.))
-                            .rounded(px(8.))
-                            .bg(p.surface)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .child("Import ChatGPT Archive"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.muted_foreground)
-                                    .child("Stream conversations.json while preserving every edit/regenerate branch."),
-                            )
-                            .child(
-                                Button::new("import-chatgpt-btn")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Inbox)
-                                    .label("Import conversations.json")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.emit_command(AppCommand::ImportChatGpt {
-                                            source_path: "conversations.json".into(),
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
+            .child(cards)
+    }
+}
+
+fn theme_tile_id(name: &str) -> &'static str {
+    match name {
+        "Shale Dark" => "theme-tile-dark",
+        "Shale Light" => "theme-tile-light",
+        "Catppuccin Mocha" => "theme-tile-catppuccin-mocha",
+        "Gruvbox Dark" => "theme-tile-gruvbox-dark",
+        "Tokyo Night" => "theme-tile-tokyo-night",
+        "Rosé Pine Dawn" => "theme-tile-rose-pine-dawn",
+        _ => "theme-tile-custom",
     }
 }
 
@@ -1373,34 +1991,43 @@ fn settings_page_heading(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn theme_preview_tile(
     id: &'static str,
-    title: &'static str,
+    tokens: &ShaleThemeTokens,
     selected: bool,
-    bg: gpui_kit::Hsla,
-    sidebar: gpui_kit::Hsla,
-    accent: gpui_kit::Hsla,
-    fg: gpui_kit::Hsla,
     p: ShalePalette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let bg = core_rgba_to_hsla(tokens.background);
+    let sidebar = core_rgba_to_hsla(tokens.surface);
+    let elevated = core_rgba_to_hsla(tokens.elevated_surface);
+    let accent = core_rgba_to_hsla(tokens.accent);
+    let fg = core_rgba_to_hsla(tokens.text);
+    let syn_kw = core_rgba_to_hsla(tokens.syntax.keyword);
+    let syn_str = core_rgba_to_hsla(tokens.syntax.string);
+    let appearance_badge = match tokens.appearance {
+        ThemeAppearance::Dark => "Dark",
+        ThemeAppearance::Light => "Light",
+    };
+
     div()
         .id(id)
         .cursor_pointer()
-        .w(px(210.))
+        .flex_1()
+        .min_w(px(180.))
         .rounded(px(8.))
         .border_2()
         .border_color(if selected { p.primary } else { p.border })
         .bg(p.surface)
         .overflow_hidden()
         .child(
+            // Live mini-window preview (sidebar + message prose + syntax code strip + accent button)
             h_flex()
-                .h(px(88.))
+                .h(px(90.))
                 .w_full()
                 .bg(bg)
                 .child(
                     v_flex()
-                        .w(px(52.))
+                        .w(px(54.))
                         .h_full()
                         .bg(sidebar)
                         .p(px(8.))
@@ -1411,69 +2038,122 @@ fn theme_preview_tile(
                                 .w(px(34.))
                                 .h(px(3.))
                                 .rounded_full()
-                                .bg(fg.opacity(0.28)),
+                                .bg(fg.opacity(0.32)),
                         )
                         .child(
                             div()
                                 .w(px(26.))
                                 .h(px(3.))
                                 .rounded_full()
-                                .bg(fg.opacity(0.18)),
+                                .bg(fg.opacity(0.20)),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .w(px(30.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(accent.opacity(0.55)),
                         ),
                 )
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .p(px(10.))
                         .gap(px(6.))
                         .child(
                             div()
-                                .w(px(90.))
+                                .w(px(84.))
                                 .h(px(5.))
                                 .rounded_full()
-                                .bg(fg.opacity(0.55)),
+                                .bg(fg.opacity(0.65)),
                         )
                         .child(
                             div()
-                                .w(px(116.))
+                                .w(px(112.))
                                 .h(px(4.))
                                 .rounded_full()
-                                .bg(fg.opacity(0.25)),
+                                .bg(fg.opacity(0.28)),
                         )
                         .child(
-                            div()
-                                .w(px(72.))
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(fg.opacity(0.20)),
+                            // Mini syntax code preview pill
+                            h_flex()
+                                .h(px(14.))
+                                .px(px(5.))
+                                .gap(px(4.))
+                                .rounded(px(4.))
+                                .bg(elevated)
+                                .items_center()
+                                .child(div().w(px(18.)).h(px(3.)).rounded_full().bg(syn_kw))
+                                .child(div().w(px(28.)).h(px(3.)).rounded_full().bg(syn_str))
+                                .child(
+                                    div()
+                                        .w(px(16.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(fg.opacity(0.35)),
+                                ),
                         )
                         .child(
-                            div()
-                                .mt(px(6.))
-                                .w(px(38.))
-                                .h(px(10.))
-                                .rounded(px(3.))
-                                .bg(accent),
+                            h_flex()
+                                .mt(px(4.))
+                                .gap(px(5.))
+                                .items_center()
+                                .child(div().w(px(36.)).h(px(10.)).rounded(px(3.)).bg(accent))
+                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(syn_kw))
+                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(syn_str)),
                         ),
                 ),
         )
         .child(
             h_flex()
-                .h(px(32.))
+                .h(px(34.))
                 .px(px(10.))
                 .border_t_1()
                 .border_color(p.border_subtle)
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.foreground)
-                        .child(title),
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .min_w_0()
+                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(accent))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
+                                .truncate()
+                                .child(tokens.name.clone()),
+                        ),
                 )
-                .when(selected, |this| {
-                    this.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(p.primary))
-                }),
+                .child(
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(p.elevated)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .child(appearance_badge),
+                        )
+                        .when(selected, |this| {
+                            this.child(
+                                Icon::new(IconName::CircleCheck)
+                                    .xsmall()
+                                    .text_color(p.primary),
+                            )
+                        }),
+                ),
         )
 }

@@ -20,21 +20,31 @@ use shale_core::{
 };
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, format_number, format_usd, provider_dot};
+use crate::theme::{ShalePalette, format_number, format_usd, provider_dot, tabular_mono_features};
 use crate::views::ShaleRootView;
-use crate::views::thread::{build_markdown_style, code_block_copy_actions};
+use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
 impl ShaleRootView {
     pub(crate) fn render_arena(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let vw: f32 = window.viewport_size().width.into();
+        let sidebar_w = if self.state.sidebar_collapsed {
+            48.0
+        } else {
+            240.0
+        };
         let sync_scroll = self.state.arena_sync_scroll;
         let session = self.state.arena_session.clone();
-        let col_count = session.as_ref().map_or(0, |s| s.columns.len());
+        let col_count = session.as_ref().map_or(4, |s| s.columns.len().max(1));
+        let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
+        let compact_col = col_w < 240.0;
+        let compact_topbar = vw < 1140.0;
+
         let winner_summary = session.as_ref().and_then(|s| {
             let idx = s.winner?;
             let col = s.columns.get(idx)?;
@@ -46,7 +56,6 @@ impl ShaleRootView {
             ))
         });
 
-        // Top arena toolbar (42px)
         let prompt_echo = session
             .as_ref()
             .map(|s| s.prompt.clone())
@@ -54,18 +63,19 @@ impl ShaleRootView {
             .unwrap_or_else(|| "Compare up to 4 models side-by-side on the same prompt".into());
 
         let top_bar = h_flex()
-            .h(px(42.))
-            .px(px(16.))
+            .h(px(40.))
+            .px(px(14.))
             .border_b_1()
             .border_color(p.border)
             .bg(p.surface)
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(10.))
             .flex_shrink_0()
+            .min_w_0()
             .child(
                 h_flex()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .items_center()
                     .min_w_0()
                     .flex_1()
@@ -88,7 +98,15 @@ impl ShaleRootView {
                         Tag::custom(p.elevated, p.muted_foreground, p.border)
                             .outline()
                             .small()
-                            .child(format!("{} models", col_count.max(4))),
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .whitespace_nowrap()
+                                    .child(format!("{col_count} models")),
+                            ),
                     ),
             )
             .child(
@@ -106,7 +124,11 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::Copy)
-                                    .label("Copy winner")
+                                    .label(if compact_topbar {
+                                        "Copy"
+                                    } else {
+                                        "Copy winner"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_content.clone(),
@@ -124,7 +146,11 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::ExternalLink)
-                                    .label("Continue in chat")
+                                    .label(if compact_topbar {
+                                        "To chat"
+                                    } else {
+                                        "Continue in chat"
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.emit_command(AppCommand::PromoteQuickAsk {
                                             prompt: prompt.clone(),
@@ -142,7 +168,9 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .selected(sync_scroll)
-                            .label(if sync_scroll {
+                            .label(if compact_topbar {
+                                if sync_scroll { "Sync: On" } else { "Sync: Off" }
+                            } else if sync_scroll {
                                 "Sync scroll: On"
                             } else {
                                 "Sync scroll: Off"
@@ -160,8 +188,12 @@ impl ShaleRootView {
                             .outline()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .label("Add model")
-                            .disabled(col_count >= MAX_ARENA_COLUMNS)
+                            .label(if compact_topbar { "Add" } else { "Add model" })
+                            .disabled(
+                                session
+                                    .as_ref()
+                                    .is_some_and(|s| s.columns.len() >= MAX_ARENA_COLUMNS),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(sess) = &mut this.state.arena_session
                                     && sess.columns.len() < MAX_ARENA_COLUMNS
@@ -209,6 +241,7 @@ impl ShaleRootView {
             let sess_id = sess.id;
             let winner = sess.winner;
             let md_style = build_markdown_style(p);
+            let bq_style = build_blockquote_style(p);
 
             for (idx, col) in sess.columns.iter().enumerate() {
                 let is_winner = winner == Some(idx);
@@ -227,22 +260,28 @@ impl ShaleRootView {
                     MessageStatus::Streaming | MessageStatus::Pending => h_flex()
                         .gap(px(4.))
                         .items_center()
+                        .flex_shrink_0()
                         .child(
                             Icon::new(IconName::LoaderCircle)
                                 .xsmall()
                                 .text_color(p.primary),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_family(mono.clone())
-                                .text_color(p.primary)
-                                .child(
-                                    col.latency
-                                        .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
-                                        .unwrap_or_else(|| "streaming".into()),
-                                ),
-                        )
+                        .when(!compact_col, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.primary)
+                                    .whitespace_nowrap()
+                                    .child(
+                                        col.latency
+                                            .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
+                                            .unwrap_or_else(|| "streaming".into()),
+                                    ),
+                            )
+                        })
                         .into_any_element(),
                     MessageStatus::Complete => Icon::new(IconName::CircleCheck)
                         .xsmall()
@@ -254,7 +293,9 @@ impl ShaleRootView {
                         .into_any_element(),
                     MessageStatus::Cancelled => div()
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.tertiary)
+                        .whitespace_nowrap()
                         .child("stopped")
                         .into_any_element(),
                 };
@@ -276,7 +317,13 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let tps_str = col
                     .latency
-                    .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
+                    .map(|l| {
+                        if compact_col {
+                            format!("{:.0}/s", l.tokens_per_sec)
+                        } else {
+                            format!("{:.0} tok/s", l.tokens_per_sec)
+                        }
+                    })
                     .unwrap_or_else(|| "—".into());
                 let tok_str = col
                     .usage
@@ -292,7 +339,7 @@ impl ShaleRootView {
                     .when(idx > 0, |this| this.border_l_1().border_color(p.border))
                     .when(is_winner, |this| this.border_t_2().border_color(p.primary))
                     .child(
-                        // Column header (40px) with interactive model-picker cycling
+                        // Column header (40px)
                         h_flex()
                             .h(px(40.))
                             .px(px(10.))
@@ -307,6 +354,7 @@ impl ShaleRootView {
                             .justify_between()
                             .gap(px(6.))
                             .flex_shrink_0()
+                            .min_w_0()
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
@@ -320,6 +368,7 @@ impl ShaleRootView {
                                     .gap(px(6.))
                                     .items_center()
                                     .min_w_0()
+                                    .flex_1()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.cycle_arena_column_model(idx);
                                         cx.notify();
@@ -327,6 +376,8 @@ impl ShaleRootView {
                                     .child(provider_dot(col.provider_kind, cx))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
@@ -341,7 +392,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .items_center()
                                     .flex_shrink_0()
                                     .when(is_winner, |this| {
@@ -355,7 +406,7 @@ impl ShaleRootView {
                             ),
                     )
                     .child(
-                        // Scrollable Markdown body backed by tracked ScrollHandle for proportional sync
+                        // Scrollable Markdown body with subtle bottom fade
                         div()
                             .id(("arena-col-scroll-wrap", idx))
                             .relative()
@@ -368,7 +419,8 @@ impl ShaleRootView {
                                     .id(SharedString::from(format!("arena-col-body-{idx}")))
                                     .size_full()
                                     .px(px(14.))
-                                    .py(px(12.))
+                                    .pt(px(12.))
+                                    .pb(px(22.))
                                     .overflow_y_scroll()
                                     .track_scroll(&scroll_handle)
                                     .on_scroll(cx.listener(move |this, _, _, cx| {
@@ -378,42 +430,76 @@ impl ShaleRootView {
                                     .child(
                                         TextView::markdown(md_id, col.content.clone())
                                             .style(md_style.clone())
+                                            .blockquote_style(bq_style.clone())
                                             .selectable(true)
                                             .stream_fade(is_streaming)
                                             .code_block_actions(code_block_copy_actions),
                                     ),
                             )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(16.))
+                                    .bg(p.background.opacity(0.68)),
+                            )
                             .vertical_scrollbar(&scroll_handle),
                     )
                     .child(
-                        // Telemetry strip (32px)
+                        // Responsive telemetry strip (drops middle tok item when narrow < 240px)
                         h_flex()
                             .h(px(32.))
-                            .px(px(12.))
+                            .px(px(10.))
                             .border_t_1()
                             .border_color(p.border_subtle)
                             .bg(p.surface)
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .overflow_hidden()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .child(
                                 div()
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .text_color(if is_fastest_ttft {
                                         p.success
                                     } else {
                                         p.muted_foreground
                                     })
-                                    .child(format!("TTFT {ttft_str}")),
+                                    .child(if compact_col {
+                                        ttft_str
+                                    } else {
+                                        format!("TTFT {ttft_str}")
+                                    }),
                             )
-                            .child(div().text_color(p.border).child("·"))
-                            .child(div().text_color(p.muted_foreground).child(tps_str))
-                            .child(div().text_color(p.border).child("·"))
-                            .child(div().text_color(p.muted_foreground).child(tok_str))
                             .child(div().text_color(p.border).child("·"))
                             .child(
                                 div()
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .text_color(p.muted_foreground)
+                                    .child(tps_str),
+                            )
+                            .when(!compact_col, |this| {
+                                this.child(div().text_color(p.border).child("·")).child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .text_color(p.muted_foreground)
+                                        .child(tok_str),
+                                )
+                            })
+                            .child(div().text_color(p.border).child("·"))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .text_color(if is_cheapest {
                                         p.success
                                     } else {
@@ -423,10 +509,10 @@ impl ShaleRootView {
                             ),
                     )
                     .child(
-                        // Column actions footer (40px)
+                        // Column actions footer (compact labels at 1024px so both buttons stay 1-line)
                         h_flex()
                             .h(px(40.))
-                            .px(px(10.))
+                            .px(px(8.))
                             .border_t_1()
                             .border_color(p.border_subtle)
                             .bg(p.surface)
@@ -434,6 +520,7 @@ impl ShaleRootView {
                             .justify_between()
                             .gap(px(6.))
                             .flex_shrink_0()
+                            .overflow_hidden()
                             .child(
                                 Button::new(SharedString::from(format!("arena-pick-winner-{idx}")))
                                     .outline()
@@ -444,7 +531,13 @@ impl ShaleRootView {
                                     } else {
                                         IconName::Star
                                     })
-                                    .label(if is_winner { "Winner" } else { "Pick winner" })
+                                    .label(if is_winner {
+                                        "Winner"
+                                    } else if compact_col {
+                                        "Win"
+                                    } else {
+                                        "Pick winner"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(s) = &mut this.state.arena_session {
                                             let _ = s.pick_winner(idx);
@@ -462,7 +555,11 @@ impl ShaleRootView {
                                 )))
                                 .ghost()
                                 .xsmall()
-                                .label("Continue →")
+                                .label(if compact_col {
+                                    "Chat →"
+                                } else {
+                                    "Continue →"
+                                })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.emit_command(AppCommand::PromoteQuickAsk {
@@ -484,6 +581,7 @@ impl ShaleRootView {
                 cols_row = cols_row.child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .h_full()
                         .items_center()
                         .justify_center()
@@ -505,7 +603,7 @@ impl ShaleRootView {
         }
 
         // Shared Arena bottom composer
-        let run_label = format!("Run ×{}", col_count.max(4));
+        let run_label = format!("Run ×{col_count}");
         let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(
             h_flex()
                 .w_full()

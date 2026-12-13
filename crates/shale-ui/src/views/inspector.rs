@@ -1,4 +1,4 @@
-//! Right 320px collapsible Inspector with Model Parameters, Session Usage, MCP Servers, and Branch Tree Map.
+//! Right 320px collapsible Inspector with Model Parameters, Session Usage, Knowledge, MCP Servers, and Branch Map.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -6,23 +6,23 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px, relative,
 };
 use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role, estimate_cost_for_model};
 
-use crate::theme::{ShalePalette, format_number, format_usd};
+use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
         &self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.state.inspector_collapsed {
+        if self.effective_inspector_collapsed(window) {
             return div()
                 .id("shale-inspector-collapsed")
                 .test_support()
@@ -32,6 +32,10 @@ impl ShaleRootView {
 
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let compact = self.state.compact_density;
+        let sec_py = if compact { px(6.) } else { px(10.) };
+        let sec_gap = if compact { px(4.) } else { px(6.) };
+        let branch_row_h = if compact { px(19.) } else { px(22.) };
 
         let temp = self.state.model_params.temperature.unwrap_or(0.7);
         let top_p = self.state.model_params.top_p.unwrap_or(0.95);
@@ -51,23 +55,28 @@ impl ShaleRootView {
                 .pb(px(3.))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.tertiary)
+                        .whitespace_nowrap()
                         .child(title),
                 )
                 .when_some(right, |this, r| {
                     this.child(
                         div()
                             .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
                             .child(r),
                     )
                 })
         };
 
-        // 1. Model Parameters (compact so full Branch Map sits above the fold at 900px height)
+        // 1. Model Parameters
         let effort_btn =
             |label: &'static str, target: Option<ReasoningEffort>, cx: &mut Context<Self>| {
                 let active = effort == target;
@@ -80,13 +89,14 @@ impl ShaleRootView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
                     .when(active, |this| {
                         this.bg(p.background)
                             .border_1()
                             .border_color(p.input_border)
                             .text_color(p.foreground)
-                            .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |this| {
                         this.text_color(p.muted_foreground)
@@ -102,8 +112,8 @@ impl ShaleRootView {
         let params_section = v_flex()
             .w_full()
             .px(px(14.))
-            .py(px(10.))
-            .gap(px(6.))
+            .py(sec_py)
+            .gap(sec_gap)
             .border_b_1()
             .border_color(p.border_subtle)
             .child(section_header("MODEL PARAMETERS", None))
@@ -122,8 +132,11 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
+                                    .whitespace_nowrap()
                                     .child(format!("{temp:.2}")),
                             ),
                     )
@@ -144,8 +157,11 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
+                                    .whitespace_nowrap()
                                     .child(format!("{top_p:.2}")),
                             ),
                     )
@@ -207,9 +223,10 @@ impl ShaleRootView {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.tertiary)
+                            .whitespace_nowrap()
                             .flex_shrink_0()
                             .child("System:"),
                     )
@@ -224,7 +241,7 @@ impl ShaleRootView {
                     ),
             );
 
-        // 2. Session Usage (Uncached Input + Cached Input + Output = Total Tokens)
+        // 2. Session Usage
         let usage = self
             .state
             .active_tree
@@ -254,8 +271,8 @@ impl ShaleRootView {
         let usage_section = v_flex()
             .w_full()
             .px(px(14.))
-            .py(px(10.))
-            .gap(px(5.))
+            .py(sec_py)
+            .gap(if compact { px(3.) } else { px(5.) })
             .border_b_1()
             .border_color(p.border_subtle)
             .child(section_header(
@@ -270,15 +287,20 @@ impl ShaleRootView {
                         div()
                             .text_size(px(17.))
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
+                            .whitespace_nowrap()
                             .child(format!("{} tok", format_number(total_tokens))),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
+                            .whitespace_nowrap()
                             .child(format_usd(session_cost)),
                     ),
             )
@@ -319,11 +341,87 @@ impl ShaleRootView {
                     )),
             );
 
-        // 3. MCP Servers
+        // 3. Local Knowledge Folders (shown when attached)
+        let knowledge_section = (!self.state.knowledge_folders.is_empty()).then(|| {
+            let total_files: usize = self
+                .state
+                .knowledge_folders
+                .iter()
+                .filter(|f| f.enabled)
+                .map(|f| f.indexed_files)
+                .sum();
+            let mut sec = v_flex()
+                .w_full()
+                .px(px(14.))
+                .py(sec_py)
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(p.border_subtle)
+                .child(section_header(
+                    "LOCAL KNOWLEDGE",
+                    Some(format!("{total_files} files")),
+                ));
+            for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
+                let enabled = folder.enabled;
+                let label = format!("{}/", folder.name);
+                let count_label = format!("{} indexed", folder.indexed_files);
+                sec = sec.child(
+                    h_flex()
+                        .h(px(24.))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .xsmall()
+                                        .text_color(if enabled { p.primary } else { p.tertiary }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_family(mono.clone())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.foreground)
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .text_color(p.tertiary)
+                                        .whitespace_nowrap()
+                                        .child(count_label),
+                                ),
+                        )
+                        .child(
+                            Switch::new(("inspector-knowledge-switch", idx))
+                                .small()
+                                .checked(enabled)
+                                .on_change(cx.listener(move |this, checked, _, cx| {
+                                    if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
+                                        f.enabled = *checked;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            sec
+        });
+
+        // 4. MCP Servers
         let mut mcp_section = v_flex()
             .w_full()
             .px(px(14.))
-            .py(px(10.))
+            .py(sec_py)
             .gap(px(3.))
             .border_b_1()
             .border_color(p.border_subtle)
@@ -350,7 +448,7 @@ impl ShaleRootView {
             let name = cfg.name.clone();
             mcp_section = mcp_section.child(
                 h_flex()
-                    .h(px(25.))
+                    .h(if compact { px(22.) } else { px(25.) })
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -369,9 +467,12 @@ impl ShaleRootView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(p.tertiary)
+                                    .whitespace_nowrap()
                                     .child(tool_text),
                             ),
                     )
@@ -398,7 +499,7 @@ impl ShaleRootView {
             );
         }
 
-        // 4. Branch Tree Map (bounded iterative traversal so 10,000+ deep trees never overflow stack)
+        // 5. Branch Tree Map
         let (subtree_nodes, fork_count) = self
             .state
             .active_tree
@@ -407,20 +508,20 @@ impl ShaleRootView {
             .unwrap_or_default();
         let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
 
-        let mut branch_section =
-            v_flex()
-                .w_full()
-                .px(px(14.))
-                .py(px(10.))
-                .gap(px(2.))
-                .child(section_header(
-                    "BRANCH MAP",
-                    Some(if fork_count == 1 {
-                        "1 fork".into()
-                    } else {
-                        format!("{fork_count} forks")
-                    }),
-                ));
+        let mut branch_section = v_flex()
+            .w_full()
+            .px(px(14.))
+            .py(sec_py)
+            .pb(px(22.))
+            .gap(px(2.))
+            .child(section_header(
+                "BRANCH MAP",
+                Some(if fork_count == 1 {
+                    "1 fork".into()
+                } else {
+                    format!("{fork_count} forks")
+                }),
+            ));
 
         if subtree_nodes.is_empty() {
             branch_section = branch_section.child(
@@ -448,7 +549,7 @@ impl ShaleRootView {
                         .id(("branch-map-node", idx))
                         .relative()
                         .cursor_pointer()
-                        .h(px(22.))
+                        .h(branch_row_h)
                         .pl(px(indent))
                         .pr(px(4.))
                         .rounded(px(5.))
@@ -484,6 +585,7 @@ impl ShaleRootView {
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
+                                .flex_shrink_0()
                                 .when(is_leaf, |this| this.bg(p.primary.opacity(0.25)))
                                 .child(
                                     div()
@@ -523,9 +625,13 @@ impl ShaleRootView {
                         .when_some(branch_tag, |this, tag| {
                             this.child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
                                     .text_color(if is_active { p.primary } else { p.tertiary })
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .child(tag),
                             )
                         }),
@@ -544,9 +650,10 @@ impl ShaleRootView {
             .border_l_1()
             .border_color(p.border)
             .child(
+                // Locked to px(14.) matching every section inside Inspector
                 h_flex()
                     .h(px(40.))
-                    .px(px(16.))
+                    .px(px(14.))
                     .border_b_1()
                     .border_color(p.border_subtle)
                     .items_center()
@@ -554,9 +661,10 @@ impl ShaleRootView {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
+                            .whitespace_nowrap()
                             .child("Inspector"),
                     )
                     .child(
@@ -567,21 +675,39 @@ impl ShaleRootView {
                             .accessibility_label("Close inspector")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inspector_collapsed = true;
+                                this.state.inspector_user_pinned_open = false;
                                 cx.notify();
                             })),
                     ),
             )
             .child(
-                div().flex_1().min_h_0().w_full().overflow_hidden().child(
-                    v_flex()
-                        .id("inspector-scroll")
-                        .size_full()
-                        .overflow_y_scrollbar()
-                        .child(params_section)
-                        .child(usage_section)
-                        .child(mcp_section)
-                        .child(branch_section),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("inspector-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(params_section)
+                            .child(usage_section)
+                            .when_some(knowledge_section, |this, k| this.child(k))
+                            .child(mcp_section)
+                            .child(branch_section),
+                    )
+                    .child(
+                        // Subtle bottom scroll edge fade
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(18.))
+                            .bg(p.surface.opacity(0.72)),
+                    ),
             )
             .into_any_element()
     }
@@ -655,14 +781,18 @@ fn usage_legend_row(
                     div()
                         .text_size(px(11.5))
                         .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
                         .child(label),
                 ),
         )
         .child(
             div()
                 .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
+                .font_features(tabular_mono_features())
                 .text_color(p.foreground)
+                .whitespace_nowrap()
                 .child(value),
         )
 }

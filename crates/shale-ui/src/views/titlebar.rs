@@ -4,29 +4,33 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, TitleBar, h_flex};
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::*, px,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, prelude::*, px,
 };
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, provider_dot};
+use crate::theme::{ShalePalette, provider_dot, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
     pub(crate) fn render_titlebar(
         &self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let vw: f32 = window.viewport_size().width.into();
+        let compact_bar = vw < 1100.0;
+        let ultra_compact = vw < 980.0;
+
         let active_mode = self.state.mode;
         let title = self.state.active_conversation_title().to_owned();
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
         let sidebar_collapsed = self.state.sidebar_collapsed;
-        let inspector_collapsed = self.state.inspector_collapsed;
-        let show_perf = self.state.show_perf_chip;
+        let inspector_collapsed = self.effective_inspector_collapsed(window);
+        let show_perf = self.state.show_perf_chip && !ultra_compact;
         let perf = self.state.perf;
         let is_dark = self.state.is_dark;
 
@@ -38,19 +42,21 @@ impl ShaleRootView {
                 .aria_label(mode.label())
                 .cursor_pointer()
                 .h(px(22.))
-                .min_w(px(72.))
-                .px(px(10.))
+                .min_w(px(if compact_bar { 56. } else { 72. }))
+                .px(px(if compact_bar { 8. } else { 10. }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(12.))
                 .when(selected, |this| {
                     this.bg(p.background)
                         .border_1()
                         .border_color(p.input_border)
                         .text_color(p.foreground)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!selected, |this| {
                     this.text_color(p.muted_foreground)
@@ -63,9 +69,11 @@ impl ShaleRootView {
         };
 
         let left_cluster = h_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .gap(px(8.))
             .items_center()
-            .min_w_0()
             .child(
                 Button::new("toggle-sidebar")
                     .ghost()
@@ -85,10 +93,12 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("titlebar-conv-title")
-                    .max_w(px(260.))
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(if compact_bar { 180. } else { 260. }))
                     .truncate()
                     .text_size(px(13.))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.foreground)
                     .child(title),
             );
@@ -103,6 +113,7 @@ impl ShaleRootView {
             .border_1()
             .border_color(p.border_subtle)
             .items_center()
+            .flex_shrink_0()
             .child(mode_btn(AppMode::Chat, "mode-chat", cx))
             .child(mode_btn(AppMode::Arena, "mode-arena", cx))
             .child(mode_btn(AppMode::QuickAsk, "mode-quick-ask", cx))
@@ -128,6 +139,8 @@ impl ShaleRootView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.cycle_model();
                         cx.notify();
@@ -136,9 +149,11 @@ impl ShaleRootView {
                     .child(
                         div()
                             .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
                             .text_color(p.foreground)
-                            .max_w(px(160.))
+                            .max_w(px(if compact_bar { 108. } else { 156. }))
                             .truncate()
                             .child(model_label),
                     )
@@ -161,12 +176,29 @@ impl ShaleRootView {
                         .flex()
                         .items_center()
                         .gap(px(5.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
                         .text_color(p.muted_foreground)
                         .child(format!("{:.0} MB", perf.rss_mb))
                         .child(div().text_color(p.border).child("·"))
                         .child(format!("{:.0} fps", perf.fps)),
+                )
+            })
+            .when(!ultra_compact, |this| {
+                this.child(
+                    Button::new("toggle-shortcuts")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Info)
+                        .accessibility_label("Keyboard shortcuts")
+                        .tooltip("Keyboard shortcuts")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_keyboard_cheatsheet(window, cx);
+                        })),
                 )
             })
             .child(
@@ -196,9 +228,8 @@ impl ShaleRootView {
                     })
                     .accessibility_label("Toggle inspector")
                     .tooltip("Toggle inspector")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.inspector_collapsed = !this.state.inspector_collapsed;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_inspector(window, cx);
                     })),
             );
 
@@ -210,9 +241,10 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(if compact_bar { 8. } else { 12. }))
                     .child(left_cluster)
                     .child(center_switcher)
                     .child(right_cluster),

@@ -4,7 +4,7 @@ mod arena;
 mod composer;
 mod empty_state;
 mod inspector;
-mod overlays;
+pub mod overlays;
 mod quick_ask;
 mod settings;
 mod sidebar;
@@ -26,18 +26,28 @@ use gpui_kit::{
     prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, Conversation, ConversationId, ConversationTree, CoreEvent,
-    MAX_ARENA_COLUMNS, MessageId, ModelParams, ProviderKind, ToolApprovalState, ToolCallId,
+    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, MAX_ARENA_COLUMNS,
+    MessageId, ModelParams, NotificationLevel, ProviderKind, ShaleThemeTokens, ThemeAppearance,
+    ToolApprovalState, ToolCallId,
 };
 
 use crate::actions::{
     DismissOverlay, EditAndBranch, FocusSearch, NewChat, OpenCommandPalette, OpenGlobalSearch,
     OpenSettings, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5,
-    SendPrompt, StopGeneration, ToggleArenaMode, ToggleInspector, TogglePerfChip, ToggleQuickAsk,
-    ToggleSidebar, ToggleTheme,
+    SendPrompt, StopGeneration, ToggleArenaMode, ToggleInspector, ToggleKeyboardCheatSheet,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::state::{AppMode, CommandCallback, ShaleUiState};
-use crate::theme::{ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme};
+use crate::state::{
+    AppMode, CommandCallback, PendingSend, ProviderPreset, SendMode, ShaleUiState,
+    filtered_slash_commands,
+};
+use crate::theme::{
+    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
+    apply_ui_font_scale, builtin_all_themes,
+};
+
+/// Viewport width threshold below which the Inspector auto-collapses to keep the chat pane roomy.
+const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
 
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 pub struct ShaleRootView {
@@ -79,10 +89,17 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        if state.is_dark {
+        if let Some(matched) = builtin_all_themes()
+            .into_iter()
+            .find(|t| t.name == state.active_theme_name)
+        {
+            apply_shale_theme_with_scale(&matched, state.ui_font_scale, cx);
+        } else if state.is_dark {
             apply_shale_dark(cx);
+            apply_ui_font_scale(state.ui_font_scale, cx);
         } else {
             apply_shale_light(cx);
+            apply_ui_font_scale(state.ui_font_scale, cx);
         }
 
         let focus_handle = cx.focus_handle();
@@ -101,8 +118,9 @@ impl ShaleRootView {
                 .clean_on_escape()
         });
 
+        let enter_sends = state.send_mode == SendMode::EnterSends;
         let composer_placeholder = format!(
-            "Ask anything — {} for commands",
+            "Ask anything — / for slash commands, {} for palette",
             crate::theme::platform_shortcut("⌘K", "Ctrl+K")
         );
         let composer_input = cx.new(|cx| {
@@ -110,7 +128,7 @@ impl ShaleRootView {
                 .placeholder(composer_placeholder)
                 .auto_grow(1, 8)
                 .soft_wrap(true)
-                .submit_on_enter(true)
+                .submit_on_enter(enter_sends)
         });
 
         let arena_composer_input = cx.new(|cx| {
@@ -118,7 +136,7 @@ impl ShaleRootView {
                 .placeholder("Send one prompt to all Arena columns...")
                 .auto_grow(1, 4)
                 .soft_wrap(true)
-                .submit_on_enter(true)
+                .submit_on_enter(enter_sends)
         });
 
         let qa_default = state.quick_ask.prompt.clone();
@@ -136,8 +154,7 @@ impl ShaleRootView {
 
         let search_default = state.search_query.clone();
         let global_search_input = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("Search all messages (SQLite FTS5)...");
+            let mut s = InputState::new(window, cx).placeholder("Search all conversations...");
             if !search_default.is_empty() {
                 s = s.default_value(search_default);
             }
@@ -224,55 +241,65 @@ impl ShaleRootView {
             },
         ));
 
-        // Main composer live token count refresh + enter-to-send
+        // Main composer live token count, slash command picker trigger, and SendMode-aware Enter
         subscriptions.push(cx.subscribe_in(
             &composer_input,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
+            |this, input_state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    let val = input_state.read(cx).value();
+                    let matches = filtered_slash_commands(&val);
+                    this.state.slash_menu_open = !matches.is_empty();
+                    if this.state.slash_menu_selected >= matches.len() {
+                        this.state.slash_menu_selected = 0;
+                    }
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary, shift } if *secondary || !*shift => {
-                    this.submit_composer(window, cx);
+                InputEvent::PressEnter { secondary, shift } => {
+                    if this.state.slash_menu_open {
+                        this.apply_selected_slash_command(window, cx);
+                        return;
+                    }
+                    let should_send = match this.state.send_mode {
+                        SendMode::EnterSends => *secondary || !*shift,
+                        SendMode::ModEnterSends => *secondary,
+                    };
+                    if should_send {
+                        this.submit_composer(window, cx);
+                    }
                 }
                 _ => {}
             },
         ));
 
-        // Arena composer enter-to-run
+        // Arena composer SendMode-aware enter-to-run
         subscriptions.push(cx.subscribe_in(
             &arena_composer_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, shift } = event
-                    && (*secondary || !*shift)
-                {
-                    this.submit_arena(window, cx);
+                if let InputEvent::PressEnter { secondary, shift } = event {
+                    let should_send = match this.state.send_mode {
+                        SendMode::EnterSends => *secondary || !*shift,
+                        SendMode::ModEnterSends => *secondary,
+                    };
+                    if should_send {
+                        this.submit_arena(window, cx);
+                    }
                 }
             },
         ));
 
-        // Quick Ask live prompt sync + enter to promote
+        // Quick Ask live prompt sync + Enter promote & transition to Chat
         subscriptions.push(cx.subscribe_in(
             &quick_ask_input,
             window,
-            |this, state, event: &InputEvent, _, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.state.quick_ask.prompt = state.read(cx).value().to_string();
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    let prompt = state.read(cx).value().to_string();
-                    if !prompt.trim().is_empty() {
-                        this.state.quick_ask.prompt = prompt.clone();
-                        this.emit_command(AppCommand::PromoteQuickAsk {
-                            prompt,
-                            response: this.state.quick_ask.response.clone(),
-                            provider: this.state.quick_ask.provider,
-                            model_id: this.state.quick_ask.model_id.clone(),
-                        });
-                        cx.notify();
-                    }
+                    this.promote_quick_ask(window, cx);
                 }
                 _ => {}
             },
@@ -382,6 +409,49 @@ impl ShaleRootView {
             ),
         );
 
+        // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
+        let weak_self = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let ks = &event.keystroke;
+            let plain = !ks.modifiers.control
+                && !ks.modifiers.platform
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift;
+            if !plain {
+                return;
+            }
+            let key = ks.key.as_str();
+            if !matches!(key, "down" | "up" | "tab" | "enter" | "escape") {
+                return;
+            }
+            let _ = weak_self.update(cx, |this, cx| {
+                if !this.state.slash_menu_open {
+                    return;
+                }
+                match key {
+                    "down" => {
+                        this.move_slash_selection(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.move_slash_selection(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" | "enter" => {
+                        this.apply_selected_slash_command(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.state.slash_menu_open = false;
+                        this.state.slash_menu_selected = 0;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+        }));
+
         focus_handle.focus(window, cx);
 
         Self {
@@ -425,11 +495,11 @@ impl ShaleRootView {
         view
     }
 
-    /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes virtualized scroll state.
+    /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes all widgets.
     pub fn apply_core_event(
         &mut self,
         event: CoreEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let effect = self.state.apply_core_event(event);
@@ -448,7 +518,80 @@ impl ShaleRootView {
             });
         }
         if let Some(theme) = effect.imported_theme {
-            apply_shale_theme(&theme, cx);
+            apply_shale_theme_with_scale(&theme, self.state.ui_font_scale, cx);
+        }
+        if effect.sync_provider_urls {
+            self.sync_provider_url_widgets(window, cx);
+        }
+        if effect.sync_model_params {
+            self.sync_model_param_widgets(window, cx);
+        }
+        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call {
+            self.emit_command(AppCommand::ApproveToolCall {
+                conversation_id,
+                message_id,
+                tool_call_id,
+            });
+        }
+        if let Some(persisted_conv_id) = effect.flush_pending_send
+            && let Some(pending) = self.state.pending_send.take()
+        {
+            let parent_id = self
+                .state
+                .active_tree
+                .as_ref()
+                .filter(|t| t.conversation().id == persisted_conv_id)
+                .and_then(|t| t.conversation().active_leaf);
+            self.emit_command(AppCommand::SendMessage {
+                conversation_id: persisted_conv_id,
+                parent_id,
+                content: pending.content,
+                attachments: pending.attachments,
+                provider: pending.provider,
+                model_id: pending.model_id,
+                params: pending.params,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns whether the Inspector is effectively collapsed for the current window width.
+    #[must_use]
+    pub(crate) fn effective_inspector_collapsed(&self, window: &Window) -> bool {
+        if self.state.inspector_collapsed {
+            return true;
+        }
+        let vw: f32 = window.viewport_size().width.into();
+        vw < INSPECTOR_AUTO_COLLAPSE_WIDTH && !self.state.inspector_user_pinned_open
+    }
+
+    /// Estimates the center Chat pane width from the active viewport and open panels.
+    #[must_use]
+    pub(crate) fn estimated_center_width(&self, window: &Window) -> f32 {
+        let vw: f32 = window.viewport_size().width.into();
+        let sidebar_w = if self.state.sidebar_collapsed {
+            48.0
+        } else {
+            240.0
+        };
+        let inspector_w =
+            if self.state.mode == AppMode::Chat && !self.effective_inspector_collapsed(window) {
+                320.0
+            } else {
+                0.0
+            };
+        (vw - sidebar_w - inspector_w).max(320.0)
+    }
+
+    /// Toggles the Inspector panel cleanly across both wide and narrow viewports.
+    pub fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let currently_collapsed = self.effective_inspector_collapsed(window);
+        if currently_collapsed {
+            self.state.inspector_collapsed = false;
+            self.state.inspector_user_pinned_open = true;
+        } else {
+            self.state.inspector_collapsed = true;
+            self.state.inspector_user_pinned_open = false;
         }
         cx.notify();
     }
@@ -458,6 +601,7 @@ impl ShaleRootView {
         self.state.mode = mode;
         self.state.command_palette_open = false;
         self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
         if mode != AppMode::Chat {
             self.state.in_chat_find_open = false;
         }
@@ -470,20 +614,314 @@ impl ShaleRootView {
 
     /// Toggles between Shale Dark and Shale Light themes atomically.
     pub fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
-        self.state.is_dark = dark;
-        if dark {
-            self.state.active_theme_name = "Shale Dark".into();
-            apply_shale_dark(cx);
+        let tokens = if dark {
+            crate::theme::shale_dark_tokens()
         } else {
-            self.state.active_theme_name = "Shale Light".into();
-            apply_shale_light(cx);
+            crate::theme::shale_light_tokens()
+        };
+        self.apply_named_theme(tokens, cx);
+    }
+
+    /// Live-applies any built-in or community/imported [`ShaleThemeTokens`] with active font scale.
+    pub fn apply_named_theme(&mut self, tokens: ShaleThemeTokens, cx: &mut Context<Self>) {
+        self.state.is_dark = tokens.appearance == ThemeAppearance::Dark;
+        self.state.active_theme_name = tokens.name.clone();
+        apply_shale_theme_with_scale(&tokens, self.state.ui_font_scale, cx);
+        cx.notify();
+    }
+
+    /// Cycles through the 6 built-in themes live.
+    pub fn cycle_builtin_theme(&mut self, cx: &mut Context<Self>) {
+        let themes = builtin_all_themes();
+        if themes.is_empty() {
+            return;
+        }
+        let cur = themes
+            .iter()
+            .position(|t| t.name == self.state.active_theme_name)
+            .unwrap_or(0);
+        let next = themes[(cur + 1) % themes.len()].clone();
+        let name = next.name.clone();
+        self.apply_named_theme(next, cx);
+        self.state.push_notification(
+            NotificationLevel::Info,
+            "Theme switched",
+            format!("Active theme: {name}"),
+        );
+        cx.notify();
+    }
+
+    /// Updates UI font size (`12px`–`18px`) and live-applies it to GPUI's global `Theme`.
+    pub fn set_ui_font_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
+        self.state.set_ui_font_px(px_size);
+        apply_ui_font_scale(self.state.ui_font_scale, cx);
+        cx.notify();
+    }
+
+    /// Updates composer send behavior (`EnterSends` vs `ModEnterSends`) live on both textareas.
+    pub fn set_send_mode(&mut self, mode: SendMode, cx: &mut Context<Self>) {
+        self.state.send_mode = mode;
+        let submit_on_enter = mode == SendMode::EnterSends;
+        self.composer_input
+            .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
+        self.arena_composer_input
+            .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
+        cx.notify();
+    }
+
+    /// Applies an [`AssistantPreset`] and synchronizes Inspector sliders & max-tokens input (#29).
+    pub fn apply_preset_and_sync(
+        &mut self,
+        preset: &AssistantPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.apply_preset(preset);
+        self.sync_model_param_widgets(window, cx);
+    }
+
+    /// Synchronizes `temp_slider`, `top_p_slider`, and `max_tokens_input` with `state.model_params`.
+    pub(crate) fn sync_model_param_widgets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let temp = self.state.model_params.temperature.unwrap_or(0.7);
+        let top_p = self.state.model_params.top_p.unwrap_or(0.95);
+        let max_tok = self
+            .state
+            .model_params
+            .max_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "8192".into());
+
+        self.temp_slider
+            .update(cx, |slider, cx| slider.set_value(temp, window, cx));
+        self.top_p_slider
+            .update(cx, |slider, cx| slider.set_value(top_p, window, cx));
+        self.max_tokens_input
+            .update(cx, |input, cx| input.set_value(max_tok, window, cx));
+    }
+
+    /// Synchronizes `provider_url_inputs` from `state.providers` after SQLite load (#29).
+    pub(crate) fn sync_provider_url_widgets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for cfg in &self.state.providers {
+            if let Some(url_input) = self.provider_url_inputs.get(&cfg.kind) {
+                let target_url = cfg.base_url.clone();
+                if url_input.read(cx).value().as_ref() != target_url.as_str() {
+                    url_input.update(cx, |input, cx| {
+                        input.set_value(target_url, window, cx);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Applies one of the quick-add OpenAI-compatible provider presets (Groq/DeepSeek/Together/Mistral).
+    pub(crate) fn apply_provider_preset(
+        &mut self,
+        preset: ProviderPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = ProviderKind::OpenAiCompatible;
+        if let Some(url_input) = self.provider_url_inputs.get(&kind) {
+            url_input.update(cx, |s, cx| {
+                s.set_value(preset.base_url, window, cx);
+            });
+        }
+        if let Some(cfg) = self.state.providers.iter_mut().find(|c| c.kind == kind) {
+            cfg.base_url = preset.base_url.into();
+            let updated = cfg.clone();
+            self.emit_command(AppCommand::SaveProviderConfig { config: updated });
+        }
+        self.state.push_notification(
+            NotificationLevel::Success,
+            format!("{} preset applied", preset.name),
+            format!("Base URL set to {}", preset.base_url),
+        );
+        cx.notify();
+    }
+
+    /// Toggles MCP tools on/off for outgoing turns and persists server enabled states (#29).
+    pub(crate) fn toggle_composer_mcp(&mut self, cx: &mut Context<Self>) {
+        let next_enabled = !self.state.mcp_enabled_in_composer;
+        self.state.mcp_enabled_in_composer = next_enabled;
+
+        if !next_enabled {
+            self.state.mcp_previously_enabled_servers.clear();
+            let mut to_save = Vec::new();
+            for (cfg, _) in &mut self.state.mcp_servers {
+                if cfg.enabled {
+                    self.state
+                        .mcp_previously_enabled_servers
+                        .insert(cfg.id.clone());
+                    cfg.enabled = false;
+                    to_save.push(cfg.clone());
+                }
+            }
+            for config in to_save {
+                self.emit_command(AppCommand::SaveMcpServer { config });
+            }
+        } else {
+            let restore_all = self.state.mcp_previously_enabled_servers.is_empty();
+            let mut to_save = Vec::new();
+            for (cfg, _) in &mut self.state.mcp_servers {
+                if restore_all || self.state.mcp_previously_enabled_servers.contains(&cfg.id) {
+                    cfg.enabled = true;
+                    to_save.push(cfg.clone());
+                }
+            }
+            for config in to_save {
+                self.emit_command(AppCommand::SaveMcpServer { config });
+            }
         }
         cx.notify();
+    }
+
+    /// Toggles the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`).
+    pub fn toggle_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.command_palette_open = false;
+        self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = !self.state.keyboard_cheatsheet_open;
+        if !self.state.keyboard_cheatsheet_open {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves selection inside the inline Composer `/` slash command menu.
+    pub(crate) fn move_slash_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let val = self.composer_input.read(cx).value();
+        let len = filtered_slash_commands(&val).len();
+        if len == 0 {
+            self.state.slash_menu_open = false;
+            self.state.slash_menu_selected = 0;
+            return;
+        }
+        let cur = self.state.slash_menu_selected.min(len - 1) as isize;
+        self.state.slash_menu_selected = (cur + delta).rem_euclid(len as isize) as usize;
+        cx.notify();
+    }
+
+    /// Applies the currently highlighted inline `/` slash command from the Composer menu.
+    pub(crate) fn apply_selected_slash_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = self.composer_input.read(cx).value();
+        let cmds = filtered_slash_commands(&val);
+        if cmds.is_empty() {
+            self.state.slash_menu_open = false;
+            return;
+        }
+        let idx = self.state.slash_menu_selected.min(cmds.len() - 1);
+        let cmd = cmds[idx];
+        self.state.slash_menu_open = false;
+        self.state.slash_menu_selected = 0;
+
+        if cmd.is_action {
+            self.composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            match cmd.name {
+                "/arena" => self.set_mode(AppMode::Arena, window, cx),
+                "/theme" => self.cycle_builtin_theme(cx),
+                "/clear" => self.create_new_chat(window, cx),
+                _ => {}
+            }
+        } else {
+            self.composer_input.update(cx, |s, cx| {
+                s.set_value(cmd.template, window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Promotes Quick Ask into Chat mode (and triggers generation when response is empty) (#29).
+    pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.quick_ask_input.read(cx).value().to_string();
+        let prompt = if typed.trim().is_empty() {
+            self.state.quick_ask.prompt.clone()
+        } else {
+            typed
+        };
+        if prompt.trim().is_empty() {
+            return;
+        }
+        self.state.quick_ask.prompt = prompt.clone();
+        let response = self.state.quick_ask.response.clone();
+        let provider = self.state.quick_ask.provider;
+        let model_id = self.state.quick_ask.model_id.clone();
+
+        if response.trim().is_empty() {
+            // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
+            let title: String = prompt.chars().take(48).collect();
+            self.state.pending_send = Some(PendingSend {
+                content: prompt,
+                attachments: Vec::new(),
+                provider,
+                model_id,
+                params: self.state.model_params.clone(),
+            });
+            self.emit_command(AppCommand::CreateConversation {
+                title: Some(title),
+                folder_id: None,
+                preset_id: self.state.active_preset_id,
+            });
+        } else {
+            self.emit_command(AppCommand::PromoteQuickAsk {
+                prompt,
+                response,
+                provider,
+                model_id,
+            });
+        }
+
+        if self.state.standalone_quick_ask {
+            window.remove_window();
+        } else {
+            self.set_mode(AppMode::Chat, window, cx);
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Transfers Quick Ask's prompt into the Arena composer and opens Arena mode (#29).
+    pub(crate) fn open_quick_ask_in_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.quick_ask_input.read(cx).value().to_string();
+        let prompt = if typed.trim().is_empty() {
+            self.state.quick_ask.prompt.clone()
+        } else {
+            typed
+        };
+        if !prompt.trim().is_empty() {
+            self.state.quick_ask.prompt = prompt.clone();
+            self.arena_composer_input.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+            });
+        }
+        self.set_mode(AppMode::Arena, window, cx);
+        self.arena_composer_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
+    pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.standalone_quick_ask {
+            window.remove_window();
+            return;
+        }
+        self.set_mode(AppMode::Chat, window, cx);
+        self.focus_handle.focus(window, cx);
     }
 
     /// Opens the Command Palette overlay and focuses its search input.
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
         self.state.command_palette_selected = 0;
         self.palette_input
@@ -491,9 +929,10 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Opens the Global FTS5 Search overlay and focuses its search input.
+    /// Opens the Global Search overlay and focuses its search input.
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
+        self.state.keyboard_cheatsheet_open = false;
         self.state.global_search_open = true;
         self.state.global_search_selected = 0;
         self.global_search_input
@@ -505,6 +944,7 @@ impl ShaleRootView {
     pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
         self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
         self.state.in_chat_find_open = true;
         self.state.recompute_in_chat_find_matches();
         self.scroll_to_current_in_chat_match(cx);
@@ -660,6 +1100,15 @@ impl ShaleRootView {
                 self.state.quick_ask.prompt = live;
             }
         }
+        // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
+        if self.state.mode == AppMode::Chat {
+            let draft = self.composer_input.read(cx).value();
+            let slash_matches = filtered_slash_commands(&draft);
+            if slash_matches.is_empty() && self.state.slash_menu_open {
+                self.state.slash_menu_open = false;
+                self.state.slash_menu_selected = 0;
+            }
+        }
     }
 
     fn move_sidebar_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -723,6 +1172,16 @@ impl ShaleRootView {
         }
         let key = ks.key.as_str();
 
+        if self.state.keyboard_cheatsheet_open {
+            if key == "escape" {
+                self.state.keyboard_cheatsheet_open = false;
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.state.command_palette_open {
             match key {
                 "down" => {
@@ -776,8 +1235,7 @@ impl ShaleRootView {
         }
 
         if self.state.mode == AppMode::QuickAsk && key == "escape" {
-            self.set_mode(AppMode::Chat, window, cx);
-            self.focus_handle.focus(window, cx);
+            self.dismiss_quick_ask(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -835,6 +1293,36 @@ impl ShaleRootView {
         self.provider_key_inputs.get(&kind)
     }
 
+    /// Returns the Base URL [`InputState`] entity for a provider in Settings.
+    #[must_use]
+    pub fn provider_url_input(&self, kind: ProviderKind) -> Option<&Entity<InputState>> {
+        self.provider_url_inputs.get(&kind)
+    }
+
+    /// Returns the Inspector temperature [`SliderState`] entity.
+    #[must_use]
+    pub fn temp_slider(&self) -> &Entity<SliderState> {
+        &self.temp_slider
+    }
+
+    /// Returns the Inspector top-p [`SliderState`] entity.
+    #[must_use]
+    pub fn top_p_slider(&self) -> &Entity<SliderState> {
+        &self.top_p_slider
+    }
+
+    /// Returns the Inspector max-tokens [`InputState`] entity.
+    #[must_use]
+    pub fn max_tokens_input(&self) -> &Entity<InputState> {
+        &self.max_tokens_input
+    }
+
+    /// Returns the Arena composer [`TextareaState`] entity.
+    #[must_use]
+    pub fn arena_composer_input(&self) -> &Entity<TextareaState> {
+        &self.arena_composer_input
+    }
+
     /// Returns the Zed theme JSON [`TextareaState`] entity in Settings -> Appearance.
     #[must_use]
     pub fn zed_theme_input(&self) -> &Entity<TextareaState> {
@@ -885,6 +1373,7 @@ impl ShaleRootView {
         self.state.active_tree = None;
         self.state.editing_message_id = None;
         self.state.highlighted_message_id = None;
+        self.state.pending_send = None;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
             title: None,
@@ -901,6 +1390,7 @@ impl ShaleRootView {
         if content.is_empty() {
             return;
         }
+        self.state.slash_menu_open = false;
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -928,24 +1418,39 @@ impl ShaleRootView {
             return;
         }
 
-        let (conv_id, parent_id) = if let Some(tree) = &self.state.active_tree {
-            (tree.conversation().id, tree.conversation().active_leaf)
+        // #26: Never invent an unpersisted phantom ConversationId when active_tree is None.
+        // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
+        if let Some(tree) = &self.state.active_tree {
+            let conv_id = tree.conversation().id;
+            let parent_id = tree.conversation().active_leaf;
+            self.emit_command(AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id,
+                content,
+                attachments,
+                provider: self.state.active_provider,
+                model_id: self.state.active_model_id.clone(),
+                params: self.state.model_params.clone(),
+            });
         } else {
-            let conv = Conversation::new(content.chars().take(48).collect::<String>());
-            let id = conv.id;
-            self.state.active_tree = Some(ConversationTree::new(conv));
-            (id, None)
-        };
-
-        self.emit_command(AppCommand::SendMessage {
-            conversation_id: conv_id,
-            parent_id,
-            content,
-            attachments,
-            provider: self.state.active_provider,
-            model_id: self.state.active_model_id.clone(),
-            params: self.state.model_params.clone(),
-        });
+            let title = if self.state.auto_title_conversations {
+                Some(content.chars().take(48).collect::<String>())
+            } else {
+                None
+            };
+            self.state.pending_send = Some(PendingSend {
+                content,
+                attachments,
+                provider: self.state.active_provider,
+                model_id: self.state.active_model_id.clone(),
+                params: self.state.model_params.clone(),
+            });
+            self.emit_command(AppCommand::CreateConversation {
+                title,
+                folder_id: None,
+                preset_id: self.state.active_preset_id,
+            });
+        }
         cx.notify();
     }
 
@@ -1097,8 +1602,9 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    fn select_preset_hotkey(&mut self, slot: u8, cx: &mut Context<Self>) {
+    fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
+            self.sync_model_param_widgets(window, cx);
             self.emit_command(AppCommand::SelectPreset { preset_id });
             cx.notify();
         }
@@ -1132,9 +1638,8 @@ impl Render for ShaleRootView {
                 .justify_center()
                 .p(px(16.))
                 .capture_key_down(cx.listener(Self::handle_capture_key_down))
-                .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                    this.state.mode = AppMode::Chat;
-                    cx.notify();
+                .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                    this.dismiss_quick_ask(window, cx);
                 }))
                 .child(self.render_quick_ask_card(window, cx))
                 .into_any_element();
@@ -1183,35 +1688,41 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                 if this.state.mode == AppMode::Arena {
                     this.submit_arena(window, cx);
+                } else if this.state.mode == AppMode::QuickAsk {
+                    this.promote_quick_ask(window, cx);
                 } else {
                     this.submit_composer(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleArenaMode, window, cx| {
-                let next = if this.state.mode == AppMode::Arena {
-                    AppMode::Chat
+                if this.state.mode == AppMode::QuickAsk {
+                    this.open_quick_ask_in_arena(window, cx);
                 } else {
-                    AppMode::Arena
-                };
-                this.set_mode(next, window, cx);
+                    let next = if this.state.mode == AppMode::Arena {
+                        AppMode::Chat
+                    } else {
+                        AppMode::Arena
+                    };
+                    this.set_mode(next, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.set_mode(AppMode::Settings, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPreset1, _, cx| {
-                this.select_preset_hotkey(1, cx);
+            .on_action(cx.listener(|this, _: &SelectPreset1, window, cx| {
+                this.select_preset_hotkey(1, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPreset2, _, cx| {
-                this.select_preset_hotkey(2, cx);
+            .on_action(cx.listener(|this, _: &SelectPreset2, window, cx| {
+                this.select_preset_hotkey(2, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPreset3, _, cx| {
-                this.select_preset_hotkey(3, cx);
+            .on_action(cx.listener(|this, _: &SelectPreset3, window, cx| {
+                this.select_preset_hotkey(3, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPreset4, _, cx| {
-                this.select_preset_hotkey(4, cx);
+            .on_action(cx.listener(|this, _: &SelectPreset4, window, cx| {
+                this.select_preset_hotkey(4, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPreset5, _, cx| {
-                this.select_preset_hotkey(5, cx);
+            .on_action(cx.listener(|this, _: &SelectPreset5, window, cx| {
+                this.select_preset_hotkey(5, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.state.mode == AppMode::Chat && this.state.active_message_count() > 0 {
@@ -1225,6 +1736,22 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
+                    this.toggle_keyboard_cheatsheet(window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                let next = this.state.ui_font_size_px() + 1.0;
+                this.set_ui_font_px(next, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                let next = this.state.ui_font_size_px() - 1.0;
+                this.set_ui_font_px(next, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.set_ui_font_px(14.0, cx);
             }))
             .on_action(cx.listener(|this, _: &EditAndBranch, window, cx| {
                 if let Some(last_user) = this
@@ -1251,9 +1778,8 @@ impl Render for ShaleRootView {
                 this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
-                this.state.inspector_collapsed = !this.state.inspector_collapsed;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
+                this.toggle_inspector(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 let next = !this.state.is_dark;
@@ -1266,12 +1792,15 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 this.state.command_palette_open = false;
                 this.state.global_search_open = false;
+                this.state.keyboard_cheatsheet_open = false;
+                this.state.slash_menu_open = false;
                 if this.state.in_chat_find_open {
                     this.state.in_chat_find_open = false;
                     this.state.highlighted_message_id = None;
                 }
                 if this.state.mode == AppMode::QuickAsk {
-                    this.state.mode = AppMode::Chat;
+                    this.dismiss_quick_ask(window, cx);
+                    return;
                 }
                 this.focus_handle.focus(window, cx);
                 cx.notify();
@@ -1308,6 +1837,10 @@ impl Render for ShaleRootView {
 
         if self.state.global_search_open {
             root = root.child(self.render_global_search(window, cx));
+        }
+
+        if self.state.keyboard_cheatsheet_open {
+            root = root.child(self.render_keyboard_cheatsheet(window, cx));
         }
 
         if !self.state.notifications.is_empty() {
