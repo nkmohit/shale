@@ -14,7 +14,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 | **OpenRouter** (`open_router`) | `https://openrouter.ai/api/v1` | `Authorization: Bearer <key>` | `OPENROUTER_API_KEY` | `provider:openrouter` | `GET /api/v1/models` |
 | **Ollama** (`ollama`) | `http://localhost:11434` | None (omitted) | — | `provider:ollama` | `GET /api/tags` (auto-detect `:11434`) |
 | **LM Studio** (`lm_studio`) | `http://localhost:1234/v1` | None (optional) | — | `provider:lm_studio` | `GET /v1/models` (auto-detect `:1234`) |
-| **OpenAI-Compatible** (`open_ai_compatible`) | User-configured | `Authorization: Bearer <key>` (if set) | — | `provider:openai_compatible` (or custom) | `GET {base}/models` |
+| **OpenAI-Compatible** (`open_ai_compatible`) | User-configured (or [Built-In Preset](#built-in-provider-presets)) | `Authorization: Bearer <key>` (if set) | Preset `api_key_env_hint` | `provider:openai_compatible` (or `provider:<preset>`) | `GET {base}/models` |
 
 ---
 
@@ -51,13 +51,32 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 ---
 
+## Built-In Provider Presets
+
+In addition to the native cloud backends, `shale-providers` ships first-class curated OpenAI-compatible presets (`shale_providers::presets::ProviderPreset`, `builtin_provider_presets()`, and `find_provider_preset(slug)`) with pre-validated `https://` base URLs, dedicated OS keychain account slugs, environment-variable hints, official docs URLs, and curated default models with context windows, capability flags, and USD per-million-token pricing:
+
+| Preset (`id` / aliases) | Base URL | Keychain Account | Env Var Hint | Curated Default Models |
+| --- | --- | --- | --- | --- |
+| **Groq** (`groq`) | `https://api.groq.com/openai/v1` | `provider:groq` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` (128k, tools), `llama-3.1-8b-instant` (128k, tools), `deepseek-r1-distill-llama-70b` (128k, tools, reasoning), `qwen-qwq-32b` (128k, tools, reasoning) |
+| **DeepSeek** (`deepseek`) | `https://api.deepseek.com/v1` | `provider:deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` (64k, tools, cached input pricing), `deepseek-reasoner` (64k, reasoning, cached input pricing) |
+| **Together AI** (`together`, `together-ai`, `together_ai`) | `https://api.together.xyz/v1` | `provider:together` | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` (131k, tools), `deepseek-ai/DeepSeek-R1` (128k, reasoning), `Qwen/Qwen2.5-Coder-32B-Instruct` (32k, tools) |
+| **Mistral** (`mistral`, `mistral-ai`, `mistral_ai`) | `https://api.mistral.ai/v1` | `provider:mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` (128k, tools), `codestral-latest` (256k, tools), `mistral-small-latest` (128k, vision, tools) |
+
+### Preset Guarantees & Conversion
+
+- **Clean `ProviderConfig` conversion**: `ProviderPreset::to_provider_config()` produces a `ProviderConfig` with `kind: ProviderKind::OpenAiCompatible`, `enabled: true`, the preset's verified `base_url`, and its dedicated `keychain_account` (zero plaintext credentials).
+- **Transport & SSRF validation**: `ProviderPreset::validate()` enforces `https://` on both `base_url` and `docs_url` through `validate_base_url`, rejecting malformed URLs, non-HTTPS schemes, or blocked private/metadata targets.
+- **Model lookup**: `ProviderPreset::find_model(model_id)` performs case-insensitive lookup across `default_models`, and live discovery still works against `{base_url}/models`.
+
+---
+
 ## Local Models (Zero Cloud Billing)
 
 Local providers report `ModelPricing::free()` (`$0.00` cost) and require no API key.
 
 ### Startup Auto-Detection
 
-At startup (and whenever you click **Refresh Models**), Shale launches two detached, concurrent probes off the UI thread (`tokio::join!`) with a `300 ms` timeout and `.no_proxy()` (bypassing system `HTTP_PROXY` / `HTTPS_PROXY` variables so loopback traffic never stalls):
+At startup (and whenever you click **Models** / refresh models), Shale launches two detached, concurrent probes off the UI thread (`tokio::join!` via `shale_providers::detect_local_servers`) with a `300 ms` timeout (`LOCAL_PROBE_TIMEOUT`) and `.no_proxy()` (bypassing system `HTTP_PROXY` / `HTTPS_PROXY` variables so loopback traffic never stalls):
 
 1. **Ollama**: `GET http://127.0.0.1:11434/api/tags`
 2. **LM Studio**: `GET http://127.0.0.1:1234/v1/models`
@@ -80,19 +99,19 @@ ollama serve
 
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
-3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries and rendered in collapsible reasoning blocks.
+3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
 
 ---
 
 ## Custom OpenAI-Compatible Endpoints
 
-Use **Settings → Providers → Add custom provider** (`ProviderKind::OpenAiCompatible`) for any server implementing the OpenAI Chat Completions SSE API—such as **vLLM**, **llama.cpp (`llama-server`)**, **LiteLLM**, **Groq**, **Together**, or **Fireworks**:
+For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets](#built-in-provider-presets) above. For any other server implementing the OpenAI Chat Completions SSE API—such as **vLLM**, **llama.cpp (`llama-server`)**, **LiteLLM**, **Fireworks**, or an internal corporate gateway—configure **Settings → Providers → OpenAI-Compatible** (`ProviderKind::OpenAiCompatible`):
 
-| Field | Example (Local `llama-server`) | Example (Hosted Groq) |
+| Field | Example (Local `llama-server`) | Example (Hosted Fireworks / Gateway) |
 | --- | --- | --- |
-| Display Name | `llama.cpp Local` | `Groq` |
-| Base URL | `http://127.0.0.1:8080/v1` | `https://api.groq.com/openai/v1` |
-| API Key | *(optional — leave blank to omit `Authorization` header)* | `gsk_...` (stored in OS keychain) |
+| Display Name | `llama.cpp Local` | `Fireworks AI` |
+| Base URL | `http://127.0.0.1:8080/v1` | `https://api.fireworks.ai/inference/v1` |
+| API Key | *(optional — leave blank to omit `Authorization` header)* | `fw_...` (stored in OS keychain) |
 
 **URL & compatibility rules:**
 - Shale uses your `base_url` verbatim (trimming only a trailing `/`) and sends requests to `{base_url}/chat/completions` and `{base_url}/models`.
@@ -105,11 +124,11 @@ Use **Settings → Providers → Add custom provider** (`ProviderKind::OpenAiCom
 
 Shale separates provider metadata from secrets at the type-system level:
 
-1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
-2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"`:
+1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
+2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, and `linux-native` features):
    - **macOS**: macOS Keychain
    - **Windows**: Windows Credential Manager
-   - **Linux**: Secret Service API (D-Bus, e.g., GNOME Keyring / KWallet)
+   - **Linux**: Linux kernel keyutils
    - **Headless / Tests**: `MemorySecretStore` (in-memory, never written to disk)
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
@@ -119,4 +138,5 @@ Shale separates provider metadata from secrets at the type-system level:
    - Auth headers are flagged with `HeaderValue::set_sensitive(true)`.
    - HTTP redirects are disabled (`reqwest::redirect::Policy::none()`) so credentials are never forwarded cross-origin.
    - `reqwest::Error` instances have URLs stripped before surfacing to `ProviderError` or UI notifications.
-5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout, a `60 s` per-chunk idle timeout, and **no** total-request timeout (so long generations are never killed mid-response), paired with immediate socket cancellation on `StopGeneration` (`⌘.` / `Ctrl+.`).
+5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout (`CONNECT_TIMEOUT`), a `60 s` per-chunk idle timeout (`DEFAULT_IDLE_TIMEOUT`), and **no** total-request timeout (so long generations are never killed mid-response), paired with immediate socket cancellation on `StopGeneration` (`⌘.` / `Ctrl+.`).
+6. **Opt-in release checks (`UpdateChecker`)**: Release update checks (`shale_providers::updater::UpdateChecker`) are strictly manual/opt-in—Shale never phones home automatically in the background—and verify downloaded release artifacts against `SHA256SUMS.txt` using pure-Rust FIPS 180-4 SHA-256 with constant-time comparison (`ct_eq`). See [Architecture → Opt-In Release Update Checker](ARCHITECTURE.md#opt-in-release-update-checker) for the full security model.

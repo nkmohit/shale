@@ -85,8 +85,8 @@ flowchart LR
     LLM["Model Emits Tool Call"] --> REC["ToolCallRecord (Pending)"]
     REC --> EVT["CoreEvent::ToolApprovalRequested"]
     EVT --> CARD["Inline Approval Card (Server, Tool, Pretty JSON Args)"]
-    CARD -->|"Approve (Cmd/Ctrl+Enter)"| APP["AppCommand::ApproveToolCall"]
-    CARD -->|"Deny (Cmd/Ctrl+Backspace)"| DEN["AppCommand::DenyToolCall"]
+    CARD -->|"Click Approve"| APP["AppCommand::ApproveToolCall"]
+    CARD -->|"Click Deny"| DEN["AppCommand::DenyToolCall"]
     APP --> CHK["Re-check Pending → Approved Under Lock"]
     CHK --> CALL["MCP tools/call (60s Timeout)"]
     CALL --> OUT["ToolCallOutput (≤ 512 KiB) → Model"]
@@ -98,9 +98,9 @@ flowchart LR
 - **Deny-by-default**: Every `ToolCallRecord` starts in `ToolApprovalState::Pending`. Server-declared tool annotations (such as `annotations.readOnlyHint`) are untrusted metadata and **never** auto-approve execution.
 - **Full argument inspection**: The inline approval card displays the server ID, tool name, and full pretty-printed JSON arguments before you decide.
 - **Single-use transitions**: Only `Pending → Approved` and `Pending → Denied` are valid. Duplicate, unknown, or already-decided `ToolCallId`s are rejected.
-- **Unknown tool & size validation**: Tool names not present in the server's `tools/list` catalog and serialized argument payloads exceeding `256 KiB` are rejected before execution.
-- **Clean denial & cancellation**: Clicking **Deny** (`⌘⌫` / `Ctrl+Backspace`)—or cancelling the stream (`⌘.` / `Ctrl+.`) while an approval is pending—never contacts the MCP server and returns `"User denied this tool call: <reason>"` (`is_error: true`) so the conversation stays coherent.
-- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns.
+- **Unknown tool & size validation**: Tool names not present in the server's `tools/list` catalog and serialized argument payloads exceeding `256 KiB` (or JSON nesting depth `> 32`) are rejected before execution.
+- **Clean denial & cancellation**: Clicking **Deny** on the approval card—or cancelling the stream (`⌘.` / `Ctrl+.`) while an approval is pending—never contacts the MCP server and returns `"User denied this tool call: <reason>"` (`is_error: true`) so the conversation stays coherent.
+- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns.
 - **Cross-provider tool names**: Because providers restrict tool identifiers to `^[a-zA-Z0-9_-]{1,64}$`, Shale deterministically maps each tool to `{server_slug}__{tool}` (sanitized and length-bounded with a reverse lookup map back to `(server_id, real_tool_name)`).
 
 ---
@@ -153,7 +153,7 @@ Grants scoped read/write access to specific directories using the official refer
 **What happens when you ask `"Read Cargo.toml and summarize the workspace crates"`:**
 1. The model requests `filesystem__read_file` with `{"path": "/Users/alex/projects/my-repo/Cargo.toml"}`.
 2. Shale pauses the turn and displays an inline **Pending** approval card with the warning accent border and exact JSON arguments.
-3. Press `⌘↵` / `Ctrl+Enter` (**Approve**) to run the call—or `⌘⌫` / `Ctrl+Backspace` (**Deny**) to block it.
+3. Click **Approve** on the inline card to run the call—or click **Deny** (or press `⌘.` / `Ctrl+.` to cancel the turn) to block it.
 4. Upon approval, `shale-mcp` executes `tools/call`, records wall-clock duration and `ToolCallOutput`, displays a collapsible `Output · <ms>` disclosure in the thread, and resumes the model's answer.
 
 ### 2. Fetch Server (Stdio)
