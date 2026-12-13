@@ -5,6 +5,8 @@
 
 pub mod analytics;
 pub mod arena;
+pub mod context_budget;
+pub mod diff;
 pub mod error;
 pub mod events;
 pub mod ids;
@@ -13,6 +15,7 @@ pub mod math;
 pub mod mcp;
 pub mod mermaid;
 pub mod preset;
+pub mod prompts;
 pub mod provider;
 pub mod theme;
 pub mod tokens;
@@ -20,6 +23,21 @@ pub mod tree;
 
 pub use analytics::{CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
+pub use context_budget::{
+    BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
+    ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,
+    DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT, DEFAULT_WARNING_THRESHOLD_PCT,
+    FALLBACK_CONVERSATION_TITLE, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus,
+    build_compaction_prompt, calculate_context_budget, calculate_context_budget_with_thresholds,
+    evaluate_session_and_monthly_spend, generate_auto_title, generate_auto_title_with_max_chars,
+    plan_branch_compaction, plan_branch_compaction_for_budget,
+};
+pub use diff::{
+    ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
+    MAX_MYERS_COMBINED_LINES, SideBySideHunk, SideBySideRow, SideCell, SideCellKind,
+    build_side_by_side, build_side_by_side_hunks, collapse_hunks, compute_line_diff,
+    detect_artifact_kind, extract_fenced_artifacts, format_unified_diff, parse_unified_diff,
+};
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, ArenaTarget, ConversationSummary, CoreEvent, ExportFormat, NotificationLevel,
@@ -48,6 +66,12 @@ pub use mermaid::{
     MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use preset::{AssistantPreset, builtin_presets};
+pub use prompts::{
+    BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
+    PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,
+    PromptSearchMatch, PromptTemplate, PromptVariable, RenderedPrompt, builtin_prompt_templates,
+    discover_template_variables, is_builtin_variable, parse_slash_invocation, render_template_with,
+};
 pub use provider::{
     ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort,
     ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,

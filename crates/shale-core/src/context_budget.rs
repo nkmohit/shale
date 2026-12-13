@@ -1,0 +1,1150 @@
+//! Live context-window budget calculator, deterministic branch compaction planner,
+//! smart deterministic auto-title generator, and monthly/session spend guardrail evaluator.
+//!
+//! All calculations are pure, deterministic, zero-I/O, and build directly on
+//! [`crate::tokens`] so UI composers, inspectors, and backend engines share exact
+//! token accounting without double-counting historical turns.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::MessageId;
+use crate::tokens::{
+    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MESSAGE_OVERHEAD_TOKENS, estimate_message_tokens,
+    estimate_tokens,
+};
+use crate::tree::{Attachment, AttachmentKind, Message, Role};
+
+/// Default percentage threshold at which context utilization transitions to [`BudgetStatus::Warning`].
+pub const DEFAULT_WARNING_THRESHOLD_PCT: f64 = 75.0;
+
+/// Default percentage threshold at which context utilization transitions to [`BudgetStatus::Critical`].
+pub const DEFAULT_CRITICAL_THRESHOLD_PCT: f64 = 90.0;
+
+/// Default utilization percentage at which UI surfaces a branch-compaction chip.
+pub const DEFAULT_COMPACTION_SUGGEST_PCT: f64 = 85.0;
+
+/// Default maximum character length for deterministically generated conversation titles.
+pub const DEFAULT_AUTO_TITLE_MAX_CHARS: usize = 52;
+
+/// Fallback title when the first user prompt contains no usable prose tokens.
+pub const FALLBACK_CONVERSATION_TITLE: &str = "New Conversation";
+
+/// Traffic-light health state for context-window occupancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetStatus {
+    Healthy,
+    Warning,
+    Critical,
+}
+
+/// Configurable percentage thresholds governing [`BudgetStatus`] transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BudgetThresholds {
+    /// Percentage (`0.0..=100.0`) at or above which status becomes [`BudgetStatus::Warning`].
+    pub warning_pct: f64,
+    /// Percentage (`0.0..=100.0`) at or above which status becomes [`BudgetStatus::Critical`].
+    pub critical_pct: f64,
+}
+
+impl Default for BudgetThresholds {
+    fn default() -> Self {
+        Self {
+            warning_pct: DEFAULT_WARNING_THRESHOLD_PCT,
+            critical_pct: DEFAULT_CRITICAL_THRESHOLD_PCT,
+        }
+    }
+}
+
+/// Component-level token breakdown of the next turn's prompt payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextBudgetBreakdown {
+    pub system_tokens: usize,
+    pub history_tokens: usize,
+    pub attachment_tokens: usize,
+    pub draft_tokens: usize,
+}
+
+impl ContextBudgetBreakdown {
+    /// Returns the saturated sum of all prompt components.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.system_tokens
+            .saturating_add(self.history_tokens)
+            .saturating_add(self.attachment_tokens)
+            .saturating_add(self.draft_tokens)
+    }
+}
+
+/// Live context-window budget snapshot for the composer gauge and inspector telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ContextWindowBudget {
+    /// Total estimated tokens for the next turn.
+    pub used_tokens: usize,
+    /// Active model context-window token limit.
+    pub limit_tokens: usize,
+    /// Remaining headroom tokens (`limit_tokens.saturating_sub(used_tokens)`).
+    pub remaining_tokens: usize,
+    /// Percentage of the context window used (`0.0..=100.0+`; `0.0` when `limit_tokens == 0`).
+    pub utilization_pct: f64,
+    /// Health classification derived from `utilization_pct`.
+    pub status: BudgetStatus,
+    /// Per-component token breakdown (`system + history + attachments + draft`).
+    pub breakdown: ContextBudgetBreakdown,
+}
+
+impl ContextWindowBudget {
+    /// Constructs a [`ContextWindowBudget`] directly from `used_tokens` and `limit_tokens`
+    /// using default warning (`75%`) and critical (`90%`) thresholds.
+    #[must_use]
+    pub fn from_counts(used_tokens: usize, limit_tokens: usize) -> Self {
+        Self::from_counts_with_thresholds(used_tokens, limit_tokens, BudgetThresholds::default())
+    }
+
+    /// Constructs a [`ContextWindowBudget`] from `used_tokens`, `limit_tokens`, and custom thresholds.
+    #[must_use]
+    pub fn from_counts_with_thresholds(
+        used_tokens: usize,
+        limit_tokens: usize,
+        thresholds: BudgetThresholds,
+    ) -> Self {
+        let breakdown = ContextBudgetBreakdown {
+            history_tokens: used_tokens,
+            ..ContextBudgetBreakdown::default()
+        };
+        Self::from_breakdown(breakdown, limit_tokens, thresholds)
+    }
+
+    /// Constructs a [`ContextWindowBudget`] from a component breakdown and model limit.
+    #[must_use]
+    pub fn from_breakdown(
+        breakdown: ContextBudgetBreakdown,
+        limit_tokens: usize,
+        thresholds: BudgetThresholds,
+    ) -> Self {
+        let used_tokens = breakdown.total();
+        let remaining_tokens = limit_tokens.saturating_sub(used_tokens);
+        let utilization_pct = if limit_tokens == 0 {
+            0.0
+        } else {
+            (used_tokens as f64 / limit_tokens as f64) * 100.0
+        };
+
+        let warn = sanitize_non_negative(thresholds.warning_pct);
+        let crit = sanitize_non_negative(thresholds.critical_pct).max(warn);
+
+        let status = if limit_tokens == 0 {
+            if used_tokens > 0 {
+                BudgetStatus::Critical
+            } else {
+                BudgetStatus::Healthy
+            }
+        } else if used_tokens > limit_tokens || utilization_pct >= crit {
+            BudgetStatus::Critical
+        } else if utilization_pct >= warn {
+            BudgetStatus::Warning
+        } else {
+            BudgetStatus::Healthy
+        };
+
+        Self {
+            used_tokens,
+            limit_tokens,
+            remaining_tokens,
+            utilization_pct,
+            status,
+            breakdown,
+        }
+    }
+
+    /// Returns `true` when `used_tokens` strictly exceeds `limit_tokens`.
+    #[must_use]
+    pub const fn is_over_budget(&self) -> bool {
+        self.used_tokens > self.limit_tokens
+    }
+
+    /// Returns `true` when branch compaction should be surfaced to the user (`>= 85%` or over limit).
+    #[must_use]
+    pub fn should_suggest_compaction(&self) -> bool {
+        self.is_over_budget() || self.utilization_pct >= DEFAULT_COMPACTION_SUGGEST_PCT
+    }
+}
+
+/// Estimates the live next-turn [`ContextWindowBudget`] for a conversation branch.
+///
+/// Counts each active-branch message once (avoiding cumulative multi-turn double-counting)
+/// alongside the optional system prompt, staged draft attachments, and draft composer text.
+#[must_use]
+pub fn calculate_context_budget(
+    system_prompt: Option<&str>,
+    history: &[&Message],
+    draft_text: &str,
+    draft_attachments: &[Attachment],
+    limit_tokens: usize,
+) -> ContextWindowBudget {
+    calculate_context_budget_with_thresholds(
+        system_prompt,
+        history,
+        draft_text,
+        draft_attachments,
+        limit_tokens,
+        BudgetThresholds::default(),
+    )
+}
+
+/// Same as [`calculate_context_budget`] with caller-supplied [`BudgetThresholds`].
+#[must_use]
+pub fn calculate_context_budget_with_thresholds(
+    system_prompt: Option<&str>,
+    history: &[&Message],
+    draft_text: &str,
+    draft_attachments: &[Attachment],
+    limit_tokens: usize,
+    thresholds: BudgetThresholds,
+) -> ContextWindowBudget {
+    let system_tokens = system_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(0, |prompt| {
+            MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(prompt))
+        });
+
+    let mut history_tokens = 0usize;
+    for msg in history {
+        history_tokens = history_tokens.saturating_add(estimate_message_tokens(msg));
+    }
+
+    let mut attachment_tokens = 0usize;
+    for attachment in draft_attachments {
+        attachment_tokens =
+            attachment_tokens.saturating_add(estimate_attachment_tokens(attachment));
+    }
+
+    let draft_tokens = if draft_text.is_empty() && draft_attachments.is_empty() {
+        0
+    } else {
+        MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(draft_text))
+    };
+
+    ContextWindowBudget::from_breakdown(
+        ContextBudgetBreakdown {
+            system_tokens,
+            history_tokens,
+            attachment_tokens,
+            draft_tokens,
+        },
+        limit_tokens,
+        thresholds,
+    )
+}
+
+/// Configuration for the deterministic branch compaction planner.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CompactionConfig {
+    /// Number of most-recent non-system, non-pinned messages to keep verbatim.
+    pub keep_recent_turns: usize,
+    /// Target post-compaction context utilization percentage (used by budget-targeted planning).
+    pub target_utilization_pct: f64,
+    /// Estimated token budget reserved for the generated summary replacement message.
+    pub summary_token_reserve: usize,
+    /// Minimum number of eligible older messages required before compaction is worthwhile.
+    pub min_compact_messages: usize,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            keep_recent_turns: 6,
+            target_utilization_pct: 50.0,
+            summary_token_reserve: 512,
+            min_compact_messages: 2,
+        }
+    }
+}
+
+/// Deterministic plan describing which branch messages to summarize and which to preserve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionPlan {
+    /// Oldest non-system, non-pinned messages selected for summarization (chronological order).
+    pub messages_to_summarize: Vec<MessageId>,
+    /// System messages always preserved verbatim.
+    pub preserved_system_messages: Vec<MessageId>,
+    /// User-pinned messages always preserved verbatim.
+    pub preserved_pinned_messages: Vec<MessageId>,
+    /// Recent tail messages preserved verbatim.
+    pub preserved_recent_messages: Vec<MessageId>,
+    /// Total estimated tokens across the active path prior to compaction.
+    pub tokens_before: usize,
+    /// Total estimated tokens across `messages_to_summarize`.
+    pub tokens_to_compact: usize,
+    /// Estimated tokens after replacing `messages_to_summarize` with a summary message.
+    pub estimated_tokens_after: usize,
+    /// Estimated net token savings (`tokens_before.saturating_sub(estimated_tokens_after)`).
+    pub estimated_tokens_saved: usize,
+}
+
+impl CompactionPlan {
+    /// Returns `true` when one or more messages were selected for compaction.
+    #[must_use]
+    pub fn should_compact(&self) -> bool {
+        !self.messages_to_summarize.is_empty()
+    }
+}
+
+/// Plans a deterministic branch compaction selecting all oldest non-system, non-pinned
+/// messages before the most recent `config.keep_recent_turns` turns.
+///
+/// System messages (`Role::System`) and any message listed in `pinned_ids` are never
+/// selected for compaction.
+#[must_use]
+pub fn plan_branch_compaction(
+    path: &[&Message],
+    pinned_ids: &[MessageId],
+    config: &CompactionConfig,
+) -> CompactionPlan {
+    plan_compaction_internal(path, pinned_ids, None, config)
+}
+
+/// Plans a budget-targeted branch compaction that selects the minimal chronological prefix
+/// of oldest non-system, non-pinned messages (outside `config.keep_recent_turns`) needed to
+/// bring estimated occupancy under `config.target_utilization_pct` of `limit_tokens`.
+///
+/// If the active path already fits within the target utilization budget, no messages are
+/// selected (`should_compact() == false`).
+#[must_use]
+pub fn plan_branch_compaction_for_budget(
+    path: &[&Message],
+    pinned_ids: &[MessageId],
+    limit_tokens: usize,
+    config: &CompactionConfig,
+) -> CompactionPlan {
+    plan_compaction_internal(path, pinned_ids, Some(limit_tokens), config)
+}
+
+fn plan_compaction_internal(
+    path: &[&Message],
+    pinned_ids: &[MessageId],
+    budget_limit: Option<usize>,
+    config: &CompactionConfig,
+) -> CompactionPlan {
+    let pinned_set: HashSet<MessageId> = pinned_ids.iter().copied().collect();
+
+    let mut preserved_system_messages = Vec::new();
+    let mut preserved_pinned_messages = Vec::new();
+    let mut non_protected: Vec<(MessageId, usize)> = Vec::new();
+    let mut tokens_before = 0usize;
+
+    for msg in path {
+        let tok = estimate_message_tokens(msg);
+        tokens_before = tokens_before.saturating_add(tok);
+
+        if msg.role == Role::System {
+            preserved_system_messages.push(msg.id);
+        } else if pinned_set.contains(&msg.id) {
+            preserved_pinned_messages.push(msg.id);
+        } else {
+            non_protected.push((msg.id, tok));
+        }
+    }
+
+    let eligible_count = non_protected.len().saturating_sub(config.keep_recent_turns);
+    let min_needed = config.min_compact_messages.max(1);
+
+    if eligible_count < min_needed {
+        let preserved_recent_messages = non_protected.into_iter().map(|(id, _)| id).collect();
+        return CompactionPlan {
+            messages_to_summarize: Vec::new(),
+            preserved_system_messages,
+            preserved_pinned_messages,
+            preserved_recent_messages,
+            tokens_before,
+            tokens_to_compact: 0,
+            estimated_tokens_after: tokens_before,
+            estimated_tokens_saved: 0,
+        };
+    }
+
+    let select_count = match budget_limit {
+        None | Some(0) => eligible_count,
+        Some(limit) => {
+            let target_pct = sanitize_non_negative(config.target_utilization_pct).min(100.0);
+            let target_tokens = ((limit as f64) * (target_pct / 100.0)).floor() as usize;
+            if tokens_before <= target_tokens {
+                0
+            } else {
+                let mut compacted_tokens = 0usize;
+                let mut count = 0usize;
+                for &(_, tok) in non_protected.iter().take(eligible_count) {
+                    compacted_tokens = compacted_tokens.saturating_add(tok);
+                    count += 1;
+                    let projected = tokens_before
+                        .saturating_sub(compacted_tokens)
+                        .saturating_add(config.summary_token_reserve);
+                    if count >= min_needed && projected <= target_tokens {
+                        break;
+                    }
+                }
+                if count < min_needed { 0 } else { count }
+            }
+        }
+    };
+
+    let mut messages_to_summarize = Vec::with_capacity(select_count);
+    let mut tokens_to_compact = 0usize;
+    let mut preserved_recent_messages =
+        Vec::with_capacity(non_protected.len().saturating_sub(select_count));
+
+    for (idx, (id, tok)) in non_protected.into_iter().enumerate() {
+        if idx < select_count {
+            messages_to_summarize.push(id);
+            tokens_to_compact = tokens_to_compact.saturating_add(tok);
+        } else {
+            preserved_recent_messages.push(id);
+        }
+    }
+
+    let estimated_tokens_after = if messages_to_summarize.is_empty() {
+        tokens_before
+    } else {
+        tokens_before
+            .saturating_sub(tokens_to_compact)
+            .saturating_add(config.summary_token_reserve)
+    };
+    let estimated_tokens_saved = tokens_before.saturating_sub(estimated_tokens_after);
+
+    CompactionPlan {
+        messages_to_summarize,
+        preserved_system_messages,
+        preserved_pinned_messages,
+        preserved_recent_messages,
+        tokens_before,
+        tokens_to_compact,
+        estimated_tokens_after,
+        estimated_tokens_saved,
+    }
+}
+
+/// Formats a deterministic summarization prompt for the messages chosen by a [`CompactionPlan`].
+#[must_use]
+pub fn build_compaction_prompt(messages: &[&Message]) -> String {
+    let mut out = String::from(
+        "Summarize the following earlier conversation turns concisely so work can continue seamlessly. \
+         Organize into three sections: Key Decisions, Open Tasks, and Code/File References.\n\n",
+    );
+    for msg in messages {
+        out.push('[');
+        out.push_str(&msg.role.to_string());
+        out.push_str("]\n");
+        out.push_str(msg.content.trim());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// Generates a clean, deterministic title (`<= 52` characters) from the first user message.
+///
+/// Strips fenced code blocks, Markdown formatting, images, links, bare URLs, HTML tags,
+/// and conversational filler prefixes, then applies technical-aware Title Case and
+/// truncates cleanly on a word boundary.
+#[must_use]
+pub fn generate_auto_title(first_user_turn: &str) -> String {
+    generate_auto_title_with_max_chars(first_user_turn, DEFAULT_AUTO_TITLE_MAX_CHARS)
+}
+
+/// Same as [`generate_auto_title`] with a caller-specified maximum character length.
+#[must_use]
+pub fn generate_auto_title_with_max_chars(first_user_turn: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let without_fences = strip_fenced_code_blocks(first_user_turn);
+    let cleaned = clean_markdown_and_urls(&without_fences);
+    let candidate = pick_first_meaningful_segment(&cleaned);
+    let stripped_filler = strip_conversational_prefix(&candidate);
+
+    let raw_words: Vec<&str> = stripped_filler
+        .split_whitespace()
+        .map(trim_edge_punctuation)
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    if raw_words.is_empty() {
+        return truncate_chars_cleanly(FALLBACK_CONVERSATION_TITLE, max_chars);
+    }
+
+    let last_idx = raw_words.len().saturating_sub(1);
+    let titled_words: Vec<String> = raw_words
+        .iter()
+        .enumerate()
+        .map(|(idx, word)| format_title_word(word, idx == 0, idx == last_idx))
+        .collect();
+
+    assemble_title_within_limit(&titled_words, max_chars)
+}
+
+/// Spend tracking scope evaluated by [`SpendGuardrail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendScope {
+    Session,
+    Monthly,
+}
+
+/// Threshold evaluation outcome for [`SpendGuardrail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendStatus {
+    Ok,
+    SoftLimitReached,
+    HardLimitReached,
+}
+
+/// Configurable soft-warning and hard-cap USD spend limits.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpendGuardrail {
+    /// Soft warning limit in USD (e.g. `20.0` for 80% of a `$25` budget). `<= 0.0` disables soft warnings.
+    pub soft_limit_usd: f64,
+    /// Hard spend cap in USD (e.g. `25.0`). `<= 0.0` disables hard cap blocking.
+    pub hard_limit_usd: f64,
+}
+
+impl SpendGuardrail {
+    /// Creates a sanitized [`SpendGuardrail`], clamping negative/NaN values to `0.0`
+    /// and ensuring `soft_limit_usd <= hard_limit_usd` whenever a hard limit is enabled.
+    #[must_use]
+    pub fn new(soft_limit_usd: f64, hard_limit_usd: f64) -> Self {
+        let hard = sanitize_non_negative(hard_limit_usd);
+        let mut soft = sanitize_non_negative(soft_limit_usd);
+        if hard > 0.0 && soft > hard {
+            soft = hard;
+        }
+        Self {
+            soft_limit_usd: soft,
+            hard_limit_usd: hard,
+        }
+    }
+
+    /// Creates a guardrail from a total budget and soft-warning ratio (e.g. `0.80` for 80%).
+    #[must_use]
+    pub fn from_budget_ratio(budget_usd: f64, soft_ratio: f64) -> Self {
+        let hard = sanitize_non_negative(budget_usd);
+        let ratio = sanitize_non_negative(soft_ratio).min(1.0);
+        Self::new(hard * ratio, hard)
+    }
+
+    /// Evaluates current spend plus an optional projected next-turn cost against soft/hard limits.
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        scope: SpendScope,
+        current_spend_usd: f64,
+        projected_next_turn_usd: f64,
+    ) -> SpendEvaluation {
+        let current = sanitize_non_negative(current_spend_usd);
+        let next = sanitize_non_negative(projected_next_turn_usd);
+        let projected = current + next;
+        let status = self.classify_amount(projected);
+        self.build_evaluation(scope, current, projected, status, None)
+    }
+
+    /// Evaluates a spend transition from `previous_spend_usd` to `current_spend_usd`,
+    /// populating `newly_crossed` only when crossing upward into a higher threshold tier.
+    #[must_use]
+    pub fn evaluate_transition(
+        &self,
+        scope: SpendScope,
+        previous_spend_usd: f64,
+        current_spend_usd: f64,
+    ) -> SpendEvaluation {
+        let prev = sanitize_non_negative(previous_spend_usd);
+        let curr = sanitize_non_negative(current_spend_usd);
+        let prev_status = self.classify_amount(prev);
+        let curr_status = self.classify_amount(curr);
+        let newly_crossed = (curr_status > prev_status).then_some(curr_status);
+        self.build_evaluation(scope, curr, curr, curr_status, newly_crossed)
+    }
+
+    fn classify_amount(&self, amount_usd: f64) -> SpendStatus {
+        const EPSILON: f64 = 1e-9;
+        let hard = sanitize_non_negative(self.hard_limit_usd);
+        let soft = sanitize_non_negative(self.soft_limit_usd);
+
+        if hard > 0.0 && amount_usd + EPSILON >= hard {
+            SpendStatus::HardLimitReached
+        } else if soft > 0.0 && amount_usd + EPSILON >= soft {
+            SpendStatus::SoftLimitReached
+        } else {
+            SpendStatus::Ok
+        }
+    }
+
+    fn build_evaluation(
+        &self,
+        scope: SpendScope,
+        current_spend_usd: f64,
+        projected_spend_usd: f64,
+        status: SpendStatus,
+        newly_crossed: Option<SpendStatus>,
+    ) -> SpendEvaluation {
+        let hard = sanitize_non_negative(self.hard_limit_usd);
+        let soft = sanitize_non_negative(self.soft_limit_usd);
+        let utilization_pct = if hard > 0.0 {
+            (projected_spend_usd / hard) * 100.0
+        } else if soft > 0.0 {
+            (projected_spend_usd / soft) * 100.0
+        } else {
+            0.0
+        };
+        let remaining_before_hard_usd = if hard > 0.0 {
+            (hard - projected_spend_usd).max(0.0)
+        } else {
+            0.0
+        };
+
+        SpendEvaluation {
+            scope,
+            current_spend_usd,
+            projected_spend_usd,
+            soft_limit_usd: soft,
+            hard_limit_usd: hard,
+            utilization_pct,
+            remaining_before_hard_usd,
+            status,
+            should_warn: status != SpendStatus::Ok,
+            should_block: status == SpendStatus::HardLimitReached,
+            newly_crossed,
+        }
+    }
+}
+
+/// Detailed result of evaluating a [`SpendGuardrail`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpendEvaluation {
+    pub scope: SpendScope,
+    pub current_spend_usd: f64,
+    pub projected_spend_usd: f64,
+    pub soft_limit_usd: f64,
+    pub hard_limit_usd: f64,
+    pub utilization_pct: f64,
+    pub remaining_before_hard_usd: f64,
+    pub status: SpendStatus,
+    pub should_warn: bool,
+    pub should_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newly_crossed: Option<SpendStatus>,
+}
+
+/// Combined session + monthly spend guardrail evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CombinedSpendEvaluation {
+    pub session: SpendEvaluation,
+    pub monthly: SpendEvaluation,
+    /// Stricter of `session.status` and `monthly.status`.
+    pub effective_status: SpendStatus,
+    /// `true` if either session or monthly guardrail reached its hard limit.
+    pub should_block: bool,
+}
+
+/// Evaluates both session and monthly [`SpendGuardrail`]s simultaneously for a pending turn.
+#[must_use]
+pub fn evaluate_session_and_monthly_spend(
+    session_guardrail: &SpendGuardrail,
+    session_spend_usd: f64,
+    monthly_guardrail: &SpendGuardrail,
+    monthly_spend_usd: f64,
+    projected_next_turn_usd: f64,
+) -> CombinedSpendEvaluation {
+    let session = session_guardrail.evaluate(
+        SpendScope::Session,
+        session_spend_usd,
+        projected_next_turn_usd,
+    );
+    let monthly = monthly_guardrail.evaluate(
+        SpendScope::Monthly,
+        monthly_spend_usd,
+        projected_next_turn_usd,
+    );
+    let effective_status = session.status.max(monthly.status);
+    CombinedSpendEvaluation {
+        session,
+        monthly,
+        effective_status,
+        should_block: effective_status == SpendStatus::HardLimitReached,
+    }
+}
+
+fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
+    match attachment.kind {
+        AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
+        AttachmentKind::File | AttachmentKind::TextSnippet => {
+            let name_tokens = estimate_tokens(&attachment.name);
+            let content_tokens = usize::try_from(attachment.size_bytes / 4).unwrap_or(usize::MAX);
+            name_tokens.saturating_add(content_tokens)
+        }
+    }
+}
+
+fn sanitize_non_negative(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn strip_fenced_code_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            let rest_blank = trimmed
+                .get(count * fence_ch.len_utf8()..)
+                .is_some_and(|r| r.trim().is_empty());
+            if count >= fence_len && rest_blank {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 {
+                active_fence = Some((first, count));
+                continue;
+            }
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    out
+}
+
+fn clean_markdown_and_urls(input: &str) -> String {
+    // Pass 1: strip Markdown images `![alt](url)`, unwrap links `[label](url)` -> `label`,
+    // strip inline code `` `...` ``, and strip simple HTML tags `<...>`.
+    let mut stage1 = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Inline code span `` `...` ``: drop multi-word/statement snippets, keep clean short symbol names.
+        if chars[i] == '`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && chars[i + ticks] == '`' {
+                ticks += 1;
+            }
+            let body_start = i + ticks;
+            let mut j = body_start;
+            let mut found_close = None;
+            while j + ticks <= len {
+                if (0..ticks).all(|k| chars[j + k] == '`') {
+                    found_close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close_idx) = found_close {
+                let snippet: String = chars[body_start..close_idx].iter().collect();
+                let trimmed = snippet.trim();
+                let is_short_identifier = !trimmed.is_empty()
+                    && trimmed.chars().count() <= 24
+                    && !trimmed.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, '{' | '}' | ';' | '=' | '(' | ')')
+                    });
+                if is_short_identifier {
+                    stage1.push(' ');
+                    stage1.push_str(trimmed);
+                    stage1.push(' ');
+                } else {
+                    stage1.push(' ');
+                }
+                i = close_idx + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+
+        // Markdown image `![alt](url)` -> skip completely.
+        if chars[i] == '!'
+            && i + 1 < len
+            && chars[i + 1] == '['
+            && let Some(end_idx) = find_markdown_link_end(&chars, i + 1)
+        {
+            stage1.push(' ');
+            i = end_idx;
+            continue;
+        }
+
+        // Markdown link `[label](url)` -> keep `label`.
+        if chars[i] == '['
+            && let Some((label_end, full_end)) = find_markdown_link_parts(&chars, i)
+        {
+            for &ch in &chars[i + 1..label_end] {
+                stage1.push(ch);
+            }
+            stage1.push(' ');
+            i = full_end;
+            continue;
+        }
+
+        // Autolink `<https://...>` or HTML tag `<tag ...>`.
+        if chars[i] == '<'
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '>')
+            && close_rel <= 200
+        {
+            let inside: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+            let looks_like_tag_or_url = inside.starts_with("http://")
+                || inside.starts_with("https://")
+                || inside.starts_with('/')
+                || inside
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+            if looks_like_tag_or_url {
+                stage1.push(' ');
+                i = i + 1 + close_rel + 1;
+                continue;
+            }
+        }
+
+        stage1.push(chars[i]);
+        i += 1;
+    }
+
+    // Pass 2: strip per-line Markdown prefixes (headings, blockquotes, lists), emphasis
+    // markers, and bare URLs.
+    let mut lines_out = Vec::new();
+    for raw_line in stage1.lines() {
+        let mut line = raw_line.trim();
+        // Strip leading blockquotes and heading markers.
+        loop {
+            if let Some(rest) = line.strip_prefix('>') {
+                line = rest.trim_start();
+            } else if line.starts_with('#') {
+                line = line.trim_start_matches('#').trim_start();
+            } else {
+                break;
+            }
+        }
+        // Strip unordered or ordered list markers.
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim_start();
+        } else {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && let Some(after_digits) = line.get(digits..)
+                && let Some(rest) = after_digits
+                    .strip_prefix(". ")
+                    .or_else(|| after_digits.strip_prefix(") "))
+            {
+                line = rest.trim_start();
+            }
+        }
+
+        let mut kept_tokens = Vec::new();
+        for token in line.split_whitespace() {
+            let unwrapped = token.trim_matches(|c| matches!(c, '(' | ')' | '<' | '>' | '"' | '\''));
+            if looks_like_url(unwrapped) {
+                continue;
+            }
+            let cleaned_token = token.replace(['*', '~'], "");
+            let cleaned_token = strip_wrapping_underscores(&cleaned_token);
+            if !cleaned_token.is_empty() {
+                kept_tokens.push(cleaned_token.to_owned());
+            }
+        }
+
+        if !kept_tokens.is_empty() {
+            lines_out.push(kept_tokens.join(" "));
+        }
+    }
+
+    lines_out.join("\n")
+}
+
+fn find_markdown_link_end(chars: &[char], open_bracket: usize) -> Option<usize> {
+    find_markdown_link_parts(chars, open_bracket).map(|(_, full_end)| full_end)
+}
+
+fn find_markdown_link_parts(chars: &[char], open_bracket: usize) -> Option<(usize, usize)> {
+    let close_bracket_rel = chars
+        .get(open_bracket + 1..)?
+        .iter()
+        .position(|&c| c == ']')?;
+    let close_bracket = open_bracket + 1 + close_bracket_rel;
+    if chars.get(close_bracket + 1) != Some(&'(') {
+        return None;
+    }
+    let close_paren_rel = chars
+        .get(close_bracket + 2..)?
+        .iter()
+        .position(|&c| c == ')')?;
+    Some((close_bracket, close_bracket + 2 + close_paren_rel + 1))
+}
+
+fn looks_like_url(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("www.")
+}
+
+fn strip_wrapping_underscores(token: &str) -> &str {
+    if token.starts_with('_') && token.ends_with('_') {
+        let stripped = token.trim_matches('_');
+        if !stripped.is_empty() {
+            return stripped;
+        }
+    }
+    token
+}
+
+fn pick_first_meaningful_segment(cleaned: &str) -> String {
+    let Some(first_line) = cleaned.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    // Prefer the first sentence when the line contains multiple sentences.
+    for (idx, ch) in first_line.char_indices() {
+        if matches!(ch, '.' | '?' | '!') {
+            let next_is_space = first_line
+                .get(idx + ch.len_utf8()..)
+                .is_some_and(|r| r.starts_with(char::is_whitespace));
+            if next_is_space {
+                let prefix = first_line.get(..idx).unwrap_or("").trim();
+                if prefix.split_whitespace().count() >= 3 {
+                    return prefix.to_owned();
+                }
+            }
+        }
+    }
+    first_line.to_owned()
+}
+
+fn strip_conversational_prefix(text: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "please help me ",
+        "help me to ",
+        "help me ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "i need you to ",
+        "i want you to ",
+        "please ",
+        "hey, ",
+        "hi, ",
+        "hello, ",
+        "hey ",
+        "hi ",
+        "hello ",
+    ];
+
+    let mut current = text.trim();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut stripped_any = false;
+        for prefix in PREFIXES {
+            if lower.starts_with(prefix)
+                && let Some(rest) = current.get(prefix.len()..)
+            {
+                let rest_trimmed = rest.trim_start();
+                if !rest_trimmed.is_empty() {
+                    current = rest_trimmed;
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    current.to_owned()
+}
+
+fn trim_edge_punctuation(word: &str) -> &str {
+    word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    })
+}
+
+fn format_title_word(word: &str, is_first: bool, is_last: bool) -> String {
+    const KNOWN_BRANDS: &[(&str, &str)] = &[
+        ("api", "API"),
+        ("apis", "APIs"),
+        ("sql", "SQL"),
+        ("sqlite", "SQLite"),
+        ("postgresql", "PostgreSQL"),
+        ("postgres", "Postgres"),
+        ("http", "HTTP"),
+        ("https", "HTTPS"),
+        ("json", "JSON"),
+        ("yaml", "YAML"),
+        ("toml", "TOML"),
+        ("html", "HTML"),
+        ("css", "CSS"),
+        ("svg", "SVG"),
+        ("cli", "CLI"),
+        ("cpu", "CPU"),
+        ("gpu", "GPU"),
+        ("gpui", "GPUI"),
+        ("mcp", "MCP"),
+        ("llm", "LLM"),
+        ("llms", "LLMs"),
+        ("url", "URL"),
+        ("urls", "URLs"),
+        ("uuid", "UUID"),
+        ("utf", "UTF"),
+        ("utf-8", "UTF-8"),
+        ("github", "GitHub"),
+        ("typescript", "TypeScript"),
+        ("javascript", "JavaScript"),
+        ("oauth", "OAuth"),
+        ("tls", "TLS"),
+        ("ssh", "SSH"),
+        ("jwt", "JWT"),
+        ("wasm", "WASM"),
+        ("rest", "REST"),
+        ("grpc", "gRPC"),
+        ("crud", "CRUD"),
+        ("rag", "RAG"),
+        ("fts", "FTS"),
+        ("rss", "RSS"),
+        ("fps", "FPS"),
+        ("ui", "UI"),
+        ("ux", "UX"),
+        ("ai", "AI"),
+        ("ci", "CI"),
+        ("cd", "CD"),
+        ("pr", "PR"),
+        ("os", "OS"),
+        ("io", "I/O"),
+        ("tcp", "TCP"),
+        ("udp", "UDP"),
+        ("dns", "DNS"),
+        ("rpc", "RPC"),
+        ("lcs", "LCS"),
+        ("bpe", "BPE"),
+        ("ast", "AST"),
+    ];
+
+    const MINOR_WORDS: &[&str] = &[
+        "a", "an", "the", "and", "or", "but", "for", "nor", "of", "in", "on", "at", "to", "by",
+        "with", "from", "as", "into", "via", "vs", "per",
+    ];
+
+    let lower = word.to_ascii_lowercase();
+    for &(key, canonical) in KNOWN_BRANDS {
+        if lower == key {
+            return canonical.to_owned();
+        }
+    }
+
+    // Preserve intentional camelCase / PascalCase / path identifiers (e.g. `ConversationTree`, `src/diff.rs`).
+    let has_internal_upper = word.chars().skip(1).any(char::is_uppercase);
+    let is_code_like = word.contains("::") || word.contains('/') || word.contains('_');
+    if has_internal_upper || is_code_like {
+        return word.to_owned();
+    }
+
+    if !is_first && !is_last && MINOR_WORDS.contains(&lower.as_str()) {
+        return lower;
+    }
+
+    capitalize_word(&lower)
+}
+
+fn capitalize_word(lower: &str) -> String {
+    let mut chars = lower.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(lower.len());
+    for upper in first.to_uppercase() {
+        out.push(upper);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn assemble_title_within_limit(words: &[String], max_chars: usize) -> String {
+    let joined = words.join(" ");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+
+    // Fit as many whole words as possible within `max_chars - 1` + ellipsis (`…`),
+    // dropping dangling trailing minor prepositions/conjunctions.
+    let mut chosen: Vec<&str> = Vec::new();
+    let mut current_chars = 0usize;
+    let budget_with_ellipsis = max_chars.saturating_sub(1);
+
+    for word in words {
+        let w_len = word.chars().count();
+        let added = if chosen.is_empty() { w_len } else { w_len + 1 };
+        if current_chars.saturating_add(added) <= budget_with_ellipsis {
+            chosen.push(word.as_str());
+            current_chars = current_chars.saturating_add(added);
+        } else {
+            break;
+        }
+    }
+
+    const TRAILING_MINOR: &[&str] = &[
+        "a", "an", "the", "and", "or", "but", "for", "of", "in", "on", "at", "to", "by", "with",
+        "from", "as", "into", "via",
+    ];
+    while chosen.len() > 1
+        && chosen
+            .last()
+            .is_some_and(|w| TRAILING_MINOR.contains(&w.to_ascii_lowercase().as_str()))
+    {
+        chosen.pop();
+    }
+
+    if chosen.is_empty() {
+        return truncate_chars_cleanly(&joined, max_chars);
+    }
+
+    let mut result = chosen.join(" ");
+    if result.chars().count() < max_chars {
+        result.push('…');
+    }
+    result
+}
+
+fn truncate_chars_cleanly(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
