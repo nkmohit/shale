@@ -10,14 +10,21 @@
 //! never include secret values.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use shale_core::{CoreError, CoreResult, SecretKey, SecretStore};
 
+use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
 /// Service name under which all Shale secrets are registered with the OS keychain.
 pub const KEYCHAIN_SERVICE: &str = "shale";
+
+/// Default upper bound for the background OS keychain availability probe before
+/// falling back to volatile in-memory storage.
+pub const DEFAULT_KEYCHAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn unavailable(msg: impl Into<String>) -> CoreError {
     CoreError::SecretStoreUnavailable(msg.into())
@@ -189,4 +196,464 @@ pub fn default_secret_store() -> StoreResult<Arc<dyn SecretStore>> {
             "built without the `system-keyring` feature".to_owned(),
         ))
     }
+}
+
+/// Active storage backend behind a resolved [`SecretStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretBackendStatus {
+    /// OS-managed persistent keychain (macOS Keychain, Windows Credential
+    /// Manager, or Linux Secret Service / kernel keyutils).
+    Keychain,
+    /// Volatile process-local in-memory fallback whose entries vanish on exit.
+    VolatileMemory {
+        /// Human-readable reason the OS keychain could not be used.
+        reason: String,
+    },
+}
+
+impl SecretBackendStatus {
+    /// Returns `true` when credentials are persisted by the OS keychain.
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        matches!(self, Self::Keychain)
+    }
+
+    /// Returns `true` when credentials live only in volatile process memory.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        !self.is_persistent()
+    }
+
+    /// Short human-readable backend label suitable for UI display and logs.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Keychain => "OS Keychain",
+            Self::VolatileMemory { .. } => "Volatile Memory (session-only)",
+        }
+    }
+
+    /// Underlying reason for falling back to volatile memory, if applicable.
+    #[must_use]
+    pub fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::Keychain => None,
+            Self::VolatileMemory { reason } => Some(reason.as_str()),
+        }
+    }
+
+    /// Actionable user-facing warning message when credentials are volatile.
+    #[must_use]
+    pub fn warning_message(&self) -> Option<String> {
+        match self {
+            Self::Keychain => None,
+            Self::VolatileMemory { reason } => Some(format!(
+                "OS keychain is unavailable ({reason}). API keys saved in Shale will stay in volatile memory for this session only and will be lost on restart. Set provider environment variables (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent headless configuration."
+            )),
+        }
+    }
+}
+
+/// A resolved [`SecretStore`] paired with its explicit [`SecretBackendStatus`].
+#[derive(Clone)]
+pub struct ResolvedSecretStore {
+    store: Arc<dyn SecretStore>,
+    status: SecretBackendStatus,
+}
+
+impl ResolvedSecretStore {
+    /// Pairs a [`SecretStore`] implementation with its backend status.
+    #[must_use]
+    pub fn new(store: Arc<dyn SecretStore>, status: SecretBackendStatus) -> Self {
+        Self { store, status }
+    }
+
+    /// Returns a reference to the underlying [`SecretStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn SecretStore> {
+        &self.store
+    }
+
+    /// Consumes `self`, returning the underlying [`SecretStore`].
+    #[must_use]
+    pub fn into_store(self) -> Arc<dyn SecretStore> {
+        self.store
+    }
+
+    /// Returns the resolved [`SecretBackendStatus`].
+    #[must_use]
+    pub fn status(&self) -> &SecretBackendStatus {
+        &self.status
+    }
+
+    /// Returns `true` when backed by a persistent OS keychain.
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        self.status.is_persistent()
+    }
+
+    /// Returns `true` when backed by volatile in-memory storage.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        self.status.is_volatile()
+    }
+}
+
+impl std::fmt::Debug for ResolvedSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSecretStore")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+enum ProbeState {
+    Pending {
+        started_at: Instant,
+    },
+    Resolved {
+        backend: Arc<dyn SecretStore>,
+        status: SecretBackendStatus,
+    },
+}
+
+struct ProbeInner {
+    state: Mutex<ProbeState>,
+    ready: Condvar,
+    fallback: Arc<MemorySecretStore>,
+    timeout: Duration,
+}
+
+/// Non-blocking [`SecretStore`] handle that probes the OS keychain on a
+/// background thread with a bounded timeout, falling back transparently to
+/// [`MemorySecretStore`] without ever stalling UI startup.
+pub struct DeferredSecretStore {
+    inner: Arc<ProbeInner>,
+}
+
+impl DeferredSecretStore {
+    /// Spawns a background OS keychain availability probe using
+    /// [`DEFAULT_KEYCHAIN_PROBE_TIMEOUT`] and returns immediately.
+    #[must_use]
+    pub fn spawn_probe() -> Arc<Self> {
+        Self::spawn_probe_with_timeout(DEFAULT_KEYCHAIN_PROBE_TIMEOUT)
+    }
+
+    /// Spawns a background OS keychain availability probe bounded by `timeout`
+    /// and returns immediately.
+    #[must_use]
+    pub fn spawn_probe_with_timeout(timeout: Duration) -> Arc<Self> {
+        Self::from_probe_fn(timeout, default_secret_store)
+    }
+
+    /// Spawns a background probe running `probe_fn`, bounded by `timeout`, and
+    /// returns immediately without blocking the caller.
+    #[must_use]
+    pub fn from_probe_fn<F>(timeout: Duration, probe_fn: F) -> Arc<Self>
+    where
+        F: FnOnce() -> StoreResult<Arc<dyn SecretStore>> + Send + 'static,
+    {
+        let fallback = Arc::new(MemorySecretStore::new());
+        let inner = Arc::new(ProbeInner {
+            state: Mutex::new(ProbeState::Pending {
+                started_at: Instant::now(),
+            }),
+            ready: Condvar::new(),
+            fallback,
+            timeout,
+        });
+
+        let bg = Arc::clone(&inner);
+        let spawned = thread::Builder::new()
+            .name("shale-keychain-probe".to_owned())
+            .spawn(move || {
+                let outcome = probe_fn();
+                let mut guard = bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                // Only settle if a caller has not already timed out and locked in
+                // the volatile fallback, preventing silent split-brain writes.
+                if matches!(*guard, ProbeState::Pending { .. }) {
+                    *guard = match outcome {
+                        Ok(store) => ProbeState::Resolved {
+                            backend: store,
+                            status: SecretBackendStatus::Keychain,
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "OS keychain unavailable; falling back to volatile in-memory secret store"
+                            );
+                            ProbeState::Resolved {
+                                backend: Arc::clone(&bg.fallback) as Arc<dyn SecretStore>,
+                                status: SecretBackendStatus::VolatileMemory {
+                                    reason: err.to_string(),
+                                },
+                            }
+                        }
+                    };
+                    bg.ready.notify_all();
+                }
+            });
+
+        if let Err(err) = spawned {
+            let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = ProbeState::Resolved {
+                backend: Arc::clone(&inner.fallback) as Arc<dyn SecretStore>,
+                status: SecretBackendStatus::VolatileMemory {
+                    reason: format!("failed to spawn keychain probe thread: {err}"),
+                },
+            };
+            inner.ready.notify_all();
+        }
+
+        Arc::new(Self { inner })
+    }
+
+    /// Constructs an already-settled volatile [`DeferredSecretStore`].
+    #[must_use]
+    pub fn volatile(reason: impl Into<String>) -> Arc<Self> {
+        let fallback = Arc::new(MemorySecretStore::new());
+        let inner = Arc::new(ProbeInner {
+            state: Mutex::new(ProbeState::Resolved {
+                backend: Arc::clone(&fallback) as Arc<dyn SecretStore>,
+                status: SecretBackendStatus::VolatileMemory {
+                    reason: reason.into(),
+                },
+            }),
+            ready: Condvar::new(),
+            fallback,
+            timeout: Duration::ZERO,
+        });
+        Arc::new(Self { inner })
+    }
+
+    /// Non-blocking status check: returns `Some(status)` once the probe has
+    /// completed or exceeded its timeout, or `None` while still probing.
+    #[must_use]
+    pub fn try_status(&self) -> Option<SecretBackendStatus> {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            ProbeState::Resolved { status, .. } => Some(status.clone()),
+            ProbeState::Pending { started_at } if started_at.elapsed() >= self.inner.timeout => {
+                let status = self.settle_timeout_locked(&mut guard);
+                Some(status)
+            }
+            ProbeState::Pending { .. } => None,
+        }
+    }
+
+    /// Returns `true` if the background probe has already settled.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.try_status().is_some()
+    }
+
+    /// Blocks the calling worker thread until the probe settles or its
+    /// configured timeout elapses, returning the resolved [`SecretBackendStatus`].
+    ///
+    /// Call only from a background/blocking thread, never from the UI thread.
+    #[must_use]
+    pub fn wait_status(&self) -> SecretBackendStatus {
+        let (_, status) = self.wait_resolved_pair();
+        status
+    }
+
+    /// Waits up to `max_wait` for the probe to settle without prematurely
+    /// forcing a fallback before the probe's own configured timeout expires.
+    #[must_use]
+    pub fn wait_status_timeout(&self, max_wait: Duration) -> Option<SecretBackendStatus> {
+        let wait_deadline = Instant::now() + max_wait;
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                ProbeState::Resolved { status, .. } => return Some(status.clone()),
+                ProbeState::Pending { started_at } => {
+                    let probe_deadline = *started_at + self.inner.timeout;
+                    let now = Instant::now();
+                    if now >= probe_deadline {
+                        return Some(self.settle_timeout_locked(&mut guard));
+                    }
+                    if now >= wait_deadline {
+                        return None;
+                    }
+                    let remaining = wait_deadline
+                        .min(probe_deadline)
+                        .saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .inner
+                        .ready
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+            }
+        }
+    }
+
+    fn wait_resolved_pair(&self) -> (Arc<dyn SecretStore>, SecretBackendStatus) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                ProbeState::Resolved { backend, status } => {
+                    return (Arc::clone(backend), status.clone());
+                }
+                ProbeState::Pending { started_at } => {
+                    let probe_deadline = *started_at + self.inner.timeout;
+                    let now = Instant::now();
+                    if now >= probe_deadline {
+                        let status = self.settle_timeout_locked(&mut guard);
+                        return (
+                            Arc::clone(&self.inner.fallback) as Arc<dyn SecretStore>,
+                            status,
+                        );
+                    }
+                    let remaining = probe_deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .inner
+                        .ready
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+            }
+        }
+    }
+
+    fn settle_timeout_locked(&self, guard: &mut ProbeState) -> SecretBackendStatus {
+        let reason = format!(
+            "OS keychain probe timed out after {} ms",
+            self.inner.timeout.as_millis()
+        );
+        tracing::warn!(reason = %reason, "falling back to volatile in-memory secret store");
+        let status = SecretBackendStatus::VolatileMemory { reason };
+        *guard = ProbeState::Resolved {
+            backend: Arc::clone(&self.inner.fallback) as Arc<dyn SecretStore>,
+            status: status.clone(),
+        };
+        self.inner.ready.notify_all();
+        status
+    }
+
+    /// Resolves into a [`ResolvedSecretStore`] once the background probe completes
+    /// or reaches its timeout.
+    #[must_use]
+    pub fn wait_resolved(&self) -> ResolvedSecretStore {
+        let (store, status) = self.wait_resolved_pair();
+        ResolvedSecretStore::new(store, status)
+    }
+}
+
+impl std::fmt::Debug for DeferredSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.try_status();
+        f.debug_struct("DeferredSecretStore")
+            .field(
+                "status",
+                &status
+                    .as_ref()
+                    .map_or("Pending", SecretBackendStatus::label),
+            )
+            .finish()
+    }
+}
+
+impl SecretStore for DeferredSecretStore {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        let (backend, _) = self.wait_resolved_pair();
+        backend.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        let (backend, _) = self.wait_resolved_pair();
+        backend.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        let (backend, _) = self.wait_resolved_pair();
+        backend.delete(account)
+    }
+}
+
+/// Probes OS keychain health on a background thread with a bounded `timeout`,
+/// returning a [`ResolvedSecretStore`] with explicit [`SecretBackendStatus`].
+#[must_use]
+pub fn probe_secret_store_with_timeout(timeout: Duration) -> ResolvedSecretStore {
+    let deferred = DeferredSecretStore::spawn_probe_with_timeout(timeout);
+    deferred.wait_resolved()
+}
+
+/// Summary returned by [`checkpoint_store_wal`] after running
+/// `PRAGMA wal_checkpoint(TRUNCATE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointReport {
+    /// Non-zero if another database reader prevented full checkpointing.
+    pub busy: i64,
+    /// Number of modified frames in the WAL log.
+    pub log_frames: i64,
+    /// Number of WAL frames written back into the main database file.
+    pub checkpointed_frames: i64,
+}
+
+/// Flushes and truncates the SQLite WAL file (`PRAGMA wal_checkpoint(TRUNCATE)`)
+/// so a clean application exit leaves no uncheckpointed WAL frames on disk.
+///
+/// For in-memory stores this is a no-op returning zeroed counts.
+pub fn checkpoint_store_wal(store: &Store) -> StoreResult<WalCheckpointReport> {
+    if store.path().is_none() {
+        return Ok(WalCheckpointReport {
+            busy: 0,
+            log_frames: 0,
+            checkpointed_frames: 0,
+        });
+    }
+    store.with_conn(|conn| {
+        let (busy, log_frames, checkpointed_frames) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(WalCheckpointReport {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    })
+}
+
+/// Executes a lightweight SQLite structural integrity check (`PRAGMA quick_check(1)`).
+pub fn quick_check_store(store: &Store) -> StoreResult<()> {
+    store.with_conn(|conn| {
+        let status: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if status.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StoreError::corrupt("sqlite_quick_check", status))
+        }
+    })
+}
+
+/// Returns `true` when `err` indicates on-disk SQLite corruption or a non-SQLite file
+/// (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or [`StoreError::Corrupt`]).
+#[must_use]
+pub fn is_corrupt_store_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::Corrupt { .. } => true,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _)) => matches!(
+            ffi_err.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `err` indicates the SQLite file is locked/busy (`SQLITE_BUSY` /
+/// `SQLITE_LOCKED`), which should be surfaced as an actionable error rather than quarantined.
+#[must_use]
+pub fn is_locked_store_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _))
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
