@@ -48,7 +48,7 @@ impl ShaleRootView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .pb(px(8.))
+                .pb(px(3.))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -67,7 +67,7 @@ impl ShaleRootView {
                 })
         };
 
-        // 1. Model Parameters
+        // 1. Model Parameters (compact so full Branch Map sits above the fold at 900px height)
         let effort_btn =
             |label: &'static str, target: Option<ReasoningEffort>, cx: &mut Context<Self>| {
                 let active = effort == target;
@@ -75,7 +75,7 @@ impl ShaleRootView {
                     .id(gpui_kit::SharedString::from(format!("effort-{label}")))
                     .cursor_pointer()
                     .flex_1()
-                    .h(px(22.))
+                    .h(px(20.))
                     .rounded(px(4.))
                     .flex()
                     .items_center()
@@ -101,27 +101,27 @@ impl ShaleRootView {
 
         let params_section = v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(6.))
             .border_b_1()
             .border_color(p.border_subtle)
             .child(section_header("MODEL PARAMETERS", None))
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(
                         h_flex()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(11.5))
                                     .text_color(p.muted_foreground)
                                     .child("Temperature"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(11.5))
                                     .font_family(mono.clone())
                                     .text_color(p.foreground)
                                     .child(format!("{temp:.2}")),
@@ -131,19 +131,19 @@ impl ShaleRootView {
             )
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(
                         h_flex()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(11.5))
                                     .text_color(p.muted_foreground)
                                     .child("Top-p"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(11.5))
                                     .font_family(mono.clone())
                                     .text_color(p.foreground)
                                     .child(format!("{top_p:.2}")),
@@ -157,12 +157,12 @@ impl ShaleRootView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .text_color(p.muted_foreground)
                             .child("Max tokens"),
                     )
                     .child(
-                        div().w(px(96.)).child(
+                        div().w(px(90.)).child(
                             Input::new(&self.max_tokens_input)
                                 .id("inspector-max-tokens")
                                 .small()
@@ -171,17 +171,20 @@ impl ShaleRootView {
                     ),
             )
             .child(
-                v_flex()
-                    .gap(px(5.))
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .text_color(p.muted_foreground)
-                            .child("Reasoning effort"),
+                            .child("Reasoning"),
                     )
                     .child(
                         h_flex()
-                            .h(px(26.))
+                            .w(px(184.))
+                            .h(px(24.))
                             .p(px(2.))
                             .gap(px(2.))
                             .rounded(px(6.))
@@ -193,37 +196,45 @@ impl ShaleRootView {
                     ),
             )
             .child(
-                v_flex()
-                    .gap(px(4.))
+                h_flex()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(p.muted)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(p.muted_foreground)
-                            .child("System prompt"),
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.tertiary)
+                            .flex_shrink_0()
+                            .child("System:"),
                     )
                     .child(
                         div()
-                            .p(px(8.))
-                            .rounded(px(6.))
-                            .bg(p.muted)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
                             .text_color(p.muted_foreground)
-                            .line_clamp(3)
                             .child(system_prompt.to_owned()),
                     ),
             );
 
-        // 2. Session Usage
+        // 2. Session Usage (Uncached Input + Cached Input + Output = Total Tokens)
         let usage = self
             .state
             .active_tree
             .as_ref()
             .map(shale_core::ConversationTree::active_path_usage)
             .unwrap_or_default();
-        let total_tokens = usage.total_tokens();
+        let cached_in = usage.cached_tokens.min(usage.input_tokens);
+        let uncached_in = usage.input_tokens.saturating_sub(cached_in);
+        let output_tok = usage.output_tokens;
+        let total_tokens = uncached_in + cached_in + output_tok;
         let session_cost = estimate_cost_for_model(
             self.state.active_provider,
             &self.state.active_model_id,
@@ -235,27 +246,29 @@ impl ShaleRootView {
             .active_model_info()
             .map_or(200_000, |m| u64::from(m.context_window));
         let ctx_pct = ((total_tokens as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
-        let uncached_in = usage.input_tokens.saturating_sub(usage.cached_tokens);
         let bar_denom = total_tokens.max(1) as f32;
         let in_ratio = (uncached_in as f32 / bar_denom).clamp(0.0, 1.0);
-        let out_ratio = (usage.output_tokens as f32 / bar_denom).clamp(0.0, 1.0);
-        let cache_ratio = (usage.cached_tokens as f32 / bar_denom).clamp(0.0, 1.0);
+        let cache_ratio = (cached_in as f32 / bar_denom).clamp(0.0, 1.0);
+        let out_ratio = (output_tok as f32 / bar_denom).clamp(0.0, 1.0);
 
         let usage_section = v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(5.))
             .border_b_1()
             .border_color(p.border_subtle)
-            .child(section_header("SESSION USAGE", None))
+            .child(section_header(
+                "SESSION USAGE",
+                Some(format!("{ctx_pct:.1}% of {}k", ctx_window / 1000)),
+            ))
             .child(
                 h_flex()
                     .items_baseline()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(17.))
                             .font_family(mono.clone())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
@@ -263,7 +276,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.))
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
                             .child(format_usd(session_cost)),
@@ -277,57 +290,41 @@ impl ShaleRootView {
                     .bg(p.border_subtle)
                     .overflow_hidden()
                     .child(div().h_full().w(relative(in_ratio)).bg(p.primary))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(out_ratio))
-                            .bg(p.primary.opacity(0.55)),
-                    )
-                    .child(div().h_full().w(relative(cache_ratio)).bg(p.success)),
+                    .child(div().h_full().w(relative(cache_ratio)).bg(p.success))
+                    .child(div().h_full().w(relative(out_ratio)).bg(p.info)),
             )
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(usage_legend_row(
-                        "Input",
-                        format_number(usage.input_tokens),
+                        "Uncached input",
+                        format_number(uncached_in),
                         p.primary,
                         p,
                         mono.clone(),
                     ))
                     .child(usage_legend_row(
-                        "Output",
-                        format_number(usage.output_tokens),
-                        p.primary.opacity(0.55),
+                        "Cached input",
+                        format_number(cached_in),
+                        p.success,
                         p,
                         mono.clone(),
                     ))
                     .child(usage_legend_row(
-                        "Cached",
-                        format_number(usage.cached_tokens),
-                        p.success,
+                        "Output",
+                        format_number(output_tok),
+                        p.info,
                         p,
                         mono.clone(),
-                    )),
-            )
-            .child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(11.))
-                    .font_family(mono.clone())
-                    .text_color(p.tertiary)
-                    .child(format!(
-                        "{ctx_pct:.1}% of {}k context window",
-                        ctx_window / 1000
                     )),
             );
 
         // 3. MCP Servers
         let mut mcp_section = v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .gap(px(6.))
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(3.))
             .border_b_1()
             .border_color(p.border_subtle)
             .child(section_header(
@@ -353,7 +350,7 @@ impl ShaleRootView {
             let name = cfg.name.clone();
             mcp_section = mcp_section.child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(25.))
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -365,14 +362,14 @@ impl ShaleRootView {
                             .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.))
                                     .text_color(p.foreground)
                                     .truncate()
                                     .child(name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(10.5))
                                     .font_family(mono.clone())
                                     .text_color(p.tertiary)
                                     .child(tool_text),
@@ -413,9 +410,9 @@ impl ShaleRootView {
         let mut branch_section =
             v_flex()
                 .w_full()
-                .px(px(16.))
-                .py(px(14.))
-                .gap(px(3.))
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(2.))
                 .child(section_header(
                     "BRANCH MAP",
                     Some(if fork_count == 1 {
@@ -449,15 +446,31 @@ impl ShaleRootView {
                 branch_section = branch_section.child(
                     div()
                         .id(("branch-map-node", idx))
+                        .relative()
                         .cursor_pointer()
-                        .h(px(24.))
+                        .h(px(22.))
                         .pl(px(indent))
-                        .pr(px(6.))
+                        .pr(px(4.))
                         .rounded(px(5.))
                         .hover(|s| s.bg(p.sidebar_hover))
                         .flex()
                         .items_center()
-                        .gap(px(7.))
+                        .gap(px(6.))
+                        .when(node.depth > 0, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(px((indent - 9.0).max(2.0)))
+                                    .top(px(0.))
+                                    .bottom(px(0.))
+                                    .w(px(1.))
+                                    .bg(if is_active {
+                                        p.primary.opacity(0.55)
+                                    } else {
+                                        p.border
+                                    }),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(cid) = conv_id {
                                 this.select_branch_node(cid, node_id, cx);

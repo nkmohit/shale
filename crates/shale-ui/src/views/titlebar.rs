@@ -163,7 +163,7 @@ impl ShaleRootView {
                         .gap(px(5.))
                         .text_size(px(11.))
                         .font_family(mono.clone())
-                        .text_color(p.tertiary)
+                        .text_color(p.muted_foreground)
                         .child(format!("{:.0} MB", perf.rss_mb))
                         .child(div().text_color(p.border).child("·"))
                         .child(format!("{:.0} fps", perf.fps)),

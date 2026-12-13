@@ -38,7 +38,7 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let view = cx.entity();
         let row_style = StyleRefinement::default().px(px(0.)).pb(px(0.));
-        let list_style = StyleRefinement::default().pt(px(0.)).pb(px(12.));
+        let list_style = StyleRefinement::default().pt(px(12.)).pb(px(12.));
 
         let scroller = MessageScroller::new(
             "shale-message-scroller",
@@ -379,68 +379,16 @@ fn render_message_row(
             })
     });
 
-    // Body content: flat prose for user or rich TextView Markdown for assistant
-    let body_el = if is_user {
-        div()
-            .w_full()
-            .text_size(px(14.))
-            .line_height(px(22.))
-            .text_color(p.foreground)
-            .child(msg.content.clone())
-            .into_any_element()
-    } else {
-        let md_style = build_markdown_style(p);
-        let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
-        let md_view = TextView::markdown(md_id, msg.content.clone())
-            .style(md_style)
-            .selectable(true)
-            .stream_fade(is_streaming)
-            .code_block_actions(|block, _, cx| {
-                let code = block.code();
-                let lang = block
-                    .lang()
-                    .map(|l| l.to_lowercase())
-                    .unwrap_or_else(|| "text".into());
-                let p = ShalePalette::from_app(cx);
-                let mono = cx.theme().mono_font_family.clone();
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_family(mono)
-                            .text_color(p.tertiary)
-                            .child(lang),
-                    )
-                    .child(
-                        Button::new("copy-code-block")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Copy)
-                            .label("Copy")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    code.to_string(),
-                                ));
-                            }),
-                    )
-            });
-
-        v_flex()
-            .w_full()
-            .gap(px(4.))
-            .child(md_view)
-            .when(is_streaming, |this| {
-                this.child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().w(px(2.)).h(px(15.)).rounded(px(1.)).bg(p.primary)),
-                )
-            })
-            .into_any_element()
-    };
+    // Body content: render both user and assistant messages via TextView Markdown
+    // so inline code spans (`crates/shale-core/Cargo.toml`) render cleanly without raw backticks.
+    let md_style = build_markdown_style(p);
+    let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
+    let body_el = TextView::markdown(md_id, msg.content.clone())
+        .style(md_style)
+        .selectable(true)
+        .stream_fade(is_assistant && is_streaming)
+        .code_block_actions(code_block_copy_actions)
+        .into_any_element();
 
     // Error banner if message failed
     let error_banner = match &msg.status {
@@ -767,22 +715,12 @@ fn render_tool_call_card(
                 .child(state_tag),
         )
         .child(
-            // Pretty JSON arguments inset
-            div().p(px(10.)).child(
-                div()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(6.))
-                    .bg(p.muted)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(px(12.))
-                    .font_family(mono.clone())
-                    .line_height(px(18.))
-                    .text_color(p.foreground)
-                    .child(pretty_args),
-            ),
+            // Syntax-colored pretty JSON arguments inset (no leading blank line)
+            div()
+                .px(px(10.))
+                .pt(px(8.))
+                .pb(px(10.))
+                .child(render_syntax_json_box(&pretty_args, p, mono.clone())),
         )
         .when(is_pending, |this| {
             this.child(
@@ -952,16 +890,128 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
     .h(px(14.))
 }
 
-/// Builds Shale's [`TextViewStyle`] with scrollable code blocks, adaptive tables, and tight headings.
+/// Shared corner action bar for Markdown fenced code blocks (`lang` pill + `Copy` button).
+pub fn code_block_copy_actions(
+    block: &gpui_kit::base::text::CodeBlock,
+    _window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let code = block.code();
+    let lang = block
+        .lang()
+        .map(|l| l.to_lowercase())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "code".into());
+    let p = ShalePalette::from_app(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    h_flex()
+        .gap(px(6.))
+        .items_center()
+        .px(px(4.))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_family(mono)
+                .text_color(p.muted_foreground)
+                .child(lang),
+        )
+        .child(
+            Button::new("copy-code-block")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .label("Copy")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.to_string()));
+                }),
+        )
+}
+
+/// Renders pretty-printed JSON with clean Shale syntax colors and zero leading blank line.
+fn render_syntax_json_box(
+    json_text: &str,
+    p: ShalePalette,
+    mono: SharedString,
+) -> impl IntoElement {
+    let mut box_el = v_flex()
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(p.muted)
+        .border_1()
+        .border_color(p.border_subtle)
+        .font_family(mono)
+        .text_size(px(12.))
+        .line_height(px(17.));
+
+    for line in json_text.trim().lines() {
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let trimmed = line.trim_start();
+
+        let line_el = if let Some(rest) = trimmed.strip_prefix('"')
+            && let Some(colon_idx) = rest.find("\":")
+        {
+            let key = &trimmed[..colon_idx + 2];
+            let after_colon = &trimmed[colon_idx + 3..];
+            let val_trimmed = after_colon.trim_start();
+            let (val_core, trailing_comma) = match val_trimmed.strip_suffix(',') {
+                Some(core) => (core, ","),
+                None => (val_trimmed, ""),
+            };
+            let val_color = if val_core.starts_with('"') {
+                p.syntax_string
+            } else if val_core.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                || val_core == "true"
+                || val_core == "false"
+                || val_core == "null"
+            {
+                p.syntax_number
+            } else {
+                p.foreground
+            };
+
+            h_flex()
+                .w_full()
+                .items_center()
+                .child(div().whitespace_nowrap().child(indent.to_owned()))
+                .child(div().text_color(p.syntax_key).child(key.to_owned()))
+                .child(div().text_color(p.syntax_punct).child(": "))
+                .child(div().text_color(val_color).child(val_core.to_owned()))
+                .when(!trailing_comma.is_empty(), |el| {
+                    el.child(div().text_color(p.syntax_punct).child(trailing_comma))
+                })
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .text_color(p.syntax_punct)
+                .child(line.to_owned())
+                .into_any_element()
+        };
+
+        box_el = box_el.child(line_el);
+    }
+
+    box_el
+}
+
+/// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
 #[must_use]
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
+        .pt(px(26.))
+        .pb(px(10.))
+        .px(px(12.))
         .rounded(px(8.))
         .border_1()
         .border_color(p.border)
         .bg(p.muted);
+    code_block.overflow.x = Some(Overflow::Scroll);
     code_block.overflow.y = Some(Overflow::Scroll);
+    code_block.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
 
     let mut table = StyleRefinement::default()
         .rounded(px(8.))
@@ -972,7 +1022,7 @@ pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let table_head = StyleRefinement::default().bg(p.muted);
 
     TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.75))
+        .paragraph_gap(gpui_kit::rems(0.65))
         .heading_font_size(|level, _base| match level {
             1 => px(20.),
             2 => px(17.),

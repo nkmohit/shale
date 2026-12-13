@@ -17,7 +17,7 @@ use shale_core::AppCommand;
 use crate::state::AppMode;
 use crate::theme::{ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark};
 use crate::views::ShaleRootView;
-use crate::views::thread::build_markdown_style;
+use crate::views::thread::{build_markdown_style, code_block_copy_actions};
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
@@ -136,7 +136,8 @@ impl ShaleRootView {
                                     TextView::markdown("quick-ask-md", response_text)
                                         .style(build_markdown_style(p))
                                         .selectable(true)
-                                        .stream_fade(is_streaming),
+                                        .stream_fade(is_streaming)
+                                        .code_block_actions(code_block_copy_actions),
                                 ),
                         ),
                 )
@@ -164,8 +165,8 @@ impl ShaleRootView {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(p.tertiary)
-                                            .child("dismiss"),
+                                            .text_color(p.muted_foreground)
+                                            .child("Dismiss"),
                                     ),
                             )
                             .child(
@@ -199,6 +200,7 @@ impl ShaleRootView {
                                 Button::new("quick-ask-arena")
                                     .ghost()
                                     .xsmall()
+                                    .icon(IconName::LayoutDashboard)
                                     .label("Open in Arena")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_mode(AppMode::Arena, window, cx);

@@ -21,7 +21,7 @@ use shale_core::{
 use crate::state::AppMode;
 use crate::theme::{ShalePalette, format_number, format_usd, provider_dot};
 use crate::views::ShaleRootView;
-use crate::views::thread::build_markdown_style;
+use crate::views::thread::{build_markdown_style, code_block_copy_actions};
 
 impl ShaleRootView {
     pub(crate) fn render_arena(
@@ -290,7 +290,8 @@ impl ShaleRootView {
                                     TextView::markdown(md_id, col.content.clone())
                                         .style(md_style.clone())
                                         .selectable(true)
-                                        .stream_fade(is_streaming),
+                                        .stream_fade(is_streaming)
+                                        .code_block_actions(code_block_copy_actions),
                                 ),
                         ),
                     )

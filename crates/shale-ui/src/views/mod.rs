@@ -91,9 +91,13 @@ impl ShaleRootView {
                 .clean_on_escape()
         });
 
+        let composer_placeholder = format!(
+            "Ask anything — {} for commands",
+            crate::theme::platform_shortcut("⌘K", "Ctrl+K")
+        );
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything — Cmd/Ctrl+K for commands")
+                .placeholder(composer_placeholder)
                 .auto_grow(1, 8)
                 .soft_wrap(true)
                 .submit_on_enter(true)

@@ -114,6 +114,10 @@ pub struct ShalePalette {
     pub warning: Hsla,
     pub danger: Hsla,
     pub info: Hsla,
+    pub syntax_key: Hsla,
+    pub syntax_string: Hsla,
+    pub syntax_number: Hsla,
+    pub syntax_punct: Hsla,
 }
 
 impl ShalePalette {
@@ -126,6 +130,21 @@ impl ShalePalette {
             t.background.blend(t.muted_foreground.opacity(0.62))
         } else {
             t.background.blend(t.muted_foreground.opacity(0.60))
+        };
+        let (syntax_key, syntax_string, syntax_number, syntax_punct) = if is_dark {
+            (
+                rgb(0x8F_B4_FF).into(),
+                rgb(0x9B_D8_A4).into(),
+                rgb(0xF0_A4_6A).into(),
+                rgb(0x7E_83_8F).into(),
+            )
+        } else {
+            (
+                rgb(0x30_46_C9).into(),
+                rgb(0x2E_7D_4F).into(),
+                rgb(0xB8_5A_1C).into(),
+                rgb(0x6B_6E_78).into(),
+            )
         };
         Self {
             is_dark,
@@ -150,6 +169,10 @@ impl ShalePalette {
             warning: t.warning,
             danger: t.danger,
             info: t.info,
+            syntax_key,
+            syntax_string,
+            syntax_number,
+            syntax_punct,
         }
     }
 }
@@ -341,9 +364,17 @@ pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
     colors.info_foreground = accent_fg;
 
     colors.slider_bar = accent;
-    colors.slider_thumb = fg;
-    colors.switch = elevated;
-    colors.switch_thumb = fg;
+    colors.slider_thumb = if is_dark {
+        rgb(0xE8_E9_ED).into()
+    } else {
+        rgb(0xFF_FF_FF).into()
+    };
+    colors.switch = if is_dark {
+        rgb(0x2C_2F_37).into()
+    } else {
+        rgb(0xD9_D9_D4).into()
+    };
+    colors.switch_thumb = rgb(0xFF_FF_FF).into();
     colors.progress_bar = accent;
 
     colors.scrollbar = hsla(0., 0., 0., 0.);
