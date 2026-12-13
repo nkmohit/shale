@@ -1,0 +1,738 @@
+//! Deterministic CI benchmark runner, budget verification, and `BENCHMARKS.md` / CSV reporting.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use shale_core::ConversationTree;
+use tempfile::TempDir;
+
+use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+use crate::hardware::{HardwareInfo, read_self_pss_kb, read_self_rss_kb};
+use crate::mock_server::{
+    ArenaThroughputReport, MOCK_ARENA_MODELS, MockServerConfig, consume_arena_streams,
+    spawn_mock_server,
+};
+use crate::seed::{
+    DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, SeedConfig, execute_fts5_search, generate_corpus,
+    generate_single_branching_tree, open_configured_sqlite, seed_sqlite_database,
+};
+use crate::stats::{SummaryStats, csv_escape};
+
+/// Configuration for `shale-bench ci`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiRunConfig {
+    pub seed: u64,
+    /// Node count for Gate 1 (`ConversationTree` load & sibling switch). Default: `10,000`.
+    pub tree_messages: usize,
+    /// Required depth for Gate 1b `switch_sibling` measurement. Default: `1,000`.
+    pub tree_switch_depth: usize,
+    /// Message count for Gate 2 (`SQLite FTS5 Search`). Default: `100,000`.
+    pub fts_messages: usize,
+    /// Messages per conversation for Gate 2 FTS5 seeding. Default: `50` (`2,000 × 50 = 100,000`).
+    pub fts_messages_per_chat: usize,
+    /// Number of loaded conversations in Gate 3 working-set memory test. Default: `50`.
+    pub working_set_chats: usize,
+    /// Messages per conversation in Gate 3 working-set memory test. Default: `500` (`50 × 500 = 25,000`).
+    pub working_set_messages_per_chat: usize,
+    /// Stream rate per column in Gate 4 4-way Arena SSE test. Default: `80.0` tok/s.
+    pub arena_tps: f64,
+    /// Simulated TTFT in ms for Gate 4 mock SSE server. Default: `40` ms.
+    pub arena_ttft_ms: u64,
+    /// Streamed tokens per Arena column in Gate 4. Default: `200` (`4 × 200 = 800` tokens).
+    pub arena_tokens_per_column: usize,
+    /// Optional explicit path to the stripped release binary for Gate 5.
+    pub binary_path: Option<PathBuf>,
+    /// Fail Gate 5 if the release binary is missing rather than marking it `SKIPPED`.
+    pub require_binary: bool,
+    pub budgets: CiBudgets,
+    pub desktop_budgets: DesktopBudgets,
+}
+
+impl Default for CiRunConfig {
+    fn default() -> Self {
+        Self {
+            seed: DEFAULT_SEED,
+            tree_messages: 10_000,
+            tree_switch_depth: 1_000,
+            fts_messages: 100_000,
+            fts_messages_per_chat: 50,
+            working_set_chats: 50,
+            working_set_messages_per_chat: 500,
+            arena_tps: 80.0,
+            arena_ttft_ms: 40,
+            arena_tokens_per_column: 200,
+            binary_path: None,
+            require_binary: false,
+            budgets: CiBudgets::default(),
+            desktop_budgets: DesktopBudgets::default(),
+        }
+    }
+}
+
+impl CiRunConfig {
+    /// Applies a single `--messages <N>` scale override (used for quick smoke passes such as
+    /// `shale-bench ci --messages 10000`).
+    #[must_use]
+    pub fn with_message_scale(mut self, messages: usize) -> Self {
+        let clamped = messages.max(100);
+        self.fts_messages = clamped;
+        self.tree_messages = clamped.min(10_000);
+        if clamped < 10_000 {
+            self.tree_switch_depth = (clamped / 4).clamp(10, 1_000);
+            let scaled_chats = (clamped / 100).clamp(4, 50);
+            self.working_set_chats = scaled_chats;
+            self.working_set_messages_per_chat = (clamped / scaled_chats).max(20);
+        }
+        self
+    }
+}
+
+/// Complete report returned by [`run_ci_suite`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiSuiteReport {
+    pub hardware: HardwareInfo,
+    pub seed: u64,
+    pub gates: Vec<GateMeasurement>,
+    pub arena_detail: ArenaThroughputReport,
+    pub budgets: CiBudgets,
+    pub desktop_budgets: DesktopBudgets,
+}
+
+impl CiSuiteReport {
+    /// Returns `true` if any evaluated gate has status [`GateStatus::Fail`].
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        self.gates.iter().any(|g| g.status.is_failure())
+    }
+}
+
+/// Executes all deterministic CI performance gates and returns a [`CiSuiteReport`].
+pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
+    let hardware = HardwareInfo::detect();
+    let mut gates = Vec::with_capacity(6);
+
+    // Gate 1a & 1b: ConversationTree 10k reconstruction & depth-1000 sibling branch switch.
+    let (gate_load, gate_switch) = bench_conversation_tree(config)?;
+    gates.push(gate_load);
+    gates.push(gate_switch);
+
+    // Gate 2: SQLite WAL + FTS5 full-text search across 100k (or configured) seeded messages.
+    let gate_fts = bench_sqlite_fts5(config)?;
+    gates.push(gate_fts);
+
+    // Gate 3: Loaded working-set RSS (50 chats × 500 messages = 25,000 messages in memory).
+    let gate_rss = bench_working_set_rss(config)?;
+    gates.push(gate_rss);
+
+    // Gate 4: 4-way parallel Arena SSE streaming throughput (80 tok/s × 4 = 320 tok/s, 8ms coalescer).
+    let (gate_arena, arena_detail) = bench_arena_parallel_sse(config).await?;
+    gates.push(gate_arena);
+
+    // Gate 5: Stripped release binary size (< 30 MB / < 30,000,000 bytes).
+    let gate_binary = bench_release_binary_size(config);
+    gates.push(gate_binary);
+
+    Ok(CiSuiteReport {
+        hardware,
+        seed: config.seed,
+        gates,
+        arena_detail,
+        budgets: config.budgets,
+        desktop_budgets: config.desktop_budgets,
+    })
+}
+
+fn bench_conversation_tree(config: &CiRunConfig) -> Result<(GateMeasurement, GateMeasurement)> {
+    let fixture = generate_single_branching_tree(
+        config.seed,
+        config.tree_messages,
+        config.tree_switch_depth,
+    )?;
+
+    let warmup_runs = 2usize;
+    let measured_runs = if cfg!(debug_assertions) {
+        7usize
+    } else {
+        15usize
+    };
+
+    for _ in 0..warmup_runs {
+        let conv = fixture.conversation.clone();
+        let msgs = fixture.messages.clone();
+        let tree = ConversationTree::from_messages(conv, msgs)
+            .context("warmup ConversationTree::from_messages failed")?;
+        std::hint::black_box(tree.len());
+    }
+
+    let mut load_samples_ms = Vec::with_capacity(measured_runs);
+    let mut retained_tree: Option<ConversationTree> = None;
+
+    for _ in 0..measured_runs {
+        let conv = fixture.conversation.clone();
+        let msgs = fixture.messages.clone();
+        let t0 = Instant::now();
+        let tree = ConversationTree::from_messages(conv, msgs)
+            .context("measured ConversationTree::from_messages failed")?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        std::hint::black_box(tree.len());
+        load_samples_ms.push(elapsed_ms);
+        retained_tree = Some(tree);
+    }
+
+    let load_stats = SummaryStats::from_samples(&load_samples_ms);
+    let load_status =
+        GateMeasurement::evaluate_upper_bound(load_stats.p50, config.budgets.tree_load_10k_p50_ms);
+    let target_note = if load_stats.p50 <= config.budgets.tree_load_10k_target_ms {
+        format!(
+            "meets < {:.0} ms O(N) target ({} nodes, max trunk depth >= {})",
+            config.budgets.tree_load_10k_target_ms,
+            fixture.messages.len(),
+            fixture.pivot_depth
+        )
+    } else {
+        format!(
+            "{} nodes (profile={}, target < {:.0} ms in release with O(N) cycle check)",
+            fixture.messages.len(),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            config.budgets.tree_load_10k_target_ms
+        )
+    };
+
+    let gate_load = GateMeasurement {
+        gate_id: "gate1a_tree_load".to_owned(),
+        title: "ConversationTree Load".to_owned(),
+        workload: format!(
+            "{} branching messages (`from_messages`)",
+            fixture.messages.len()
+        ),
+        unit: "ms".to_owned(),
+        budget_label: format!("p50 < {:.1} ms", config.budgets.tree_load_10k_p50_ms),
+        budget_limit: config.budgets.tree_load_10k_p50_ms,
+        stats: Some(load_stats),
+        status: load_status,
+        notes: target_note,
+    };
+
+    // Gate 1b: Measure `switch_sibling` alternating +1 / -1 at `fixture.pivot_depth`.
+    let mut tree = match retained_tree {
+        Some(t) => t,
+        None => ConversationTree::from_messages(fixture.conversation, fixture.messages)?,
+    };
+
+    let verified_depth = tree
+        .active_path(fixture.pivot_primary_id)
+        .len()
+        .saturating_sub(1);
+
+    for i in 0..10usize {
+        if i % 2 == 0 {
+            let _ = tree.switch_sibling(fixture.pivot_primary_id, 1)?;
+        } else {
+            let _ = tree.switch_sibling(fixture.pivot_alt_sibling_id, -1)?;
+        }
+    }
+
+    let switch_iters = 100usize;
+    let mut switch_samples_ms = Vec::with_capacity(switch_iters);
+    for i in 0..switch_iters {
+        let t0 = Instant::now();
+        let leaf = if i % 2 == 0 {
+            tree.switch_sibling(fixture.pivot_primary_id, 1)?
+        } else {
+            tree.switch_sibling(fixture.pivot_alt_sibling_id, -1)?
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        std::hint::black_box(leaf);
+        switch_samples_ms.push(elapsed_ms);
+    }
+
+    let switch_stats = SummaryStats::from_samples(&switch_samples_ms);
+    let switch_status = GateMeasurement::evaluate_upper_bound(
+        switch_stats.p50,
+        config.budgets.tree_switch_d1000_p50_ms,
+    );
+
+    let gate_switch = GateMeasurement {
+        gate_id: "gate1b_tree_switch".to_owned(),
+        title: "ConversationTree Branch Switch".to_owned(),
+        workload: format!("`switch_sibling` at depth {verified_depth} ({switch_iters} switches)"),
+        unit: "ms".to_owned(),
+        budget_label: format!("p50 < {:.1} ms", config.budgets.tree_switch_d1000_p50_ms),
+        budget_limit: config.budgets.tree_switch_d1000_p50_ms,
+        stats: Some(switch_stats),
+        status: switch_status,
+        notes: format!(
+            "O(depth) ancestor update + preferred leaf descent ({:.1} µs median)",
+            switch_stats.p50 * 1_000.0
+        ),
+    };
+
+    Ok((gate_load, gate_switch))
+}
+
+fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
+    let temp_dir = TempDir::new().context("failed to create temp directory for FTS5 benchmark")?;
+    let db_path = temp_dir.path().join("shale_fts5_bench.sqlite");
+
+    let seed_cfg = SeedConfig::custom(
+        config.seed,
+        config.fts_messages,
+        config.fts_messages_per_chat,
+    );
+
+    let seed_start = Instant::now();
+    let (conv_count, msg_count) = seed_sqlite_database(seed_cfg, &db_path)?;
+    let seed_secs = seed_start.elapsed().as_secs_f64();
+
+    let conn = open_configured_sqlite(&db_path)?;
+
+    // 5 warmup queries
+    for &q in DEFAULT_FTS5_BENCH_QUERIES.iter().take(5) {
+        let hits = execute_fts5_search(&conn, q, 50)?;
+        std::hint::black_box(hits.len());
+    }
+
+    // 50 measured diverse queries (`bm25` + `snippet()`, `LIMIT 50`)
+    let mut query_samples_ms = Vec::with_capacity(DEFAULT_FTS5_BENCH_QUERIES.len());
+    let mut total_hits = 0usize;
+
+    for &q in DEFAULT_FTS5_BENCH_QUERIES {
+        let t0 = Instant::now();
+        let hits = execute_fts5_search(&conn, q, 50)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        total_hits += hits.len();
+        std::hint::black_box(hits);
+        query_samples_ms.push(elapsed_ms);
+    }
+
+    let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len())
+        + fs::metadata(temp_dir.path().join("shale_fts5_bench.sqlite-wal")).map_or(0, |m| m.len());
+    let db_mb = (db_bytes as f64) / (1024.0 * 1024.0);
+
+    let stats = SummaryStats::from_samples(&query_samples_ms);
+    let status = if total_hits > 0 {
+        GateMeasurement::evaluate_upper_bound(stats.p50, config.budgets.fts5_100k_p50_ms)
+    } else {
+        GateStatus::Fail
+    };
+
+    Ok(GateMeasurement {
+        gate_id: "gate2_sqlite_fts5".to_owned(),
+        title: "SQLite FTS5 Search".to_owned(),
+        workload: format!(
+            "{msg_count} messages ({conv_count} chats × {}), 50 `bm25`+`snippet` queries (`LIMIT 50`)",
+            config.fts_messages_per_chat
+        ),
+        unit: "ms".to_owned(),
+        budget_label: format!("p50 < {:.1} ms", config.budgets.fts5_100k_p50_ms),
+        budget_limit: config.budgets.fts5_100k_p50_ms,
+        stats: Some(stats),
+        status,
+        notes: format!(
+            "{total_hits} ranked hits across 50 queries; DB size {db_mb:.1} MiB (seeded in {seed_secs:.2}s, WAL + porter unicode61)"
+        ),
+    })
+}
+
+fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
+    let total_ws_messages = config.working_set_chats * config.working_set_messages_per_chat;
+    let rss_before_kb = read_self_rss_kb().unwrap_or(0);
+
+    let temp_dir =
+        TempDir::new().context("failed to create temp directory for working-set SQLite handle")?;
+    let db_path = temp_dir.path().join("shale_working_set.sqlite");
+    let ws_cfg = SeedConfig::custom(
+        config.seed ^ 0xABCD_0025,
+        total_ws_messages,
+        config.working_set_messages_per_chat,
+    );
+
+    // Keep an active SQLite WAL connection open alongside all in-memory trees + sidebar summaries.
+    let _ = seed_sqlite_database(ws_cfg, &db_path)?;
+    let open_conn = open_configured_sqlite(&db_path)?;
+    let corpus = generate_corpus(ws_cfg)?;
+
+    let mut summaries = Vec::with_capacity(corpus.conversations.len());
+    let mut loaded_trees = Vec::with_capacity(corpus.conversations.len());
+    for seeded in corpus.conversations {
+        summaries.push(seeded.summary());
+        loaded_trees.push(seeded.into_tree()?);
+    }
+
+    // Hold all 50 ConversationTrees, summaries, and SQLite connection live across RSS read.
+    let loaded_msg_count: usize = loaded_trees.iter().map(ConversationTree::len).sum();
+    let rss_after_kb = read_self_rss_kb().unwrap_or(0);
+    let pss_after_kb = read_self_pss_kb();
+
+    std::hint::black_box(&loaded_trees);
+    std::hint::black_box(&summaries);
+    std::hint::black_box(&open_conn);
+
+    let rss_after_mb = (rss_after_kb as f64) / 1_024.0;
+    let delta_mb = (rss_after_kb.saturating_sub(rss_before_kb) as f64) / 1_024.0;
+    let pss_note = pss_after_kb.map_or_else(
+        || "PSS n/a on platform".to_owned(),
+        |pss_kb| format!("PSS {:.1} MiB", (pss_kb as f64) / 1_024.0),
+    );
+
+    let status = if rss_after_kb > 0 && loaded_msg_count == total_ws_messages {
+        GateMeasurement::evaluate_upper_bound(rss_after_mb, config.budgets.working_set_rss_max_mb)
+    } else {
+        GateStatus::Fail
+    };
+
+    Ok(GateMeasurement {
+        gate_id: "gate3_working_set_rss".to_owned(),
+        title: "Working-Set Memory RSS".to_owned(),
+        workload: format!(
+            "{} chats × {} messages = {loaded_msg_count} loaded nodes + summaries + WAL handle",
+            loaded_trees.len(),
+            config.working_set_messages_per_chat
+        ),
+        unit: "MiB".to_owned(),
+        budget_label: format!("< {:.0} MB", config.budgets.working_set_rss_max_mb),
+        budget_limit: config.budgets.working_set_rss_max_mb,
+        stats: Some(SummaryStats::single(rss_after_mb)),
+        status,
+        notes: format!(
+            "VmRSS {rss_after_mb:.1} MiB ({pss_note}; working-set delta +{delta_mb:.1} MiB)"
+        ),
+    })
+}
+
+async fn bench_arena_parallel_sse(
+    config: &CiRunConfig,
+) -> Result<(GateMeasurement, ArenaThroughputReport)> {
+    let mock_cfg = MockServerConfig {
+        bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        tokens_per_sec: config.arena_tps,
+        ttft_ms: config.arena_ttft_ms,
+        tokens_per_response: config.arena_tokens_per_column,
+        seed: config.seed,
+    };
+
+    let server = spawn_mock_server(mock_cfg).await?;
+    let base_url = server.base_url_v1();
+    let models: Vec<&str> = MOCK_ARENA_MODELS.iter().map(|&(id, ..)| id).collect();
+
+    let report = consume_arena_streams(
+        &base_url,
+        &models,
+        config.arena_tokens_per_column,
+        Duration::from_millis(8),
+        config.seed,
+    )
+    .await?;
+
+    server.shutdown().await;
+
+    let all_usage_accurate = report.columns.iter().all(|c| {
+        c.usage
+            .is_some_and(|u| u.output_tokens == config.arena_tokens_per_column as u64)
+    });
+    // Each 8 ms coalescing window can emit at most `total_ms / 8 + 15` flushes per column.
+    let coalescing_bounded = report.columns.iter().all(|c| {
+        let max_expected = ((c.latency.total_ms / 8) as usize).saturating_add(15);
+        c.coalesced_flushes > 0 && c.coalesced_flushes <= max_expected
+    });
+
+    let flush_p95 = report.flush_cpu_stats_ms.p95;
+    let status = if report.dropped_tokens == 0
+        && report.exact_content_match
+        && all_usage_accurate
+        && coalescing_bounded
+        && flush_p95 <= config.budgets.arena_flush_cpu_p95_ms
+    {
+        GateStatus::Pass
+    } else {
+        GateStatus::Fail
+    };
+
+    let avg_ttft = report
+        .columns
+        .iter()
+        .map(|c| c.latency.ttft_ms as f64)
+        .sum::<f64>()
+        / (report.columns.len() as f64);
+
+    let gate = GateMeasurement {
+        gate_id: "gate4_arena_4way_sse".to_owned(),
+        title: "4-Way Arena Parallel SSE Flush CPU".to_owned(),
+        workload: format!(
+            "4 concurrent streams × {:.0} tok/s ({} tokens total, 8 ms frame coalescer)",
+            config.arena_tps, report.expected_total_tokens
+        ),
+        unit: "ms".to_owned(),
+        budget_label: format!(
+            "p95 < {:.1} ms/flush & 0 dropped",
+            config.budgets.arena_flush_cpu_p95_ms
+        ),
+        budget_limit: config.budgets.arena_flush_cpu_p95_ms,
+        stats: Some(report.flush_cpu_stats_ms),
+        status,
+        notes: format!(
+            "{}/{} tokens verified (0 dropped), {:.1} agg tok/s, avg TTFT {:.1} ms, {} coalesced flushes",
+            report.total_tokens_received,
+            report.expected_total_tokens,
+            report.aggregate_tokens_per_sec,
+            avg_ttft,
+            report.total_flushes
+        ),
+    };
+
+    Ok((gate, report))
+}
+
+fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
+    let resolved = resolve_release_binary_path(config.binary_path.as_deref());
+    let limit_mb = (config.budgets.release_binary_max_bytes as f64) / 1_000_000.0;
+
+    if let Some(path) = resolved
+        && let Ok(meta) = fs::metadata(&path)
+    {
+        let bytes = meta.len();
+        let size_mb = (bytes as f64) / 1_000_000.0;
+        let size_mib = (bytes as f64) / (1_024.0 * 1_024.0);
+        let status = if bytes < config.budgets.release_binary_max_bytes {
+            GateStatus::Pass
+        } else {
+            GateStatus::Fail
+        };
+        return GateMeasurement {
+            gate_id: "gate5_release_binary_size".to_owned(),
+            title: "Stripped Release Binary Size".to_owned(),
+            workload: format!("`{}`", path.display()),
+            unit: "MB".to_owned(),
+            budget_label: format!("< {limit_mb:.1} MB (< 30,000,000 B)"),
+            budget_limit: limit_mb,
+            stats: Some(SummaryStats::single(size_mb)),
+            status,
+            notes: format!("{bytes} bytes ({size_mb:.2} MB / {size_mib:.2} MiB)"),
+        };
+    }
+
+    let status = if config.require_binary {
+        GateStatus::Fail
+    } else {
+        GateStatus::Skipped
+    };
+
+    GateMeasurement {
+        gate_id: "gate5_release_binary_size".to_owned(),
+        title: "Stripped Release Binary Size".to_owned(),
+        workload: "`target/release/shale`".to_owned(),
+        unit: "MB".to_owned(),
+        budget_label: format!("< {limit_mb:.1} MB (< 30,000,000 B)"),
+        budget_limit: limit_mb,
+        stats: None,
+        status,
+        notes: "release binary not present yet; build `cargo build --release -p shale-app` or pass `--binary <path>`".to_owned(),
+    }
+}
+
+fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let base = PathBuf::from(target_dir);
+        candidates.push(base.join("release/shale"));
+        candidates.push(base.join("release/shale-app"));
+    }
+    candidates.push(PathBuf::from("target/release/shale"));
+    candidates.push(PathBuf::from("target/release/shale-app"));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+// ============================================================================
+// Publication-Grade Markdown (`BENCHMARKS.md`) & CSV Formatters
+// ============================================================================
+
+/// Formats a [`CiSuiteReport`] as a complete, honest `BENCHMARKS.md` document.
+#[must_use]
+pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
+    let hw = &report.hardware;
+    let mut md = String::with_capacity(4096);
+
+    md.push_str("# Shale Performance Benchmarks\n\n");
+    md.push_str("All numbers below are real measurements captured directly by `shale-bench`. ");
+    md.push_str(
+        "Hardware-dependent GPU frame-pacing and cross-application desktop comparisons are ",
+    );
+    md.push_str("cleanly separated from deterministic headless CI gates and never fabricated.\n\n");
+
+    md.push_str("## Host & Build Environment Disclosure\n\n");
+    md.push_str("| Property | Value |\n");
+    md.push_str("| --- | --- |\n");
+    let _ = writeln!(md, "| Timestamp (UTC) | `{}` |", hw.timestamp_utc);
+    let _ = writeln!(md, "| Operating System | {} (`{}`) |", hw.os, hw.kernel);
+    let _ = writeln!(md, "| Architecture | `{}` |", hw.arch);
+    let _ = writeln!(md, "| CPU | {} |", hw.cpu_summary());
+    let _ = writeln!(md, "| System RAM | {} MiB |", hw.total_ram_mb);
+    let _ = writeln!(md, "| Graphics / Display | {} |", hw.gpu_and_display);
+    let _ = writeln!(md, "| Rust Toolchain | `{}` |", hw.rustc_version);
+    let _ = writeln!(md, "| Build Profile | `{}` |", hw.build_profile);
+    let _ = writeln!(md, "| Deterministic Seed | `0x{:016X}` |\n", report.seed);
+
+    md.push_str("## 1. Deterministic CI Performance Gates (Measured)\n\n");
+    md.push_str("| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |\n");
+    md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |\n");
+
+    for g in &report.gates {
+        let (p50, p95, p99, max) = match g.stats {
+            Some(s) if s.count == 1 => (
+                format!("{:.2} {}", s.p50, g.unit),
+                "—".to_owned(),
+                "—".to_owned(),
+                format!("{:.2} {}", s.max, g.unit),
+            ),
+            Some(s) => (
+                format!("{:.3} {}", s.p50, g.unit),
+                format!("{:.3} {}", s.p95, g.unit),
+                format!("{:.3} {}", s.p99, g.unit),
+                format!("{:.3} {}", s.max, g.unit),
+            ),
+            None => (
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+            ),
+        };
+        let _ = writeln!(
+            md,
+            "| **{}** | {} | `{}` | {} | {} | {} | {} | **{}** | {} |",
+            g.title, g.workload, g.budget_label, p50, p95, p99, max, g.status, g.notes
+        );
+    }
+
+    md.push_str("\n## 2. 4-Way Parallel Arena SSE Stream Telemetry\n\n");
+    md.push_str("| Column | Model | Tokens | Coalesced Flushes | TTFT (ms) | Total (ms) | Stream Rate (tok/s) |\n");
+    md.push_str("| :---: | --- | ---: | ---: | ---: | ---: | ---: |\n");
+    for col in &report.arena_detail.columns {
+        let _ = writeln!(
+            md,
+            "| {} | `{}` | {} | {} | {} | {} | {:.1} |",
+            col.column_index + 1,
+            col.model_id,
+            col.token_chunks_received,
+            col.coalesced_flushes,
+            col.latency.ttft_ms,
+            col.latency.total_ms,
+            col.latency.tokens_per_sec,
+        );
+    }
+
+    md.push_str("\n## 3. Desktop GPU & Cross-Application Comparison Targets\n\n");
+    md.push_str(
+        "Headless CI VMs frequently run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) ",
+    );
+    md.push_str(
+        "and do not have proprietary/third-party desktop clients installed. Run `shale-bench compare` ",
+    );
+    md.push_str(
+        "on target Metal (macOS) or hardware Vulkan (Linux/Windows) workstations to populate side-by-side numbers:\n\n",
+    );
+
+    md.push_str("| Metric | Shale Target Budget | Cherry Studio / Chatbox Baseline | Measurement Command |\n");
+    md.push_str("| --- | --- | --- | --- |\n");
+    let _ = writeln!(
+        md,
+        "| Cold start to first frame | `p50 < {:.0} ms` | Run `shale-bench compare` on target hardware | `cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv` |",
+        report.desktop_budgets.cold_start_p50_ms
+    );
+    let _ = writeln!(
+        md,
+        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MB` | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
+        report.desktop_budgets.idle_tree_rss_p50_mb
+    );
+    let _ = writeln!(
+        md,
+        "| 10,000-message GPU scroll pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`, 120 FPS) | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |\n",
+        report.desktop_budgets.scroll_frame_p50_ms, report.desktop_budgets.scroll_frame_p95_ms
+    );
+
+    md.push_str("### Reproducing Benchmarks Locally\n\n");
+    md.push_str("```bash\n");
+    md.push_str("# 1. Run all deterministic CI performance gates\n");
+    md.push_str("cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
+    md.push_str("# 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives\n");
+    md.push_str(
+        "cargo run --release -p shale-bench -- seed --preset all --out-dir ./bench-corpus\n\n",
+    );
+    md.push_str("# 3. Launch deterministic 80 tok/s OpenAI-compatible mock SSE server\n");
+    md.push_str(
+        "cargo run --release -p shale-bench -- mock-server --port 11499 --tps 80 --ttft-ms 120\n\n",
+    );
+    md.push_str("# 4. Run 20-iteration cold-launch & full process-tree RSS/PSS comparison\n");
+    md.push_str("cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv\n");
+    md.push_str("```\n");
+
+    md
+}
+
+/// Formats a [`CiSuiteReport`] as RFC 4180 CSV.
+#[must_use]
+pub fn format_ci_csv(report: &CiSuiteReport) -> String {
+    let hw = &report.hardware;
+    let mut csv = String::with_capacity(2048);
+    csv.push_str(
+        "timestamp_utc,os,arch,cpu,build_profile,gate_id,title,unit,budget_limit,samples,min,p50,p95,p99,max,status,notes\n",
+    );
+
+    for g in &report.gates {
+        let (samples, min, p50, p95, p99, max) = match g.stats {
+            Some(s) => (
+                s.count.to_string(),
+                format!("{:.4}", s.min),
+                format!("{:.4}", s.p50),
+                format!("{:.4}", s.p95),
+                format!("{:.4}", s.p99),
+                format!("{:.4}", s.max),
+            ),
+            None => (
+                "0".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
+
+        let cols = [
+            csv_escape(&hw.timestamp_utc),
+            csv_escape(&hw.os),
+            csv_escape(&hw.arch),
+            csv_escape(&hw.cpu_summary()),
+            csv_escape(&hw.build_profile),
+            csv_escape(&g.gate_id),
+            csv_escape(&g.title),
+            csv_escape(&g.unit),
+            format!("{:.4}", g.budget_limit),
+            samples,
+            min,
+            p50,
+            p95,
+            p99,
+            max,
+            csv_escape(&g.status.to_string()),
+            csv_escape(&g.notes),
+        ];
+        csv.push_str(&cols.join(","));
+        csv.push('\n');
+    }
+
+    csv
+}

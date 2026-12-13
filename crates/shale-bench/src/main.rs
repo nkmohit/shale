@@ -1,8 +1,594 @@
-//! Performance benchmark and verification harness for Shale.
+//! Command-line entry point for `shale-bench`.
+//!
+//! Subcommands:
+//! - `shale-bench ci`          — run deterministic CI performance gates & emit Markdown/CSV
+//! - `shale-bench seed`        — export deterministic 1k/10k/100k SQLite, JSON, & ChatGPT datasets
+//! - `shale-bench mock-server` — run standalone OpenAI-compatible SSE server (`80 tok/s` default)
+//! - `shale-bench compare`     — run N cold-launch process-tree RSS/PSS cross-app comparisons
 
-use anyhow::Result;
+use std::collections::HashMap;
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
-fn main() -> Result<()> {
-    println!("shale-bench harness ready");
+use anyhow::{Context, Result, bail};
+use shale_bench::{
+    AppTargetSpec, CiRunConfig, CompareConfig, DEFAULT_SEED, MockServerConfig, SeedConfig,
+    SeedPreset, compare::apply_target_overrides, export_chatgpt_json, export_portable_json,
+    format_ci_csv, format_ci_markdown, format_compare_csv, format_compare_markdown, run_ci_suite,
+    run_comparison, run_standalone_mock_server, seed_sqlite_database,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_top_help();
+        return Ok(());
+    };
+
+    match cmd {
+        "-h" | "--help" | "help" => {
+            print_top_help();
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            println!("shale-bench {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "ci" => cmd_ci(&args[1..]).await,
+        "seed" => cmd_seed(&args[1..]),
+        "mock-server" => cmd_mock_server(&args[1..]).await,
+        "compare" => cmd_compare(&args[1..]),
+        other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
+    }
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+async fn cmd_ci(args: &[String]) -> Result<()> {
+    let mut cfg = CiRunConfig::default();
+    let mut explicit_tree_msgs: Option<usize> = None;
+    let mut explicit_fts_msgs: Option<usize> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut out_csv: Option<PathBuf> = None;
+    let mut fail_on_budget = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_ci_help();
+                return Ok(());
+            }
+            "--messages" => {
+                let n = parse_next_usize(args, &mut i, "--messages")?;
+                cfg = cfg.with_message_scale(n);
+            }
+            "--tree-messages" => {
+                explicit_tree_msgs = Some(parse_next_usize(args, &mut i, "--tree-messages")?);
+            }
+            "--fts-messages" => {
+                explicit_fts_msgs = Some(parse_next_usize(args, &mut i, "--fts-messages")?);
+            }
+            "--rss-chats" => {
+                cfg.working_set_chats = parse_next_usize(args, &mut i, "--rss-chats")?.max(1);
+            }
+            "--rss-per-chat" => {
+                cfg.working_set_messages_per_chat =
+                    parse_next_usize(args, &mut i, "--rss-per-chat")?.max(2);
+            }
+            "--arena-tps" => {
+                cfg.arena_tps = parse_next_f64(args, &mut i, "--arena-tps")?;
+            }
+            "--arena-ttft-ms" => {
+                cfg.arena_ttft_ms = parse_next_u64(args, &mut i, "--arena-ttft-ms")?;
+            }
+            "--arena-tokens" => {
+                cfg.arena_tokens_per_column =
+                    parse_next_usize(args, &mut i, "--arena-tokens")?.max(1);
+            }
+            "--binary" => {
+                cfg.binary_path = Some(PathBuf::from(next_arg(args, &mut i, "--binary")?));
+            }
+            "--require-binary" => {
+                cfg.require_binary = true;
+            }
+            "--seed" => {
+                cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            "--out-md" => {
+                out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?));
+            }
+            "--out-csv" => {
+                out_csv = Some(PathBuf::from(next_arg(args, &mut i, "--out-csv")?));
+            }
+            "--fail-on-budget" => {
+                fail_on_budget = true;
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench ci`"),
+        }
+        i += 1;
+    }
+
+    if let Some(tree_n) = explicit_tree_msgs {
+        cfg.tree_messages = tree_n.max(4);
+    }
+    if let Some(fts_n) = explicit_fts_msgs {
+        cfg.fts_messages = fts_n.max(10);
+    }
+
+    println!(
+        "Running Shale deterministic CI benchmark suite (profile={}, seed=0x{:016X})...",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        cfg.seed
+    );
+
+    let report = run_ci_suite(&cfg).await?;
+    let markdown = format_ci_markdown(&report);
+    let csv = format_ci_csv(&report);
+
+    println!();
+    for g in &report.gates {
+        let summary_str = match g.stats {
+            Some(s) if s.count == 1 => format!("{:.2} {}", s.p50, g.unit),
+            Some(s) => format!(
+                "p50={:.3} {} | p95={:.3} {} | p99={:.3} {}",
+                s.p50, g.unit, s.p95, g.unit, s.p99, g.unit
+            ),
+            None => "unmeasured".to_owned(),
+        };
+        println!(
+            "  [{:<7}] {:<34} {:<46} (budget: {})",
+            g.status, g.title, summary_str, g.budget_label
+        );
+        println!("            {}", g.notes);
+    }
+    println!();
+
+    if let Some(md_path) = out_md {
+        write_file_creating_parent(&md_path, markdown.as_bytes())?;
+        println!("Wrote Markdown benchmark report to {}", md_path.display());
+    }
+    if let Some(csv_path) = out_csv {
+        write_file_creating_parent(&csv_path, csv.as_bytes())?;
+        println!("Wrote CSV benchmark metrics to {}", csv_path.display());
+    }
+
+    if fail_on_budget && report.has_failures() {
+        bail!("one or more CI performance gates exceeded budget (--fail-on-budget)");
+    }
+
     Ok(())
+}
+
+fn cmd_seed(args: &[String]) -> Result<()> {
+    let mut preset_arg: Option<String> = None;
+    let mut custom_messages: Option<usize> = None;
+    let mut per_chat: usize = 50;
+    let mut seed: u64 = DEFAULT_SEED;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut sqlite_path: Option<PathBuf> = None;
+    let mut json_path: Option<PathBuf> = None;
+    let mut chatgpt_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_seed_help();
+                return Ok(());
+            }
+            "--preset" => {
+                preset_arg = Some(next_arg(args, &mut i, "--preset")?.to_owned());
+            }
+            "--messages" => {
+                custom_messages = Some(parse_next_usize(args, &mut i, "--messages")?);
+            }
+            "--per-chat" => {
+                per_chat = parse_next_usize(args, &mut i, "--per-chat")?.max(2);
+            }
+            "--seed" => {
+                seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(next_arg(args, &mut i, "--out-dir")?));
+            }
+            "--sqlite" => {
+                sqlite_path = Some(PathBuf::from(next_arg(args, &mut i, "--sqlite")?));
+            }
+            "--json" => {
+                json_path = Some(PathBuf::from(next_arg(args, &mut i, "--json")?));
+            }
+            "--chatgpt-json" => {
+                chatgpt_path = Some(PathBuf::from(next_arg(args, &mut i, "--chatgpt-json")?));
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench seed`"),
+        }
+        i += 1;
+    }
+
+    if preset_arg.as_deref() == Some("all") {
+        let dir = out_dir.unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create output directory {}", dir.display()))?;
+
+        for preset in [SeedPreset::OneK, SeedPreset::TenK, SeedPreset::HundredK] {
+            let cfg = SeedConfig::from_preset(preset, seed);
+            let stem = preset.file_stem();
+            let p_json = dir.join(format!("{stem}.json"));
+            let p_chatgpt = dir.join(format!("chatgpt_{stem}.json"));
+            let p_sqlite = dir.join(format!("{stem}.sqlite"));
+
+            let (c1, m1) = export_portable_json(cfg, &p_json)?;
+            let _ = export_chatgpt_json(cfg, &p_chatgpt)?;
+            let _ = seed_sqlite_database(cfg, &p_sqlite)?;
+            println!(
+                "Exported {stem} ({c1} chats, {m1} messages): {}, {}, {}",
+                p_json.display(),
+                p_chatgpt.display(),
+                p_sqlite.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let (cfg, stem) = if let Some(total) = custom_messages {
+        (
+            SeedConfig::custom(seed, total, per_chat),
+            format!("seed_{total}"),
+        )
+    } else {
+        let preset = match preset_arg {
+            Some(ref label) => SeedPreset::parse(label)?,
+            None => SeedPreset::TenK,
+        };
+        let mut c = SeedConfig::from_preset(preset, seed);
+        c.messages_per_conversation = per_chat;
+        (c, preset.file_stem().to_owned())
+    };
+
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create output directory {}", dir.display()))?;
+        if json_path.is_none() {
+            json_path = Some(dir.join(format!("{stem}.json")));
+        }
+        if chatgpt_path.is_none() {
+            chatgpt_path = Some(dir.join(format!("chatgpt_{stem}.json")));
+        }
+        if sqlite_path.is_none() {
+            sqlite_path = Some(dir.join(format!("{stem}.sqlite")));
+        }
+    }
+
+    if sqlite_path.is_none() && json_path.is_none() && chatgpt_path.is_none() {
+        bail!(
+            "specify at least one destination (`--out-dir <DIR>`, `--sqlite <PATH>`, `--json <PATH>`, or `--chatgpt-json <PATH>`)"
+        );
+    }
+
+    if let Some(ref path) = sqlite_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let (convs, msgs) = seed_sqlite_database(cfg, path)?;
+        println!(
+            "Seeded SQLite WAL+FTS5 database ({convs} conversations, {msgs} messages): {}",
+            path.display()
+        );
+    }
+
+    if let Some(ref path) = json_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let (convs, msgs) = export_portable_json(cfg, path)?;
+        println!(
+            "Exported portable Shale JSON ({convs} conversations, {msgs} messages): {}",
+            path.display()
+        );
+    }
+
+    if let Some(ref path) = chatgpt_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let (convs, msgs) = export_chatgpt_json(cfg, path)?;
+        println!(
+            "Exported ChatGPT archive JSON ({convs} conversations, {msgs} messages): {}",
+            path.display()
+        );
+    }
+
+    Ok(())
+}
+
+async fn cmd_mock_server(args: &[String]) -> Result<()> {
+    let mut cfg = MockServerConfig::default();
+    let mut host: IpAddr = IpAddr::from([127, 0, 0, 1]);
+    let mut port: u16 = 11_499;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_mock_server_help();
+                return Ok(());
+            }
+            "--host" => {
+                let raw = next_arg(args, &mut i, "--host")?;
+                host = raw
+                    .parse::<IpAddr>()
+                    .with_context(|| format!("invalid IP address '{raw}' for --host"))?;
+            }
+            "--port" => {
+                let raw = next_arg(args, &mut i, "--port")?;
+                port = raw
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid port '{raw}' for --port"))?;
+            }
+            "--tps" => {
+                cfg.tokens_per_sec = parse_next_f64(args, &mut i, "--tps")?.max(1.0);
+            }
+            "--ttft-ms" => {
+                cfg.ttft_ms = parse_next_u64(args, &mut i, "--ttft-ms")?;
+            }
+            "--tokens" => {
+                cfg.tokens_per_response = parse_next_usize(args, &mut i, "--tokens")?.max(1);
+            }
+            "--seed" => {
+                cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench mock-server`"),
+        }
+        i += 1;
+    }
+
+    cfg.bind_addr = SocketAddr::new(host, port);
+    run_standalone_mock_server(cfg).await
+}
+
+fn cmd_compare(args: &[String]) -> Result<()> {
+    let mut cfg = CompareConfig::default();
+    let mut bin_overrides: HashMap<String, PathBuf> = HashMap::new();
+    let mut arg_overrides: HashMap<String, Vec<String>> = HashMap::new();
+    let mut out_csv: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_compare_help();
+                return Ok(());
+            }
+            "--apps" => {
+                let raw = next_arg(args, &mut i, "--apps")?;
+                cfg.apps = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(AppTargetSpec::parse_token)
+                    .collect();
+            }
+            "--bin" => {
+                let raw = next_arg(args, &mut i, "--bin")?;
+                let Some((name, path)) = raw.split_once('=') else {
+                    bail!("--bin expects `name=/path/to/binary`, got '{raw}'");
+                };
+                bin_overrides.insert(name.trim().to_owned(), PathBuf::from(path.trim()));
+            }
+            "--arg" => {
+                let raw = next_arg(args, &mut i, "--arg")?;
+                let Some((name, flag)) = raw.split_once('=') else {
+                    bail!("--arg expects `name=flag`, got '{raw}'");
+                };
+                arg_overrides
+                    .entry(name.trim().to_owned())
+                    .or_default()
+                    .push(flag.to_owned());
+            }
+            "--runs" => {
+                cfg.runs = parse_next_usize(args, &mut i, "--runs")?.max(1);
+            }
+            "--settle-ms" => {
+                cfg.settle_ms = parse_next_u64(args, &mut i, "--settle-ms")?;
+            }
+            "--startup-timeout-ms" => {
+                cfg.startup_timeout_ms = parse_next_u64(args, &mut i, "--startup-timeout-ms")?;
+            }
+            "--warm-profile" => {
+                cfg.warm_profile = true;
+            }
+            "--strict" => {
+                cfg.strict = true;
+            }
+            "--out" | "--out-csv" => {
+                out_csv = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            "--out-md" => {
+                out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?));
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench compare`"),
+        }
+        i += 1;
+    }
+
+    apply_target_overrides(&mut cfg.apps, &bin_overrides, &arg_overrides);
+
+    let report = run_comparison(&cfg)?;
+    println!("{}", format_compare_markdown(&report));
+
+    if let Some(csv_path) = out_csv {
+        let csv = format_compare_csv(&report);
+        write_file_creating_parent(&csv_path, csv.as_bytes())?;
+        println!("Wrote raw per-run comparison CSV to {}", csv_path.display());
+    }
+    if let Some(md_path) = out_md {
+        let md = format_compare_markdown(&report);
+        write_file_creating_parent(&md_path, md.as_bytes())?;
+        println!("Wrote Markdown comparison report to {}", md_path.display());
+    }
+
+    Ok(())
+}
+
+fn write_file_creating_parent(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    fs::write(path, bytes).with_context(|| format!("failed writing {}", path.display()))
+}
+
+fn next_arg<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .with_context(|| format!("missing value after `{flag}`"))
+}
+
+fn parse_next_usize(args: &[String], index: &mut usize, flag: &str) -> Result<usize> {
+    let raw = next_arg(args, index, flag)?;
+    raw.parse::<usize>()
+        .with_context(|| format!("invalid integer '{raw}' for `{flag}`"))
+}
+
+fn parse_next_u64(args: &[String], index: &mut usize, flag: &str) -> Result<u64> {
+    let raw = next_arg(args, index, flag)?;
+    parse_u64_radix(raw).with_context(|| format!("invalid u64 '{raw}' for `{flag}`"))
+}
+
+fn parse_next_f64(args: &[String], index: &mut usize, flag: &str) -> Result<f64> {
+    let raw = next_arg(args, index, flag)?;
+    raw.parse::<f64>()
+        .with_context(|| format!("invalid float '{raw}' for `{flag}`"))
+}
+
+fn parse_u64_radix(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).with_context(|| format!("invalid hex integer '{raw}'"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .with_context(|| format!("invalid integer '{raw}'"))
+    }
+}
+
+fn print_top_help() {
+    println!(
+        "shale-bench — Reproducible performance benchmark suite for Shale
+
+USAGE:
+    shale-bench <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+    ci            Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
+    seed          Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
+    mock-server   Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
+    compare       Run N cold launches & walk full child-process tree RSS/PSS across apps
+
+Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
+    );
+}
+
+fn print_ci_help() {
+    println!(
+        "USAGE:
+    shale-bench ci [OPTIONS]
+
+OPTIONS:
+    --messages <N>          Scale benchmark corpus size (e.g. 10000 for fast smoke pass)
+    --tree-messages <N>     Gate 1 ConversationTree node count [default: 10000]
+    --fts-messages <N>      Gate 2 SQLite FTS5 message count [default: 100000]
+    --rss-chats <N>         Gate 3 working-set loaded chats [default: 50]
+    --rss-per-chat <N>      Gate 3 messages per loaded chat [default: 500]
+    --arena-tps <RATE>      Gate 4 mock server tokens/sec per stream [default: 80]
+    --arena-ttft-ms <MS>    Gate 4 mock server TTFT in ms [default: 40]
+    --arena-tokens <N>      Gate 4 tokens per Arena column [default: 200]
+    --binary <PATH>         Path to stripped release binary for Gate 5 (< 30 MB)
+    --require-binary        Fail Gate 5 when release binary is absent
+    --seed <U64>            Deterministic 64-bit PRNG seed
+    --out-md <PATH>         Write Markdown report (e.g. BENCHMARKS.md)
+    --out-csv <PATH>        Write raw CSV gate metrics (e.g. bench_results.csv)
+    --fail-on-budget        Exit non-zero if any gate exceeds budget"
+    );
+}
+
+fn print_seed_help() {
+    println!(
+        "USAGE:
+    shale-bench seed [OPTIONS]
+
+OPTIONS:
+    --preset <1k|10k|100k|all>  Standard corpus preset [default: 10k]
+    --messages <N>              Custom total message count
+    --per-chat <M>              Messages per conversation [default: 50]
+    --seed <U64>                Deterministic 64-bit PRNG seed
+    --out-dir <DIR>             Export .json, chatgpt_*.json, and .sqlite into DIR
+    --sqlite <PATH>             Export Shale SQLite WAL + FTS5 database to PATH
+    --json <PATH>               Export portable Shale JSON corpus to PATH
+    --chatgpt-json <PATH>       Export ChatGPT-format conversations.json to PATH"
+    );
+}
+
+fn print_mock_server_help() {
+    println!(
+        "USAGE:
+    shale-bench mock-server [OPTIONS]
+
+OPTIONS:
+    --host <IP>         Bind IP address [default: 127.0.0.1]
+    --port <PORT>       Bind TCP port [default: 11499]
+    --tps <RATE>        Streamed tokens per second per request [default: 80]
+    --ttft-ms <MS>      Time-to-first-token latency in milliseconds [default: 120]
+    --tokens <N>        Default tokens streamed per response [default: 200]
+    --seed <U64>        Deterministic seed"
+    );
+}
+
+fn print_compare_help() {
+    println!(
+        "USAGE:
+    shale-bench compare [OPTIONS]
+
+OPTIONS:
+    --apps <LIST>               Comma-separated app names or name=/path/to/bin
+                                [default: shale,cherry-studio,chatbox]
+    --bin <NAME=PATH>           Explicit executable path override (repeatable)
+    --arg <NAME=FLAG>           Extra command-line argument for NAME (repeatable)
+    --runs <N>                  Number of cold launches per app [default: 20]
+    --settle-ms <MS>            Idle settle delay before process-tree RSS walk [default: 5000]
+    --startup-timeout-ms <MS>   Max startup readiness poll duration [default: 15000]
+    --warm-profile              Reuse profile directory across runs instead of isolated cold dir
+    --strict                    Fail if any requested application binary is not found
+    --out <PATH>                Write 13-column per-run comparison CSV
+    --out-md <PATH>             Write Markdown disclosure & p50/p95 summary report"
+    );
 }

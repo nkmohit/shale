@@ -1,0 +1,491 @@
+//! Host hardware disclosure and full child-process tree RSS/PSS sampling.
+//!
+//! Supports Linux `/proc` inspection (`VmRSS` + `smaps_rollup` `Pss` across
+//! arbitrary child process trees) and macOS/Unix `ps` fallbacks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+/// Disclosed hardware, operating system, graphics environment, and toolchain metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareInfo {
+    pub timestamp_utc: String,
+    pub os: String,
+    pub kernel: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub logical_cores: usize,
+    pub total_ram_mb: u64,
+    pub gpu_and_display: String,
+    pub rustc_version: String,
+    pub build_profile: String,
+}
+
+impl HardwareInfo {
+    /// Collects real hardware, OS, display/Vulkan ICD, and Rust compiler metadata from the host.
+    #[must_use]
+    pub fn detect() -> Self {
+        let timestamp_utc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let arch = std::env::consts::ARCH.to_owned();
+        let logical_cores = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let os = detect_os_name();
+        let kernel = detect_kernel_version();
+        let cpu_model = detect_cpu_model();
+        let total_ram_mb = detect_total_ram_mb();
+        let gpu_and_display = detect_gpu_and_display();
+        let rustc_version = run_command_trimmed("rustc", &["--version"])
+            .unwrap_or_else(|| "rustc (unknown)".to_owned());
+        let build_profile = if cfg!(debug_assertions) {
+            "debug".to_owned()
+        } else {
+            "release".to_owned()
+        };
+
+        Self {
+            timestamp_utc,
+            os,
+            kernel,
+            arch,
+            cpu_model,
+            logical_cores,
+            total_ram_mb,
+            gpu_and_display,
+            rustc_version,
+            build_profile,
+        }
+    }
+
+    /// Compact CPU descriptor combining model name and logical core count.
+    #[must_use]
+    pub fn cpu_summary(&self) -> String {
+        format!("{} ({} logical cores)", self.cpu_model, self.logical_cores)
+    }
+}
+
+/// Aggregated physical memory footprint across a root process and all of its descendants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTreeMemory {
+    /// Root PID of the inspected process tree.
+    pub root_pid: u32,
+    /// Sum of resident set size (`VmRSS` / `rss`) in KiB across all processes in the tree.
+    pub tree_rss_kb: u64,
+    /// Sum of proportional set size (`Pss` from `/proc/<pid>/smaps_rollup`) in KiB when supported.
+    pub tree_pss_kb: Option<u64>,
+    /// Count of live processes included in the tree snapshot (main + helper/renderer/GPU children).
+    pub process_count: usize,
+    /// Ordered list of PIDs discovered in the tree starting with `root_pid`.
+    pub pids: Vec<u32>,
+}
+
+/// Reads the current benchmark process's own `VmRSS` in KiB.
+#[must_use]
+pub fn read_self_rss_kb() -> Option<u64> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(rss) = parse_status_vm_rss_kb(&status)
+    {
+        return Some(rss);
+    }
+    let pid_str = std::process::id().to_string();
+    let out = run_command_trimmed("ps", &["-o", "rss=", "-p", &pid_str])?;
+    out.trim().parse::<u64>().ok()
+}
+
+/// Reads the current benchmark process's own `Pss` in KiB on Linux via `/proc/self/smaps_rollup`.
+#[must_use]
+pub fn read_self_pss_kb() -> Option<u64> {
+    let smaps = fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    parse_smaps_pss_kb(&smaps)
+}
+
+/// Walks the entire child-process tree rooted at `root_pid` and sums `VmRSS` (and `PSS` on Linux).
+#[must_use]
+pub fn sample_process_tree_memory(root_pid: u32) -> ProcessTreeMemory {
+    if Path::new("/proc").is_dir()
+        && let Some(sample) = sample_linux_proc_tree(root_pid)
+    {
+        return sample;
+    }
+    sample_ps_fallback_tree(root_pid).unwrap_or(ProcessTreeMemory {
+        root_pid,
+        tree_rss_kb: 0,
+        tree_pss_kb: None,
+        process_count: 0,
+        pids: Vec::new(),
+    })
+}
+
+/// Parses `(pid, ppid)` from Linux `/proc/<pid>/stat` contents.
+///
+/// Handles process command names (`comm`) containing spaces or nested parentheses
+/// by matching from the first `'('` to the final `')'`.
+#[must_use]
+pub fn parse_proc_stat_ppid(stat_contents: &str) -> Option<(u32, u32)> {
+    let open = stat_contents.find('(')?;
+    let close = stat_contents.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid_str = stat_contents[..open].trim();
+    let pid = pid_str.parse::<u32>().ok()?;
+    let after_comm = stat_contents.get(close + 1..)?.trim_start();
+    // Fields after `(comm)`: state (0), ppid (1), pgrp (2), ...
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    Some((pid, ppid))
+}
+
+/// Parses `VmRSS` in KiB from Linux `/proc/<pid>/status` contents.
+#[must_use]
+pub fn parse_status_vm_rss_kb(status_contents: &str) -> Option<u64> {
+    for line in status_contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num_str = rest.split_whitespace().next()?;
+            return num_str.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Parses `Pss` in KiB from Linux `/proc/<pid>/smaps_rollup` contents.
+#[must_use]
+pub fn parse_smaps_pss_kb(smaps_contents: &str) -> Option<u64> {
+    for line in smaps_contents.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            let num_str = rest.split_whitespace().next()?;
+            return num_str.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Parses `ps -eo pid=,ppid=,rss=` tabular output into `(pid, ppid, rss_kb)` rows.
+#[must_use]
+pub fn parse_ps_table(ps_output: &str) -> Vec<(u32, u32, u64)> {
+    let mut rows = Vec::new();
+    for line in ps_output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(rss_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(rss)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            rss_s.parse::<u64>(),
+        ) {
+            rows.push((pid, ppid, rss));
+        }
+    }
+    rows
+}
+
+/// Collects `root_pid` and all transitive descendants in breadth-first order.
+#[must_use]
+pub fn collect_descendant_pids(
+    root_pid: u32,
+    children_map: &HashMap<u32, Vec<u32>>,
+    live_pids: &HashSet<u32>,
+) -> Vec<u32> {
+    if !live_pids.contains(&root_pid) {
+        return Vec::new();
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut ordered = Vec::new();
+
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        ordered.push(pid);
+        if let Some(kids) = children_map.get(&pid) {
+            let mut sorted_kids = kids.clone();
+            sorted_kids.sort_unstable();
+            for child in sorted_kids {
+                if live_pids.contains(&child) && visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+/// Terminates an entire process tree (children first, then root) using `SIGTERM` followed by `SIGKILL`.
+pub fn terminate_process_tree(root_pid: u32) {
+    let snapshot = sample_process_tree_memory(root_pid);
+    if snapshot.pids.is_empty() {
+        return;
+    }
+
+    // Signal children in reverse BFS order (leaves first, root last).
+    for &pid in snapshot.pids.iter().rev() {
+        let pid_s = pid.to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        let remaining = sample_process_tree_memory(root_pid);
+        if remaining.pids.is_empty() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let remaining = sample_process_tree_memory(root_pid);
+    for &pid in remaining.pids.iter().rev() {
+        let pid_s = pid.to_string();
+        let _ = Command::new("kill").args(["-KILL", &pid_s]).status();
+    }
+}
+
+fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
+    let entries = fs::read_dir("/proc").ok()?;
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let Ok(stat_text) = fs::read_to_string(&stat_path) else {
+            continue;
+        };
+        if let Some((pid, ppid)) = parse_proc_stat_ppid(&stat_text) {
+            live_pids.insert(pid);
+            children_map.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    if pids.is_empty() {
+        return Some(ProcessTreeMemory {
+            root_pid,
+            tree_rss_kb: 0,
+            tree_pss_kb: None,
+            process_count: 0,
+            pids: Vec::new(),
+        });
+    }
+
+    let mut total_rss_kb = 0u64;
+    let mut total_pss_kb = 0u64;
+    let mut any_pss = false;
+    let mut alive_pids = Vec::with_capacity(pids.len());
+
+    for pid in pids {
+        let status_path = format!("/proc/{pid}/status");
+        let Ok(status_text) = fs::read_to_string(&status_path) else {
+            continue;
+        };
+        if let Some(rss) = parse_status_vm_rss_kb(&status_text) {
+            total_rss_kb = total_rss_kb.saturating_add(rss);
+            alive_pids.push(pid);
+        }
+        let smaps_path = format!("/proc/{pid}/smaps_rollup");
+        if let Ok(smaps_text) = fs::read_to_string(&smaps_path)
+            && let Some(pss) = parse_smaps_pss_kb(&smaps_text)
+        {
+            total_pss_kb = total_pss_kb.saturating_add(pss);
+            any_pss = true;
+        }
+    }
+
+    Some(ProcessTreeMemory {
+        root_pid,
+        tree_rss_kb: total_rss_kb,
+        tree_pss_kb: any_pss.then_some(total_pss_kb),
+        process_count: alive_pids.len(),
+        pids: alive_pids,
+    })
+}
+
+fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
+    let output = run_command_trimmed("ps", &["-eo", "pid=,ppid=,rss="])?;
+    let rows = parse_ps_table(&output);
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
+    for (pid, ppid, rss_kb) in rows {
+        live_pids.insert(pid);
+        rss_by_pid.insert(pid, rss_kb);
+        children_map.entry(ppid).or_default().push(pid);
+    }
+
+    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    let tree_rss_kb = pids
+        .iter()
+        .filter_map(|pid| rss_by_pid.get(pid).copied())
+        .fold(0u64, u64::saturating_add);
+
+    Some(ProcessTreeMemory {
+        root_pid,
+        tree_rss_kb,
+        tree_pss_kb: None,
+        process_count: pids.len(),
+        pids,
+    })
+}
+
+fn detect_os_name() -> String {
+    if let Ok(os_release) = fs::read_to_string("/etc/os-release") {
+        for line in os_release.lines() {
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                return val.trim_matches('"').to_owned();
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Some(ver) = run_command_trimmed("sw_vers", &["-productVersion"])
+    {
+        return format!("macOS {ver}");
+    }
+    std::env::consts::OS.to_owned()
+}
+
+fn detect_kernel_version() -> String {
+    run_command_trimmed("uname", &["-sr"]).unwrap_or_else(|| std::env::consts::OS.to_owned())
+}
+
+fn detect_cpu_model() -> String {
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        for line in cpuinfo.lines() {
+            if let Some((key, val)) = line.split_once(':') {
+                let k = key.trim();
+                if k == "model name" || k == "Hardware" || k == "Processor" {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Some(brand) = run_command_trimmed("sysctl", &["-n", "machdep.cpu.brand_string"])
+    {
+        return brand;
+    }
+    format!("{} CPU", std::env::consts::ARCH)
+}
+
+fn detect_total_ram_mb() -> u64 {
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return kb / 1024;
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Some(bytes_str) = run_command_trimmed("sysctl", &["-n", "hw.memsize"])
+        && let Ok(bytes) = bytes_str.parse::<u64>()
+    {
+        return bytes / (1024 * 1024);
+    }
+    0
+}
+
+fn detect_gpu_and_display() -> String {
+    let mut parts = Vec::new();
+
+    if let Ok(vk_icd) = std::env::var("VK_ICD_FILENAMES")
+        && !vk_icd.is_empty()
+    {
+        if vk_icd.contains("lvp_icd") || vk_icd.contains("lavapipe") {
+            parts.push(format!("Lavapipe Software Vulkan ({vk_icd})"));
+        } else {
+            parts.push(format!("VK_ICD={vk_icd}"));
+        }
+    } else if (Path::new("/usr/share/vulkan/icd.d/lvp_icd.json").exists()
+        || Path::new("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json").exists())
+        && !Path::new("/dev/dri/renderD128").exists()
+    {
+        parts.push("Lavapipe Software Vulkan (no hardware /dev/dri)".to_owned());
+    }
+
+    if let Ok(wayland) = std::env::var("WAYLAND_DISPLAY")
+        && !wayland.is_empty()
+    {
+        parts.push(format!("Wayland ({wayland})"));
+    } else if let Ok(display) = std::env::var("DISPLAY")
+        && !display.is_empty()
+    {
+        parts.push(format!("X11 ({display})"));
+    } else if cfg!(target_os = "macos") {
+        parts.push("Metal / Quartz Compositor".to_owned());
+    } else {
+        parts.push("Headless (no DISPLAY/WAYLAND_DISPLAY)".to_owned());
+    }
+
+    parts.join("; ")
+}
+
+fn run_command_trimmed(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_nested_parens_in_comm() {
+        let simple = "1234 (shale) S 1000 1234 1234 0 -1 4194304 120 0 0 0 10 2";
+        assert_eq!(parse_proc_stat_ppid(simple), Some((1234, 1000)));
+
+        let electron_helper =
+            "9876 (Cherry Studio Helper (Renderer)) R 4321 4321 4321 0 -1 4194304 500 0 0 0";
+        assert_eq!(parse_proc_stat_ppid(electron_helper), Some((9876, 4321)));
+    }
+
+    #[test]
+    fn parses_vm_rss_and_smaps_pss() {
+        let status = "Name:\tshale\nState:\tS (sleeping)\nVmSize:\t  512000 kB\nVmRSS:\t   34816 kB\nThreads:\t8\n";
+        assert_eq!(parse_status_vm_rss_kb(status), Some(34_816));
+
+        let smaps = "00400000-7fff0000 ---p 00000000 00:00 0 [rollup]\nRss:               34816 kB\nPss:               21940 kB\nShared_Clean:      14000 kB\n";
+        assert_eq!(parse_smaps_pss_kb(smaps), Some(21_940));
+    }
+
+    #[test]
+    fn collects_full_descendant_tree_without_cycles() {
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(100, vec![101, 102]);
+        children.insert(101, vec![103]);
+        children.insert(102, vec![104, 105]);
+        children.insert(999, vec![1000]);
+        let live: HashSet<u32> = [100, 101, 102, 103, 104, 105, 999, 1000]
+            .into_iter()
+            .collect();
+
+        let tree = collect_descendant_pids(100, &children, &live);
+        assert_eq!(tree, vec![100, 101, 102, 103, 104, 105]);
+    }
+}
