@@ -7,7 +7,11 @@
 //!   `localhost` is permitted only for local mock servers and tests),
 //! - SSRF protection blocking private networks, link-local ranges, unspecified
 //!   addresses, multicast, and cloud metadata endpoints,
-//! - `reqwest::redirect::Policy::none()` (redirects are never followed),
+//! - `reqwest::redirect::Policy::none()` on the HTTP client: primary release
+//!   API endpoints never follow redirects, while release asset / `SHA256SUMS.txt`
+//!   downloads manually follow at most [`MAX_ASSET_REDIRECTS`] redirects only to
+//!   [`ALLOWED_ASSET_REDIRECT_HOSTS`] (or loopback when checking a local mock
+//!   endpoint) after re-validating HTTPS and SSRF rules on every hop,
 //! - a strict 10-second timeout, and
 //! - a 2 MiB response body cap.
 
@@ -34,12 +38,33 @@ pub const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum response body size (2 MiB) accepted for release metadata or checksum manifests.
 pub const MAX_UPDATE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum number of validated HTTP redirects followed when fetching release
+/// asset metadata such as `SHA256SUMS.txt`.
+pub const MAX_ASSET_REDIRECTS: usize = 3;
+
+/// Allowlisted GitHub release asset CDN hostnames permitted as redirect
+/// targets when fetching release checksum manifests or assets.
+pub const ALLOWED_ASSET_REDIRECT_HOSTS: &[&str] = &[
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "github.com",
+];
+
 /// Platform target triple for Apple Silicon macOS release assets.
 pub const TARGET_MACOS_ARM64: &str = "aarch64-apple-darwin";
+/// Platform target triple for Intel macOS release assets.
+pub const TARGET_MACOS_X86_64: &str = "x86_64-apple-darwin";
 /// Platform target triple for Linux x86_64 release assets.
 pub const TARGET_LINUX_X86_64: &str = "x86_64-unknown-linux-gnu";
+/// Platform target triple for Linux ARM64 release assets.
+pub const TARGET_LINUX_ARM64: &str = "aarch64-unknown-linux-gnu";
 /// Platform target triple for Windows x86_64 release assets.
 pub const TARGET_WINDOWS_X86_64: &str = "x86_64-pc-windows-msvc";
+/// Platform target triple for Windows ARM64 release assets.
+pub const TARGET_WINDOWS_ARM64: &str = "aarch64-pc-windows-msvc";
+/// Fallback target label returned when the host OS/architecture has no known release triple.
+pub const TARGET_UNKNOWN: &str = "unknown";
 
 /// Streaming buffer size used when hashing files on disk (64 KiB).
 const FILE_HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -393,22 +418,28 @@ fn decode_sha256_hex(expected_hex: &str) -> Result<([u8; 32], String), UpdateErr
 /// Parses a `SHA256SUMS.txt` manifest mapping filenames to lowercase 64-char hex digests.
 ///
 /// Supports GNU coreutils text (`<64-hex>  <filename>`) and binary
-/// (`<64-hex> *<filename>`) formats. Blank lines, `#` comments, and malformed
-/// entries (bad hex length, non-hex digits, missing separator, path traversal,
-/// or control characters) are rejected cleanly without erroring the whole file.
+/// (`<64-hex> *<filename>`) formats, as well as Windows CRLF line endings,
+/// leading UTF-8 BOM (`\u{feff}`), and leading/trailing whitespace. Blank
+/// lines, `#` comments, and malformed entries (bad hex length, non-hex digits,
+/// missing separator, path traversal, or control characters) are rejected
+/// cleanly without erroring the whole file.
 #[must_use]
 pub fn parse_sha256_sums(contents: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     for raw_line in contents.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
+        let trimmed = raw_line
+            .trim_end_matches('\r')
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line.len() < 66 || !line.is_char_boundary(64) {
+        if trimmed.len() < 66 || !trimmed.is_char_boundary(64) {
             continue;
         }
-        let (digest, rest) = line.split_at(64);
+        let (digest, rest) = trimmed.split_at(64);
         if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -674,8 +705,8 @@ fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
 }
 
 fn compare_pre_ident(a: &str, b: &str) -> Ordering {
-    let a_num = a.bytes().all(|c| c.is_ascii_digit());
-    let b_num = b.bytes().all(|c| c.is_ascii_digit());
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
     match (a_num, b_num) {
         (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
         // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence.
@@ -717,29 +748,51 @@ pub enum UpdateStatus {
     UpdateAvailable(ReleaseUpdateInfo),
 }
 
-/// Returns the canonical Shale release target triple for the host platform.
+/// Maps a Rust `target_os` and `target_arch` pair (as exposed by
+/// [`std::env::consts::OS`] and [`std::env::consts::ARCH`]) to the canonical
+/// Shale release target triple, or [`TARGET_UNKNOWN`] if unsupported.
+#[must_use]
+pub fn platform_target_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("macos", "aarch64") => TARGET_MACOS_ARM64,
+        ("macos", "x86_64") => TARGET_MACOS_X86_64,
+        ("linux", "x86_64") => TARGET_LINUX_X86_64,
+        ("linux", "aarch64") => TARGET_LINUX_ARM64,
+        ("windows", "x86_64") => TARGET_WINDOWS_X86_64,
+        ("windows", "aarch64") => TARGET_WINDOWS_ARM64,
+        _ => TARGET_UNKNOWN,
+    }
+}
+
+/// Returns the canonical Shale release target triple for the host platform,
+/// or [`TARGET_UNKNOWN`] when the host OS/architecture has no known release target.
 #[must_use]
 pub const fn current_platform_target() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         TARGET_MACOS_ARM64
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        TARGET_MACOS_X86_64
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         TARGET_LINUX_X86_64
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        TARGET_LINUX_ARM64
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         TARGET_WINDOWS_X86_64
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        TARGET_WINDOWS_ARM64
+    } else {
+        TARGET_UNKNOWN
     }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64")
-    )))]
-    {
-        TARGET_LINUX_X86_64
-    }
+}
+
+/// Returns `true` if `host` (case-insensitive, ignoring any trailing DNS dot)
+/// is an allowlisted GitHub release asset CDN host.
+#[must_use]
+pub fn is_allowed_asset_redirect_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    ALLOWED_ASSET_REDIRECT_HOSTS
+        .iter()
+        .any(|allowed| *allowed == normalized)
 }
 
 #[derive(Debug, Clone)]
@@ -753,7 +806,11 @@ fn has_control_chars(s: &str) -> bool {
 }
 
 fn authority_has_at(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else {
+    let rest = if let Some((_, after_scheme)) = raw.split_once("://") {
+        after_scheme
+    } else if let Some(after_slashes) = raw.strip_prefix("//") {
+        after_slashes
+    } else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
@@ -772,11 +829,14 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 fn is_blocked_or_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
             v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || is_cgnat
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -893,6 +953,97 @@ fn validate_endpoint_url(
     })
 }
 
+/// Validates a redirect target URL for release asset / `SHA256SUMS.txt` downloads.
+///
+/// Enforces full HTTPS and SSRF checks on every hop and restricts remote
+/// redirect targets to [`ALLOWED_ASSET_REDIRECT_HOSTS`]. Loopback targets are
+/// permitted only when `allow_loopback` is `true` (local mock servers).
+///
+/// # Errors
+/// Returns [`UpdateError::InvalidUrl`] if `raw` violates HTTPS, SSRF,
+/// credential, syntax, port, or GitHub release CDN host-allowlist rules.
+pub fn validate_asset_redirect_url(raw: &str, allow_loopback: bool) -> Result<String, UpdateError> {
+    let validated = validate_endpoint_url(raw, allow_loopback)?;
+    if validated.is_loopback && allow_loopback {
+        return Ok(validated.url);
+    }
+
+    let parsed = Url::parse(&validated.url)
+        .map_err(|e| UpdateError::InvalidUrl(format!("malformed redirect URL ({e})")))?;
+    if parsed.scheme() != "https" {
+        return Err(UpdateError::InvalidUrl(
+            "asset redirect target must use https://".to_owned(),
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(UpdateError::InvalidUrl(
+            "asset redirect target must use the default HTTPS port".to_owned(),
+        ));
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) if is_allowed_asset_redirect_host(domain) => {
+            Ok(validated.url)
+        }
+        Some(url::Host::Domain(domain)) => Err(UpdateError::InvalidUrl(format!(
+            "asset redirect host `{domain}` is not an allowlisted GitHub release host"
+        ))),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => Err(UpdateError::InvalidUrl(
+            "asset redirect target must not be a raw IP address".to_owned(),
+        )),
+        None => Err(UpdateError::InvalidUrl(
+            "asset redirect URL has no host".to_owned(),
+        )),
+    }
+}
+
+fn is_redirect_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn resolve_redirect_location(
+    current_url: &str,
+    resp: &reqwest::Response,
+) -> Result<String, UpdateError> {
+    let header_val = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .ok_or_else(|| {
+            UpdateError::InvalidUrl("redirect response missing Location header".to_owned())
+        })?;
+    let raw_loc = header_val.to_str().map_err(|_| {
+        UpdateError::InvalidUrl("redirect Location header is not valid ASCII".to_owned())
+    })?;
+    if has_control_chars(raw_loc) {
+        return Err(UpdateError::InvalidUrl(
+            "redirect Location must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw_loc.trim();
+    if trimmed.is_empty() {
+        return Err(UpdateError::InvalidUrl(
+            "redirect Location header must not be empty".to_owned(),
+        ));
+    }
+    if authority_has_at(trimmed) {
+        return Err(UpdateError::InvalidUrl(
+            "redirect URL must not embed credentials".to_owned(),
+        ));
+    }
+    let base = Url::parse(current_url)
+        .map_err(|e| UpdateError::InvalidUrl(format!("invalid base URL for redirect ({e})")))?;
+    let resolved = base
+        .join(trimmed)
+        .map_err(|e| UpdateError::InvalidUrl(format!("invalid redirect Location ({e})")))?;
+    Ok(resolved.to_string())
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubReleasePayload {
     tag_name: String,
@@ -901,6 +1052,8 @@ struct GitHubReleasePayload {
     body: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubReleaseAsset>,
 }
@@ -917,6 +1070,7 @@ struct GitHubReleaseAsset {
 pub struct UpdateChecker {
     endpoint: String,
     allow_loopback_assets: bool,
+    include_prereleases: bool,
     target: String,
     client: reqwest::Client,
 }
@@ -959,6 +1113,7 @@ impl UpdateChecker {
         Ok(Self {
             endpoint: validated.url,
             allow_loopback_assets: validated.is_loopback,
+            include_prereleases: false,
             target: current_platform_target().to_owned(),
             client,
         })
@@ -972,6 +1127,18 @@ impl UpdateChecker {
         self
     }
 
+    /// Opts in to receiving pre-release updates (releases flagged with
+    /// `"prerelease": true` or tags containing a SemVer pre-release suffix).
+    ///
+    /// By default, stable installations ignore pre-releases. Installations
+    /// already running a pre-release version continue to receive newer
+    /// pre-releases and the corresponding stable release.
+    #[must_use]
+    pub fn with_prereleases(mut self, include: bool) -> Self {
+        self.include_prereleases = include;
+        self
+    }
+
     /// Queries the configured release endpoint and compares the latest tag
     /// against `current_version`.
     ///
@@ -980,14 +1147,15 @@ impl UpdateChecker {
     ///
     /// # Errors
     /// Returns an [`UpdateError`] on invalid versions, HTTP errors (including
-    /// blocked redirects), oversized payloads, malformed JSON, or SSRF/HTTPS
-    /// violations in release asset URLs.
+    /// blocked redirects or redirect loops), oversized payloads, malformed
+    /// JSON, missing checksum entries when `SHA256SUMS.txt` is present, or
+    /// SSRF/HTTPS/allowlist violations in release asset URLs.
     pub async fn check_latest_release(
         &self,
         current_version: &str,
     ) -> Result<UpdateStatus, UpdateError> {
         let current = SemVer::parse_tag(current_version)?;
-        let body = self.fetch_capped(&self.endpoint, true).await?;
+        let body = self.fetch_capped(&self.endpoint, true, 0).await?;
 
         let payload: GitHubReleasePayload = serde_json::from_slice(&body)
             .map_err(|e| UpdateError::InvalidPayload(format!("invalid release JSON: {e}")))?;
@@ -997,6 +1165,12 @@ impl UpdateChecker {
         }
 
         let latest = SemVer::parse_tag(&payload.tag_name)?;
+        let is_prerelease = payload.prerelease || latest.pre.is_some();
+        let allow_prerelease = self.include_prereleases || current.pre.is_some();
+        if is_prerelease && !allow_prerelease {
+            return Ok(UpdateStatus::UpToDate);
+        }
+
         if latest <= current {
             return Ok(UpdateStatus::UpToDate);
         }
@@ -1020,14 +1194,24 @@ impl UpdateChecker {
                 self.allow_loopback_assets,
             )?
             .url;
-            let sums_bytes = self.fetch_capped(&sums_url, false).await?;
+            let sums_bytes = self
+                .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
+                .await?;
             let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
                 UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
             })?;
             let sums = parse_sha256_sums(&sums_text);
-            asset_name
-                .as_deref()
-                .and_then(|name| sums.get(name).cloned())
+            match asset_name.as_deref() {
+                Some(name) => {
+                    let digest = sums.get(name).cloned().ok_or_else(|| {
+                        UpdateError::InvalidPayload(format!(
+                            "SHA256SUMS manifest missing valid checksum entry for `{name}`"
+                        ))
+                    })?;
+                    Some(digest)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -1043,49 +1227,101 @@ impl UpdateChecker {
         }))
     }
 
-    async fn fetch_capped(&self, url: &str, github_api: bool) -> Result<Vec<u8>, UpdateError> {
-        let mut req = self.client.get(url);
-        if github_api {
-            req = req
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-        }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| UpdateError::Network(e.without_url().to_string()))?;
+    async fn fetch_capped(
+        &self,
+        url: &str,
+        github_api: bool,
+        max_redirects: usize,
+    ) -> Result<Vec<u8>, UpdateError> {
+        tokio::time::timeout(
+            UPDATE_CHECK_TIMEOUT,
+            self.fetch_capped_inner(url, github_api, max_redirects),
+        )
+        .await
+        .map_err(|_| UpdateError::Network("update request timed out".to_owned()))?
+    }
 
-        let status = resp.status();
-        if !status.is_success() {
-            let summary = read_error_summary(resp).await;
-            return Err(UpdateError::Http {
-                status: status.as_u16(),
-                message: summary,
-            });
-        }
+    async fn fetch_capped_inner(
+        &self,
+        url: &str,
+        github_api: bool,
+        max_redirects: usize,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let mut current = url.to_owned();
+        let mut visited = Vec::with_capacity(max_redirects.saturating_add(1));
 
-        if let Some(content_len) = resp.content_length()
-            && content_len > MAX_UPDATE_RESPONSE_BYTES as u64
-        {
-            return Err(UpdateError::ResponseTooLarge {
-                limit_bytes: MAX_UPDATE_RESPONSE_BYTES,
-            });
-        }
+        for hop in 0..=max_redirects {
+            visited.push(current.clone());
 
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| UpdateError::Network(e.without_url().to_string()))?
-        {
-            if buf.len().saturating_add(chunk.len()) > MAX_UPDATE_RESPONSE_BYTES {
+            let mut req = self.client.get(&current);
+            if github_api {
+                req = req
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| UpdateError::Network(e.without_url().to_string()))?;
+
+            let status = resp.status();
+            if is_redirect_status(status) && max_redirects > 0 {
+                if hop >= max_redirects {
+                    return Err(UpdateError::Http {
+                        status: status.as_u16(),
+                        message: format!("too many redirects (maximum {max_redirects} allowed)"),
+                    });
+                }
+
+                let location = resolve_redirect_location(&current, &resp)?;
+                let validated_next =
+                    validate_asset_redirect_url(&location, self.allow_loopback_assets)?;
+                if visited.iter().any(|seen| seen == &validated_next) {
+                    return Err(UpdateError::Http {
+                        status: status.as_u16(),
+                        message: "redirect loop detected".to_owned(),
+                    });
+                }
+                current = validated_next;
+                continue;
+            }
+
+            if !status.is_success() {
+                let summary = read_error_summary(resp).await;
+                return Err(UpdateError::Http {
+                    status: status.as_u16(),
+                    message: summary,
+                });
+            }
+
+            if let Some(content_len) = resp.content_length()
+                && content_len > MAX_UPDATE_RESPONSE_BYTES as u64
+            {
                 return Err(UpdateError::ResponseTooLarge {
                     limit_bytes: MAX_UPDATE_RESPONSE_BYTES,
                 });
             }
-            buf.extend_from_slice(&chunk);
+
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| UpdateError::Network(e.without_url().to_string()))?
+            {
+                if buf.len().saturating_add(chunk.len()) > MAX_UPDATE_RESPONSE_BYTES {
+                    return Err(UpdateError::ResponseTooLarge {
+                        limit_bytes: MAX_UPDATE_RESPONSE_BYTES,
+                    });
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            return Ok(buf);
         }
-        Ok(buf)
+
+        Err(UpdateError::Http {
+            status: reqwest::StatusCode::FOUND.as_u16(),
+            message: format!("too many redirects (maximum {max_redirects} allowed)"),
+        })
     }
 }
 
@@ -1127,7 +1363,10 @@ fn select_platform_asset<'a>(
     assets: &'a [GitHubReleaseAsset],
     target: &str,
 ) -> Option<&'a GitHubReleaseAsset> {
-    let target_lower = target.to_ascii_lowercase();
+    let target_lower = target.trim().to_ascii_lowercase();
+    if target_lower.is_empty() || target_lower == TARGET_UNKNOWN {
+        return None;
+    }
     assets.iter().find(|asset| {
         let name_lower = asset.name.to_ascii_lowercase();
         !is_sidecar_asset(&name_lower) && name_lower.contains(&target_lower)
