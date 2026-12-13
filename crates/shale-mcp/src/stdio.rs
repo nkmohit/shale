@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming};
@@ -28,6 +28,14 @@ use crate::transport::{LineRead, MAX_MESSAGE_BYTES, Transport, TransportEvent, r
 
 /// Grace period between closing stdin and killing the child.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// Maximum wait after `SIGKILL` to reap a child before giving up.
+const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
+/// Short window after child exit to let `stderr_task` flush final error lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
+/// Capacity of the client-initiated writer command channel.
+const WRITER_QUEUE_CAP: usize = 64;
+/// Capacity of the decoupled server-initiated reply queue.
+const SERVER_REPLY_QUEUE_CAP: usize = 64;
 /// Maximum number of stderr lines retained for diagnostics.
 pub const STDERR_MAX_LINES: usize = 200;
 /// Maximum number of stderr bytes retained for diagnostics.
@@ -68,6 +76,35 @@ fn is_allowed_host_var(name: &str) -> bool {
     };
     ALLOWED_ENV_NAMES.contains(&name.as_str())
         || ALLOWED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Collects secret values from `config_env` to scrub from stderr diagnostics
+/// and error messages. Safe allow-listed host variables (e.g. `PATH`, `HOME`)
+/// and short values (`< 4` bytes) are excluded.
+fn collect_secret_redactions(config_env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for (key, value) in config_env {
+        if is_allowed_host_var(key) {
+            continue;
+        }
+        let trimmed = value.trim();
+        if trimmed.len() >= 4 {
+            secrets.push(trimmed.to_owned());
+        }
+        if let Some(token) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let token = token.trim();
+            if token.len() >= 4 {
+                secrets.push(token.to_owned());
+            }
+        }
+    }
+    // Longest first so compound values are replaced cleanly before substrings.
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
 }
 
 /// Directories appended to `PATH` so GUI-launched apps (which inherit a
@@ -132,7 +169,7 @@ where
     for (key, value) in config_env {
         if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
             return Err(McpError::InvalidConfig(format!(
-                "invalid environment variable name `{key}`"
+                "invalid environment variable `{key}`"
             )));
         }
         env.insert(OsString::from(key), OsString::from(value));
@@ -225,9 +262,24 @@ struct PendingState {
 struct Shared {
     pending: Mutex<PendingState>,
     stderr: Mutex<StderrRing>,
+    redactions: Vec<String>,
+    child: tokio::sync::Mutex<Option<Child>>,
 }
 
 impl Shared {
+    fn scrub(&self, text: &str) -> String {
+        if self.redactions.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.to_owned();
+        for secret in &self.redactions {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "[REDACTED]");
+            }
+        }
+        out
+    }
+
     fn tail(&self) -> String {
         let lines = lock(&self.stderr).snapshot();
         let start = lines.len().saturating_sub(5);
@@ -247,6 +299,37 @@ impl Shared {
             let _ = tx.send(Err(McpError::Closed(reason.to_owned())));
         }
     }
+
+    /// Fails all currently pending requests with an explicit oversized-response
+    /// error without permanently closing the transport so framing can recover.
+    fn fail_pending_oversized(&self) {
+        let senders: Vec<PendingSender> = {
+            let mut state = lock(&self.pending);
+            state.map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES)));
+        }
+    }
+
+    /// Waits for the child process to exit (killing it after `SHUTDOWN_GRACE`)
+    /// so exited or hung subprocesses are always reaped without leaving zombies.
+    async fn reap_child(&self) {
+        let mut guard = self.child.lock().await;
+        let Some(mut child) = guard.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+        }
+    }
 }
 
 struct PendingGuard {
@@ -260,16 +343,56 @@ impl Drop for PendingGuard {
     }
 }
 
-enum WriterCmd {
-    Line(String),
-    Close,
+enum WriteOutcome {
+    Written,
+    Shutdown,
+    Error(std::io::Error),
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&closed| closed).await;
+}
+
+async fn write_line_or_shutdown(
+    stdin: &mut tokio::process::ChildStdin,
+    mut line: String,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> WriteOutcome {
+    line.push('\n');
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown_rx) => WriteOutcome::Shutdown,
+        res = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        } => match res {
+            Ok(()) => WriteOutcome::Written,
+            Err(err) => WriteOutcome::Error(err),
+        }
+    }
 }
 
 /// JSON-RPC transport over the stdin/stdout of a child process.
 pub struct StdioTransport {
     shared: Arc<Shared>,
-    writer: mpsc::Sender<WriterCmd>,
-    child: Mutex<Option<Child>>,
+    writer: mpsc::Sender<String>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.shared.child.try_lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+                });
+            }
+        }
+    }
 }
 
 impl fmt::Debug for StdioTransport {
@@ -333,30 +456,47 @@ impl StdioTransport {
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState::default()),
             stderr: Mutex::new(StderrRing::default()),
+            redactions: collect_secret_redactions(config_env),
+            child: tokio::sync::Mutex::new(Some(child)),
         });
-        let (writer_tx, writer_rx) = mpsc::channel::<WriterCmd>(64);
+        let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
+        let (reply_tx, reply_rx) = mpsc::channel::<String>(SERVER_REPLY_QUEUE_CAP);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        tokio::spawn(writer_task(stdin, writer_rx, Arc::clone(&shared)));
-        tokio::spawn(stderr_task(stderr, Arc::clone(&shared)));
+        tokio::spawn(writer_task(
+            stdin,
+            writer_rx,
+            reply_rx,
+            shutdown_rx,
+            Arc::clone(&shared),
+        ));
+        let stderr_handle = tokio::spawn(stderr_task(stderr, Arc::clone(&shared)));
         tokio::spawn(reader_task(
             stdout,
             Arc::clone(&shared),
-            writer_tx.clone(),
+            reply_tx,
+            shutdown_tx.clone(),
+            stderr_handle,
             events,
         ));
 
         Ok(Arc::new(Self {
             shared,
             writer: writer_tx,
-            child: Mutex::new(Some(child)),
+            shutdown_tx,
         }))
     }
 
     async fn send_line(&self, line: String) -> McpResult<()> {
-        self.writer
-            .send(WriterCmd::Line(line))
-            .await
-            .map_err(|_| self.closed_error())
+        if *self.shutdown_tx.borrow() {
+            return Err(self.closed_error());
+        }
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => Err(self.closed_error()),
+            res = self.writer.send(line) => res.map_err(|_| self.closed_error()),
+        }
     }
 
     fn closed_error(&self) -> McpError {
@@ -370,25 +510,39 @@ impl StdioTransport {
 
 async fn writer_task(
     mut stdin: tokio::process::ChildStdin,
-    mut rx: mpsc::Receiver<WriterCmd>,
+    mut rx: mpsc::Receiver<String>,
+    mut reply_rx: mpsc::Receiver<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<Shared>,
 ) {
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            WriterCmd::Line(mut line) => {
-                line.push('\n');
-                let result = async {
-                    stdin.write_all(line.as_bytes()).await?;
-                    stdin.flush().await
-                }
-                .await;
-                if let Err(err) = result {
-                    tracing::debug!(error = %err, "mcp stdio write failed");
-                    shared.fail_all("failed to write to server stdin");
-                    break;
+    let mut reply_open = true;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let next_line = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => break,
+            cmd = rx.recv() => match cmd {
+                Some(line) => line,
+                None => break,
+            },
+            reply = reply_rx.recv(), if reply_open => match reply {
+                Some(line) => line,
+                None => {
+                    reply_open = false;
+                    continue;
                 }
             }
-            WriterCmd::Close => break,
+        };
+        match write_line_or_shutdown(&mut stdin, next_line, &mut shutdown_rx).await {
+            WriteOutcome::Written => {}
+            WriteOutcome::Shutdown => break,
+            WriteOutcome::Error(err) => {
+                tracing::debug!(error = %err, "mcp stdio write failed");
+                shared.fail_all("failed to write to server stdin");
+                break;
+            }
         }
     }
     // Dropping stdin signals EOF to the child.
@@ -402,8 +556,9 @@ async fn stderr_task(stderr: ChildStderr, shared: Arc<Shared>) {
             Ok(LineRead::Line(bytes)) => {
                 let text = String::from_utf8_lossy(&bytes);
                 let text = text.trim_end_matches('\r');
-                tracing::debug!(target: "shale_mcp::stderr", "{text}");
-                lock(&shared.stderr).push(text);
+                let scrubbed = shared.scrub(text);
+                tracing::debug!(target: "shale_mcp::stderr", "{scrubbed}");
+                lock(&shared.stderr).push(&scrubbed);
             }
             Ok(LineRead::Oversized(n)) => {
                 lock(&shared.stderr).push(&format!("[stderr line of {n} bytes discarded]"));
@@ -416,7 +571,9 @@ async fn stderr_task(stderr: ChildStderr, shared: Arc<Shared>) {
 async fn reader_task(
     stdout: ChildStdout,
     shared: Arc<Shared>,
-    writer: mpsc::Sender<WriterCmd>,
+    reply_tx: mpsc::Sender<String>,
+    shutdown_tx: watch::Sender<bool>,
+    stderr_handle: tokio::task::JoinHandle<()>,
     events: mpsc::UnboundedSender<TransportEvent>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -424,7 +581,12 @@ async fn reader_task(
         let line = match read_line_capped(&mut reader, MAX_MESSAGE_BYTES).await {
             Ok(LineRead::Line(line)) => line,
             Ok(LineRead::Oversized(n)) => {
-                tracing::warn!(bytes = n, "discarding oversized mcp stdout line");
+                tracing::warn!(
+                    bytes = n,
+                    limit = MAX_MESSAGE_BYTES,
+                    "oversized mcp stdout line exceeded limit"
+                );
+                shared.fail_pending_oversized();
                 continue;
             }
             Ok(LineRead::Eof) => break,
@@ -441,15 +603,20 @@ async fn reader_task(
             Ok(messages) => messages,
             Err(err) => {
                 // Startup banners and stray log lines are expected; skip them.
-                let preview = String::from_utf8_lossy(&trimmed[..trimmed.len().min(120)]);
+                let preview =
+                    shared.scrub(&String::from_utf8_lossy(&trimmed[..trimmed.len().min(120)]));
                 tracing::debug!(error = %err, line = %preview, "skipping non-json-rpc stdout line");
                 continue;
             }
         };
         for message in messages {
-            dispatch(message, &shared, &writer, &events).await;
+            dispatch(message, &shared, &reply_tx, &events);
         }
     }
+    // Close stdin and reap the child promptly so exited processes never linger as zombies.
+    let _ = shutdown_tx.send(true);
+    shared.reap_child().await;
+    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, stderr_handle).await;
     let tail = shared.tail();
     let reason = if tail.is_empty() {
         "server closed stdout".to_owned()
@@ -460,10 +627,10 @@ async fn reader_task(
     let _ = events.send(TransportEvent::Closed(reason));
 }
 
-async fn dispatch(
+fn dispatch(
     message: Incoming,
     shared: &Arc<Shared>,
-    writer: &mpsc::Sender<WriterCmd>,
+    reply_tx: &mpsc::Sender<String>,
     events: &mpsc::UnboundedSender<TransportEvent>,
 ) {
     match message {
@@ -486,8 +653,14 @@ async fn dispatch(
         }
         Incoming::Request { id, method, .. } => {
             let reply = jsonrpc::reply_to_server_request(&id, &method);
-            if let Ok(line) = serde_json::to_string(&reply) {
-                let _ = writer.send(WriterCmd::Line(line)).await;
+            if let Ok(line) = serde_json::to_string(&reply)
+                && let Err(err) = reply_tx.try_send(line)
+            {
+                tracing::warn!(
+                    method = %method,
+                    error = %err,
+                    "dropping server-initiated request reply: stdio reply queue saturated"
+                );
             }
         }
         Incoming::Notification { method, params } => {
@@ -522,16 +695,8 @@ impl Transport for StdioTransport {
     }
 
     async fn shutdown(&self) {
-        let _ = self.writer.send(WriterCmd::Close).await;
-        let child = lock(&self.child).take();
-        if let Some(mut child) = child
-            && tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
-                .await
-                .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
+        let _ = self.shutdown_tx.send(true);
+        self.shared.reap_child().await;
         self.shared.fail_all("disconnected");
     }
 
