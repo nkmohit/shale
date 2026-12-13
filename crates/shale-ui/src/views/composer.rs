@@ -7,12 +7,12 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px, rgba,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, prelude::*, px, rgba,
 };
 
-use crate::state::{AppMode, estimate_tokens};
-use crate::theme::{ShalePalette, format_bytes, platform_shortcut, provider_dot};
+use crate::state::AppMode;
+use crate::theme::{ShalePalette, format_bytes, format_number, platform_shortcut, provider_dot};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
@@ -25,7 +25,7 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let text_value = self.composer_input.read(cx).value();
         let has_text = !text_value.trim().is_empty();
-        let tok_est = estimate_tokens(&text_value);
+        let tok_est = self.state.composer_token_estimate(&text_value);
         let is_streaming = self.state.is_streaming();
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
@@ -110,13 +110,16 @@ impl ShaleRootView {
 
         if !attachments.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
-            for att in attachments {
+            for (idx, att) in attachments.into_iter().enumerate() {
                 let att_id = att.id;
                 let size_str = format_bytes(att.size_bytes);
                 let name = att.name;
+                let remove_label = format!("Remove {name}");
                 chip_row = chip_row.child(
                     h_flex()
-                        .id(("composer-att", att_id.as_uuid().as_u128() as usize))
+                        .id(SharedString::from(format!("composer-att-{idx}")))
+                        .test_support()
+                        .aria_label(name.clone())
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(6.))
@@ -145,7 +148,9 @@ impl ShaleRootView {
                         )
                         .child(
                             div()
-                                .id(("remove-att", att_id.as_uuid().as_u128() as usize))
+                                .id(SharedString::from(format!("remove-att-{idx}")))
+                                .test_support()
+                                .aria_label(remove_label)
                                 .cursor_pointer()
                                 .text_color(p.muted_foreground)
                                 .hover(|s| s.text_color(p.foreground))
@@ -332,12 +337,16 @@ impl ShaleRootView {
                                     })),
                             )
                             .when(tok_est > 0, |this| {
+                                let label = format!("~{} tok", format_number(tok_est as u64));
                                 this.child(
                                     div()
+                                        .id("composer-token-estimate")
+                                        .test_support()
+                                        .aria_label(label.clone())
                                         .text_size(px(11.))
                                         .font_family(mono.clone())
                                         .text_color(p.tertiary)
-                                        .child(format!("~{tok_est} tok")),
+                                        .child(label),
                                 )
                             })
                             .child(if is_streaming {

@@ -142,96 +142,117 @@ impl ShaleRootView {
                 .child(label)
         };
 
-        let render_row = |conv: &ConversationSummary, is_today: bool, cx: &mut Context<Self>| {
-            let conv_id = conv.id;
-            let is_active = active_id == Some(conv_id);
-            let is_streaming = streaming_conv_id == Some(conv_id);
-            let rel = relative_time_short(conv.updated_at);
-            let title = conv.title.clone();
+        let focused_index = self.state.sidebar_focused_index;
 
-            div()
-                .id(("sidebar-thread", conv_id.as_uuid().as_u128() as usize))
-                .relative()
-                .cursor_pointer()
-                .h(px(30.))
-                .mx(px(6.))
-                .pl(px(12.))
-                .pr(px(8.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .when(is_active, |this| {
-                    this.bg(p.elevated)
-                        .text_color(p.foreground)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!is_active, |this| {
-                    this.text_color(if is_today {
-                        p.foreground
+        let render_row =
+            |conv: &ConversationSummary, row_idx: usize, is_today: bool, cx: &mut Context<Self>| {
+                let conv_id = conv.id;
+                let is_active = active_id == Some(conv_id);
+                let is_kbd_focused = focused_index == Some(row_idx);
+                let is_streaming = streaming_conv_id == Some(conv_id);
+                let rel = relative_time_short(conv.updated_at);
+                let title = conv.title.clone();
+
+                div()
+                    .id(gpui_kit::SharedString::from(format!(
+                        "sidebar-thread-{row_idx}"
+                    )))
+                    .test_support()
+                    .aria_label(title.clone())
+                    .relative()
+                    .cursor_pointer()
+                    .h(px(30.))
+                    .mx(px(6.))
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if is_kbd_focused {
+                        p.ring.opacity(0.65)
                     } else {
-                        p.muted_foreground
+                        gpui_kit::transparent_black()
                     })
-                    .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.state.mode = AppMode::Chat;
-                    this.emit_command(AppCommand::SelectConversation {
-                        conversation_id: conv_id,
-                    });
-                    if this.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conv_id)
-                    {
-                        this.state.highlighted_message_id = None;
-                    }
-                    let _ = window;
-                    cx.notify();
-                }))
-                .when(is_active, |this| {
-                    this.child(
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .when(is_active, |this| {
+                        this.bg(p.elevated)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!is_active && is_kbd_focused, |this| {
+                        this.bg(p.sidebar_hover).text_color(p.foreground)
+                    })
+                    .when(!is_active && !is_kbd_focused, |this| {
+                        this.text_color(if is_today {
+                            p.foreground
+                        } else {
+                            p.muted_foreground
+                        })
+                        .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.state.mode = AppMode::Chat;
+                        this.state.sidebar_focused_index = Some(row_idx);
+                        this.emit_command(AppCommand::SelectConversation {
+                            conversation_id: conv_id,
+                        });
+                        if this.state.active_tree.as_ref().map(|t| t.conversation().id)
+                            != Some(conv_id)
+                        {
+                            this.state.highlighted_message_id = None;
+                        }
+                        let _ = window;
+                        cx.notify();
+                    }))
+                    .when(is_active, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(5.))
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded_full()
+                                .bg(p.primary),
+                        )
+                    })
+                    .child(
                         div()
-                            .absolute()
-                            .left_0()
-                            .top(px(6.))
-                            .w(px(3.))
-                            .h(px(18.))
-                            .rounded_full()
-                            .bg(p.primary),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(title),
                     )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .child(title),
-                )
-                .child(if is_streaming {
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(p.primary)
-                        .flex_shrink_0()
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_size(px(11.))
-                        .font_family(mono.clone())
-                        .text_color(p.tertiary)
-                        .flex_shrink_0()
-                        .child(rel)
-                        .into_any_element()
-                })
-        };
+                    .child(if is_streaming {
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.primary)
+                            .flex_shrink_0()
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(11.))
+                            .font_family(mono.clone())
+                            .text_color(p.tertiary)
+                            .flex_shrink_0()
+                            .child(rel)
+                            .into_any_element()
+                    })
+            };
 
         let mut list_content = v_flex().w_full().pb(px(12.));
+        let mut flat_idx = 0usize;
 
         if !pinned.is_empty() {
             list_content = list_content.child(render_section_label("PINNED"));
             for conv in pinned {
-                list_content = list_content.child(render_row(conv, true, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, true, cx));
+                flat_idx += 1;
             }
         }
 
@@ -301,8 +322,12 @@ impl ShaleRootView {
                 );
                 if !collapsed {
                     for conv in items {
-                        list_content =
-                            list_content.child(div().pl(px(10.)).child(render_row(conv, true, cx)));
+                        list_content = list_content.child(
+                            div()
+                                .pl(px(10.))
+                                .child(render_row(conv, flat_idx, true, cx)),
+                        );
+                        flat_idx += 1;
                     }
                 }
             }
@@ -311,21 +336,24 @@ impl ShaleRootView {
         if !today.is_empty() {
             list_content = list_content.child(render_section_label("TODAY"));
             for conv in today {
-                list_content = list_content.child(render_row(conv, true, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, true, cx));
+                flat_idx += 1;
             }
         }
 
         if !yesterday.is_empty() {
             list_content = list_content.child(render_section_label("YESTERDAY"));
             for conv in yesterday {
-                list_content = list_content.child(render_row(conv, false, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, false, cx));
+                flat_idx += 1;
             }
         }
 
         if !earlier.is_empty() {
             list_content = list_content.child(render_section_label("EARLIER"));
             for conv in earlier {
-                list_content = list_content.child(render_row(conv, false, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, false, cx));
+                flat_idx += 1;
             }
         }
 

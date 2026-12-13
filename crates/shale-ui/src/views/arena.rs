@@ -11,11 +11,12 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px,
+    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaColumn, MAX_ARENA_COLUMNS, MessageStatus, ModelParams, ProviderKind,
+    AppCommand, ArenaColumn, MAX_ARENA_COLUMNS, MessageStatus, ModelParams, NotificationLevel,
+    ProviderKind,
 };
 
 use crate::state::AppMode;
@@ -34,8 +35,18 @@ impl ShaleRootView {
         let sync_scroll = self.state.arena_sync_scroll;
         let session = self.state.arena_session.clone();
         let col_count = session.as_ref().map_or(0, |s| s.columns.len());
+        let winner_summary = session.as_ref().and_then(|s| {
+            let idx = s.winner?;
+            let col = s.columns.get(idx)?;
+            Some((
+                s.prompt.clone(),
+                col.provider_kind,
+                col.model_id.clone(),
+                col.content.clone(),
+            ))
+        });
 
-        // Top arena toolbar (40px)
+        // Top arena toolbar (42px)
         let prompt_echo = session
             .as_ref()
             .map(|s| s.prompt.clone())
@@ -85,6 +96,47 @@ impl ShaleRootView {
                     .gap(px(6.))
                     .items_center()
                     .flex_shrink_0()
+                    .when_some(
+                        winner_summary,
+                        |this, (prompt, provider, model_id, content)| {
+                            let copy_content = content.clone();
+                            let copy_model = model_id.clone();
+                            this.child(
+                                Button::new("arena-copy-winner")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .label("Copy winner")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_content.clone(),
+                                        ));
+                                        this.state.push_notification(
+                                            NotificationLevel::Success,
+                                            "Copied winner",
+                                            format!("Copied {copy_model} response"),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("arena-continue-winner")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::ExternalLink)
+                                    .label("Continue in chat")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.emit_command(AppCommand::PromoteQuickAsk {
+                                            prompt: prompt.clone(),
+                                            response: content.clone(),
+                                            provider,
+                                            model_id: model_id.clone(),
+                                        });
+                                        this.set_mode(AppMode::Chat, window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("arena-sync-scroll")
                             .ghost()
@@ -97,6 +149,9 @@ impl ShaleRootView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.arena_sync_scroll = !this.state.arena_sync_scroll;
+                                if this.state.arena_sync_scroll {
+                                    this.sync_arena_scroll_from(0);
+                                }
                                 cx.notify();
                             })),
                     )
@@ -209,6 +264,11 @@ impl ShaleRootView {
                 let col_provider = col.provider_kind;
                 let col_content = col.content.clone();
                 let prompt_for_chat = sess.prompt.clone();
+                let scroll_handle = self
+                    .arena_scroll_handles
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_default();
 
                 let ttft_str = col
                     .latency
@@ -232,10 +292,10 @@ impl ShaleRootView {
                     .when(idx > 0, |this| this.border_l_1().border_color(p.border))
                     .when(is_winner, |this| this.border_t_2().border_color(p.primary))
                     .child(
-                        // Column header (40px)
+                        // Column header (40px) with interactive model-picker cycling
                         h_flex()
                             .h(px(40.))
-                            .px(px(12.))
+                            .px(px(10.))
                             .border_b_1()
                             .border_color(p.border_subtle)
                             .bg(if is_winner {
@@ -249,9 +309,21 @@ impl ShaleRootView {
                             .flex_shrink_0()
                             .child(
                                 h_flex()
-                                    .gap(px(7.))
+                                    .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .test_support()
+                                    .aria_label(format!("Cycle model for column {}", idx + 1))
+                                    .cursor_pointer()
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .rounded(px(5.))
+                                    .hover(|s| s.bg(p.sidebar_hover))
+                                    .gap(px(6.))
                                     .items_center()
                                     .min_w_0()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.cycle_arena_column_model(idx);
+                                        cx.notify();
+                                    }))
                                     .child(provider_dot(col.provider_kind, cx))
                                     .child(
                                         div()
@@ -260,6 +332,11 @@ impl ShaleRootView {
                                             .text_color(p.foreground)
                                             .truncate()
                                             .child(col.model_id.clone()),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .xsmall()
+                                            .text_color(p.tertiary),
                                     ),
                             )
                             .child(
@@ -278,22 +355,35 @@ impl ShaleRootView {
                             ),
                     )
                     .child(
-                        // Scrollable Markdown body
-                        div().flex_1().min_h_0().w_full().overflow_hidden().child(
-                            v_flex()
-                                .id(("arena-col-body", idx))
-                                .size_full()
-                                .px(px(14.))
-                                .py(px(12.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    TextView::markdown(md_id, col.content.clone())
-                                        .style(md_style.clone())
-                                        .selectable(true)
-                                        .stream_fade(is_streaming)
-                                        .code_block_actions(code_block_copy_actions),
-                                ),
-                        ),
+                        // Scrollable Markdown body backed by tracked ScrollHandle for proportional sync
+                        div()
+                            .id(("arena-col-scroll-wrap", idx))
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id(SharedString::from(format!("arena-col-body-{idx}")))
+                                    .size_full()
+                                    .px(px(14.))
+                                    .py(px(12.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll_handle)
+                                    .on_scroll(cx.listener(move |this, _, _, cx| {
+                                        this.sync_arena_scroll_from(idx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        TextView::markdown(md_id, col.content.clone())
+                                            .style(md_style.clone())
+                                            .selectable(true)
+                                            .stream_fade(is_streaming)
+                                            .code_block_actions(code_block_copy_actions),
+                                    ),
+                            )
+                            .vertical_scrollbar(&scroll_handle),
                     )
                     .child(
                         // Telemetry strip (32px)
@@ -345,7 +435,7 @@ impl ShaleRootView {
                             .gap(px(6.))
                             .flex_shrink_0()
                             .child(
-                                Button::new(("arena-pick-winner", idx))
+                                Button::new(SharedString::from(format!("arena-pick-winner-{idx}")))
                                     .outline()
                                     .xsmall()
                                     .selected(is_winner)
@@ -367,11 +457,14 @@ impl ShaleRootView {
                                     })),
                             )
                             .child(
-                                Button::new(("arena-continue-chat", idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Continue →")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                Button::new(SharedString::from(format!(
+                                    "arena-continue-chat-{idx}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("Continue →")
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.emit_command(AppCommand::PromoteQuickAsk {
                                             prompt: prompt_for_chat.clone(),
                                             response: col_content.clone(),
@@ -379,7 +472,8 @@ impl ShaleRootView {
                                             model_id: col_model_id.clone(),
                                         });
                                         this.set_mode(AppMode::Chat, window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     );
 

@@ -2,17 +2,18 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
 };
 use gpui_kit::{
     App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, Overflow,
     ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement, Styled as _, Window,
-    canvas, div, point, prelude::*, px,
+    canvas, div, point, prelude::*, px, rgba,
 };
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
@@ -68,10 +69,122 @@ impl ShaleRootView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(scroller),
+                    .child(scroller)
+                    .when(self.state.in_chat_find_open, |this| {
+                        this.child(self.render_in_chat_find_bar(window, cx))
+                    }),
             )
             .child(self.render_composer(window, cx))
             .into_any_element()
+    }
+
+    fn render_in_chat_find_bar(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = ShalePalette::from_app(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let total = self.state.in_chat_find_matches.len();
+        let has_query = !self.state.in_chat_find_query.trim().is_empty();
+        let counter_label = if total > 0 {
+            let current = self.state.in_chat_find_current.min(total - 1) + 1;
+            format!("{current} / {total}")
+        } else if has_query {
+            "0 / 0".into()
+        } else {
+            String::new()
+        };
+
+        let shadow = if p.is_dark {
+            vec![box_shadow(0., 10., 28., 0., rgba(0x0000_0064).into())]
+        } else {
+            vec![box_shadow(0., 6., 20., 0., rgba(0x0000_0018).into())]
+        };
+
+        h_flex()
+            .id("shale-in-chat-find")
+            .test_support()
+            .aria_label("In-chat find bar")
+            .absolute()
+            .top(px(12.))
+            .right(px(20.))
+            .h(px(36.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(p.popover)
+            .border_1()
+            .border_color(p.border)
+            .shadow(shadow)
+            .items_center()
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(p.muted_foreground),
+            )
+            .child(
+                div().w(px(188.)).child(
+                    Input::new(&self.in_chat_find_input)
+                        .id("in-chat-find-input")
+                        .appearance(false)
+                        .small()
+                        .aria_label("Find in conversation"),
+                ),
+            )
+            .when(!counter_label.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("in-chat-find-counter")
+                        .test_support()
+                        .aria_label(counter_label.clone())
+                        .px(px(4.))
+                        .text_size(px(11.))
+                        .font_family(mono)
+                        .text_color(if total > 0 {
+                            p.muted_foreground
+                        } else {
+                            p.danger
+                        })
+                        .child(counter_label),
+                )
+            })
+            .child(
+                Button::new("in-chat-find-prev")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .disabled(total == 0)
+                    .accessibility_label("Previous match")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.in_chat_find_prev(cx);
+                        this.in_chat_find_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    })),
+            )
+            .child(
+                Button::new("in-chat-find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .disabled(total == 0)
+                    .accessibility_label("Next match")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.in_chat_find_next(cx);
+                        this.in_chat_find_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    })),
+            )
+            .child(
+                Button::new("in-chat-find-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .accessibility_label("Close find bar")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_in_chat_find(window, cx);
+                    })),
+            )
     }
 }
 
