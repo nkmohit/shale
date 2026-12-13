@@ -7254,10 +7254,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
+ "futures",
  "gpui-kit",
  "image",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "shale-core",
