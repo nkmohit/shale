@@ -154,7 +154,8 @@ CREATE TABLE knowledge_documents (
 CREATE INDEX idx_knowledge_documents_folder ON knowledge_documents(folder_id);
 
 CREATE TABLE knowledge_chunks (
-    id            TEXT PRIMARY KEY NOT NULL,
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id            TEXT NOT NULL UNIQUE,
     folder_id     TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
     document_id   TEXT NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
     relative_path TEXT NOT NULL,
@@ -170,25 +171,25 @@ CREATE VIRTUAL TABLE knowledge_chunks_fts USING fts5(
     content,
     relative_path,
     content='knowledge_chunks',
-    content_rowid='rowid',
+    content_rowid='seq',
     tokenize='porter unicode61'
 );
 
 CREATE TRIGGER knowledge_chunks_fts_insert AFTER INSERT ON knowledge_chunks BEGIN
     INSERT INTO knowledge_chunks_fts(rowid, content, relative_path)
-    VALUES (new.rowid, new.content, new.relative_path);
+    VALUES (new.seq, new.content, new.relative_path);
 END;
 
 CREATE TRIGGER knowledge_chunks_fts_delete AFTER DELETE ON knowledge_chunks BEGIN
     INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, relative_path)
-    VALUES ('delete', old.rowid, old.content, old.relative_path);
+    VALUES ('delete', old.seq, old.content, old.relative_path);
 END;
 
 CREATE TRIGGER knowledge_chunks_fts_update AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
     INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, relative_path)
-    VALUES ('delete', old.rowid, old.content, old.relative_path);
+    VALUES ('delete', old.seq, old.content, old.relative_path);
     INSERT INTO knowledge_chunks_fts(rowid, content, relative_path)
-    VALUES (new.rowid, new.content, new.relative_path);
+    VALUES (new.seq, new.content, new.relative_path);
 END;
 "#;
 

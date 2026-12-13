@@ -290,6 +290,18 @@ fn folder_indexing_hygiene_pdf_and_incremental_reindex() {
 
     verify_fts_integrity(&db_path);
 
+    // VACUUM after chunk deletions must preserve stable seq keys and FTS5 sync.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("VACUUM;").unwrap();
+    }
+    verify_fts_integrity(&db_path);
+    let post_vacuum_hit = store
+        .query_knowledge(None, "quantum_lattice_reducer", 5)
+        .unwrap();
+    assert_eq!(post_vacuum_hit.passages.len(), 1);
+    assert_eq!(post_vacuum_hit.passages[0].relative_path, "src/engine.rs");
+
     // Removing folder cleans up everything including FTS5 entries.
     assert!(store.remove_knowledge_folder(&folder.id).unwrap());
     assert!(!store.remove_knowledge_folder(&folder.id).unwrap());
@@ -311,6 +323,16 @@ fn pdf_extractor_handles_escapes_arrays_hex_and_corrupt_bytes() {
     let text = extract_pdf_text(pdf).expect("valid uncompressed pdf text");
     assert!(text.contains("Hello World(1)"), "got: {text}");
     assert!(text.contains("Shale"), "got: {text}");
+
+    // Standard PDF 1.7 §7.5.2 binary header comment (% followed by 4 bytes >= 0x80).
+    let pdf_binary_header =
+        b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n1 0 obj\nstream\nBT\n(Binary header comment PDF) Tj\nET\nendstream\nendobj\n%%EOF\n";
+    let header_text =
+        extract_pdf_text(pdf_binary_header).expect("PDF 1.7 binary header comment should parse");
+    assert!(
+        header_text.contains("Binary header comment PDF"),
+        "got: {header_text}"
+    );
 
     assert!(extract_pdf_text(b"not a pdf at all").is_none());
     assert!(extract_pdf_text(b"%PDF-1.4\nstream\n\x00\x01\xff\xfe\nendstream").is_none());

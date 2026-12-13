@@ -1274,10 +1274,10 @@ fn run_fts_candidates(
 ) -> StoreResult<Vec<FtsHitRow>> {
     let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut sql = String::from(
-        "SELECT kc.rowid, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
+        "SELECT kc.seq, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
                 kc.content, kc.vector_blob
          FROM knowledge_chunks_fts
-         JOIN knowledge_chunks kc ON kc.rowid = knowledge_chunks_fts.rowid
+         JOIN knowledge_chunks kc ON kc.seq = knowledge_chunks_fts.rowid
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
          WHERE knowledge_chunks_fts MATCH ?1
            AND kf.enabled = 1",
@@ -1371,7 +1371,7 @@ fn scan_vector_candidates(
     max_scan: i64,
 ) -> StoreResult<Vec<(i64, f32)>> {
     let mut sql = String::from(
-        "SELECT kc.rowid, kc.vector_blob
+        "SELECT kc.seq, kc.vector_blob
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
          WHERE kf.enabled = 1",
@@ -1436,9 +1436,9 @@ fn fetch_chunks_by_rowids(
     }
     let sim_by_rowid: HashMap<i64, f32> = rowids.iter().copied().collect();
     let mut sql = String::from(
-        "SELECT rowid, folder_id, relative_path, start_line, end_line, content
+        "SELECT seq, folder_id, relative_path, start_line, end_line, content
          FROM knowledge_chunks
-         WHERE rowid IN (",
+         WHERE seq IN (",
     );
     let mut bind_values: Vec<SqlValue> = Vec::with_capacity(rowids.len());
     for (idx, &(rowid, _)) in rowids.iter().enumerate() {
@@ -1612,10 +1612,7 @@ fn extract_utf8_text(bytes: &[u8]) -> Option<String> {
 #[must_use]
 pub fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
     let header_window = &bytes[..bytes.len().min(32)];
-    let header_str = std::str::from_utf8(header_window).ok()?;
-    if !header_str.contains("%PDF-") {
-        return None;
-    }
+    find_subslice(header_window, b"%PDF-")?;
 
     let mut extracted = String::new();
     let mut pos = 0usize;
