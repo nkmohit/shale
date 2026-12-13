@@ -61,6 +61,11 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             parsed.format
         )));
     }
+    if parsed.version == 0 {
+        return Err(StoreError::Import(
+            "export version 0 is invalid; minimum supported version is 1".into(),
+        ));
+    }
     if parsed.version > EXPORT_VERSION {
         return Err(StoreError::Import(format!(
             "export version {} is newer than supported version {EXPORT_VERSION}",
@@ -82,6 +87,14 @@ fn role_heading(role: Role) -> &'static str {
     }
 }
 
+fn sanitize_markdown_heading(raw: &str) -> String {
+    raw.split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Exports the active branch as readable Markdown.
 ///
 /// The header lists models used and timestamps. When the conversation has
@@ -93,11 +106,11 @@ pub fn export_conversation_markdown(tree: &ConversationTree) -> String {
     let path = tree.current_active_path();
 
     let mut out = String::new();
-    let title = conv.title.trim();
+    let title = sanitize_markdown_heading(&conv.title);
     let _ = writeln!(
         out,
         "# {}\n",
-        if title.is_empty() { "Untitled" } else { title }
+        if title.is_empty() { "Untitled" } else { &title }
     );
     let _ = writeln!(
         out,
@@ -129,7 +142,10 @@ pub fn export_conversation_markdown(tree: &ConversationTree) -> String {
         tree.len()
     );
 
-    let branch_points = path.iter().filter(|m| tree.siblings(m.id).1 > 1).count();
+    let branch_points = path
+        .iter()
+        .filter(|m| tree.sibling_slice(m.id).1 > 1)
+        .count();
     if branch_points > 0 {
         let _ = writeln!(
             out,
@@ -152,7 +168,7 @@ fn write_message(out: &mut String, tree: &ConversationTree, msg: &Message) {
     if let Some(model) = &msg.model_id {
         let _ = write!(heading, " · {model}");
     }
-    let (idx, total, _) = tree.siblings(msg.id);
+    let (idx, total, _) = tree.sibling_slice(msg.id);
     if total > 1 {
         let _ = write!(heading, " — branch {} of {total}", idx + 1);
     }
@@ -191,5 +207,102 @@ fn write_message(out: &mut String, tree: &ConversationTree, msg: &Message) {
             "_Tokens: {} in / {} out_\n",
             usage.input_tokens, usage.output_tokens
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use shale_core::ProviderKind;
+
+    #[test]
+    fn parse_conversation_json_rejects_version_zero_and_future_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let conv = Conversation::new("Version Test");
+        let tree = ConversationTree::new(conv);
+        let valid = export_conversation_json(&tree)?;
+
+        let mut v0_doc: serde_json::Value = serde_json::from_str(&valid)?;
+        v0_doc["version"] = serde_json::json!(0);
+        let v0_str = serde_json::to_string(&v0_doc)?;
+        assert!(matches!(
+            parse_conversation_json(&v0_str),
+            Err(StoreError::Import(_))
+        ));
+
+        let mut v_future_doc: serde_json::Value = serde_json::from_str(&valid)?;
+        v_future_doc["version"] = serde_json::json!(EXPORT_VERSION + 1);
+        let v_future_str = serde_json::to_string(&v_future_doc)?;
+        assert!(matches!(
+            parse_conversation_json(&v_future_str),
+            Err(StoreError::Import(_))
+        ));
+
+        // Valid version 1 still succeeds.
+        let parsed = parse_conversation_json(&valid)?;
+        assert_eq!(parsed.conversation().title, "Version Test");
+        Ok(())
+    }
+
+    #[test]
+    fn export_markdown_flattens_embedded_newlines_in_title()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let conv = Conversation::new("Line One\r\nLine Two\n\n  Line Three  ");
+        let tree = ConversationTree::new(conv);
+        let md = export_conversation_markdown(&tree);
+        let first_line = md.lines().next().unwrap_or("");
+        assert_eq!(first_line, "# Line One Line Two Line Three");
+
+        // Whitespace-and-newline-only title falls back to Untitled.
+        let blank_conv = Conversation::new("  \n\r\n\t  ");
+        let blank_tree = ConversationTree::new(blank_conv);
+        let blank_md = export_conversation_markdown(&blank_tree);
+        assert_eq!(blank_md.lines().next().unwrap_or(""), "# Untitled");
+        Ok(())
+    }
+
+    #[test]
+    fn export_markdown_reports_branch_positions_with_out_of_order_inserts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = Utc::now();
+        let conv = Conversation::new("Branch Export");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        let mut root = Message::user(conv_id, None, "Prompt");
+        root.created_at = t0;
+        let root_id = tree.insert_message(root)?;
+
+        // Insert later reply first, then earlier reply second; deterministic order
+        // must place earlier reply at branch 1 of 2 and later reply at branch 2 of 2.
+        let mut later = Message::assistant(
+            conv_id,
+            Some(root_id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "Later reply",
+            MessageStatus::Complete,
+        );
+        later.created_at = t0 + Duration::seconds(20);
+        let _later_id = tree.insert_message(later)?;
+
+        let mut earlier = Message::assistant(
+            conv_id,
+            Some(root_id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "Earlier reply",
+            MessageStatus::Complete,
+        );
+        earlier.created_at = t0 + Duration::seconds(10);
+        let _earlier_id = tree.insert_message(earlier)?;
+
+        // Active leaf is `earlier`, which is sorted as branch 1 of 2.
+        let md = export_conversation_markdown(&tree);
+        assert!(md.contains("1 branch point on the exported path"));
+        assert!(md.contains("branch 1 of 2"));
+        assert!(md.contains("Earlier reply"));
+        Ok(())
     }
 }

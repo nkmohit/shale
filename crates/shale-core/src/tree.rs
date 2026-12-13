@@ -642,7 +642,20 @@ impl ConversationTree {
             .children
             .entry(parent_id)
             .or_insert_with(|| Vec::with_capacity(1));
-        sibs.push(id);
+        let is_ordered_append = sibs
+            .last()
+            .and_then(|last_id| self.messages.get(last_id))
+            .is_none_or(|last_msg| (last_msg.created_at, last_msg.id) <= (created_at, id));
+        if is_ordered_append {
+            sibs.push(id);
+        } else {
+            let pos = sibs.partition_point(|sid| {
+                self.messages
+                    .get(sid)
+                    .is_some_and(|m| (m.created_at, m.id) < (created_at, id))
+            });
+            sibs.insert(pos, id);
+        }
         let has_siblings = sibs.len() > 1;
 
         if was_active_leaf {
