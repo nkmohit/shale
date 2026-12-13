@@ -17,6 +17,11 @@
 
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="Shale.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="Shale.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nkmohit/shale" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nkmohit/shale/issues" />
+
     <Feature Id="MainApplication" Title="Shale" Level="1">
       <ComponentGroupRef Id="ShaleComponents" />
       <ComponentRef Id="ShaleStartMenuShortcut" />
@@ -34,7 +39,7 @@
 
     <ComponentGroup Id="ShaleComponents" Directory="INSTALLFOLDER">
       <Component Id="ShaleExecutable" Guid="B8C70556-77C0-4A0F-9D38-67E02C07E991">
-        <File Id="ShaleExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <File Id="ShaleExe" Source="$(var.BinaryPath)" />
         <Environment
           Id="ShalePath"
           Name="PATH"
@@ -43,9 +48,25 @@
           Part="last"
           Action="set"
           System="no" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolderLocal" Directory="ProgramsFolderLocal" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Shale\Shale"
+          Name="executable"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
       </Component>
       <Component Id="ShaleLicense" Guid="1A427F4D-4F1D-4D98-9D2B-A2E1988565C2">
-        <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
+        <File Id="LicenseFile" Source="$(var.LicensePath)" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Shale\Shale"
+          Name="license"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
@@ -55,7 +76,8 @@
         Name="Shale"
         Description="GPU-native, local-first AI desktop client"
         Target="[#ShaleExe]"
-        WorkingDirectory="INSTALLFOLDER" />
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="Shale.ico" />
       <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
       <RegistryValue
         Root="HKCU"

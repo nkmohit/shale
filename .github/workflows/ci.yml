@@ -42,10 +42,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libx11-xcb-dev \
-            libssl-dev \
             libzstd-dev \
-            libasound2-dev \
-            libsqlite3-dev \
             libvulkan1 \
             mesa-vulkan-drivers
 
@@ -93,10 +90,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libx11-xcb-dev \
-            libssl-dev \
             libzstd-dev \
-            libasound2-dev \
-            libsqlite3-dev \
             libvulkan1 \
             mesa-vulkan-drivers
 
@@ -129,10 +123,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libx11-xcb-dev \
-            libssl-dev \
             libzstd-dev \
-            libasound2-dev \
-            libsqlite3-dev \
             libvulkan1 \
             mesa-vulkan-drivers \
             xvfb
@@ -143,6 +134,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build stripped release binary
+        env:
+          # panic = "abort" is enabled in [profile.release]; omit unused .eh_frame unwind tables.
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked
 
       - name: Enforce release binary size budget (< 30 MB)

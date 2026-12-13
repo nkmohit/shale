@@ -57,17 +57,22 @@ jobs:
             echo "::error::Invalid semantic version: ${VERSION}"
             exit 1
           fi
+          # CFBundleVersion must be strictly numeric (MAJOR.MINOR.PATCH) per Apple guidelines.
+          BUNDLE_VERSION="${VERSION%%-*}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "bundle_version=${BUNDLE_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           RUST_TARGET: ${{ matrix.target }}
+          RUSTFLAGS: "-C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target "${RUST_TARGET}"
 
       - name: Assemble Shale.app bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          BUNDLE_VERSION: ${{ steps.version.outputs.bundle_version }}
           RUST_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -75,53 +80,80 @@ jobs:
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
           cp "target/${RUST_TARGET}/release/shale" "${APP_DIR}/Contents/MacOS/shale"
           chmod +x "${APP_DIR}/Contents/MacOS/shale"
+
+          python3 packaging/scripts/generate_icons.py --iconset dist/Shale.iconset
+          iconutil -c icns dist/Shale.iconset -o "${APP_DIR}/Contents/Resources/Shale.icns"
+          test -s "${APP_DIR}/Contents/Resources/Shale.icns"
+
           cp packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_DIR}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUNDLE_VERSION}" "${APP_DIR}/Contents/Info.plist"
 
-      - name: Sign Shale.app (optional Apple Developer credentials)
-        env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_CERTIFICATE_P12:-}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "Apple signing secrets not configured; performing ad-hoc local signature for fork/unsigned build."
-            codesign --force --deep --sign - dist/Shale.app
-            exit 0
-          fi
-
-          KEYCHAIN_PATH="${RUNNER_TEMP}/shale-signing.keychain-db"
-          CERT_PATH="${RUNNER_TEMP}/shale-cert.p12"
-          KEYCHAIN_PASS="$(openssl rand -hex 24)"
-
-          cleanup() {
-            rm -f "${CERT_PATH}"
-            security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-
-          printf '%s' "${APPLE_CERTIFICATE_P12}" | base64 --decode > "${CERT_PATH}"
-          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-
-          codesign --force --deep --options runtime --timestamp \
-            --sign "${APPLE_SIGNING_IDENTITY}" \
-            dist/Shale.app
-          codesign --verify --deep --strict --verbose=2 dist/Shale.app
-
-      - name: Create DMG and app archive
+      - name: Sign, notarize, staple, and package Shale.app and DMG
         env:
           VERSION: ${{ steps.version.outputs.version }}
           RUST_TARGET: ${{ matrix.target }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/shale-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/shale-cert.p12"
+          APP_NOTARIZE_ZIP="${RUNNER_TEMP}/Shale-notarize.zip"
+          HAS_SIGNING=0
+          HAS_NOTARY=0
+
+          cleanup() {
+            rm -f "${CERT_PATH}" "${APP_NOTARIZE_ZIP}"
+            if [ "${HAS_SIGNING}" = "1" ]; then
+              security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "${APPLE_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            HAS_SIGNING=1
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            printf '%s' "${APPLE_CERTIFICATE_P12}" | base64 --decode > "${CERT_PATH}"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+            codesign --force --deep --options runtime --timestamp \
+              --sign "${APPLE_SIGNING_IDENTITY}" \
+              dist/Shale.app
+            codesign --verify --deep --strict --verbose=2 dist/Shale.app
+          else
+            echo "Apple signing secrets not configured; performing ad-hoc local signature for fork/unsigned build."
+            codesign --force --deep --sign - dist/Shale.app
+          fi
+
+          if [ "${HAS_SIGNING}" = "1" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            HAS_NOTARY=1
+            # Notarize and staple Shale.app BEFORE archiving .app.tar.gz and building .dmg
+            # so both artifacts carry an offline-verifiable stapled app bundle.
+            ditto -c -k --keepParent dist/Shale.app "${APP_NOTARIZE_ZIP}"
+            xcrun notarytool submit "${APP_NOTARIZE_ZIP}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            xcrun stapler staple dist/Shale.app
+            xcrun stapler validate dist/Shale.app
+          else
+            echo "Apple notarization secrets (or signing identity) not configured; skipping notarization."
+          fi
+
           mkdir -p dist/dmg-root dist/artifacts
+          tar -C dist -czf "dist/artifacts/shale-${VERSION}-${RUST_TARGET}.app.tar.gz" Shale.app
+
           cp -R dist/Shale.app dist/dmg-root/Shale.app
           ln -s /Applications dist/dmg-root/Applications
 
@@ -133,29 +165,20 @@ jobs:
             -format UDZO \
             "${DMG_PATH}"
 
-          tar -C dist -czf "dist/artifacts/shale-${VERSION}-${RUST_TARGET}.app.tar.gz" Shale.app
-
-      - name: Notarize DMG (optional Apple Developer credentials)
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          RUST_TARGET: ${{ matrix.target }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
-            echo "Apple notarization secrets not configured; skipping notarization."
-            exit 0
+          if [ "${HAS_SIGNING}" = "1" ]; then
+            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG_PATH}"
+            codesign --verify --verbose=2 "${DMG_PATH}"
           fi
 
-          DMG_PATH="dist/artifacts/shale-${VERSION}-${RUST_TARGET}.dmg"
-          xcrun notarytool submit "${DMG_PATH}" \
-            --apple-id "${APPLE_ID}" \
-            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
-            --team-id "${APPLE_TEAM_ID}" \
-            --wait
-          xcrun stapler staple "${DMG_PATH}"
+          if [ "${HAS_NOTARY}" = "1" ]; then
+            xcrun notarytool submit "${DMG_PATH}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            xcrun stapler staple "${DMG_PATH}"
+            xcrun stapler validate "${DMG_PATH}"
+          fi
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -187,10 +210,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libx11-xcb-dev \
-            libssl-dev \
             libzstd-dev \
-            libasound2-dev \
-            libsqlite3-dev \
             libvulkan1 \
             mesa-vulkan-drivers \
             desktop-file-utils \
@@ -218,11 +238,16 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target x86_64-unknown-linux-gnu
 
       - name: Package tarball and AppImage
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          FETCH_APPIMAGETOOL: "1"
+          APPIMAGETOOL_VERSION: "1.9.1"
+          APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
         run: |
           set -euo pipefail
           BIN="target/x86_64-unknown-linux-gnu/release/shale"
@@ -237,7 +262,7 @@ jobs:
           tar -C dist -czf "dist/artifacts/shale-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             "shale-${VERSION}-x86_64-unknown-linux-gnu"
 
-          FETCH_APPIMAGETOOL=1 bash packaging/linux/build-appimage.sh \
+          bash packaging/linux/build-appimage.sh \
             "${BIN}" \
             "dist/artifacts/shale-${VERSION}-x86_64.AppImage" \
             "${VERSION}"
@@ -286,7 +311,46 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          RUSTFLAGS: "-C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
+
+      - name: Generate Windows application icon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python packaging/scripts/generate_icons.py --ico dist/shale.ico
+          if (-not (Test-Path "dist/shale.ico")) {
+            throw "Expected generated icon at dist/shale.ico"
+          }
+
+      - name: Sign shale.exe (optional Authenticode credentials)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PFX) -or [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Host "Windows Authenticode signing secrets not configured; skipping shale.exe signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits"
+          }
+          $timestampUrl = if ([string]::IsNullOrEmpty($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "shale-cert.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX))
+            & $signtool.FullName sign /fd SHA256 /tr $timestampUrl /td SHA256 /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD "target/x86_64-pc-windows-msvc/release/shale.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for shale.exe (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Package ZIP archive
         shell: pwsh
@@ -310,14 +374,51 @@ jobs:
           $ErrorActionPreference = "Stop"
           $version = $env:VERSION
           $msiVersion = $env:MSI_VERSION
-          dotnet tool install --global wix --version 5.*
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          $hasWix5 = (dotnet tool list --global | Select-String -Pattern '^wix\s+5\.')
+          if (-not $hasWix5) {
+            dotnet tool update --global wix --version 5.*
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install/update WiX Toolset v5 (exit $LASTEXITCODE)" }
+          }
+          wix --version
           wix build packaging/windows/shale.wxs `
             -arch x64 `
             -d Version="$msiVersion" `
             -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
             -d LicensePath="LICENSE" `
+            -d IconPath="dist/shale.ico" `
             -o "dist/artifacts/shale-$version-x86_64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
+
+      - name: Sign MSI installer (optional Authenticode credentials)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PFX) -or [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Host "Windows Authenticode signing secrets not configured; skipping MSI signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits"
+          }
+          $timestampUrl = if ([string]::IsNullOrEmpty($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL }
+          $msiPath = "dist/artifacts/shale-$($env:VERSION)-x86_64.msi"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "shale-cert.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX))
+            & $signtool.FullName sign /fd SHA256 /tr $timestampUrl /td SHA256 /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD $msiPath
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for MSI (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -334,6 +435,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -346,6 +449,15 @@ jobs:
           set -euo pipefail
           LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Render Homebrew and WinGet manifests from SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          python3 packaging/scripts/render_manifests.py \
+            --version "${VERSION}" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --output-dir release-assets
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

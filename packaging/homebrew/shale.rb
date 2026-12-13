@@ -20,6 +20,7 @@ cask "shale" do
   app "Shale.app"
 
   zap trash: [
+    "~/Library/Application Support/shale",
     "~/Library/Application Support/dev.shale.app",
     "~/Library/Caches/dev.shale.app",
     "~/Library/Preferences/dev.shale.app.plist",

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.shale.app</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Shale</name>
+  <summary>GPU-native, local-first AI desktop client</summary>
+  <description>
+    <p>
+      Shale is a lightweight, GPU-native, local-first AI desktop client built in
+      Rust on GPUI. It features multi-provider streaming, branching conversation
+      trees, side-by-side model comparison, local SQLite FTS5 and folder
+      knowledge search, OS keychain credential storage, and deny-by-default MCP
+      tool execution.
+    </p>
+  </description>
+  <launchable type="desktop-id">shale.desktop</launchable>
+  <url type="homepage">https://github.com/nkmohit/shale</url>
+  <url type="bugtracker">https://github.com/nkmohit/shale/issues</url>
+  <developer id="dev.shale">
+    <name>Shale Contributors</name>
+  </developer>
+  <categories>
+    <category>Development</category>
+    <category>Network</category>
+    <category>Utility</category>
+    <category>Chat</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>
