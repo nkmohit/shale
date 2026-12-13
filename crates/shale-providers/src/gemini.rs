@@ -3,7 +3,7 @@
 //! Credentials are sent exclusively via the sensitive `x-goog-api-key` header —
 //! never as a `?key=` query parameter.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::{gemini_fallback_catalog, gemini_supports_thinking};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
-    assistant_has_payload, attachment_text, bare_model, call_id, inline_image, system_text,
-    tool_result,
+    assistant_has_payload, attachment_text, bare_model, call_id, inline_image,
+    next_synthetic_call_id, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -288,7 +288,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 }
 
                 let mut model_parts = Vec::new();
-                if !msg.content.is_empty() {
+                if !msg.content.trim().is_empty() {
                     model_parts.push(json!({ "text": msg.content }));
                 }
                 for tc in &msg.tool_calls {
@@ -343,6 +343,21 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         }
     }
 
+    // Gemini rejects `contents` that are empty or begin with a `"model"` turn.
+    if let Some(first_user) = turns.iter().position(|t| t.role == "user") {
+        if first_user > 0 {
+            turns.drain(..first_user);
+        }
+    } else {
+        turns.clear();
+    }
+    if turns.is_empty() {
+        turns.push(Turn {
+            role: "user",
+            parts: vec![json!({ "text": "Continue." })],
+        });
+    }
+
     Ok(turns
         .into_iter()
         .map(|t| json!({ "role": t.role, "parts": t.parts }))
@@ -360,7 +375,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
             text.push_str(&inlined);
         }
     }
-    if !text.is_empty() {
+    if !text.trim().is_empty() {
         parts.push(json!({ "text": text }));
     }
     for att in &msg.attachments {
@@ -374,7 +389,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
         }
     }
     if parts.is_empty() {
-        parts.push(json!({ "text": "" }));
+        parts.push(json!({ "text": "(empty)" }));
     }
     Ok(parts)
 }
@@ -487,17 +502,14 @@ fn sanitize_node(node: &Value) -> Value {
             out.insert("type".into(), Value::String("object".into()));
         }
     }
-    if let Some(Value::Array(req_fields)) = obj.get("required") {
-        let valid: Vec<Value> = req_fields
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| Value::String(s.to_owned())))
-            .collect();
-        if !valid.is_empty() {
-            out.insert("required".into(), Value::Array(valid));
-        }
-    }
     if let Some(items) = obj.get("items") {
-        out.insert("items".into(), sanitize_node(items));
+        let clean_items = match items {
+            Value::Array(arr) => arr
+                .first()
+                .map_or_else(|| json!({ "type": "string" }), sanitize_node),
+            other => sanitize_node(other),
+        };
+        out.insert("items".into(), clean_items);
         if !out.contains_key("type") {
             out.insert("type".into(), Value::String("array".into()));
         }
@@ -510,6 +522,34 @@ fn sanitize_node(node: &Value) -> Value {
     }
     if !out.contains_key("type") {
         out.insert("type".into(), Value::String("string".into()));
+    }
+
+    // Enforce Gemini OpenAPI 3.0 structural requirements at every nesting level.
+    match out.get("type").and_then(Value::as_str) {
+        Some("array") if !out.contains_key("items") => {
+            out.insert("items".into(), json!({ "type": "string" }));
+        }
+        Some("object") if !out.contains_key("properties") => {
+            out.insert("properties".into(), Value::Object(Map::new()));
+        }
+        _ => {}
+    }
+
+    if let Some(Value::Array(req_fields)) = obj.get("required")
+        && let Some(Value::Object(clean_props)) = out.get("properties")
+    {
+        let mut seen_req = HashSet::new();
+        let valid: Vec<Value> = req_fields
+            .iter()
+            .filter_map(|v| {
+                let key = v.as_str()?;
+                (clean_props.contains_key(key) && seen_req.insert(key))
+                    .then(|| Value::String(key.to_owned()))
+            })
+            .collect();
+        if !valid.is_empty() {
+            out.insert("required".into(), Value::Array(valid));
+        }
     }
 
     Value::Object(out)
@@ -531,6 +571,8 @@ impl LlmProvider for GeminiProvider {
         };
 
         let mut models = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_tokens = HashSet::new();
         let mut page_token: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
@@ -563,13 +605,17 @@ impl LlmProvider for GeminiProvider {
             };
 
             for item in page.models {
-                if let Some(info) = map_gemini_model(item) {
+                if let Some(info) = map_gemini_model(item)
+                    && seen_ids.insert(info.id.clone())
+                {
                     models.push(info);
                 }
             }
 
             match page.next_page_token {
-                Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                Some(tok) if !tok.is_empty() && seen_tokens.insert(tok.clone()) => {
+                    page_token = Some(tok);
+                }
                 _ => break,
             }
         }
@@ -593,61 +639,79 @@ impl LlmProvider for GeminiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let initial_mode = if is_gemini_3(&req.model) {
+        let mut mode = if is_gemini_3(&req.model) {
             ThinkingMode::Level
         } else {
             ThinkingMode::Budget
         };
-        let body = self.build_request_body(&req, initial_mode)?;
-        let resp = match send_request(
-            || {
-                self.stream_client
-                    .post(&url)
-                    .headers(headers.clone())
-                    .json(&body)
-            },
-            &ctx,
-            &cancel,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(ProviderError::Http {
-                status: 400,
-                ref message,
-            }) => {
-                let lower = message.to_ascii_lowercase();
-                let next_mode =
-                    if initial_mode == ThinkingMode::Budget && lower.contains("thinkingbudget") {
-                        Some(ThinkingMode::Level)
-                    } else if lower.contains("thinkingconfig")
-                        || lower.contains("thinking_config")
-                        || lower.contains("thinkinglevel")
-                    {
-                        Some(ThinkingMode::Disabled)
-                    } else {
-                        None
+
+        let resp = loop {
+            let body = self.build_request_body(&req, mode)?;
+            let sent_thinking = body
+                .get("generationConfig")
+                .and_then(|gc| gc.get("thinkingConfig"))
+                .is_some();
+
+            match send_request(
+                || {
+                    self.stream_client
+                        .post(&url)
+                        .headers(headers.clone())
+                        .json(&body)
+                },
+                &ctx,
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status: 400,
+                    ref message,
+                }) if sent_thinking => {
+                    let lower = message.to_ascii_lowercase();
+                    let next_mode = match mode {
+                        ThinkingMode::Budget => {
+                            if lower.contains("thinkingbudget") || lower.contains("thinking_budget")
+                            {
+                                Some(ThinkingMode::Level)
+                            } else if lower.contains("thinkingconfig")
+                                || lower.contains("thinking_config")
+                                || lower.contains("includethoughts")
+                                || lower.contains("include_thoughts")
+                                || lower.contains("thinking")
+                            {
+                                Some(ThinkingMode::Disabled)
+                            } else {
+                                None
+                            }
+                        }
+                        ThinkingMode::Level => {
+                            if lower.contains("thinkinglevel")
+                                || lower.contains("thinking_level")
+                                || lower.contains("thinkingconfig")
+                                || lower.contains("thinking_config")
+                                || lower.contains("includethoughts")
+                                || lower.contains("include_thoughts")
+                                || lower.contains("thinking")
+                            {
+                                Some(ThinkingMode::Disabled)
+                            } else {
+                                None
+                            }
+                        }
+                        ThinkingMode::Disabled => None,
                     };
-                let Some(mode) = next_mode else {
-                    return Err(ProviderError::Http {
-                        status: 400,
-                        message: message.clone(),
-                    });
-                };
-                let retry_body = self.build_request_body(&req, mode)?;
-                send_request(
-                    || {
-                        self.stream_client
-                            .post(&url)
-                            .headers(headers.clone())
-                            .json(&retry_body)
-                    },
-                    &ctx,
-                    &cancel,
-                )
-                .await?
+                    let Some(next) = next_mode else {
+                        return Err(ProviderError::Http {
+                            status: 400,
+                            message: message.clone(),
+                        });
+                    };
+                    mode = next;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
@@ -833,7 +897,6 @@ struct GeminiSseDecoder {
     finish_reason: Option<FinishReason>,
     saw_tool_calls: bool,
     tool_call_count: usize,
-    next_call_idx: usize,
 }
 
 impl GeminiSseDecoder {
@@ -844,7 +907,6 @@ impl GeminiSseDecoder {
             finish_reason: None,
             saw_tool_calls: false,
             tool_call_count: 0,
-            next_call_idx: 0,
         }
     }
 }
@@ -945,12 +1007,10 @@ impl SseDecoder for GeminiSseDecoder {
                                 "Google Gemini: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
                             )));
                         }
-                        let provider_call_id =
-                            fc.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                                let id = format!("{SYNTHETIC_CALL_PREFIX}{}", self.next_call_idx);
-                                self.next_call_idx += 1;
-                                id
-                            });
+                        let provider_call_id = fc
+                            .id
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(next_synthetic_call_id);
                         let provider_state = part
                             .thought_signature
                             .filter(|s| !s.is_empty())
@@ -987,7 +1047,7 @@ impl SseDecoder for GeminiSseDecoder {
     }
 
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
-        if self.finish_reason.is_none() && !self.saw_tool_calls {
+        if self.finish_reason.is_none() {
             return Err(ProviderError::Truncated(
                 "Google Gemini: stream ended without finishReason".into(),
             ));

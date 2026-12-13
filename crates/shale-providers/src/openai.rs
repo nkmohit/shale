@@ -18,10 +18,13 @@ use shale_core::provider::{
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{is_openai_chat_model, is_openai_reasoning_model, local_model, openai_meta};
+use crate::catalog::{
+    compat_meta, is_compat_chat_model, is_openai_chat_model, is_openai_reasoning_model,
+    local_model, openai_meta,
+};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload, attachment_text,
-    call_id, inline_image, object_schema, system_text, tool_result,
+    call_id, inline_image, next_synthetic_call_id, object_schema, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -160,13 +163,12 @@ impl OpenAiProvider {
     fn build_request_body(
         &self,
         req: &ChatRequest,
-        include_stream_options: bool,
-        include_reasoning_effort: bool,
+        opts: OpenAiRequestOptions,
     ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
         body.insert("stream".into(), Value::Bool(true));
-        if include_stream_options {
+        if opts.include_stream_options {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
@@ -180,14 +182,20 @@ impl OpenAiProvider {
             if let Some(max_tokens) = req.params.max_tokens {
                 body.insert("max_completion_tokens".into(), json!(max_tokens));
             }
-            if include_reasoning_effort && let Some(effort) = req.params.reasoning_effort {
+            if opts.include_reasoning_effort
+                && let Some(effort) = req.params.reasoning_effort
+            {
                 body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
             }
         } else {
-            if let Some(temp) = req.params.temperature {
+            if opts.include_temperature
+                && let Some(temp) = req.params.temperature
+            {
                 body.insert("temperature".into(), json!(temp));
             }
-            if let Some(top_p) = req.params.top_p {
+            if opts.include_top_p
+                && let Some(top_p) = req.params.top_p
+            {
                 body.insert("top_p".into(), json!(top_p));
             }
             if let Some(max_tokens) = req.params.max_tokens {
@@ -196,7 +204,7 @@ impl OpenAiProvider {
             // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
             // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
             if self.kind != ProviderKind::OpenAi
-                && include_reasoning_effort
+                && opts.include_reasoning_effort
                 && let Some(effort) = req.params.reasoning_effort
             {
                 body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
@@ -221,6 +229,25 @@ impl OpenAiProvider {
         }
 
         Ok(Value::Object(body))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenAiRequestOptions {
+    include_stream_options: bool,
+    include_reasoning_effort: bool,
+    include_temperature: bool,
+    include_top_p: bool,
+}
+
+impl Default for OpenAiRequestOptions {
+    fn default() -> Self {
+        Self {
+            include_stream_options: true,
+            include_reasoning_effort: true,
+            include_temperature: true,
+            include_top_p: true,
+        }
     }
 }
 
@@ -376,11 +403,14 @@ impl LlmProvider for OpenAiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let mut include_stream_options = true;
-        let mut include_reasoning_effort = true;
+        let mut opts = OpenAiRequestOptions::default();
         let resp = loop {
-            let body =
-                self.build_request_body(&req, include_stream_options, include_reasoning_effort)?;
+            let body = self.build_request_body(&req, opts)?;
+            let sent_stream_options = body.get("stream_options").is_some();
+            let sent_reasoning_effort = body.get("reasoning_effort").is_some();
+            let sent_temperature = body.get("temperature").is_some();
+            let sent_top_p = body.get("top_p").is_some();
+
             match send_request(
                 || {
                     self.stream_client
@@ -395,33 +425,57 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(r) => break r,
                 Err(ProviderError::Http {
-                    status: 400,
+                    status: status @ (400 | 422),
                     ref message,
                 }) => {
                     let lower = message.to_ascii_lowercase();
                     let mut changed = false;
-                    if include_stream_options && lower.contains("stream_options") {
-                        include_stream_options = false;
+                    if sent_stream_options
+                        && opts.include_stream_options
+                        && lower.contains("stream_options")
+                    {
+                        opts.include_stream_options = false;
                         changed = true;
                     }
-                    if include_reasoning_effort
-                        && body.get("reasoning_effort").is_some()
-                        && lower.contains("reasoning_effort")
+                    if sent_reasoning_effort
+                        && opts.include_reasoning_effort
+                        && (lower.contains("reasoning_effort")
+                            || lower.contains("reasoning effort"))
                     {
-                        include_reasoning_effort = false;
+                        opts.include_reasoning_effort = false;
                         changed = true;
+                    }
+                    let mentions_temp = lower.contains("temperature");
+                    let mentions_top_p = lower.contains("top_p");
+                    if mentions_temp && mentions_top_p && sent_temperature && sent_top_p {
+                        if opts.include_top_p {
+                            opts.include_top_p = false;
+                            changed = true;
+                        }
+                    } else {
+                        if mentions_temp && sent_temperature && opts.include_temperature {
+                            opts.include_temperature = false;
+                            changed = true;
+                        }
+                        if mentions_top_p && sent_top_p && opts.include_top_p {
+                            opts.include_top_p = false;
+                            changed = true;
+                        }
                     }
                     if changed {
                         tracing::debug!(
                             provider = self.label(),
-                            include_stream_options,
-                            include_reasoning_effort,
+                            status,
+                            include_stream_options = opts.include_stream_options,
+                            include_reasoning_effort = opts.include_reasoning_effort,
+                            include_temperature = opts.include_temperature,
+                            include_top_p = opts.include_top_p,
                             "retrying OpenAI-compatible request without unsupported parameters"
                         );
                         continue;
                     }
                     return Err(ProviderError::Http {
-                        status: 400,
+                        status,
                         message: message.clone(),
                     });
                 }
@@ -507,6 +561,8 @@ struct WireUsage {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
@@ -601,7 +657,16 @@ impl ToolCallAccumulator {
             if let Some(name) = func.name
                 && !name.is_empty()
             {
-                call.name = name;
+                if call.name.is_empty() {
+                    call.name = name;
+                } else if call.name != name {
+                    if call.name.len().saturating_add(name.len()) > MAX_TOOL_CALL_ARG_BYTES {
+                        return Err(ProviderError::Protocol(format!(
+                            "{label}: tool call name exceeds limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                        )));
+                    }
+                    call.name.push_str(&name);
+                }
             }
             if let Some(args) = func.arguments {
                 if call.args.len().saturating_add(args.len()) > MAX_TOOL_CALL_ARG_BYTES {
@@ -615,20 +680,14 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
-    fn is_empty(&self) -> bool {
-        self.calls
-            .iter()
-            .all(|c| c.name.is_empty() && c.args.is_empty())
-    }
-
     fn drain_into(&mut self, out: &mut VecDeque<StreamPart>) -> bool {
         let mut emitted = false;
-        for (idx, call) in self.calls.drain(..).enumerate() {
+        for call in self.calls.drain(..) {
             if call.name.is_empty() && call.args.is_empty() {
                 continue;
             }
             let provider_call_id = if call.id.is_empty() {
-                format!("shale_call_{idx}")
+                next_synthetic_call_id()
             } else {
                 call.id
             };
@@ -654,6 +713,7 @@ struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
     think: ThinkTagSplitter,
+    saw_structured_reasoning: bool,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -666,6 +726,7 @@ impl OpenAiSseDecoder {
             label,
             secret,
             think: ThinkTagSplitter::new(),
+            saw_structured_reasoning: false,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -690,9 +751,11 @@ impl OpenAiSseDecoder {
             return;
         }
         self.finished = true;
-        let mut tail = Vec::new();
-        self.think.finish(&mut tail);
-        self.emit_think_segments(tail, out);
+        if !self.saw_structured_reasoning {
+            let mut tail = Vec::new();
+            self.think.finish(&mut tail);
+            self.emit_think_segments(tail, out);
+        }
 
         let had_tools = self.tool_calls.drain_into(out);
         if let Some(usage) = self.last_usage.take() {
@@ -762,6 +825,12 @@ impl SseDecoder for OpenAiSseDecoder {
         }
 
         if let Some(usage) = chunk.usage {
+            let cached_tokens = usage
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens)
+                .filter(|&n| n > 0)
+                .or(usage.prompt_cache_hit_tokens)
+                .unwrap_or(0);
             self.last_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_tokens.unwrap_or(0),
                 output_tokens: usage.completion_tokens.unwrap_or(0),
@@ -769,10 +838,7 @@ impl SseDecoder for OpenAiSseDecoder {
                     .completion_tokens_details
                     .and_then(|d| d.reasoning_tokens)
                     .unwrap_or(0),
-                cached_tokens: usage
-                    .prompt_tokens_details
-                    .and_then(|d| d.cached_tokens)
-                    .unwrap_or(0),
+                cached_tokens,
             });
         }
 
@@ -783,14 +849,24 @@ impl SseDecoder for OpenAiSseDecoder {
                     .filter(|s| !s.is_empty())
                     .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
                 if let Some(r) = explicit_reasoning {
+                    if !self.saw_structured_reasoning {
+                        let mut tail = Vec::new();
+                        self.think.finish(&mut tail);
+                        self.emit_think_segments(tail, out);
+                        self.saw_structured_reasoning = true;
+                    }
                     out.push_back(StreamPart::Reasoning(r));
                 }
                 if let Some(content) = delta.content
                     && !content.is_empty()
                 {
-                    let mut segs = Vec::new();
-                    self.think.push(&content, &mut segs);
-                    self.emit_think_segments(segs, out);
+                    if self.saw_structured_reasoning {
+                        out.push_back(StreamPart::Text(content));
+                    } else {
+                        let mut segs = Vec::new();
+                        self.think.push(&content, &mut segs);
+                        self.emit_think_segments(segs, out);
+                    }
                 }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
@@ -815,10 +891,12 @@ impl SseDecoder for OpenAiSseDecoder {
     }
 
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
-        if self.finish_reason.is_none() && self.tool_calls.is_empty() {
-            let mut tail = Vec::new();
-            self.think.finish(&mut tail);
-            self.emit_think_segments(tail, out);
+        if self.finish_reason.is_none() {
+            if !self.saw_structured_reasoning {
+                let mut tail = Vec::new();
+                self.think.finish(&mut tail);
+                self.emit_think_segments(tail, out);
+            }
             return Err(ProviderError::Truncated(format!(
                 "{}: stream ended before completion",
                 self.label
@@ -965,26 +1043,82 @@ fn parse_ollama_v1_models(json: &Value) -> Vec<ModelInfo> {
         .collect()
 }
 
+fn positive_u32_field(item: &Value, keys: &[&str]) -> Option<u32> {
+    keys.iter().find_map(|key| {
+        item.get(*key)
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok())
+    })
+}
+
 fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
-    let Some(items) = json.get("data").and_then(Value::as_array) else {
+    let items = if let Some(arr) = json.as_array() {
+        arr
+    } else if let Some(arr) = json.get("data").and_then(Value::as_array) {
+        arr
+    } else {
         return Vec::new();
     };
     items
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.trim();
-            if id.is_empty() {
+            if id.is_empty() || !is_compat_chat_model(id) {
                 return None;
             }
-            let m = openai_meta(id);
+            if let Some(ty) = item.get("type").and_then(Value::as_str) {
+                let is_mistral_model = item.get("object").and_then(Value::as_str) == Some("model")
+                    && (ty.eq_ignore_ascii_case("base") || ty.eq_ignore_ascii_case("fine-tuned"));
+                if !ty.eq_ignore_ascii_case("chat") && !is_mistral_model {
+                    return None;
+                }
+            }
+            let caps = item.get("capabilities").and_then(Value::as_object);
+            if caps
+                .and_then(|c| c.get("completion_chat"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return None;
+            }
+            let display_name = item
+                .get("display_name")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let m = compat_meta(id);
+            let context_window = positive_u32_field(
+                item,
+                &["context_window", "context_length", "max_context_length"],
+            )
+            .unwrap_or(m.context_window);
+            let max_output_tokens =
+                positive_u32_field(item, &["max_completion_tokens", "max_output_tokens"])
+                    .or_else(|| {
+                        item.get("top_provider")
+                            .and_then(|tp| positive_u32_field(tp, &["max_completion_tokens"]))
+                    })
+                    .unwrap_or_else(|| m.max_output_tokens.min(context_window));
+            let supports_vision = caps
+                .and_then(|c| c.get("vision"))
+                .and_then(Value::as_bool)
+                .unwrap_or(m.vision);
+            let supports_tools = caps
+                .and_then(|c| c.get("function_calling"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             Some(ModelInfo {
                 id: id.to_owned(),
                 provider_kind: kind,
-                display_name: id.to_owned(),
-                context_window: m.context_window,
-                max_output_tokens: m.max_output_tokens,
-                supports_vision: m.vision,
-                supports_tools: true,
+                display_name,
+                context_window,
+                max_output_tokens,
+                supports_vision,
+                supports_tools,
                 supports_reasoning: m.reasoning,
                 pricing: default_model_pricing(id),
             })

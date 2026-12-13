@@ -1,7 +1,11 @@
 //! Shared history-conversion helpers used by every provider serializer.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use shale_core::ids::ToolCallId;
 use shale_core::mcp::{ToolApprovalState, ToolCallRecord};
 use shale_core::provider::ModelParams;
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
@@ -11,6 +15,31 @@ use crate::error::ProviderError;
 /// Prefix of provider call ids synthesized by Shale (never echoed to providers
 /// that mint their own ids).
 pub const SYNTHETIC_CALL_PREFIX: &str = "shale_call_";
+
+static SYNTHETIC_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROCESS_CALL_NONCE: OnceLock<String> = OnceLock::new();
+
+/// Generates a globally unique synthetic provider call id prefixed with
+/// [`SYNTHETIC_CALL_PREFIX`].
+///
+/// Combines a process-unique random/time nonce with a monotonic counter so IDs
+/// never collide across streams, turns, or restarts while staying within
+/// provider length and character limits (`<= 40` chars, `[a-z0-9_]`).
+pub(crate) fn next_synthetic_call_id() -> String {
+    let nonce = PROCESS_CALL_NONCE.get_or_init(|| {
+        let raw = ToolCallId::new().to_string().replace('-', "");
+        if raw.len() >= 32 {
+            let mut compact = String::with_capacity(16);
+            compact.push_str(&raw[6..12]);
+            compact.push_str(&raw[22..32]);
+            compact
+        } else {
+            raw
+        }
+    });
+    let seq = SYNTHETIC_CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{SYNTHETIC_CALL_PREFIX}{nonce}_{seq}")
+}
 
 /// Strict allowlist of inline image MIME types accepted in vision payloads.
 pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];

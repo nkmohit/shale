@@ -86,6 +86,84 @@ pub(crate) fn is_openai_chat_model(id: &str) -> bool {
     chat_family && !EXCLUDE.iter().any(|x| id.contains(x))
 }
 
+/// Excludes obvious non-chat models (ASR, TTS, embeddings, image generation,
+/// moderation, rerankers) from OpenAI-compatible model listings.
+pub(crate) fn is_compat_chat_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const EXCLUDE: &[&str] = &[
+        "whisper",
+        "embed",
+        "tts",
+        "dall-e",
+        "flux",
+        "stable-diffusion",
+        "moderation",
+        "rerank",
+        "transcribe",
+        "realtime",
+        "audio",
+        "guard",
+        "bge-",
+        "e5-",
+    ];
+    !EXCLUDE.iter().any(|x| lower.contains(x))
+}
+
+/// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
+/// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
+pub(crate) fn compat_meta(id: &str) -> ModelMeta {
+    let bare = bare_model(id);
+    let known_openai = bare.starts_with("gpt-")
+        || bare.starts_with("chatgpt-")
+        || is_openai_reasoning_model(&bare);
+    if known_openai {
+        return openai_meta(&bare);
+    }
+
+    let vision = [
+        "vision",
+        "pixtral",
+        "-vl",
+        "vl-",
+        "llava",
+        "gemma3",
+        "gemma-3",
+        "minicpm-v",
+        "moondream",
+        "llama-4",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || bare.starts_with("claude-3")
+        || bare.starts_with("claude-4")
+        || bare.starts_with("claude-sonnet-4")
+        || bare.starts_with("claude-opus-4")
+        || bare.starts_with("claude-haiku-4")
+        || bare.starts_with("gemini-");
+
+    let reasoning = [
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "-r1",
+        "qwq",
+        "qwen3",
+        "qwen-3",
+        "magistral",
+        "gpt-oss",
+        "grok-3-mini",
+        "think",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || (bare.starts_with("claude-") && anthropic_supports_thinking(&bare))
+        || (bare.starts_with("gemini-") && gemini_supports_thinking(&bare));
+
+    meta(128_000, 8_192, vision, reasoning)
+}
+
 /// Anthropic models that support extended thinking (3.7 and all 4.x+).
 #[must_use]
 pub fn anthropic_supports_thinking(id: &str) -> bool {
