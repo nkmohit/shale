@@ -128,8 +128,32 @@ fn run_screenshots() {
         },
     );
 
+    // 8. Global Search Dark (FTS5 highlighted snippets & filter chips)
+    let search_state = demo_showcase_state();
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "08_global_search_dark.png",
+        search_state,
+        |view, window, cx| {
+            view.update(cx, |v, cx| v.open_global_search(window, cx));
+        },
+    );
+
+    // 9. Settings -> Providers Dark (2-column grid with status dots & masked OS keychain inputs)
+    let mut providers_state = demo_showcase_state();
+    providers_state.mode = AppMode::Settings;
+    providers_state.settings_tab = SettingsTab::Providers;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "09_settings_providers_dark.png",
+        providers_state,
+        |_, _, _| {},
+    );
+
     println!(
-        "All 7 Shale screenshots rendered cleanly into {}",
+        "All 9 Shale screenshots rendered cleanly into {}",
         out_dir.display()
     );
 }

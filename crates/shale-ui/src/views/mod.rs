@@ -10,6 +10,7 @@ mod settings;
 mod sidebar;
 pub mod thread;
 mod titlebar;
+mod toast;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,12 +21,13 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window, div, prelude::*, px,
+    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window, div, point,
+    prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, Conversation, ConversationId, ConversationTree, CoreEvent, MessageId,
-    ModelParams, NotificationLevel, ProviderKind, ToolApprovalState, ToolCallId,
+    AppCommand, ArenaTarget, Conversation, ConversationId, ConversationTree, CoreEvent,
+    MAX_ARENA_COLUMNS, MessageId, ModelParams, ProviderKind, ToolApprovalState, ToolCallId,
 };
 
 use crate::actions::{
@@ -43,12 +45,16 @@ pub struct ShaleRootView {
     on_command: CommandCallback,
     focus_handle: FocusHandle,
     pub(crate) scroller: Entity<MessageScrollerState>,
+    pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    arena_last_offsets: Vec<f32>,
+    arena_sync_in_progress: bool,
     pub(crate) sidebar_search_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
     pub(crate) global_search_input: Entity<InputState>,
+    pub(crate) in_chat_find_input: Entity<InputState>,
     pub(crate) zed_theme_input: Entity<TextareaState>,
     pub(crate) max_tokens_input: Entity<InputState>,
     pub(crate) temp_slider: Entity<SliderState>,
@@ -84,6 +90,10 @@ impl ShaleRootView {
         let scroller = cx.new(|cx| {
             MessageScrollerState::new(initial_rows, cx).with_uniform_item_height(px(88.))
         });
+        let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
+            .map(|_| ScrollHandle::new())
+            .collect();
+        let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -121,21 +131,21 @@ impl ShaleRootView {
         });
 
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type a command, model, preset, or theme...")
-                .clean_on_escape()
+            InputState::new(window, cx).placeholder("Type a command, model, preset, or theme...")
         });
 
         let search_default = state.search_query.clone();
         let global_search_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("Search all messages (SQLite FTS5)...")
-                .clean_on_escape();
+            let mut s =
+                InputState::new(window, cx).placeholder("Search all messages (SQLite FTS5)...");
             if !search_default.is_empty() {
                 s = s.default_value(search_default);
             }
             s
         });
+
+        let in_chat_find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation..."));
 
         let zed_theme_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -201,21 +211,31 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.state.sidebar_search_query = state.read(cx).value().to_string();
+                    let visible = this.state.visible_sidebar_conversation_ids();
+                    if let Some(idx) = this.state.sidebar_focused_index {
+                        this.state.sidebar_focused_index = if visible.is_empty() {
+                            None
+                        } else {
+                            Some(idx.min(visible.len() - 1))
+                        };
+                    }
                     cx.notify();
                 }
             },
         ));
 
-        // Main composer enter-to-send
+        // Main composer live token count refresh + enter-to-send
         subscriptions.push(cx.subscribe_in(
             &composer_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, shift } = event
-                    && (*secondary || !*shift)
-                {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if *secondary || !*shift => {
                     this.submit_composer(window, cx);
                 }
+                _ => {}
             },
         ));
 
@@ -232,12 +252,16 @@ impl ShaleRootView {
             },
         ));
 
-        // Quick Ask enter
+        // Quick Ask live prompt sync + enter to promote
         subscriptions.push(cx.subscribe_in(
             &quick_ask_input,
             window,
-            |this, state, event: &InputEvent, _, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this, state, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.state.quick_ask.prompt = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     let prompt = state.read(cx).value().to_string();
                     if !prompt.trim().is_empty() {
                         this.state.quick_ask.prompt = prompt.clone();
@@ -250,20 +274,73 @@ impl ShaleRootView {
                         cx.notify();
                     }
                 }
+                _ => {}
             },
         ));
 
-        // Global search live query emission
+        // Command palette live filter + Enter fallback
+        subscriptions.push(cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.state.command_palette_query = state.read(cx).value().to_string();
+                    this.state.command_palette_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_selected_palette_entry(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        // Global search live query emission + Enter jump
         subscriptions.push(cx.subscribe_in(
             &global_search_input,
             window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
                     this.state.search_query = query.clone();
+                    this.state.global_search_selected = 0;
                     this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
                     cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    if !this.state.filtered_search_hits().is_empty() {
+                        this.open_selected_global_search_hit(window, cx);
+                    } else {
+                        let query = state.read(cx).value().to_string();
+                        this.state.search_query = query.clone();
+                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        // In-Chat Find bar live match counting + Enter navigation
+        subscriptions.push(cx.subscribe_in(
+            &in_chat_find_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.state.in_chat_find_query = state.read(cx).value().to_string();
+                    this.state.in_chat_find_current = 0;
+                    this.state.recompute_in_chat_find_matches();
+                    this.scroll_to_current_in_chat_match(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if *shift {
+                        this.in_chat_find_prev(cx);
+                    } else {
+                        this.in_chat_find_next(cx);
+                    }
+                }
+                _ => {}
             },
         ));
 
@@ -312,12 +389,16 @@ impl ShaleRootView {
             on_command,
             focus_handle,
             scroller,
+            arena_scroll_handles,
+            arena_last_offsets,
+            arena_sync_in_progress: false,
             sidebar_search_input,
             composer_input,
             arena_composer_input,
             quick_ask_input,
             palette_input,
             global_search_input,
+            in_chat_find_input,
             zed_theme_input,
             max_tokens_input,
             temp_slider,
@@ -355,7 +436,9 @@ impl ShaleRootView {
         if let Some(count) = effect.reset_scroller {
             self.scroller.update(cx, |s, cx| {
                 s.reset(count, cx);
-                if effect.scroll_to_end && count > 0 {
+                if let Some(row_ix) = effect.scroll_to_row {
+                    s.scroll_to_item(row_ix, cx);
+                } else if effect.scroll_to_end && count > 0 {
                     s.scroll_to_end(cx);
                 }
             });
@@ -375,6 +458,9 @@ impl ShaleRootView {
         self.state.mode = mode;
         self.state.command_palette_open = false;
         self.state.global_search_open = false;
+        if mode != AppMode::Chat {
+            self.state.in_chat_find_open = false;
+        }
         if mode == AppMode::QuickAsk {
             self.quick_ask_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -409,15 +495,374 @@ impl ShaleRootView {
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
         self.state.global_search_open = true;
+        self.state.global_search_selected = 0;
         self.global_search_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    /// Opens the floating In-Chat Find bar (`Cmd/Ctrl-F`) and focuses its search input.
+    pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.command_palette_open = false;
+        self.state.global_search_open = false;
+        self.state.in_chat_find_open = true;
+        self.state.recompute_in_chat_find_matches();
+        self.scroll_to_current_in_chat_match(cx);
+        self.in_chat_find_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Closes the floating In-Chat Find bar and returns keyboard focus to the root view.
+    pub fn close_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.in_chat_find_open = false;
+        self.state.highlighted_message_id = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Advances In-Chat Find to the next matching message and scrolls `MessageScroller` directly to it.
+    pub fn in_chat_find_next(&mut self, cx: &mut Context<Self>) {
+        let len = self.state.in_chat_find_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.state.in_chat_find_current = (self.state.in_chat_find_current + 1) % len;
+        self.sync_highlighted_in_chat_match();
+        self.scroll_to_current_in_chat_match(cx);
+        cx.notify();
+    }
+
+    /// Steps In-Chat Find to the previous matching message and scrolls `MessageScroller` directly to it.
+    pub fn in_chat_find_prev(&mut self, cx: &mut Context<Self>) {
+        let len = self.state.in_chat_find_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.state.in_chat_find_current = (self.state.in_chat_find_current + len - 1) % len;
+        self.sync_highlighted_in_chat_match();
+        self.scroll_to_current_in_chat_match(cx);
+        cx.notify();
+    }
+
+    fn sync_highlighted_in_chat_match(&mut self) {
+        let target_row = self
+            .state
+            .in_chat_find_matches
+            .get(self.state.in_chat_find_current)
+            .copied();
+        self.state.highlighted_message_id = target_row
+            .and_then(|row_ix| self.state.active_messages().get(row_ix).map(|msg| msg.id));
+    }
+
+    fn scroll_to_current_in_chat_match(&mut self, cx: &mut Context<Self>) {
+        if let Some(&row_ix) = self
+            .state
+            .in_chat_find_matches
+            .get(self.state.in_chat_find_current)
+        {
+            self.scroller.update(cx, |s, cx| {
+                s.scroll_to_item(row_ix, cx);
+            });
+        }
+    }
+
+    /// Proportionally synchronizes all other Arena column scroll handles to match `source_idx`.
+    ///
+    /// Protected by a re-entrancy guard so syncing never triggers feedback loops.
+    pub fn sync_arena_scroll_from(&mut self, source_idx: usize) {
+        if !self.state.arena_sync_scroll || self.arena_sync_in_progress {
+            return;
+        }
+        let Some(src_handle) = self.arena_scroll_handles.get(source_idx) else {
+            return;
+        };
+
+        self.arena_sync_in_progress = true;
+        let src_offset = src_handle.offset();
+        let src_y = (-f32::from(src_offset.y)).max(0.0);
+        let src_max = f32::from(src_handle.max_offset().y).max(0.0);
+        let ratio = if src_max > 0.0 {
+            Some((src_y / src_max).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+
+        for (idx, handle) in self.arena_scroll_handles.iter().enumerate() {
+            if idx == source_idx {
+                if let Some(slot) = self.arena_last_offsets.get_mut(idx) {
+                    *slot = f32::from(src_offset.y);
+                }
+                continue;
+            }
+            let cur = handle.offset();
+            let dst_max = f32::from(handle.max_offset().y).max(0.0);
+            let target_y = match ratio {
+                Some(r) if dst_max > 0.0 => -(r * dst_max),
+                Some(_) => f32::from(src_offset.y),
+                None => {
+                    if dst_max > 0.0 {
+                        f32::from(src_offset.y).clamp(-dst_max, 0.0)
+                    } else {
+                        f32::from(src_offset.y)
+                    }
+                }
+            };
+            if (f32::from(cur.y) - target_y).abs() > 0.25 {
+                handle.set_offset(point(cur.x, px(target_y)));
+            }
+            if let Some(slot) = self.arena_last_offsets.get_mut(idx) {
+                *slot = target_y;
+            }
+        }
+        self.arena_sync_in_progress = false;
+    }
+
+    fn sync_arena_scroll_from_drift(&mut self) {
+        if self.state.mode != AppMode::Arena || self.arena_sync_in_progress {
+            return;
+        }
+        let mut drifted_idx: Option<usize> = None;
+        for (idx, handle) in self.arena_scroll_handles.iter().enumerate() {
+            let current_y = f32::from(handle.offset().y);
+            let prev_y = self.arena_last_offsets.get(idx).copied().unwrap_or(0.0);
+            if (current_y - prev_y).abs() > 0.25 {
+                drifted_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(source_idx) = drifted_idx {
+            if self.state.arena_sync_scroll {
+                self.sync_arena_scroll_from(source_idx);
+            } else {
+                for (idx, handle) in self.arena_scroll_handles.iter().enumerate() {
+                    if let Some(slot) = self.arena_last_offsets.get_mut(idx) {
+                        *slot = f32::from(handle.offset().y);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_live_input_values(&mut self, cx: &mut Context<Self>) {
+        if self.state.in_chat_find_open {
+            let live = self.in_chat_find_input.read(cx).value().to_string();
+            if live != self.state.in_chat_find_query {
+                self.state.in_chat_find_query = live;
+                self.state.in_chat_find_current = 0;
+                self.state.recompute_in_chat_find_matches();
+                self.scroll_to_current_in_chat_match(cx);
+            }
+        }
+        if self.state.mode == AppMode::QuickAsk {
+            let live = self.quick_ask_input.read(cx).value().to_string();
+            if live != self.state.quick_ask.prompt {
+                self.state.quick_ask.prompt = live;
+            }
+        }
+    }
+
+    fn move_sidebar_focus(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let visible = self.state.visible_sidebar_conversation_ids();
+        if visible.is_empty() {
+            self.state.sidebar_focused_index = None;
+            return;
+        }
+        let len = visible.len() as isize;
+        let next = match self.state.sidebar_focused_index {
+            Some(cur) => ((cur.min(visible.len() - 1) as isize) + delta).rem_euclid(len) as usize,
+            None => {
+                let active_pos = self
+                    .state
+                    .active_tree
+                    .as_ref()
+                    .and_then(|t| visible.iter().position(|id| *id == t.conversation().id));
+                match active_pos {
+                    Some(pos) => ((pos as isize) + delta).rem_euclid(len) as usize,
+                    None if delta >= 0 => 0,
+                    None => visible.len() - 1,
+                }
+            }
+        };
+        self.state.sidebar_focused_index = Some(next);
+        cx.notify();
+    }
+
+    fn open_focused_sidebar_thread(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(focused_idx) = self.state.sidebar_focused_index else {
+            return false;
+        };
+        let visible = self.state.visible_sidebar_conversation_ids();
+        let Some(&conv_id) = visible.get(focused_idx) else {
+            return false;
+        };
+        self.state.mode = AppMode::Chat;
+        if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conv_id) {
+            self.state.highlighted_message_id = None;
+        }
+        self.emit_command(AppCommand::SelectConversation {
+            conversation_id: conv_id,
+        });
+        cx.notify();
+        true
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let plain = !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift;
+        if !plain {
+            return;
+        }
+        let key = ks.key.as_str();
+
+        if self.state.command_palette_open {
+            match key {
+                "down" => {
+                    self.move_palette_selection(1, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.move_palette_selection(-1, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    self.execute_selected_palette_entry(window, cx);
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    self.state.command_palette_open = false;
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.state.global_search_open {
+            match key {
+                "down" => {
+                    self.move_global_search_selection(1, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.move_global_search_selection(-1, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    if !self.state.filtered_search_hits().is_empty() {
+                        self.open_selected_global_search_hit(window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "escape" => {
+                    self.state.global_search_open = false;
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.state.mode == AppMode::QuickAsk && key == "escape" {
+            self.set_mode(AppMode::Chat, window, cx);
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.state.in_chat_find_open && key == "escape" {
+            self.close_in_chat_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.state.mode == AppMode::Chat && !self.state.sidebar_collapsed {
+            let root_or_sidebar_focused = self.focus_handle.is_focused(window)
+                || self
+                    .sidebar_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+            if root_or_sidebar_focused {
+                match key {
+                    "down" => {
+                        self.move_sidebar_focus(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        self.move_sidebar_focus(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter"
+                        if self.state.sidebar_focused_index.is_some()
+                            && self.open_focused_sidebar_thread(cx) =>
+                    {
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Returns a handle to the chat transcript's [`MessageScrollerState`].
     #[must_use]
     pub fn scroller(&self) -> &Entity<MessageScrollerState> {
         &self.scroller
+    }
+
+    /// Returns the tracked [`ScrollHandle`] for an Arena comparison column (`0..4`).
+    #[must_use]
+    pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
+        self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the masked API-key [`InputState`] entity for a provider in Settings.
+    #[must_use]
+    pub fn provider_key_input(&self, kind: ProviderKind) -> Option<&Entity<InputState>> {
+        self.provider_key_inputs.get(&kind)
+    }
+
+    /// Returns the Zed theme JSON [`TextareaState`] entity in Settings -> Appearance.
+    #[must_use]
+    pub fn zed_theme_input(&self) -> &Entity<TextareaState> {
+        &self.zed_theme_input
+    }
+
+    /// Returns the main chat composer [`TextareaState`] entity.
+    #[must_use]
+    pub fn composer_input(&self) -> &Entity<TextareaState> {
+        &self.composer_input
+    }
+
+    /// Returns the Quick Ask [`InputState`] entity.
+    #[must_use]
+    pub fn quick_ask_input(&self) -> &Entity<InputState> {
+        &self.quick_ask_input
+    }
+
+    /// Returns the Command Palette [`InputState`] entity.
+    #[must_use]
+    pub fn palette_input(&self) -> &Entity<InputState> {
+        &self.palette_input
+    }
+
+    /// Returns the In-Chat Find [`InputState`] entity.
+    #[must_use]
+    pub fn in_chat_find_input(&self) -> &Entity<InputState> {
+        &self.in_chat_find_input
     }
 
     /// Returns a read-only reference to the current [`ShaleUiState`].
@@ -668,6 +1113,9 @@ impl Focusable for ShaleRootView {
 
 impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_arena_scroll_from_drift();
+        self.sync_live_input_values(cx);
+
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
 
@@ -683,6 +1131,7 @@ impl Render for ShaleRootView {
                 .items_start()
                 .justify_center()
                 .p(px(16.))
+                .capture_key_down(cx.listener(Self::handle_capture_key_down))
                 .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                     this.state.mode = AppMode::Chat;
                     cx.notify();
@@ -710,9 +1159,11 @@ impl Render for ShaleRootView {
             .bg(p.background)
             .text_color(p.foreground)
             .font_family(sans)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.state.command_palette_open = false;
+                    this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else {
                     this.open_command_palette(window, cx);
@@ -763,10 +1214,14 @@ impl Render for ShaleRootView {
                 this.select_preset_hotkey(5, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.state.sidebar_collapsed = false;
-                this.sidebar_search_input
-                    .update(cx, |s, cx| s.focus(window, cx));
-                cx.notify();
+                if this.state.mode == AppMode::Chat && this.state.active_message_count() > 0 {
+                    this.open_in_chat_find(window, cx);
+                } else {
+                    this.state.sidebar_collapsed = false;
+                    this.sidebar_search_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
@@ -808,12 +1263,17 @@ impl Render for ShaleRootView {
                 this.state.show_perf_chip = !this.state.show_perf_chip;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
+            .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 this.state.command_palette_open = false;
                 this.state.global_search_open = false;
+                if this.state.in_chat_find_open {
+                    this.state.in_chat_find_open = false;
+                    this.state.highlighted_message_id = None;
+                }
                 if this.state.mode == AppMode::QuickAsk {
                     this.state.mode = AppMode::Chat;
                 }
+                this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
             .child(self.render_titlebar(window, cx))
@@ -850,44 +1310,8 @@ impl Render for ShaleRootView {
             root = root.child(self.render_global_search(window, cx));
         }
 
-        if let Some(toast) = self.state.notifications.last().cloned() {
-            let accent = match toast.level {
-                NotificationLevel::Success => p.success,
-                NotificationLevel::Warning => p.warning,
-                NotificationLevel::Error => p.danger,
-                NotificationLevel::Info => p.primary,
-            };
-            root = root.child(
-                div()
-                    .id("shale-toast")
-                    .absolute()
-                    .right(px(16.))
-                    .bottom(px(16.))
-                    .max_w(px(340.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(p.popover)
-                    .border_1()
-                    .border_color(accent.opacity(0.5))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .child(toast.title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.muted_foreground)
-                                    .child(toast.message),
-                            ),
-                    ),
-            );
+        if !self.state.notifications.is_empty() {
+            root = root.child(self.render_toast_stack(window, cx));
         }
 
         root.into_any_element()

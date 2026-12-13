@@ -70,6 +70,8 @@ impl ShaleRootView {
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("settings-nav-{}", tab.label())))
+                    .test_support()
+                    .aria_label(tab.label())
                     .relative()
                     .cursor_pointer()
                     .h(px(30.))

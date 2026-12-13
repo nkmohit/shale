@@ -128,6 +128,7 @@ impl Default for QuickAskState {
 /// Transient toast notification displayed at the bottom-right corner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
+    pub id: u64,
     pub level: NotificationLevel,
     pub title: String,
     pub message: String,
@@ -139,6 +140,7 @@ pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
     pub remeasure_row: Option<usize>,
     pub scroll_to_end: bool,
+    pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
 }
 
@@ -148,6 +150,7 @@ pub struct ShaleUiState {
     pub mode: AppMode,
     pub settings_tab: SettingsTab,
     pub sidebar_collapsed: bool,
+    pub sidebar_focused_index: Option<usize>,
     pub inspector_collapsed: bool,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
@@ -155,11 +158,18 @@ pub struct ShaleUiState {
     pub command_palette_selected: usize,
     pub global_search_open: bool,
     pub global_search_role_filter: Option<Role>,
+    pub global_search_has_code_only: bool,
+    pub global_search_selected: usize,
+    pub in_chat_find_open: bool,
+    pub in_chat_find_query: String,
+    pub in_chat_find_matches: Vec<usize>,
+    pub in_chat_find_current: usize,
     pub sidebar_search_query: String,
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
     pub highlighted_message_id: Option<MessageId>,
+    pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
     pub active_theme_name: String,
     pub custom_themes: Vec<ShaleThemeTokens>,
@@ -197,6 +207,7 @@ pub struct ShaleUiState {
     pub notifications: Vec<ToastMessage>,
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
+    next_toast_id: u64,
 }
 
 impl Default for ShaleUiState {
@@ -207,6 +218,7 @@ impl Default for ShaleUiState {
             mode: AppMode::Chat,
             settings_tab: SettingsTab::Providers,
             sidebar_collapsed: false,
+            sidebar_focused_index: None,
             inspector_collapsed: false,
             show_perf_chip: true,
             command_palette_open: false,
@@ -214,11 +226,18 @@ impl Default for ShaleUiState {
             command_palette_selected: 0,
             global_search_open: false,
             global_search_role_filter: None,
+            global_search_has_code_only: false,
+            global_search_selected: 0,
+            in_chat_find_open: false,
+            in_chat_find_query: String::new(),
+            in_chat_find_matches: Vec::new(),
+            in_chat_find_current: 0,
             sidebar_search_query: String::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
             highlighted_message_id: None,
+            pending_scroll_message_id: None,
             is_dark: true,
             active_theme_name: "Shale Dark".into(),
             custom_themes: Vec::new(),
@@ -256,6 +275,7 @@ impl Default for ShaleUiState {
             notifications: Vec::new(),
             standalone_quick_ask: false,
             local_ollama_detected: true,
+            next_toast_id: 1,
         }
     }
 }
@@ -402,12 +422,27 @@ impl ShaleUiState {
                 self.folders = folders;
             }
             CoreEvent::ConversationLoaded { tree } => {
-                let count = tree.current_active_path().len();
+                let path = tree.current_active_path();
+                let count = path.len();
+                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
+                    path.iter()
+                        .position(|m| m.id == target_id)
+                        .map(|ix| (target_id, ix))
+                });
                 self.active_tree = Some(*tree);
                 self.editing_message_id = None;
-                self.highlighted_message_id = None;
+                if let Some((target_id, row_ix)) = target_row {
+                    self.highlighted_message_id = Some(target_id);
+                    effect.scroll_to_row = Some(row_ix);
+                    effect.scroll_to_end = false;
+                } else {
+                    self.highlighted_message_id = None;
+                    effect.scroll_to_end = true;
+                }
+                if self.in_chat_find_open {
+                    self.recompute_in_chat_find_matches();
+                }
                 effect.reset_scroller = Some(count);
-                effect.scroll_to_end = true;
             }
             CoreEvent::ConversationUpdated { conversation } => {
                 if let Some(tree) = &mut self.active_tree
@@ -694,22 +729,192 @@ impl ShaleUiState {
         self.token_rate_samples.push(tps.max(0.0));
     }
 
-    /// Appends a transient notification toast, capping queue length to 4 items.
+    /// Appends a transient notification toast, capping visible stack to 3 items.
     pub fn push_notification(
         &mut self,
         level: NotificationLevel,
         title: impl Into<String>,
         message: impl Into<String>,
     ) {
-        if self.notifications.len() >= 4 {
+        while self.notifications.len() >= 3 {
             self.notifications.remove(0);
         }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
+            id,
             level,
             title: title.into(),
             message: message.into(),
         });
     }
+
+    /// Dismisses a single toast notification by its monotonic identifier.
+    pub fn dismiss_notification(&mut self, id: u64) {
+        self.notifications.retain(|t| t.id != id);
+    }
+
+    /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
+    #[must_use]
+    pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
+        let query = self.sidebar_search_query.trim().to_lowercase();
+        let filtered: Vec<&ConversationSummary> = self
+            .conversations
+            .iter()
+            .filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query))
+            .collect();
+
+        let now = Utc::now();
+        let mut pinned = Vec::new();
+        let mut foldered = Vec::new();
+        let mut today = Vec::new();
+        let mut yesterday = Vec::new();
+        let mut earlier = Vec::new();
+
+        for conv in filtered {
+            if conv.pinned {
+                pinned.push(conv);
+            } else if conv.folder_id.is_some() {
+                foldered.push(conv);
+            } else {
+                let age = now - conv.updated_at;
+                if age < Duration::hours(24) {
+                    today.push(conv);
+                } else if age < Duration::hours(48) {
+                    yesterday.push(conv);
+                } else {
+                    earlier.push(conv);
+                }
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(self.conversations.len());
+        for conv in pinned {
+            ordered.push(conv.id);
+        }
+        for folder in &self.folders {
+            if self.collapsed_folders.contains(&folder.id) {
+                continue;
+            }
+            for conv in &foldered {
+                if conv.folder_id == Some(folder.id) {
+                    ordered.push(conv.id);
+                }
+            }
+        }
+        for conv in today {
+            ordered.push(conv.id);
+        }
+        for conv in yesterday {
+            ordered.push(conv.id);
+        }
+        for conv in earlier {
+            ordered.push(conv.id);
+        }
+        ordered
+    }
+
+    /// Returns global search hits filtered by active role and `Has Code` chips.
+    #[must_use]
+    pub fn filtered_search_hits(&self) -> Vec<SearchHit> {
+        self.search_hits
+            .iter()
+            .filter(|hit| {
+                let role_ok = self.global_search_role_filter.is_none_or(|r| hit.role == r);
+                let code_ok = !self.global_search_has_code_only
+                    || search_hit_has_code(hit, self.active_tree.as_ref());
+                role_ok && code_ok
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Recomputes matching message row indices along the active branch for In-Chat Find.
+    pub fn recompute_in_chat_find_matches(&mut self) {
+        let needle = self.in_chat_find_query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.in_chat_find_matches.clear();
+            self.in_chat_find_current = 0;
+            self.highlighted_message_id = None;
+            return;
+        }
+        let matches: Vec<(usize, MessageId)> = self
+            .active_messages()
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| {
+                msg.content.to_lowercase().contains(&needle)
+                    || msg
+                        .reasoning
+                        .as_deref()
+                        .is_some_and(|r| r.to_lowercase().contains(&needle))
+            })
+            .map(|(ix, msg)| (ix, msg.id))
+            .collect();
+
+        self.in_chat_find_matches = matches.iter().map(|(ix, _)| *ix).collect();
+        if self.in_chat_find_matches.is_empty() {
+            self.in_chat_find_current = 0;
+            self.highlighted_message_id = None;
+        } else {
+            if self.in_chat_find_current >= self.in_chat_find_matches.len() {
+                self.in_chat_find_current = 0;
+            }
+            self.highlighted_message_id = matches.get(self.in_chat_find_current).map(|(_, id)| *id);
+        }
+    }
+
+    /// Computes live estimated tokens for the composer draft plus all attached files/images.
+    #[must_use]
+    pub fn composer_token_estimate(&self, draft_text: &str) -> usize {
+        let draft_tokens = estimate_tokens(draft_text);
+        let attachment_tokens: usize = self
+            .composer_attachments
+            .iter()
+            .map(|att| match att.kind {
+                AttachmentKind::Image => 850,
+                AttachmentKind::File | AttachmentKind::TextSnippet => {
+                    (att.size_bytes as usize).div_ceil(4)
+                }
+            })
+            .sum();
+        draft_tokens.saturating_add(attachment_tokens)
+    }
+
+    /// Cycles the model assigned to an Arena column through the loaded model catalog.
+    pub fn cycle_arena_column_model(&mut self, col_idx: usize) {
+        if self.models.is_empty() {
+            return;
+        }
+        let Some(session) = &mut self.arena_session else {
+            return;
+        };
+        let Some(col) = session.columns.get_mut(col_idx) else {
+            return;
+        };
+        let current_idx = self
+            .models
+            .iter()
+            .position(|m| m.id == col.model_id && m.provider_kind == col.provider_kind)
+            .unwrap_or(0);
+        let next = &self.models[(current_idx + 1) % self.models.len()];
+        col.provider_kind = next.provider_kind;
+        col.model_id = next.id.clone();
+    }
+}
+
+/// Returns `true` if a [`SearchHit`] contains code markers in its snippet or backing message.
+#[must_use]
+pub fn search_hit_has_code(hit: &SearchHit, active_tree: Option<&ConversationTree>) -> bool {
+    if hit.snippet.contains("```") || hit.snippet.contains('`') {
+        return true;
+    }
+    if let Some(tree) = active_tree
+        && let Some(msg) = tree.get(hit.message_id)
+    {
+        return msg.content.contains("```") || msg.content.contains('`');
+    }
+    false
 }
 
 fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
@@ -735,8 +940,9 @@ pub fn short_model_label(model_id: &str) -> String {
         .or_else(|| model_id.strip_prefix("openai/"))
         .or_else(|| model_id.strip_prefix("google/"))
         .unwrap_or(model_id);
-    if stripped.len() > 26 {
-        format!("{}...", &stripped[..23])
+    if stripped.chars().count() > 26 {
+        let prefix: String = stripped.chars().take(23).collect();
+        format!("{prefix}...")
     } else {
         stripped.to_owned()
     }
@@ -1278,17 +1484,33 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: active_conv_id,
             conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
             message_id: a1_main_id,
-            snippet: "Use MessageScroller backed by GPUI's ListState (FollowMode::Tail) for 10,000-message virtualization...".into(),
+            snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message virtualized scrolling at 120 FPS...".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(38),
+        },
+        SearchHit {
+            conversation_id: active_conv_id,
+            conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
+            message_id: u1_id,
+            snippet: "How should we structure variable-height virtualized message rendering in GPUI without layout jitter during streaming?".into(),
+            role: Role::User,
+            created_at: now - Duration::minutes(41),
         },
         SearchHit {
             conversation_id: conversations[1].id,
             conversation_title: "SQLite FTS5 BM25 Ranking & Snippets".into(),
             message_id: MessageId::new(),
-            snippet: "FTS5 bm25() ranking over 100,000 messages executes in under 15 ms with WAL mode enabled...".into(),
+            snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH 'virtualized' LIMIT 50;\n```".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(35),
+        },
+        SearchHit {
+            conversation_id: conversations[2].id,
+            conversation_title: "Arena 4-Column Synced Scroll".into(),
+            message_id: MessageId::new(),
+            snippet: "Can we proportionally sync scroll offsets across all four virtualized Arena columns without feedback loops?".into(),
+            role: Role::User,
+            created_at: now - Duration::hours(2),
         },
     ];
 
