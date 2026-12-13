@@ -22,6 +22,9 @@ pub const SNIPPET_CLOSE: &str = "</mark>";
 const MAX_TERMS: usize = 16;
 /// Maximum number of snippet tokens.
 const SNIPPET_TOKENS: u32 = 18;
+/// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
+/// including ellipses and highlight markers.
+pub const SNIPPET_MAX_CHARS: usize = 240;
 
 /// Converts free-form user text into a safe FTS5 `MATCH` expression.
 ///
@@ -196,6 +199,264 @@ fn word_matches_terms(word_lower: &str, terms: &[String]) -> bool {
     })
 }
 
+fn token_matches_terms(token: &str, terms: &[String], max_term_chars: usize) -> bool {
+    if terms.is_empty() || max_term_chars == 0 {
+        return false;
+    }
+    let cleaned: String = token
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_')
+        .take(max_term_chars + 1)
+        .flat_map(char::to_lowercase)
+        .collect();
+    !cleaned.is_empty() && word_matches_terms(&cleaned, terms)
+}
+
+fn exceeds_char_budget(words: &[&str], budget: usize) -> bool {
+    let mut total = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            total += 1;
+        }
+        for _ in w.chars() {
+            total += 1;
+            if total > budget {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `(byte_len, char_count)` for the longest prefix of `s` containing at
+/// most `max_chars` Unicode scalar values.
+fn take_prefix_chars(s: &str, max_chars: usize) -> (usize, usize) {
+    if max_chars == 0 || s.is_empty() {
+        return (0, 0);
+    }
+    let mut count = 0usize;
+    for (idx, ch) in s.char_indices() {
+        count += 1;
+        if count == max_chars {
+            return (idx + ch.len_utf8(), count);
+        }
+    }
+    (s.len(), count)
+}
+
+/// Returns `(start_byte, char_count)` for the longest suffix of `s` containing
+/// at most `max_chars` Unicode scalar values.
+fn take_suffix_chars(s: &str, max_chars: usize) -> (usize, usize) {
+    if max_chars == 0 || s.is_empty() {
+        return (s.len(), 0);
+    }
+    let mut count = 0usize;
+    for (idx, _) in s.char_indices().rev() {
+        count += 1;
+        if count == max_chars {
+            return (idx, count);
+        }
+    }
+    (0, count)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn narrow_run_match(run: &str, terms: &[String], max_term_chars: usize) -> (usize, usize) {
+    let max_whole_word = max_term_chars.saturating_add(16);
+    let (prefix_bytes, prefix_chars) = take_prefix_chars(run, max_whole_word + 1);
+    if prefix_chars <= max_whole_word {
+        return (0, run.len());
+    }
+    let (probe_bytes, _) = take_prefix_chars(&run[..prefix_bytes], max_term_chars + 4);
+    find_substring_match_bytes(&run[..probe_bytes], terms).unwrap_or((0, probe_bytes))
+}
+
+fn find_token_run_match(
+    s: &str,
+    terms: &[String],
+    max_term_chars: usize,
+    include_underscore: bool,
+) -> Option<(usize, usize)> {
+    let is_token_char = |c: char| c.is_alphanumeric() || (include_underscore && c == '_');
+    let mut run_start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if is_token_char(ch) {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(start) = run_start.take() {
+            let run = &s[start..idx];
+            if token_matches_terms(run, terms, max_term_chars) {
+                let (sub_start, sub_end) = narrow_run_match(run, terms, max_term_chars);
+                return Some((start + sub_start, start + sub_end));
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        let run = &s[start..];
+        if token_matches_terms(run, terms, max_term_chars) {
+            let (sub_start, sub_end) = narrow_run_match(run, terms, max_term_chars);
+            return Some((start + sub_start, start + sub_end));
+        }
+    }
+    None
+}
+
+/// Finds the byte span `(start, end)` in `s` of the earliest case-insensitive
+/// substring match for any non-empty term in `terms`.
+/// Returned offsets are guaranteed to lie on valid UTF-8 char boundaries in `s`.
+fn find_substring_match_bytes(s: &str, terms: &[String]) -> Option<(usize, usize)> {
+    if terms.is_empty() || s.is_empty() {
+        return None;
+    }
+    if s.is_ascii() {
+        let lower = s.to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for term in terms {
+            if term.is_empty() {
+                continue;
+            }
+            if let Some(pos) = lower.find(term.as_str()) {
+                let end = pos + term.len();
+                if best.is_none_or(|(b, _)| pos < b) {
+                    best = Some((pos, end));
+                }
+            }
+        }
+        return best;
+    }
+
+    let mut lower = String::with_capacity(s.len());
+    let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(s.len());
+    for (orig_start, ch) in s.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let encoded = lc.encode_utf8(&mut buf);
+            lower.push_str(encoded);
+            for _ in 0..encoded.len() {
+                orig_spans.push((orig_start, orig_end));
+            }
+        }
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(pos) = lower.find(term.as_str()) {
+            let end_byte = pos + term.len();
+            if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
+                orig_spans.get(pos),
+                end_byte.checked_sub(1).and_then(|i| orig_spans.get(i)),
+            ) && orig_start < orig_end
+                && best.is_none_or(|(b, _)| orig_start < b)
+            {
+                best = Some((orig_start, orig_end));
+            }
+        }
+    }
+    best
+}
+
+fn find_match_span(s: &str, terms: &[String], max_term_chars: usize) -> Option<(usize, usize)> {
+    if terms.is_empty() || s.is_empty() {
+        return None;
+    }
+    find_token_run_match(s, terms, max_term_chars, true)
+        .or_else(|| find_token_run_match(s, terms, max_term_chars, false))
+        .or_else(|| find_substring_match_bytes(s, terms))
+}
+
+fn build_char_bounded_snippet(
+    content: &str,
+    terms: &[String],
+    max_term_chars: usize,
+    open_tag: &str,
+    close_tag: &str,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 || content.trim().is_empty() {
+        return String::new();
+    }
+    let tag_chars = open_tag.chars().count() + close_tag.chars().count();
+    let match_span = find_match_span(content, terms, max_term_chars);
+
+    if let Some((match_start, raw_match_end)) = match_span
+        && max_chars > tag_chars + 2
+    {
+        let content_budget = max_chars - 2 - tag_chars;
+        let (clamped_len, match_chars) =
+            take_prefix_chars(&content[match_start..raw_match_end], content_budget);
+        let match_end = match_start + clamped_len;
+        let context_budget = content_budget.saturating_sub(match_chars);
+
+        let desired_left = context_budget / 2;
+        let (mut win_start, left_taken) = take_suffix_chars(&content[..match_start], desired_left);
+        let desired_right = context_budget.saturating_sub(left_taken);
+        let (right_len, right_taken) = take_prefix_chars(&content[match_end..], desired_right);
+        let win_end = match_end + right_len;
+
+        let leftover = context_budget.saturating_sub(left_taken + right_taken);
+        if leftover > 0 && win_start > 0 {
+            let (extra_start, _) = take_suffix_chars(&content[..win_start], leftover);
+            win_start = extra_start;
+        }
+
+        let truncated_left = !content[..win_start].trim().is_empty();
+        let truncated_right = !content[win_end..].trim().is_empty();
+
+        let left_collapsed = collapse_whitespace(&content[win_start..match_start]);
+        let left = left_collapsed.trim_start();
+        let matched = collapse_whitespace(&content[match_start..match_end]);
+        let right_collapsed = collapse_whitespace(&content[match_end..win_end]);
+        let right = right_collapsed.trim_end();
+
+        let mut out = String::with_capacity(
+            left.len() + matched.len() + right.len() + open_tag.len() + close_tag.len() + 6,
+        );
+        if truncated_left {
+            out.push('…');
+        }
+        out.push_str(left);
+        out.push_str(open_tag);
+        out.push_str(&matched);
+        out.push_str(close_tag);
+        out.push_str(right);
+        if truncated_right {
+            out.push('…');
+        }
+        return out;
+    }
+
+    let trimmed = content.trim();
+    let (prefix_bytes, _) = take_prefix_chars(trimmed, max_chars);
+    if prefix_bytes == trimmed.len() {
+        return collapse_whitespace(trimmed);
+    }
+    let budget = max_chars.saturating_sub(1);
+    let (cut_bytes, _) = take_prefix_chars(trimmed, budget);
+    let mut out = collapse_whitespace(trimmed[..cut_bytes].trim_end());
+    out.push('…');
+    out
+}
+
 fn build_highlighted_snippet(
     content: &str,
     terms: &[String],
@@ -203,53 +464,89 @@ fn build_highlighted_snippet(
     close_tag: &str,
     max_tokens: usize,
 ) -> String {
+    build_highlighted_snippet_bounded(
+        content,
+        terms,
+        open_tag,
+        close_tag,
+        max_tokens,
+        SNIPPET_MAX_CHARS,
+    )
+}
+
+fn build_highlighted_snippet_bounded(
+    content: &str,
+    terms: &[String],
+    open_tag: &str,
+    close_tag: &str,
+    max_tokens: usize,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let words: Vec<&str> = content.split_whitespace().collect();
     if words.is_empty() {
         return String::new();
     }
+    let max_term_chars = terms.iter().map(|t| t.chars().count()).max().unwrap_or(0);
     let window = max_tokens.max(1);
+
     let first_match = words
         .iter()
-        .position(|w| {
-            let cleaned: String = w
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .flat_map(char::to_lowercase)
-                .collect();
-            !cleaned.is_empty() && word_matches_terms(&cleaned, terms)
-        })
-        .unwrap_or(0);
+        .position(|w| token_matches_terms(w, terms, max_term_chars));
 
-    let half = window / 3;
-    let start = first_match.saturating_sub(half);
-    let end = (start + window).min(words.len());
-    let start = end.saturating_sub(window);
+    if let Some(match_idx) = first_match {
+        let half = window / 3;
+        let start = match_idx.saturating_sub(half);
+        let end = (start + window).min(words.len());
+        let start = end.saturating_sub(window);
 
-    let mut out = String::with_capacity(window * 10);
-    if start > 0 {
-        out.push('…');
-    }
-    for (idx, word) in words[start..end].iter().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+        if !exceeds_char_budget(&words[start..end], max_chars) {
+            let mut out = String::with_capacity(window * 10);
+            if start > 0 {
+                out.push('…');
+            }
+            for (idx, word) in words[start..end].iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                if token_matches_terms(word, terms, max_term_chars) {
+                    out.push_str(open_tag);
+                    out.push_str(word);
+                    out.push_str(close_tag);
+                } else {
+                    out.push_str(word);
+                }
+            }
+            if end < words.len() {
+                out.push('…');
+            }
+            if out.chars().count() <= max_chars {
+                return out;
+            }
         }
-        let cleaned: String = word
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_')
-            .flat_map(char::to_lowercase)
-            .collect();
-        if !cleaned.is_empty() && word_matches_terms(&cleaned, terms) {
-            out.push_str(open_tag);
-            out.push_str(word);
-            out.push_str(close_tag);
-        } else {
-            out.push_str(word);
+    } else if !exceeds_char_budget(&words[..window.min(words.len())], max_chars)
+        && find_match_span(content, terms, max_term_chars).is_none()
+    {
+        let end = window.min(words.len());
+        let mut out = words[..end].join(" ");
+        if end < words.len() {
+            out.push('…');
+        }
+        if out.chars().count() <= max_chars {
+            return out;
         }
     }
-    if end < words.len() {
-        out.push('…');
-    }
-    out
+
+    build_char_bounded_snippet(
+        content,
+        terms,
+        max_term_chars,
+        open_tag,
+        close_tag,
+        max_chars,
+    )
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -258,7 +555,10 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_fts_query;
+    use super::{
+        SNIPPET_CLOSE, SNIPPET_MAX_CHARS, SNIPPET_OPEN, SNIPPET_TOKENS, build_highlighted_snippet,
+        extract_highlight_terms, sanitize_fts_query,
+    };
 
     #[test]
     fn sanitizer_quotes_terms_and_neutralises_operators() {
@@ -293,5 +593,50 @@ mod tests {
         assert_eq!(sanitize_fts_query("   "), None);
         assert_eq!(sanitize_fts_query("- * \"\" ()"), None);
         assert_eq!(sanitize_fts_query("\0"), None);
+    }
+
+    #[test]
+    fn snippet_caps_whitespace_free_and_unicode_blobs() {
+        let ascii_blob = format!("{}-needle-{}", "a".repeat(10_000), "b".repeat(10_000));
+        let terms = extract_highlight_terms("needle");
+        let snippet = build_highlighted_snippet(
+            &ascii_blob,
+            &terms,
+            SNIPPET_OPEN,
+            SNIPPET_CLOSE,
+            SNIPPET_TOKENS as usize,
+        );
+        assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.contains("<mark>needle</mark>"));
+
+        // CJK + emoji + Turkish capital dotted I (case folding changes UTF-8 byte length).
+        let unicode_blob = format!(
+            "{}İstanbul🚀needle{}",
+            "漢".repeat(4_000),
+            "語".repeat(4_000)
+        );
+        let snippet = build_highlighted_snippet(
+            &unicode_blob,
+            &terms,
+            SNIPPET_OPEN,
+            SNIPPET_CLOSE,
+            SNIPPET_TOKENS as usize,
+        );
+        assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
+        assert!(snippet.contains("<mark>needle</mark>"));
+
+        // No match in a huge multi-byte blob still caps cleanly without panic.
+        let no_match_terms = extract_highlight_terms("absent");
+        let fallback = build_highlighted_snippet(
+            &unicode_blob,
+            &no_match_terms,
+            SNIPPET_OPEN,
+            SNIPPET_CLOSE,
+            SNIPPET_TOKENS as usize,
+        );
+        assert!(fallback.chars().count() <= SNIPPET_MAX_CHARS);
+        assert!(fallback.ends_with('…'));
     }
 }

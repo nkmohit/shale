@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shale_core::{
     ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
-    ConversationSummary, ConversationTree, CostSummary, Folder, FolderId, McpServerConfig,
-    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId, ProviderConfig,
-    ProviderId, ProviderKind, ResponseLatency, SecretKey, TokenUsage, ToolCallRecord,
-    estimate_cost_for_model,
+    ConversationSummary, ConversationTree, CoreError, CostSummary, Folder, FolderId,
+    McpServerConfig, McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId,
+    ProviderConfig, ProviderId, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
+    ToolCallRecord, estimate_cost_for_model,
 };
 
 use crate::db::Store;
@@ -291,6 +291,16 @@ pub(crate) fn upsert_provider_config_tx(
     Ok(())
 }
 
+pub(crate) fn get_setting_tx(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn set_setting_tx(conn: &Connection, key: &str, value: &str) -> StoreResult<()> {
     conn.execute(
         "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
@@ -316,6 +326,65 @@ fn expect_one(changed: usize, entity: &'static str, id: impl ToString) -> StoreR
         Err(StoreError::not_found(entity, id))
     } else {
         Ok(())
+    }
+}
+
+/// Ensures `parent_id` is not `message_id` itself, exists in `messages`, and
+/// belongs to `conversation_id`.
+fn validate_parent_in_conversation(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    parent_id: MessageId,
+) -> StoreResult<()> {
+    if parent_id == message_id {
+        return Err(StoreError::Core(CoreError::CycleDetected(message_id)));
+    }
+    let parent_conv: Option<String> = conn
+        .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+        .query_row(params![parent_id.to_string()], |r| r.get(0))
+        .optional()?;
+    match parent_conv {
+        None => Err(StoreError::Core(CoreError::ParentNotFound(parent_id))),
+        Some(actual_str) => {
+            let actual: ConversationId = parse_id("message conversation", &actual_str)?;
+            if actual != conversation_id {
+                Err(StoreError::Core(CoreError::ConversationMismatch {
+                    message_id: parent_id,
+                    expected: conversation_id,
+                    actual,
+                }))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Ensures `message_id` exists in `messages` and belongs to `conversation_id`.
+fn validate_message_in_conversation(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) -> StoreResult<()> {
+    let msg_conv: Option<String> = conn
+        .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+        .query_row(params![message_id.to_string()], |r| r.get(0))
+        .optional()?;
+    match msg_conv {
+        None => Err(StoreError::Core(CoreError::MessageNotFound(message_id))),
+        Some(actual_str) => {
+            let actual: ConversationId = parse_id("message conversation", &actual_str)?;
+            if actual != conversation_id {
+                Err(StoreError::Core(CoreError::ConversationMismatch {
+                    message_id,
+                    expected: conversation_id,
+                    actual,
+                }))
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -384,6 +453,71 @@ fn transport_accounts(server_id: &str, transport: &McpTransport) -> Vec<String> 
         .collect()
 }
 
+enum SecretOp {
+    Set(String, SecretKey),
+    Delete(String),
+}
+
+/// Applies `ops` against `secrets`, recording each account's prior value so
+/// callers can roll back on subsequent secret-store or SQLite commit failures.
+fn apply_secret_ops(
+    secrets: &dyn SecretStore,
+    ops: Vec<SecretOp>,
+) -> StoreResult<Vec<(String, Option<SecretKey>)>> {
+    let mut rollback: Vec<(String, Option<SecretKey>)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            SecretOp::Set(account, value) => {
+                let prev = match secrets.get(&account) {
+                    Ok(prev) => prev,
+                    Err(err) => {
+                        rollback_secret_ops(secrets, rollback);
+                        return Err(err.into());
+                    }
+                };
+                if let Err(err) = secrets.set(&account, &value) {
+                    rollback_secret_ops(secrets, rollback);
+                    return Err(err.into());
+                }
+                rollback.push((account, prev));
+            }
+            SecretOp::Delete(account) => {
+                let prev = match secrets.get(&account) {
+                    Ok(prev) => prev,
+                    Err(err) => {
+                        rollback_secret_ops(secrets, rollback);
+                        return Err(err.into());
+                    }
+                };
+                if let Err(err) = secrets.delete(&account) {
+                    rollback_secret_ops(secrets, rollback);
+                    return Err(err.into());
+                }
+                rollback.push((account, prev));
+            }
+        }
+    }
+    Ok(rollback)
+}
+
+/// Restores accounts modified by [`apply_secret_ops`] in reverse order.
+/// Never logs secret values.
+fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<SecretKey>)>) {
+    for (account, prev) in rollback.into_iter().rev() {
+        let res = match prev {
+            Some(old_value) => secrets.set(&account, &old_value),
+            None => secrets.delete(&account),
+        };
+        if let Err(err) = res {
+            tracing::warn!(
+                account = %account,
+                error = %err,
+                "failed to roll back MCP secret mutation"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Store API
 // ---------------------------------------------------------------------------
@@ -429,9 +563,18 @@ impl Store {
         let mut messages: Vec<&Message> = tree.all_messages().collect();
         messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.with_tx(|tx| {
-            insert_conversation_tx(tx, tree.conversation())?;
-            for m in messages {
+            let conv = tree.conversation();
+            insert_conversation_tx(tx, conv)?;
+            for m in &messages {
                 insert_message_tx(tx, m)?;
+            }
+            for m in &messages {
+                if let Some(parent_id) = m.parent_id {
+                    validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
+                }
+            }
+            if let Some(leaf_id) = conv.active_leaf {
+                validate_message_in_conversation(tx, conv.id, leaf_id)?;
             }
             Ok(())
         })
@@ -560,8 +703,14 @@ impl Store {
 
     /// Updates which leaf message is the active branch tip.
     pub fn set_active_leaf(&self, id: ConversationId, leaf: Option<MessageId>) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            let n = conn.execute(
+        self.with_tx(|tx| {
+            if let Some(leaf_id) = leaf {
+                if !conversation_exists_tx(tx, id)? {
+                    return Err(StoreError::not_found("conversation", id));
+                }
+                validate_message_in_conversation(tx, id, leaf_id)?;
+            }
+            let n = tx.execute(
                 "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
                 params![id.to_string(), leaf.map(|m| m.to_string())],
             )?;
@@ -594,6 +743,14 @@ impl Store {
     /// Inserts one message and bumps the conversation's `updated_at`.
     pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
         self.with_tx(|tx| {
+            if let Some(parent_id) = message.parent_id {
+                validate_parent_in_conversation(
+                    tx,
+                    message.conversation_id,
+                    message.id,
+                    parent_id,
+                )?;
+            }
             insert_message_tx(tx, message)?;
             bump_updated_at(tx, message.conversation_id, message.created_at)
         })
@@ -609,6 +766,11 @@ impl Store {
                     .entry(m.conversation_id)
                     .and_modify(|t| *t = (*t).max(m.created_at))
                     .or_insert(m.created_at);
+            }
+            for m in messages {
+                if let Some(parent_id) = m.parent_id {
+                    validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
+                }
             }
             for (id, at) in latest {
                 bump_updated_at(tx, id, at)?;
@@ -1018,38 +1180,33 @@ impl Store {
 
     /// Inserts or updates an MCP server. Secret values go to the secret store;
     /// SQLite receives only the secret-free transport.
+    ///
+    /// Executes the SQLite upsert inside a `BEGIN IMMEDIATE` transaction before
+    /// mutating secrets, and rolls back both SQLite and secret-store mutations
+    /// if either side fails so the two stores cannot diverge.
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
-        let previous: Option<String> = self.with_conn(|conn| {
-            Ok(conn
+        let (stripped, secrets) = strip_transport(&server.id, &server.transport);
+        let transport_json = serde_json::to_string(&stripped)?;
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let previous: Option<String> = tx
                 .query_row(
                     "SELECT transport_json FROM mcp_servers WHERE id = ?1",
                     params![server.id],
                     |r| r.get(0),
                 )
-                .optional()?)
-        })?;
-        let previous_accounts = match previous {
-            Some(json) => {
-                let t: McpTransport = parse_json("mcp transport", &json)?;
-                transport_accounts(&server.id, &t)
-            }
-            None => Vec::new(),
-        };
+                .optional()?;
+            let previous_accounts = match previous {
+                Some(json) => {
+                    let t: McpTransport = parse_json("mcp transport", &json)?;
+                    transport_accounts(&server.id, &t)
+                }
+                None => Vec::new(),
+            };
 
-        let (stripped, secrets) = strip_transport(&server.id, &server.transport);
-        let mut kept = Vec::with_capacity(secrets.len());
-        for (account, value) in secrets {
-            if value.is_empty() {
-                self.secrets().delete(&account)?;
-            } else {
-                self.secrets().set(&account, &SecretKey::new(value))?;
-            }
-            kept.push(account);
-        }
-
-        let transport_json = serde_json::to_string(&stripped)?;
-        self.with_tx(|tx| {
-            let order = next_sort(tx, "mcp_servers")?;
+            let order = next_sort(&tx, "mcp_servers")?;
             tx.execute(
                 "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1064,35 +1221,63 @@ impl Store {
                     order
                 ],
             )?;
-            Ok(())
-        })?;
 
-        for account in previous_accounts.into_iter().filter(|a| !kept.contains(a)) {
-            self.secrets().delete(&account)?;
-        }
-        Ok(())
+            let mut kept = Vec::with_capacity(secrets.len());
+            let mut ops = Vec::with_capacity(secrets.len() + previous_accounts.len());
+            for (account, value) in secrets {
+                kept.push(account.clone());
+                if value.is_empty() {
+                    ops.push(SecretOp::Delete(account));
+                } else {
+                    ops.push(SecretOp::Set(account, SecretKey::new(value)));
+                }
+            }
+            for account in previous_accounts.into_iter().filter(|a| !kept.contains(a)) {
+                ops.push(SecretOp::Delete(account));
+            }
+
+            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
+            if let Err(err) = tx.commit() {
+                rollback_secret_ops(self.secrets().as_ref(), rollback);
+                return Err(err.into());
+            }
+            Ok(())
+        })
     }
 
     /// Deletes an MCP server and its secrets. Returns `false` if absent.
+    ///
+    /// Executes the SQLite `DELETE` inside a `BEGIN IMMEDIATE` transaction
+    /// before removing secret-store entries, and rolls back both stores if
+    /// either secret removal or commit fails.
     pub fn delete_mcp_server(&self, id: &str) -> StoreResult<bool> {
-        let previous: Option<String> = self.with_conn(|conn| {
-            Ok(conn
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous: Option<String> = tx
                 .query_row(
                     "SELECT transport_json FROM mcp_servers WHERE id = ?1",
                     params![id],
                     |r| r.get(0),
                 )
-                .optional()?)
-        })?;
-        let Some(json) = previous else {
-            return Ok(false);
-        };
-        let transport: McpTransport = parse_json("mcp transport", &json)?;
-        for account in transport_accounts(id, &transport) {
-            self.secrets().delete(&account)?;
-        }
-        self.with_conn(|conn| {
-            Ok(conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])? > 0)
+                .optional()?;
+            let Some(json) = previous else {
+                return Ok(false);
+            };
+            let transport: McpTransport = parse_json("mcp transport", &json)?;
+            let changed = tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let ops = transport_accounts(id, &transport)
+                .into_iter()
+                .map(SecretOp::Delete)
+                .collect();
+            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
+            if let Err(err) = tx.commit() {
+                rollback_secret_ops(self.secrets().as_ref(), rollback);
+                return Err(err.into());
+            }
+            Ok(true)
         })
     }
 }
@@ -1180,15 +1365,7 @@ fn arena_from_row((id, prompt, columns, winner, created): ArenaRow) -> StoreResu
 impl Store {
     /// Reads a setting.
     pub fn get_setting(&self, key: &str) -> StoreResult<Option<String>> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT value FROM app_settings WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        self.with_conn(|conn| get_setting_tx(conn, key))
     }
 
     /// Writes a setting.
