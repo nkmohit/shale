@@ -127,8 +127,7 @@ async fn streamable_http_enforces_auth_no_redirects_and_body_cap() {
         ClientOptions::default(),
     )
     .await
-    .err()
-    .expect("must reject unauthenticated client");
+    .expect_err("must reject unauthenticated client");
     assert!(matches!(err, McpError::Unauthorized), "got {err:?}");
 
     // Valid Authorization header succeeds.
@@ -164,8 +163,7 @@ async fn streamable_http_enforces_auth_no_redirects_and_body_cap() {
         ClientOptions::default(),
     )
     .await
-    .err()
-    .expect("redirect must fail");
+    .expect_err("redirect must fail");
     assert!(
         matches!(redirect_err, McpError::Protocol(ref m) if m.contains("307")),
         "got {redirect_err:?}"

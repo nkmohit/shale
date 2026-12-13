@@ -1,5 +1,6 @@
 //! MCP client: handshake, tool discovery and `tools/call` over any transport.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -46,6 +47,14 @@ impl Default for ClientOptions {
     }
 }
 
+/// Transport health classification returned alongside a tool call output.
+#[derive(Debug, Clone)]
+pub(crate) enum CallHealth {
+    Healthy,
+    TransientFailure(String),
+    FatalFailure(String),
+}
+
 #[derive(Default)]
 struct ClientState {
     tools: Vec<McpToolSpec>,
@@ -65,6 +74,19 @@ pub struct McpClient {
     session_generation: AtomicU64,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
+}
+
+impl fmt::Debug for McpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = lock(&self.state);
+        f.debug_struct("McpClient")
+            .field("server_id", &self.server_id)
+            .field("protocol_version", &state.protocol_version)
+            .field("server_name", &state.server_name)
+            .field("tool_count", &state.tools.len())
+            .field("closed", &state.closed.is_some())
+            .finish()
+    }
 }
 
 impl McpClient {
@@ -325,17 +347,17 @@ impl McpClient {
         Ok(tools)
     }
 
-    /// Invokes `tools/call`.
+    /// Invokes `tools/call` and classifies transport health for [`crate::McpManager`].
     ///
     /// Restricted to `pub(crate)` so external callers cannot bypass the
     /// approval gate in [`crate::McpManager`]. Failures never surface as `Err`:
     /// they become error outputs so the model can react.
-    pub(crate) async fn call_tool(
+    pub(crate) async fn call_tool_checked(
         &self,
         name: &str,
         arguments: Value,
         timeout: Duration,
-    ) -> ToolCallOutput {
+    ) -> (ToolCallOutput, CallHealth) {
         let arguments = if arguments.is_null() {
             json!({})
         } else {
@@ -343,13 +365,31 @@ impl McpClient {
         };
         let params = json!({"name": name, "arguments": arguments});
         match self.request("tools/call", Some(params), timeout).await {
-            Ok(result) => format_tool_result(&result),
-            Err(McpError::Rpc { message, .. }) => error_output(message),
-            Err(McpError::Timeout(after)) => error_output(format!(
-                "tool call failed: timed out after {}s",
-                after.as_secs_f32()
-            )),
-            Err(other) => error_output(format!("tool call failed: {other}")),
+            Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
+            Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
+            Err(McpError::Timeout(after)) => {
+                let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
+                (error_output(&msg), CallHealth::TransientFailure(msg))
+            }
+            Err(
+                err @ (McpError::Closed(_)
+                | McpError::Unauthorized
+                | McpError::UnsupportedVersion(_)
+                | McpError::SessionExpired),
+            ) => {
+                let reason = err.to_string();
+                (
+                    error_output(format!("tool call failed: {reason}")),
+                    CallHealth::FatalFailure(reason),
+                )
+            }
+            Err(other) => {
+                let reason = other.to_string();
+                (
+                    error_output(format!("tool call failed: {reason}")),
+                    CallHealth::TransientFailure(reason),
+                )
+            }
         }
     }
 

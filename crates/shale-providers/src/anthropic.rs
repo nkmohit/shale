@@ -1,6 +1,7 @@
 //! Anthropic Messages API streaming SSE client and paginated model listing.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,8 +16,8 @@ use crate::catalog::{
     anthropic_fallback_catalog, anthropic_max_output, anthropic_model, anthropic_supports_thinking,
 };
 use crate::convert::{
-    args_object, assistant_has_payload, attachment_text, call_id, inline_image, object_schema,
-    system_text, tool_result,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
+    attachment_text, call_id, inline_image, object_schema, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -31,6 +32,7 @@ use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPa
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_MODEL_PAGES: usize = 20;
+const MAX_ACTIVE_BLOCKS: usize = 256;
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -39,6 +41,16 @@ pub struct AnthropicProvider {
     stream_client: reqwest::Client,
     meta_client: reqwest::Client,
     idle_timeout: Duration,
+}
+
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicProvider")
+            .field("base_url", &self.base_url.url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
 }
 
 impl AnthropicProvider {
@@ -97,7 +109,11 @@ impl AnthropicProvider {
         Ok(headers)
     }
 
-    fn build_request_body(&self, req: &ChatRequest, opts: RequestOptions) -> Value {
+    fn build_request_body(
+        &self,
+        req: &ChatRequest,
+        opts: RequestOptions,
+    ) -> Result<Value, ProviderError> {
         let model_max = anthropic_max_output(&req.model);
         let mut max_tokens = req
             .params
@@ -142,7 +158,7 @@ impl AnthropicProvider {
             body.insert("system".into(), Value::String(sys));
         }
 
-        body.insert("messages".into(), Value::Array(serialize_messages(req)));
+        body.insert("messages".into(), Value::Array(serialize_messages(req)?));
 
         if let Some(budget) = thinking_budget {
             body.insert(
@@ -181,7 +197,7 @@ impl AnthropicProvider {
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        Value::Object(body)
+        Ok(Value::Object(body))
     }
 }
 
@@ -203,7 +219,7 @@ impl Default for RequestOptions {
 }
 
 /// Converts conversation history into Anthropic's strict alternating user/assistant messages.
-fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
+fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     struct Turn {
         role: &'static str,
         blocks: Vec<Value>,
@@ -227,7 +243,7 @@ fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
         match msg.role {
             Role::System | Role::Tool => {}
             Role::User => {
-                let blocks = build_user_blocks(msg);
+                let blocks = build_user_blocks(msg)?;
                 push_turn(&mut turns, "user", blocks);
             }
             Role::Assistant => {
@@ -279,7 +295,7 @@ fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
         }
     }
 
-    turns
+    Ok(turns
         .into_iter()
         .map(|t| {
             // Keep tool_result blocks first within any merged user message.
@@ -298,20 +314,22 @@ fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
                 "content": blocks,
             })
         })
-        .collect()
+        .collect())
 }
 
-fn build_user_blocks(msg: &Message) -> Vec<Value> {
+fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
-    for img in msg.attachments.iter().filter_map(inline_image) {
-        blocks.push(json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": img.mime_type,
-                "data": img.data_base64,
-            }
-        }));
+    for att in &msg.attachments {
+        if let Some(img) = inline_image(att)? {
+            blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": img.mime_type,
+                    "data": img.data_base64,
+                }
+            }));
+        }
     }
     let mut text = msg.content.clone();
     for att in &msg.attachments {
@@ -325,7 +343,7 @@ fn build_user_blocks(msg: &Message) -> Vec<Value> {
     if !text.is_empty() || blocks.is_empty() {
         blocks.push(json!({ "type": "text", "text": text }));
     }
-    blocks
+    Ok(blocks)
 }
 
 #[async_trait]
@@ -416,7 +434,7 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let opts = RequestOptions::default();
-        let body = self.build_request_body(&req, opts);
+        let body = self.build_request_body(&req, opts)?;
         let resp = match send_request(
             || {
                 self.stream_client
@@ -455,7 +473,7 @@ impl LlmProvider for AnthropicProvider {
                         message: message.clone(),
                     });
                 }
-                let retry_body = self.build_request_body(&req, retry_opts);
+                let retry_body = self.build_request_body(&req, retry_opts)?;
                 send_request(
                     || {
                         self.stream_client
@@ -557,6 +575,7 @@ struct AnthropicSseDecoder {
     thinking_blocks: Vec<Value>,
     attached_replay_state: bool,
     emitted_tool_calls: bool,
+    tool_call_count: usize,
     base_input_tokens: u64,
     cache_creation_tokens: u64,
     cache_read_tokens: u64,
@@ -574,6 +593,7 @@ impl AnthropicSseDecoder {
             thinking_blocks: Vec::new(),
             attached_replay_state: false,
             emitted_tool_calls: false,
+            tool_call_count: 0,
             base_input_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
@@ -661,6 +681,11 @@ impl SseDecoder for AnthropicSseDecoder {
             }
             "content_block_start" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if !self.blocks.contains_key(&index) && self.blocks.len() >= MAX_ACTIVE_BLOCKS {
+                    return Err(ProviderError::Protocol(format!(
+                        "Anthropic: active content blocks exceed limit of {MAX_ACTIVE_BLOCKS}"
+                    )));
+                }
                 let cb = val.get("content_block").and_then(Value::as_object);
                 let cb_type = cb
                     .and_then(|o| o.get("type"))
@@ -703,6 +728,12 @@ impl SseDecoder for AnthropicSseDecoder {
                         ActiveBlock::RedactedThinking { data }
                     }
                     "tool_use" => {
+                        self.tool_call_count += 1;
+                        if self.tool_call_count > MAX_TOOL_CALLS_PER_TURN {
+                            return Err(ProviderError::Protocol(format!(
+                                "Anthropic: tool calls per turn exceed limit of {MAX_TOOL_CALLS_PER_TURN}"
+                            )));
+                        }
                         let id = cb
                             .and_then(|o| o.get("id"))
                             .and_then(Value::as_str)
@@ -762,6 +793,11 @@ impl SseDecoder for AnthropicSseDecoder {
                             && let Some(ActiveBlock::ToolUse { json_buf, .. }) =
                                 self.blocks.get_mut(&index)
                         {
+                            if json_buf.len().saturating_add(part.len()) > MAX_TOOL_CALL_ARG_BYTES {
+                                return Err(ProviderError::Protocol(format!(
+                                    "Anthropic: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                                )));
+                            }
                             json_buf.push_str(part);
                         }
                     }

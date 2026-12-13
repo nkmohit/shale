@@ -106,14 +106,16 @@ pub fn redact(text: &str, secret: Option<&SecretKey>) -> String {
         "api_key=",
         "apikey=",
         "x-api-key: ",
+        "x-api-key:",
         "x-goog-api-key: ",
+        "x-goog-api-key:",
     ] {
         out = redact_after_marker(&out, marker);
     }
     out
 }
 
-/// Removes `?query` (and `#fragment`) portions of URLs embedded in `text`.
+/// Removes embedded `userinfo@` and `?query`/`#fragment` portions of URLs embedded in `text`.
 fn strip_url_queries(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -132,12 +134,28 @@ fn strip_url_queries(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | '<' | ','))
             .unwrap_or(url_part.len());
         let url = &url_part[..end];
-        match url.find(['?', '#']) {
-            Some(q) => {
-                out.push_str(&url[..q]);
-                out.push_str("?[REDACTED]");
+        let (base_part, had_query) = match url.find(['?', '#']) {
+            Some(q) => (&url[..q], true),
+            None => (url, false),
+        };
+        if let Some(scheme_end) = base_part.find("://") {
+            let after_scheme = &base_part[scheme_end + 3..];
+            let auth_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                out.push_str(&base_part[..scheme_end + 3]);
+                out.push_str(REDACTED);
+                out.push('@');
+                out.push_str(&authority[at_pos + 1..]);
+                out.push_str(&after_scheme[auth_end..]);
+            } else {
+                out.push_str(base_part);
             }
-            None => out.push_str(url),
+        } else {
+            out.push_str(base_part);
+        }
+        if had_query {
+            out.push_str("?[REDACTED]");
         }
         rest = &url_part[end..];
     }

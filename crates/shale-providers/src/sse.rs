@@ -11,6 +11,10 @@ use crate::error::ProviderError;
 
 /// Maximum accepted length of a single SSE line (8 MiB).
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted accumulated length of a multi-line SSE `data:` event (8 MiB).
+pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted length of SSE `event:` or `id:` metadata fields.
+const MAX_FIELD_META_BYTES: usize = 4 * 1024;
 
 /// A single dispatched Server-Sent Event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,7 +49,8 @@ impl SseParser {
     /// Feeds a network chunk and returns all events completed by it.
     ///
     /// # Errors
-    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`].
+    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`]
+    /// or accumulated multi-line event data exceeds [`MAX_EVENT_BYTES`].
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
         let mut out = Vec::new();
         self.push_into(chunk, &mut out)?;
@@ -55,7 +60,8 @@ impl SseParser {
     /// Feeds a network chunk, appending completed events to `out`.
     ///
     /// # Errors
-    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`].
+    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`]
+    /// or accumulated multi-line event data exceeds [`MAX_EVENT_BYTES`].
     pub fn push_into(
         &mut self,
         chunk: &[u8],
@@ -75,8 +81,15 @@ impl SseParser {
         while i < chunk.len() {
             let b = chunk[i];
             if b == b'\n' || b == b'\r' {
-                self.line.extend_from_slice(&chunk[start..i]);
-                self.process_line(out);
+                let seg = &chunk[start..i];
+                if self.line.len().saturating_add(seg.len()) > MAX_LINE_BYTES {
+                    self.reset_buffers();
+                    return Err(ProviderError::Protocol(format!(
+                        "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                    )));
+                }
+                self.line.extend_from_slice(seg);
+                self.process_line(out)?;
                 if b == b'\r' {
                     if i + 1 < chunk.len() {
                         if chunk[i + 1] == b'\n' {
@@ -91,13 +104,14 @@ impl SseParser {
             i += 1;
         }
         if start < chunk.len() {
-            self.line.extend_from_slice(&chunk[start..]);
-            if self.line.len() > MAX_LINE_BYTES {
-                self.line.clear();
+            let seg = &chunk[start..];
+            if self.line.len().saturating_add(seg.len()) > MAX_LINE_BYTES {
+                self.reset_buffers();
                 return Err(ProviderError::Protocol(format!(
                     "SSE line exceeds {MAX_LINE_BYTES} bytes"
                 )));
             }
+            self.line.extend_from_slice(seg);
         }
         Ok(())
     }
@@ -105,14 +119,22 @@ impl SseParser {
     /// Signals end of stream, returning a final event that lacked its blank-line terminator.
     pub fn finish(&mut self) -> Option<SseEvent> {
         let mut out = Vec::new();
-        if !self.line.is_empty() {
-            self.process_line(&mut out);
+        if !self.line.is_empty() && self.process_line(&mut out).is_err() {
+            self.reset_buffers();
+            return None;
         }
         self.dispatch(&mut out);
         out.pop()
     }
 
-    fn process_line(&mut self, out: &mut Vec<SseEvent>) {
+    fn reset_buffers(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.has_data = false;
+        self.event = None;
+    }
+
+    fn process_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), ProviderError> {
         let bytes = std::mem::take(&mut self.line);
         let decoded = String::from_utf8_lossy(&bytes);
         let mut line: &str = &decoded;
@@ -122,10 +144,10 @@ impl SseParser {
         }
         if line.is_empty() {
             self.dispatch(out);
-            return;
+            return Ok(());
         }
         if line.starts_with(':') {
-            return;
+            return Ok(());
         }
         let (field, value) = match line.find(':') {
             Some(idx) => {
@@ -136,18 +158,30 @@ impl SseParser {
         };
         match field {
             "data" => {
+                let extra = value.len().saturating_add(usize::from(self.has_data));
+                if self.data.len().saturating_add(extra) > MAX_EVENT_BYTES {
+                    self.reset_buffers();
+                    return Err(ProviderError::Protocol(format!(
+                        "SSE event data exceeds {MAX_EVENT_BYTES} bytes"
+                    )));
+                }
                 if self.has_data {
                     self.data.push('\n');
                 }
                 self.data.push_str(value);
                 self.has_data = true;
             }
-            "event" => self.event = Some(value.to_owned()),
-            "id" if !value.contains('\0') => {
+            "event" => {
+                if value.len() <= MAX_FIELD_META_BYTES {
+                    self.event = Some(value.to_owned());
+                }
+            }
+            "id" if !value.contains('\0') && value.len() <= MAX_FIELD_META_BYTES => {
                 self.last_id = Some(value.to_owned());
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn dispatch(&mut self, out: &mut Vec<SseEvent>) {

@@ -15,6 +15,7 @@
 //! decided twice. Server-provided annotations play no part in this module.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::Utc;
@@ -22,8 +23,13 @@ use shale_core::{ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord};
 use thiserror::Error;
 use tokio::sync::oneshot;
 
+use crate::jsonrpc::exceeds_json_depth;
+
 /// Maximum serialized size of tool arguments accepted by the gate.
 pub const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
+
+/// Maximum JSON container nesting depth accepted in tool arguments.
+pub const MAX_ARGUMENT_DEPTH: usize = 32;
 
 /// Reasons the approval gate rejects an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -50,6 +56,8 @@ pub enum ApprovalError {
     ArgumentsNotObject,
     #[error("tool arguments are {size} bytes; the limit is {limit} bytes")]
     ArgumentsTooLarge { size: usize, limit: usize },
+    #[error("tool arguments exceed maximum nesting depth of {max_depth}")]
+    ArgumentsTooDeep { max_depth: usize },
 }
 
 #[derive(Debug)]
@@ -69,6 +77,20 @@ struct Entry {
 #[derive(Default)]
 pub struct ApprovalGate {
     entries: Mutex<HashMap<ToolCallId, Entry>>,
+}
+
+impl fmt::Debug for ApprovalGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self.entries();
+        let pending = entries
+            .values()
+            .filter(|e| e.record.approval == ToolApprovalState::Pending)
+            .count();
+        f.debug_struct("ApprovalGate")
+            .field("total_entries", &entries.len())
+            .field("pending", &pending)
+            .finish()
+    }
 }
 
 impl ApprovalGate {
@@ -93,6 +115,11 @@ impl ApprovalGate {
         }
         if !record.arguments.is_object() {
             return Err(ApprovalError::ArgumentsNotObject);
+        }
+        if exceeds_json_depth(&record.arguments, MAX_ARGUMENT_DEPTH) {
+            return Err(ApprovalError::ArgumentsTooDeep {
+                max_depth: MAX_ARGUMENT_DEPTH,
+            });
         }
         let size = serde_json::to_vec(&record.arguments).map_or(usize::MAX, |v| v.len());
         if size > MAX_ARGUMENT_BYTES {

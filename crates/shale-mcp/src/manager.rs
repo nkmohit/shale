@@ -4,6 +4,7 @@
 //! after the exact [`ToolCallId`] has gone through `Pending → Approved` in the
 //! [`ApprovalGate`].
 
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use shale_core::{
 use tokio::sync::watch;
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision};
-use crate::client::{ClientOptions, McpClient};
+use crate::client::{CallHealth, ClientOptions, McpClient};
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
 
@@ -21,12 +22,16 @@ use crate::output::error_output;
 pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default per-call timeout.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Consecutive transport/protocol failures allowed before automatically
+/// disconnecting an unhealthy MCP server.
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 struct ServerEntry {
     config: McpServerConfig,
     client: Option<Arc<McpClient>>,
     connecting: bool,
     last_error: Option<String>,
+    consecutive_failures: u32,
 }
 
 impl ServerEntry {
@@ -76,6 +81,21 @@ impl Inner {
 #[derive(Clone)]
 pub struct McpManager {
     inner: Arc<Inner>,
+}
+
+impl fmt::Debug for McpManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let summary: Vec<(String, McpServerStatus, u32)> = self
+            .inner
+            .servers()
+            .iter()
+            .map(|s| (s.config.id.clone(), s.status(), s.consecutive_failures))
+            .collect();
+        f.debug_struct("McpManager")
+            .field("servers", &summary)
+            .field("gate", &self.inner.gate)
+            .finish()
+    }
 }
 
 impl Default for McpManager {
@@ -146,12 +166,14 @@ impl McpManager {
             if let Some(entry) = servers.iter_mut().find(|s| s.config.id == config.id) {
                 entry.config = config;
                 entry.last_error = None;
+                entry.consecutive_failures = 0;
             } else {
                 servers.push(ServerEntry {
                     config,
                     client: None,
                     connecting: false,
                     last_error: None,
+                    consecutive_failures: 0,
                 });
             }
         }
@@ -219,10 +241,13 @@ impl McpManager {
                     match result {
                         Ok(client) if entry.config.enabled && entry.config == config => {
                             entry.client = Some(Arc::clone(&client));
+                            entry.consecutive_failures = 0;
                             Ok(Some((client, true)))
                         }
                         Ok(client) => Ok(Some((client, false))),
                         Err(err) => {
+                            entry.consecutive_failures =
+                                entry.consecutive_failures.saturating_add(1);
                             entry.last_error = Some(err.to_string());
                             Err(err)
                         }
@@ -352,6 +377,57 @@ impl McpManager {
             .unwrap_or_default()
     }
 
+    /// Number of consecutive transport/protocol failures recorded for a server.
+    #[must_use]
+    pub fn consecutive_failures(&self, server_id: &str) -> u32 {
+        self.inner
+            .servers()
+            .iter()
+            .find(|s| s.config.id == server_id)
+            .map_or(0, |s| s.consecutive_failures)
+    }
+
+    async fn record_health(&self, server_id: &str, health: CallHealth) {
+        let to_close: Option<Arc<McpClient>> = {
+            let mut servers = self.inner.servers();
+            let Some(entry) = servers.iter_mut().find(|s| s.config.id == server_id) else {
+                return;
+            };
+            match health {
+                CallHealth::Healthy => {
+                    entry.consecutive_failures = 0;
+                    None
+                }
+                CallHealth::FatalFailure(reason) => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_error = Some(reason);
+                    entry.client.take()
+                }
+                CallHealth::TransientFailure(reason) => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                        entry.last_error = Some(format!(
+                            "disconnected after {} consecutive failures (last: {reason})",
+                            entry.consecutive_failures
+                        ));
+                        entry.client.take()
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(client) = to_close {
+            self.inner
+                .gate
+                .cancel_where("server disconnected after fatal error", |r| {
+                    r.server_id == server_id
+                });
+            client.close().await;
+            self.inner.bump();
+        }
+    }
+
     /// Re-fetches the tool list from a connected server.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
@@ -362,9 +438,24 @@ impl McpManager {
             .and_then(ServerEntry::live_client)
             .cloned()
             .ok_or_else(|| McpError::NotConnected(server_id.to_owned()))?;
-        let tools = client.refresh_tools().await?;
-        self.inner.bump();
-        Ok(tools)
+        match client.refresh_tools().await {
+            Ok(tools) => {
+                self.record_health(server_id, CallHealth::Healthy).await;
+                self.inner.bump();
+                Ok(tools)
+            }
+            Err(err) => {
+                let health = match &err {
+                    McpError::Closed(_)
+                    | McpError::Unauthorized
+                    | McpError::UnsupportedVersion(_)
+                    | McpError::SessionExpired => CallHealth::FatalFailure(err.to_string()),
+                    _ => CallHealth::TransientFailure(err.to_string()),
+                };
+                self.record_health(server_id, health).await;
+                Err(err)
+            }
+        }
     }
 
     // ---- approval gate -----------------------------------------------------
@@ -397,8 +488,8 @@ impl McpManager {
     /// Registers a model-initiated call as `Pending`.
     ///
     /// The tool must exist on an enabled, connected server and the arguments
-    /// must be a JSON object of at most 256 KiB. Nothing is sent to the
-    /// server.
+    /// must be a JSON object of at most 256 KiB and nesting depth 32. Nothing
+    /// is sent to the server.
     pub fn request_approval(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
         self.callable_client(&record.server_id, &record.tool_name)?;
         self.inner.gate.register(record)
@@ -460,9 +551,11 @@ impl McpManager {
         let output: ToolCallOutput =
             match self.callable_client(&record.server_id, &record.tool_name) {
                 Ok(client) => {
-                    client
-                        .call_tool(&record.tool_name, record.arguments.clone(), timeout)
-                        .await
+                    let (out, health) = client
+                        .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
+                        .await;
+                    self.record_health(&record.server_id, health).await;
+                    out
                 }
                 Err(err) => error_output(format!("tool call failed: {err}")),
             };

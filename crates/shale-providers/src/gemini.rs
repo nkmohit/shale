@@ -4,6 +4,7 @@
 //! never as a `?key=` query parameter.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{gemini_fallback_catalog, gemini_supports_thinking};
 use crate::convert::{
-    SYNTHETIC_CALL_PREFIX, args_object, assistant_has_payload, attachment_text, bare_model,
-    call_id, inline_image, system_text, tool_result,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
+    assistant_has_payload, attachment_text, bare_model, call_id, inline_image, system_text,
+    tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -40,6 +42,16 @@ pub struct GeminiProvider {
     stream_client: reqwest::Client,
     meta_client: reqwest::Client,
     idle_timeout: Duration,
+}
+
+impl fmt::Debug for GeminiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiProvider")
+            .field("base_url", &self.base_url.url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
 }
 
 impl GeminiProvider {
@@ -108,7 +120,11 @@ impl GeminiProvider {
         ))
     }
 
-    fn build_request_body(&self, req: &ChatRequest, thinking_mode: ThinkingMode) -> Value {
+    fn build_request_body(
+        &self,
+        req: &ChatRequest,
+        thinking_mode: ThinkingMode,
+    ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
 
         if let Some(sys) = system_text(&req.params, &req.messages) {
@@ -118,7 +134,7 @@ impl GeminiProvider {
             );
         }
 
-        body.insert("contents".into(), Value::Array(serialize_contents(req)));
+        body.insert("contents".into(), Value::Array(serialize_contents(req)?));
 
         let mut gen_cfg = Map::new();
         if let Some(temp) = req.params.temperature {
@@ -185,7 +201,7 @@ impl GeminiProvider {
             body.insert("tools".into(), json!([{ "functionDeclarations": decls }]));
         }
 
-        Value::Object(body)
+        Ok(Value::Object(body))
     }
 }
 
@@ -216,7 +232,7 @@ fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     }
 }
 
-fn serialize_contents(req: &ChatRequest) -> Vec<Value> {
+fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     struct Turn {
         role: &'static str,
         parts: Vec<Value>,
@@ -242,7 +258,7 @@ fn serialize_contents(req: &ChatRequest) -> Vec<Value> {
         match msg.role {
             Role::System | Role::Tool => {}
             Role::User => {
-                push_turn(&mut turns, "user", build_user_parts(msg));
+                push_turn(&mut turns, "user", build_user_parts(msg)?);
             }
             Role::Assistant => {
                 if !assistant_has_payload(msg) {
@@ -327,13 +343,13 @@ fn serialize_contents(req: &ChatRequest) -> Vec<Value> {
         }
     }
 
-    turns
+    Ok(turns
         .into_iter()
         .map(|t| json!({ "role": t.role, "parts": t.parts }))
-        .collect()
+        .collect())
 }
 
-fn build_user_parts(msg: &Message) -> Vec<Value> {
+fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut parts = Vec::new();
     let mut text = msg.content.clone();
     for att in &msg.attachments {
@@ -347,18 +363,20 @@ fn build_user_parts(msg: &Message) -> Vec<Value> {
     if !text.is_empty() {
         parts.push(json!({ "text": text }));
     }
-    for img in msg.attachments.iter().filter_map(inline_image) {
-        parts.push(json!({
-            "inlineData": {
-                "mimeType": img.mime_type,
-                "data": img.data_base64,
-            }
-        }));
+    for att in &msg.attachments {
+        if let Some(img) = inline_image(att)? {
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": img.mime_type,
+                    "data": img.data_base64,
+                }
+            }));
+        }
     }
     if parts.is_empty() {
         parts.push(json!({ "text": "" }));
     }
-    parts
+    Ok(parts)
 }
 
 /// Sanitizes an arbitrary JSON Schema into the OpenAPI 3.0 subset accepted by Gemini `parameters`.
@@ -580,7 +598,7 @@ impl LlmProvider for GeminiProvider {
         } else {
             ThinkingMode::Budget
         };
-        let body = self.build_request_body(&req, initial_mode);
+        let body = self.build_request_body(&req, initial_mode)?;
         let resp = match send_request(
             || {
                 self.stream_client
@@ -616,7 +634,7 @@ impl LlmProvider for GeminiProvider {
                         message: message.clone(),
                     });
                 };
-                let retry_body = self.build_request_body(&req, mode);
+                let retry_body = self.build_request_body(&req, mode)?;
                 send_request(
                     || {
                         self.stream_client
@@ -814,6 +832,7 @@ struct GeminiSseDecoder {
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
     saw_tool_calls: bool,
+    tool_call_count: usize,
     next_call_idx: usize,
 }
 
@@ -824,6 +843,7 @@ impl GeminiSseDecoder {
             last_usage: None,
             finish_reason: None,
             saw_tool_calls: false,
+            tool_call_count: 0,
             next_call_idx: 0,
         }
     }
@@ -911,6 +931,20 @@ impl SseDecoder for GeminiSseDecoder {
                         }
                     }
                     if let Some(fc) = part.function_call {
+                        self.tool_call_count += 1;
+                        if self.tool_call_count > MAX_TOOL_CALLS_PER_TURN {
+                            return Err(ProviderError::Protocol(format!(
+                                "Google Gemini: tool calls per turn exceed limit of {MAX_TOOL_CALLS_PER_TURN}"
+                            )));
+                        }
+                        let arguments = fc.args.unwrap_or_else(|| json!({}));
+                        let arg_bytes =
+                            serde_json::to_vec(&arguments).map_or(usize::MAX, |v| v.len());
+                        if arg_bytes > MAX_TOOL_CALL_ARG_BYTES {
+                            return Err(ProviderError::Protocol(format!(
+                                "Google Gemini: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                            )));
+                        }
                         let provider_call_id =
                             fc.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
                                 let id = format!("{SYNTHETIC_CALL_PREFIX}{}", self.next_call_idx);
@@ -921,7 +955,6 @@ impl SseDecoder for GeminiSseDecoder {
                             .thought_signature
                             .filter(|s| !s.is_empty())
                             .map(|sig| json!({ "thoughtSignature": sig }));
-                        let arguments = fc.args.unwrap_or_else(|| json!({}));
                         self.saw_tool_calls = true;
                         out.push_back(StreamPart::ToolCall {
                             provider_call_id,

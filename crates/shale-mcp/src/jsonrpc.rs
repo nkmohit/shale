@@ -11,9 +11,42 @@
 use serde_json::{Map, Number, Value, json};
 
 use crate::error::{McpError, McpResult};
+use crate::transport::MAX_MESSAGE_BYTES;
 
 /// JSON-RPC protocol version string.
 pub const JSONRPC_VERSION: &str = "2.0";
+
+/// Maximum JSON container nesting depth accepted in JSON-RPC payloads.
+pub const MAX_JSON_DEPTH: usize = 64;
+
+/// Maximum number of messages accepted in a single JSON-RPC batch array.
+pub const MAX_BATCH_SIZE: usize = 128;
+
+/// Iteratively checks whether `value` exceeds `max_depth` levels of nested
+/// arrays or objects without recursing on the call stack.
+#[must_use]
+pub fn exceeds_json_depth(value: &Value, max_depth: usize) -> bool {
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return true;
+        }
+        match node {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    stack.push((val, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
 
 /// Standard JSON-RPC error codes used by the client.
 pub mod codes {
@@ -93,6 +126,11 @@ fn protocol(msg: impl Into<String>) -> McpError {
 
 /// Classifies one decoded JSON value as a JSON-RPC message.
 pub fn classify(value: Value) -> McpResult<Incoming> {
+    if exceeds_json_depth(&value, MAX_JSON_DEPTH) {
+        return Err(protocol(format!(
+            "json-rpc message exceeds maximum nesting depth of {MAX_JSON_DEPTH}"
+        )));
+    }
     let Value::Object(mut obj) = value else {
         return Err(protocol("json-rpc message is not an object"));
     };
@@ -164,11 +202,24 @@ pub fn classify(value: Value) -> McpResult<Incoming> {
 
 /// Parses a payload that is either one message or a batch (array) of messages.
 pub fn parse_payload(bytes: &[u8]) -> McpResult<Vec<Incoming>> {
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES));
+    }
     let value: Value = serde_json::from_slice(bytes)?;
+    if exceeds_json_depth(&value, MAX_JSON_DEPTH) {
+        return Err(protocol(format!(
+            "json-rpc payload exceeds maximum nesting depth of {MAX_JSON_DEPTH}"
+        )));
+    }
     match value {
         Value::Array(items) => {
             if items.is_empty() {
                 return Err(protocol("empty json-rpc batch"));
+            }
+            if items.len() > MAX_BATCH_SIZE {
+                return Err(protocol(format!(
+                    "json-rpc batch exceeds maximum size of {MAX_BATCH_SIZE}"
+                )));
             }
             items.into_iter().map(classify).collect()
         }
