@@ -1,11 +1,13 @@
 //! Shared HTTP plumbing: hardened clients, base-URL validation, sensitive
-//! headers, status/error mapping with a single `Retry-After` retry, and the
-//! generic SSE → [`StreamPart`] driver with idle timeout and cancellation.
+//! headers, status/error mapping with bounded transient retries (`Retry-After`
+//! and jittered exponential backoff), strict JSON body reading, and the generic
+//! SSE → [`StreamPart`] driver with idle timeout and cancellation.
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -24,10 +26,18 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum bytes of an error response body that are read.
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum time spent reading a non-success response body before aborting it.
+pub const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum bytes of a non-streaming JSON response (model lists).
 pub const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Longest `Retry-After` wait honoured automatically before surfacing the error.
 pub const MAX_AUTO_RETRY_WAIT_SECS: u64 = 10;
+/// Upper bound applied to parsed `Retry-After` values (24 hours).
+pub const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+/// Maximum number of automatic retries for transient HTTP errors (`429`, `500`, `502`, `503`, `504`, `529`).
+pub const MAX_TRANSIENT_RETRIES: u32 = 3;
+/// Base delay (milliseconds) for exponential backoff when `Retry-After` is absent.
+const INITIAL_RETRY_BACKOFF_MS: u64 = 250;
 /// Total timeout for non-streaming metadata requests (model listing, health).
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -256,17 +266,291 @@ pub(crate) fn sensitive_header(
     Ok(value)
 }
 
-/// Parses a `Retry-After` header expressed in seconds.
-pub(crate) fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_month(mon: &str) -> Option<u8> {
+    if mon.eq_ignore_ascii_case("jan") {
+        Some(1)
+    } else if mon.eq_ignore_ascii_case("feb") {
+        Some(2)
+    } else if mon.eq_ignore_ascii_case("mar") {
+        Some(3)
+    } else if mon.eq_ignore_ascii_case("apr") {
+        Some(4)
+    } else if mon.eq_ignore_ascii_case("may") {
+        Some(5)
+    } else if mon.eq_ignore_ascii_case("jun") {
+        Some(6)
+    } else if mon.eq_ignore_ascii_case("jul") {
+        Some(7)
+    } else if mon.eq_ignore_ascii_case("aug") {
+        Some(8)
+    } else if mon.eq_ignore_ascii_case("sep") {
+        Some(9)
+    } else if mon.eq_ignore_ascii_case("oct") {
+        Some(10)
+    } else if mon.eq_ignore_ascii_case("nov") {
+        Some(11)
+    } else if mon.eq_ignore_ascii_case("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn is_short_weekday(s: &str) -> bool {
+    ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        .iter()
+        .any(|d| s.eq_ignore_ascii_case(d))
+}
+
+fn is_long_weekday(s: &str) -> bool {
+    [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ]
+    .iter()
+    .any(|d| s.eq_ignore_ascii_case(d))
+}
+
+fn parse_hms(s: &str) -> Option<(u8, u8, u8)> {
+    let mut it = s.split(':');
+    let h_s = it.next()?;
+    let m_s = it.next()?;
+    let s_s = it.next()?;
+    if it.next().is_some() || h_s.len() != 2 || m_s.len() != 2 || s_s.len() != 2 {
+        return None;
+    }
+    let h: u8 = h_s.parse().ok()?;
+    let m: u8 = m_s.parse().ok()?;
+    let sec: u8 = s_s.parse().ok()?;
+    if h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    Some((h, m, sec))
+}
+
+/// Converts a validated UTC Gregorian civil date/time (year >= 1970) to [`SystemTime`].
+fn utc_to_system_time(
+    year: i64,
+    month: u8,
+    day: u8,
+    hour: u8,
+    min: u8,
+    sec: u8,
+) -> Option<SystemTime> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_i64 = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
+    let days = u64::try_from(days_i64).ok()?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+/// Parses an RFC 9110 HTTP-date (IMF-fixdate, RFC 850, or `asctime` format).
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+        [dow, day_s, mon_s, year_s, hms_s, tz]
+            if (tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc"))
+                && dow.ends_with(',')
+                && is_short_weekday(&dow[..dow.len() - 1])
+                && year_s.len() == 4
+                && (1..=2).contains(&day_s.len()) =>
+        {
+            let day: u8 = day_s.parse().ok()?;
+            let mon = parse_month(mon_s)?;
+            let year: i64 = year_s.parse().ok()?;
+            let (h, m, s) = parse_hms(hms_s)?;
+            utc_to_system_time(year, mon, day, h, m, s)
+        }
+        // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+        [dow, dmy, hms_s, tz]
+            if (tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc"))
+                && dow.ends_with(',')
+                && is_long_weekday(&dow[..dow.len() - 1]) =>
+        {
+            let mut it = dmy.split('-');
+            let day_s = it.next()?;
+            let mon_s = it.next()?;
+            let yy_s = it.next()?;
+            if it.next().is_some() || yy_s.len() != 2 || !(1..=2).contains(&day_s.len()) {
+                return None;
+            }
+            let day: u8 = day_s.parse().ok()?;
+            let mon = parse_month(mon_s)?;
+            let yy: i64 = yy_s.parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (h, m, s) = parse_hms(hms_s)?;
+            utc_to_system_time(year, mon, day, h, m, s)
+        }
+        // ANSI C asctime(): "Sun Nov  6 08:49:37 1994"
+        [dow, mon_s, day_s, hms_s, year_s]
+            if is_short_weekday(dow) && year_s.len() == 4 && (1..=2).contains(&day_s.len()) =>
+        {
+            let day: u8 = day_s.parse().ok()?;
+            let mon = parse_month(mon_s)?;
+            let year: i64 = year_s.parse().ok()?;
+            let (h, m, s) = parse_hms(hms_s)?;
+            utc_to_system_time(year, mon, day, h, m, s)
+        }
+        _ => None,
+    }
+}
+
+fn clamp_secs_f64(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    if secs == 0.0 {
+        return Some(Duration::ZERO);
+    }
+    let max_secs = MAX_RETRY_AFTER_SECS as f64;
+    if secs >= max_secs {
+        return Some(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+    }
+    Some(Duration::from_secs_f64(secs))
+}
+
+fn parse_retry_after_ms(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let max_ms = MAX_RETRY_AFTER_SECS.saturating_mul(1000);
+        let ms = trimmed.parse::<u64>().unwrap_or(max_ms).min(max_ms);
+        return Some(Duration::from_millis(ms));
+    }
+    let ms = trimmed.parse::<f64>().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    clamp_secs_f64(ms / 1000.0)
+}
+
+fn parse_retry_after_header(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed
+            .parse::<u64>()
+            .unwrap_or(MAX_RETRY_AFTER_SECS)
+            .min(MAX_RETRY_AFTER_SECS);
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        return clamp_secs_f64(secs);
+    }
+    let target = parse_http_date(trimmed)?;
+    let wait = target.duration_since(now).unwrap_or(Duration::ZERO);
+    Some(wait.min(Duration::from_secs(MAX_RETRY_AFTER_SECS)))
+}
+
+fn duration_to_ceil_secs(d: Duration) -> u64 {
+    d.as_secs()
+        .saturating_add(u64::from(d.subsec_nanos() > 0))
+        .min(MAX_RETRY_AFTER_SECS)
+}
+
+fn retry_after_duration_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    if let Some(ms_dur) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_ms)
+    {
+        return Some(ms_dur);
+    }
     headers
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(|s| s.ceil() as u64)
+        .and_then(|s| parse_retry_after_header(s, now))
 }
 
-/// Reads at most `limit` bytes of a response body as lossy UTF-8.
+fn retry_after_duration(headers: &HeaderMap) -> Option<Duration> {
+    retry_after_duration_at(headers, SystemTime::now())
+}
+
+fn retry_after_secs_at(headers: &HeaderMap, now: SystemTime) -> Option<u64> {
+    retry_after_duration_at(headers, now).map(duration_to_ceil_secs)
+}
+
+/// Parses `retry-after-ms` or `Retry-After` (numeric seconds or RFC 9110
+/// HTTP-date) into whole seconds (rounded up), clamped to [`MAX_RETRY_AFTER_SECS`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    retry_after_secs_at(headers, SystemTime::now())
+}
+
+fn is_transient_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Returns a uniform pseudo-random value in `[0.0, 1.0)` for retry jitter.
+fn jitter_unit() -> f64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut z = nanos.wrapping_add(n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Computes bounded exponential backoff with ±25% jitter for `attempt` (0-indexed).
+fn retry_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(10);
+    let base_ms = INITIAL_RETRY_BACKOFF_MS.saturating_mul(1u64 << shift);
+    let max_ms = MAX_AUTO_RETRY_WAIT_SECS.saturating_mul(1000);
+    let capped_ms = base_ms.min(max_ms);
+    let factor = 0.75 + 0.5 * jitter_unit();
+    let jittered_ms = ((capped_ms as f64) * factor).round() as u64;
+    Duration::from_millis(jittered_ms.clamp(1, max_ms))
+}
+
+/// Reads at most `limit` bytes of a response body as lossy UTF-8 (best-effort).
 pub(crate) async fn read_body_capped(mut resp: reqwest::Response, limit: usize) -> String {
     let mut buf: Vec<u8> = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -279,6 +563,77 @@ pub(crate) async fn read_body_capped(mut resp: reqwest::Response, limit: usize) 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Reads at most `limit` bytes of an error response body as lossy UTF-8,
+/// respecting `cancel` and an overall `timeout` deadline so a stalled error
+/// response can never hang the request.
+async fn read_error_body_capped(
+    mut resp: reqwest::Response,
+    limit: usize,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, ProviderError> {
+    if limit == 0 {
+        return if cancel.is_cancelled() {
+            Err(ProviderError::Cancelled)
+        } else {
+            Ok(String::new())
+        };
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            res = tokio::time::timeout_at(deadline, resp.chunk()) => match res {
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            },
+        };
+        let room = limit.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if buf.len() >= limit {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Reads a response body strictly up to `limit` bytes.
+///
+/// Mid-body transport errors propagate as [`ProviderError::Network`] via
+/// [`from_reqwest`]. Responses exceeding `limit` fail with an explicit
+/// [`ProviderError::Protocol`] size-limit error instead of truncating.
+async fn read_body_strict(
+    mut resp: reqwest::Response,
+    limit: usize,
+    ctx: &ReqCtx<'_>,
+) -> Result<Vec<u8>, ProviderError> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(ProviderError::Protocol(format!(
+            "{}: response body exceeds {limit} byte limit",
+            ctx.label
+        )));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| from_reqwest(e, ctx.label, ctx.secret))?
+    {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(ProviderError::Protocol(format!(
+                "{}: response body exceeds {limit} byte limit",
+                ctx.label
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Request context used for error labelling and scrubbing.
 pub(crate) struct ReqCtx<'a> {
     pub label: &'a str,
@@ -287,8 +642,11 @@ pub(crate) struct ReqCtx<'a> {
 
 /// Sends a request, mapping non-success statuses to scrubbed errors.
 ///
-/// On 429/503/529 with a `Retry-After` of at most
-/// [`MAX_AUTO_RETRY_WAIT_SECS`], waits (cancellably) and retries once.
+/// Retries transient HTTP statuses (`429`, `500`, `502`, `503`, `504`, `529`)
+/// up to [`MAX_TRANSIENT_RETRIES`] times. Honours `Retry-After` /
+/// `retry-after-ms` when present and at most [`MAX_AUTO_RETRY_WAIT_SECS`],
+/// otherwise applies bounded exponential backoff with jitter. Both error-body
+/// reads and retry sleeps respect `cancel`.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
@@ -297,7 +655,8 @@ pub(crate) async fn send_request<F>(
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
-    let mut retried = false;
+    let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
+    let mut attempt: u32 = 0;
     loop {
         let fut = make().send();
         let resp = tokio::select! {
@@ -309,32 +668,53 @@ where
         if status.is_success() {
             return Ok(resp);
         }
-        let retry_after = retry_after_secs(resp.headers());
-        let body = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
-        let err = status_error(ctx.label, status.as_u16(), &body, retry_after, ctx.secret);
-        let retryable = matches!(status.as_u16(), 429 | 503 | 529);
-        if !retried
-            && retryable
-            && let Some(wait) = retry_after.filter(|s| *s <= MAX_AUTO_RETRY_WAIT_SECS)
-        {
-            retried = true;
-            tracing::debug!(
-                provider = ctx.label,
-                wait_secs = wait,
-                "retrying after rate limit"
-            );
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+        let status_code = status.as_u16();
+        let retry_after_dur = retry_after_duration(resp.headers());
+        let retry_after = retry_after_dur.map(duration_to_ceil_secs);
+
+        if attempt < MAX_TRANSIENT_RETRIES && is_transient_status(status_code) {
+            let wait = match retry_after_dur {
+                Some(d) if d <= max_auto_wait => Some(d),
+                Some(_) => None,
+                None => Some(retry_backoff_delay(attempt)),
+            };
+            if let Some(wait) = wait {
+                drop(resp);
+                attempt += 1;
+                tracing::debug!(
+                    provider = ctx.label,
+                    status = status_code,
+                    attempt,
+                    wait_ms = wait.as_millis(),
+                    "retrying transient HTTP error"
+                );
+                if !wait.is_zero() {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                } else if cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                continue;
             }
-            continue;
         }
-        return Err(err);
+
+        let body =
+            read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel).await?;
+        return Err(status_error(
+            ctx.label,
+            status_code,
+            &body,
+            retry_after,
+            ctx.secret,
+        ));
     }
 }
 
-/// Performs a GET and parses a JSON body (capped), with status mapping.
+/// Performs a GET and strictly reads and parses a capped JSON body, with status
+/// mapping and network-error propagation.
 pub(crate) async fn get_json<F>(
     make: F,
     ctx: &ReqCtx<'_>,
@@ -344,8 +724,8 @@ where
 {
     let cancel = CancellationToken::new();
     let resp = send_request(make, ctx, &cancel).await?;
-    let body = read_body_capped(resp, MAX_JSON_BODY_BYTES).await;
-    serde_json::from_str(&body).map_err(|e| {
+    let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
+    serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
             "{}: invalid JSON in response ({})",
             ctx.label,
@@ -429,10 +809,18 @@ impl<D: SseDecoder> DriveState<D> {
     }
 
     fn handle_eof(&mut self) {
-        if let Some(ev) = self.parser.finish() {
-            self.events.push(ev);
-            self.handle_events();
-            if self.done {
+        match self.parser.finish() {
+            Ok(Some(ev)) => {
+                self.events.push(ev);
+                self.handle_events();
+                if self.done {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.pending_err = Some(e);
+                self.done = true;
                 return;
             }
         }
@@ -643,5 +1031,311 @@ mod tests {
         assert!(hv.is_sensitive());
         assert!(!format!("{hv:?}").contains("abc"));
         assert!(sensitive_header("", &SecretKey::new("bad\nkey"), "X").is_err());
+    }
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for &(k, v) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn retry_after_parses_numeric_seconds_and_clamps_huge_floats() {
+        let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+        assert_eq!(retry_after_secs(&HeaderMap::new()), None);
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", "0")])),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", " 5 ")])),
+            Some(5)
+        );
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", "0.1")])),
+            Some(1)
+        );
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", "1.5")])),
+            Some(2)
+        );
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", "0.0")])),
+            Some(0)
+        );
+
+        // Huge floats and integer overflows clamp cleanly to MAX_RETRY_AFTER_SECS, never u64::MAX.
+        assert_eq!(
+            retry_after_secs(&headers_with(&[("retry-after", "1e300")])),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            retry_after_secs(&headers_with(&[(
+                "retry-after",
+                "9999999999999999999999999"
+            )])),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            retry_after_secs_at(&headers_with(&[("retry-after", "1e20")]), now),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+
+        // Negative, NaN, infinite, empty, or garbage values are rejected.
+        for bad in ["-1", "-0", "NaN", "inf", "-inf", "", "   ", "not-a-date"] {
+            assert_eq!(
+                retry_after_secs_at(&headers_with(&[("retry-after", bad)]), now),
+                None,
+                "expected None for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_milliseconds_and_prefers_ms_precision() {
+        let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+        let h_zero = headers_with(&[("retry-after-ms", "0")]);
+        assert_eq!(retry_after_secs_at(&h_zero, now), Some(0));
+        assert_eq!(retry_after_duration_at(&h_zero, now), Some(Duration::ZERO));
+
+        let h_subsec = headers_with(&[("retry-after-ms", "250")]);
+        assert_eq!(retry_after_secs_at(&h_subsec, now), Some(1));
+        assert_eq!(
+            retry_after_duration_at(&h_subsec, now),
+            Some(Duration::from_millis(250))
+        );
+
+        let h_exact = headers_with(&[("retry-after-ms", "2000")]);
+        assert_eq!(retry_after_secs_at(&h_exact, now), Some(2));
+        assert_eq!(
+            retry_after_duration_at(&h_exact, now),
+            Some(Duration::from_secs(2))
+        );
+
+        let h_huge = headers_with(&[("retry-after-ms", "1e300")]);
+        assert_eq!(
+            retry_after_secs_at(&h_huge, now),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+
+        // When both headers are present, valid retry-after-ms provides sub-second precision.
+        let h_both = headers_with(&[("retry-after", "1"), ("retry-after-ms", "125")]);
+        assert_eq!(
+            retry_after_duration_at(&h_both, now),
+            Some(Duration::from_millis(125))
+        );
+
+        // Invalid retry-after-ms falls back cleanly to Retry-After.
+        let h_fallback = headers_with(&[("retry-after", "4"), ("retry-after-ms", "bogus")]);
+        assert_eq!(retry_after_secs_at(&h_fallback, now), Some(4));
+    }
+
+    #[test]
+    fn retry_after_parses_rfc9110_http_dates() {
+        let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+        // IMF-fixdate (future, exact, past, far-future clamped).
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:40:07 GMT")]),
+                now
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:40:00 GMT")]),
+                now
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:35:00 GMT")]),
+                now
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sun, 13 Dec 2099 10:40:00 GMT")]),
+                now
+            ),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+
+        // RFC 850 obsolete format.
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sunday, 13-Dec-26 10:40:12 GMT")]),
+                now
+            ),
+            Some(12)
+        );
+
+        // ANSI C asctime() format.
+        assert_eq!(
+            retry_after_secs_at(
+                &headers_with(&[("retry-after", "Sun Dec 13 10:40:19 2026")]),
+                now
+            ),
+            Some(19)
+        );
+
+        // Leap year validation.
+        assert!(parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
+        assert!(parse_http_date("Sun, 29 Feb 2026 00:00:00 GMT").is_none());
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_jittered() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let d0 = retry_backoff_delay(0);
+            assert!(d0 >= Duration::from_millis(187) && d0 <= Duration::from_millis(313));
+            seen.insert(d0.as_millis());
+        }
+        assert!(seen.len() > 1, "expected jittered delays to vary");
+
+        let d1 = retry_backoff_delay(1);
+        assert!(d1 >= Duration::from_millis(375) && d1 <= Duration::from_millis(625));
+
+        let d2 = retry_backoff_delay(2);
+        assert!(d2 >= Duration::from_millis(750) && d2 <= Duration::from_millis(1250));
+
+        let d_high = retry_backoff_delay(20);
+        assert!(d_high <= Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS));
+    }
+
+    #[tokio::test]
+    async fn read_error_body_capped_enforces_timeout_and_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 512];
+                    let _ = sock.read(&mut req_buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 1000\r\n\r\npartial-err",
+                        )
+                        .await;
+                    let _ = sock.flush().await;
+                    // Hold connection open so the client blocks waiting for the rest of the body.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let client = build_client(true, None, CONNECT_TIMEOUT).unwrap();
+        let url = format!("http://{addr}/");
+
+        // 1. Bounded timeout returns partial body instead of hanging.
+        let resp = client.get(&url).send().await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        let body = read_error_body_capped(
+            resp,
+            MAX_ERROR_BODY_BYTES,
+            Duration::from_millis(80),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "partial-err");
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // 2. Cancellation token aborts immediately with ProviderError::Cancelled.
+        let resp2 = client.get(&url).send().await.unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let t1 = tokio::time::Instant::now();
+        let err = read_error_body_capped(
+            resp2,
+            MAX_ERROR_BODY_BYTES,
+            Duration::from_secs(10),
+            &cancel,
+        )
+        .await
+        .expect_err("cancellation must abort stalled error body");
+        assert_eq!(err, ProviderError::Cancelled);
+        assert!(t1.elapsed() < Duration::from_millis(500));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn read_body_strict_rejects_oversized_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. Oversized Content-Length header.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                    .await;
+                let _ = sock.write_all(&vec![b'x'; 1024]).await;
+            }
+            // 2. Oversized chunked transfer encoding (no Content-Length header).
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let _ = sock
+                    .write_all(b"40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let client = build_client(true, Some(METADATA_TIMEOUT), CONNECT_TIMEOUT).unwrap();
+        let url = format!("http://{addr}/");
+        let ctx = ReqCtx {
+            label: "TestProvider",
+            secret: None,
+        };
+
+        let resp1 = client.get(&url).send().await.unwrap();
+        let err1 = read_body_strict(resp1, 32, &ctx)
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert!(
+            matches!(err1, ProviderError::Protocol(ref m) if m.contains("exceeds 32 byte limit")),
+            "got {err1:?}"
+        );
+
+        let resp2 = client.get(&url).send().await.unwrap();
+        let err2 = read_body_strict(resp2, 32, &ctx)
+            .await
+            .expect_err("oversized chunked body must fail");
+        assert!(
+            matches!(err2, ProviderError::Protocol(ref m) if m.contains("exceeds 32 byte limit")),
+            "got {err2:?}"
+        );
+
+        srv.abort();
     }
 }

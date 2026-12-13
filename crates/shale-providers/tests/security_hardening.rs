@@ -235,7 +235,7 @@ fn sse_parser_survives_malformed_and_truncated_utf8_bytes() {
     for chunk in raw.chunks(2) {
         events.extend(parser.push(chunk).expect("lossy utf-8 must not fail"));
     }
-    if let Some(ev) = parser.finish() {
+    if let Some(ev) = parser.finish().expect("finish must succeed") {
         events.push(ev);
     }
     assert_eq!(events.len(), 2);

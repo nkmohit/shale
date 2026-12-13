@@ -117,14 +117,17 @@ impl SseParser {
     }
 
     /// Signals end of stream, returning a final event that lacked its blank-line terminator.
-    pub fn finish(&mut self) -> Option<SseEvent> {
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::Protocol`] if an unterminated trailing `data:` line
+    /// pushes accumulated event data past [`MAX_EVENT_BYTES`].
+    pub fn finish(&mut self) -> Result<Option<SseEvent>, ProviderError> {
         let mut out = Vec::new();
-        if !self.line.is_empty() && self.process_line(&mut out).is_err() {
-            self.reset_buffers();
-            return None;
+        if !self.line.is_empty() {
+            self.process_line(&mut out)?;
         }
         self.dispatch(&mut out);
-        out.pop()
+        Ok(out.pop())
     }
 
     fn reset_buffers(&mut self) {
@@ -309,8 +312,29 @@ mod tests {
         for c in chunks {
             out.extend(p.push(c).unwrap());
         }
-        out.extend(p.finish());
+        out.extend(p.finish().unwrap());
         out
+    }
+
+    #[test]
+    fn finish_propagates_max_event_bytes_error() {
+        let mut p = SseParser::new();
+        let mut first = Vec::with_capacity(MAX_EVENT_BYTES + 16);
+        first.extend_from_slice(b"data: ");
+        first.resize(first.len() + MAX_EVENT_BYTES - 10, b'a');
+        first.push(b'\n');
+        assert!(p.push(&first).unwrap().is_empty());
+
+        // Final unterminated line pushes accumulated data past MAX_EVENT_BYTES at EOF.
+        let tail = b"data: 0123456789abcdef";
+        assert!(p.push(tail).unwrap().is_empty());
+        let err = p.finish().expect_err("EOF overflow must return error");
+        assert!(
+            matches!(err, ProviderError::Protocol(ref m) if m.contains("SSE event data exceeds")),
+            "expected Protocol size-limit error, got {err:?}"
+        );
+        // Subsequent finish after reset succeeds cleanly with None.
+        assert_eq!(p.finish().unwrap(), None);
     }
 
     #[test]
