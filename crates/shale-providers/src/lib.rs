@@ -16,9 +16,11 @@ pub mod gemini;
 mod http;
 pub mod local_detect;
 pub mod openai;
+pub mod presets;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
+pub mod updater;
 
 use std::sync::Arc;
 
@@ -41,11 +43,18 @@ pub use local_detect::{
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
 };
 pub use openai::OpenAiProvider;
+pub use presets::{ProviderPreset, builtin_provider_presets, find_provider_preset};
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
 pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+pub use updater::{
+    DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
+    TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
+    UpdateChecker, UpdateError, UpdateStatus, ct_eq, current_platform_target, parse_sha256_sums,
+    sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
+};
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`].
 ///
