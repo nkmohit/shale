@@ -1,0 +1,1428 @@
+//! Reactive UI state model, `CoreEvent` reducer, showcase fixture, and 10k-message dataset.
+//!
+//! `shale-ui` never performs disk or network I/O; all state mutations either stay
+//! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use serde_json::json;
+use shale_core::{
+    AppCommand, ArenaColumn, ArenaSession, AssistantPreset, Attachment, AttachmentKind,
+    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostSummary,
+    Folder, FolderId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
+    ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model,
+};
+
+/// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
+pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
+
+/// Top-level workspace mode shown in the title bar segmented switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppMode {
+    Chat,
+    Arena,
+    QuickAsk,
+    Settings,
+}
+
+impl AppMode {
+    /// Human-readable segment label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Arena => "Arena",
+            Self::QuickAsk => "Quick Ask",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Sub-navigation pages inside the Settings workspace mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    General,
+    Providers,
+    Mcp,
+    Appearance,
+    Presets,
+    Keybindings,
+    UsageCost,
+    Data,
+}
+
+impl SettingsTab {
+    /// Ordered list of all settings sections.
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Providers,
+        Self::Mcp,
+        Self::Appearance,
+        Self::Presets,
+        Self::Keybindings,
+        Self::UsageCost,
+        Self::Data,
+    ];
+
+    /// Human-readable navigation label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Providers => "Providers",
+            Self::Mcp => "MCP Servers",
+            Self::Appearance => "Appearance",
+            Self::Presets => "Presets",
+            Self::Keybindings => "Keybindings",
+            Self::UsageCost => "Usage & Cost",
+            Self::Data => "Data",
+        }
+    }
+}
+
+/// Live client telemetry displayed in the title bar performance chip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerfMetrics {
+    pub rss_mb: f32,
+    pub fps: f32,
+}
+
+impl Default for PerfMetrics {
+    fn default() -> Self {
+        Self {
+            rss_mb: 38.4,
+            fps: 120.0,
+        }
+    }
+}
+
+/// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickAskState {
+    pub prompt: String,
+    pub response: String,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    pub is_streaming: bool,
+    pub latency: Option<ResponseLatency>,
+}
+
+impl Default for QuickAskState {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            response: String::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1-mini".into(),
+            is_streaming: false,
+            latency: None,
+        }
+    }
+}
+
+/// Transient toast notification displayed at the bottom-right corner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastMessage {
+    pub level: NotificationLevel,
+    pub title: String,
+    pub message: String,
+}
+
+/// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
+#[derive(Debug, Default)]
+pub struct CoreEventEffect {
+    pub reset_scroller: Option<usize>,
+    pub remeasure_row: Option<usize>,
+    pub scroll_to_end: bool,
+    pub imported_theme: Option<ShaleThemeTokens>,
+}
+
+/// Complete presentation state for [`crate::ShaleRootView`].
+#[derive(Debug, Clone)]
+pub struct ShaleUiState {
+    pub mode: AppMode,
+    pub settings_tab: SettingsTab,
+    pub sidebar_collapsed: bool,
+    pub inspector_collapsed: bool,
+    pub show_perf_chip: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected: usize,
+    pub global_search_open: bool,
+    pub global_search_role_filter: Option<Role>,
+    pub sidebar_search_query: String,
+    pub search_query: String,
+    pub search_hits: Vec<SearchHit>,
+    pub search_elapsed_ms: u64,
+    pub highlighted_message_id: Option<MessageId>,
+    pub is_dark: bool,
+    pub active_theme_name: String,
+    pub custom_themes: Vec<ShaleThemeTokens>,
+    pub ui_font_scale: f32,
+    pub compact_density: bool,
+    pub conversations: Vec<ConversationSummary>,
+    pub folders: Vec<Folder>,
+    pub collapsed_folders: HashSet<FolderId>,
+    pub active_tree: Option<ConversationTree>,
+    pub active_provider: ProviderKind,
+    pub active_model_id: String,
+    pub model_params: ModelParams,
+    pub models: Vec<ModelInfo>,
+    pub providers: Vec<ProviderConfig>,
+    pub configured_keys: Vec<ProviderKind>,
+    pub presets: Vec<AssistantPreset>,
+    pub active_preset_id: Option<PresetId>,
+    pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
+    pub mcp_tools: Vec<McpToolSpec>,
+    pub mcp_enabled_in_composer: bool,
+    pub always_allow_tools: HashSet<String>,
+    pub expanded_reasoning: HashSet<MessageId>,
+    pub expanded_tool_outputs: HashSet<ToolCallId>,
+    pub copied_message_id: Option<MessageId>,
+    pub editing_message_id: Option<MessageId>,
+    pub composer_attachments: Vec<Attachment>,
+    pub arena_session: Option<ArenaSession>,
+    pub arena_sync_scroll: bool,
+    pub quick_ask: QuickAskState,
+    pub cost_summary: CostSummary,
+    pub cost_period_days: Option<u32>,
+    pub monthly_budget_usd: f64,
+    pub perf: PerfMetrics,
+    pub token_rate_samples: Vec<f32>,
+    pub notifications: Vec<ToastMessage>,
+    pub standalone_quick_ask: bool,
+    pub local_ollama_detected: bool,
+}
+
+impl Default for ShaleUiState {
+    fn default() -> Self {
+        let presets = builtin_presets();
+        let active_preset_id = presets.first().map(|p| p.id);
+        Self {
+            mode: AppMode::Chat,
+            settings_tab: SettingsTab::Providers,
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            show_perf_chip: true,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
+            global_search_open: false,
+            global_search_role_filter: None,
+            sidebar_search_query: String::new(),
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_elapsed_ms: 0,
+            highlighted_message_id: None,
+            is_dark: true,
+            active_theme_name: "Shale Dark".into(),
+            custom_themes: Vec::new(),
+            ui_font_scale: 1.0,
+            compact_density: false,
+            conversations: Vec::new(),
+            folders: Vec::new(),
+            collapsed_folders: HashSet::new(),
+            active_tree: None,
+            active_provider: ProviderKind::Anthropic,
+            active_model_id: "claude-sonnet-4-20250514".into(),
+            model_params: ModelParams::default(),
+            models: builtin_model_catalog(),
+            providers: ProviderConfig::default_configs(),
+            configured_keys: Vec::new(),
+            presets,
+            active_preset_id,
+            mcp_servers: Vec::new(),
+            mcp_tools: Vec::new(),
+            mcp_enabled_in_composer: true,
+            always_allow_tools: HashSet::new(),
+            expanded_reasoning: HashSet::new(),
+            expanded_tool_outputs: HashSet::new(),
+            copied_message_id: None,
+            editing_message_id: None,
+            composer_attachments: Vec::new(),
+            arena_session: None,
+            arena_sync_scroll: true,
+            quick_ask: QuickAskState::default(),
+            cost_summary: CostSummary::default(),
+            cost_period_days: Some(30),
+            monthly_budget_usd: 25.0,
+            perf: PerfMetrics::default(),
+            token_rate_samples: Vec::new(),
+            notifications: Vec::new(),
+            standalone_quick_ask: false,
+            local_ollama_detected: true,
+        }
+    }
+}
+
+impl ShaleUiState {
+    /// Returns the ordered messages along the active branch of the selected conversation.
+    #[must_use]
+    pub fn active_messages(&self) -> Vec<&Message> {
+        self.active_tree
+            .as_ref()
+            .map(ConversationTree::current_active_path)
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of rows currently rendered in the active chat thread.
+    #[must_use]
+    pub fn active_message_count(&self) -> usize {
+        self.active_messages().len()
+    }
+
+    /// Returns the active conversation title, or `"New chat"` when empty.
+    #[must_use]
+    pub fn active_conversation_title(&self) -> &str {
+        self.active_tree
+            .as_ref()
+            .map_or("New chat", |tree| tree.conversation().title.as_str())
+    }
+
+    /// Returns `true` if any message on the active path is currently pending or streaming.
+    #[must_use]
+    pub fn is_streaming(&self) -> bool {
+        self.active_messages().iter().any(|msg| {
+            matches!(
+                msg.status,
+                MessageStatus::Pending | MessageStatus::Streaming
+            )
+        })
+    }
+
+    /// Returns the currently streaming message ID, if any.
+    #[must_use]
+    pub fn streaming_message_id(&self) -> Option<MessageId> {
+        self.active_messages()
+            .into_iter()
+            .rev()
+            .find(|m| matches!(m.status, MessageStatus::Pending | MessageStatus::Streaming))
+            .map(|m| m.id)
+    }
+
+    /// Looks up the active [`ModelInfo`] from the loaded catalog.
+    #[must_use]
+    pub fn active_model_info(&self) -> Option<&ModelInfo> {
+        self.models
+            .iter()
+            .find(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
+            .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
+    }
+
+    /// Returns a compact display label for the currently selected model.
+    #[must_use]
+    pub fn active_model_short_name(&self) -> String {
+        self.active_model_info().map_or_else(
+            || short_model_label(&self.active_model_id),
+            |m| m.display_name.clone(),
+        )
+    }
+
+    /// Returns the currently selected assistant preset, if any.
+    #[must_use]
+    pub fn active_preset(&self) -> Option<&AssistantPreset> {
+        let id = self.active_preset_id?;
+        self.presets.iter().find(|p| p.id == id)
+    }
+
+    /// Counts total tools exposed across enabled and connected MCP servers.
+    #[must_use]
+    pub fn connected_mcp_tool_count(&self) -> usize {
+        self.mcp_servers
+            .iter()
+            .filter(|(cfg, _)| cfg.enabled)
+            .map(|(_, status)| match status {
+                McpServerStatus::Connected { tool_count } => *tool_count,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Cycles to the next available model in the catalog.
+    pub fn cycle_model(&mut self) {
+        if self.models.is_empty() {
+            return;
+        }
+        let idx = self
+            .models
+            .iter()
+            .position(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
+            .unwrap_or(0);
+        let next = &self.models[(idx + 1) % self.models.len()];
+        self.active_provider = next.provider_kind;
+        self.active_model_id = next.id.clone();
+    }
+
+    /// Selects a specific model by provider and model ID.
+    pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
+        self.active_provider = provider;
+        self.active_model_id = model_id.into();
+    }
+
+    /// Activates a preset by 1-based hotkey slot (`1..=5`), returning its [`PresetId`].
+    pub fn select_preset_slot(&mut self, slot: u8) -> Option<PresetId> {
+        let preset = self
+            .presets
+            .iter()
+            .find(|p| p.hotkey_slot == Some(slot))
+            .cloned()?;
+        self.apply_preset(&preset);
+        Some(preset.id)
+    }
+
+    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
+    pub fn apply_preset(&mut self, preset: &AssistantPreset) {
+        self.active_preset_id = Some(preset.id);
+        if let Some(provider) = preset.default_provider {
+            self.active_provider = provider;
+        }
+        if let Some(model) = &preset.default_model {
+            self.active_model_id = model.clone();
+        }
+        self.model_params = preset.default_params.clone();
+        if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
+            self.model_params.system_prompt = Some(preset.system_prompt.clone());
+        }
+    }
+
+    /// Applies an incoming [`CoreEvent`] from the background engine.
+    pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
+        let mut effect = CoreEventEffect::default();
+        match event {
+            CoreEvent::ConversationsLoaded {
+                conversations,
+                folders,
+            } => {
+                self.conversations = conversations;
+                self.folders = folders;
+            }
+            CoreEvent::ConversationLoaded { tree } => {
+                let count = tree.current_active_path().len();
+                self.active_tree = Some(*tree);
+                self.editing_message_id = None;
+                self.highlighted_message_id = None;
+                effect.reset_scroller = Some(count);
+                effect.scroll_to_end = true;
+            }
+            CoreEvent::ConversationUpdated { conversation } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation.id
+                {
+                    let leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
+                    *tree.conversation_mut() = conversation.clone();
+                    if leaf_changed {
+                        effect.reset_scroller = Some(tree.current_active_path().len());
+                    }
+                }
+                if let Some(summary) = self
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.id == conversation.id)
+                {
+                    summary.title = conversation.title;
+                    summary.folder_id = conversation.folder_id;
+                    summary.pinned = conversation.pinned;
+                    summary.preset_id = conversation.preset_id;
+                    summary.updated_at = conversation.updated_at;
+                }
+            }
+            CoreEvent::ConversationDeleted { conversation_id } => {
+                self.conversations.retain(|c| c.id != conversation_id);
+                if self
+                    .active_tree
+                    .as_ref()
+                    .is_some_and(|t| t.conversation().id == conversation_id)
+                {
+                    self.active_tree = None;
+                    effect.reset_scroller = Some(0);
+                }
+            }
+            CoreEvent::MessageAdded {
+                conversation_id,
+                message,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    let _ = tree.insert_message(*message);
+                    effect.reset_scroller = Some(tree.current_active_path().len());
+                    effect.scroll_to_end = true;
+                }
+                if let Some(summary) = self
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.id == conversation_id)
+                {
+                    summary.message_count += 1;
+                    summary.updated_at = Utc::now();
+                }
+            }
+            CoreEvent::StreamDelta {
+                conversation_id,
+                message_id,
+                text_delta,
+                reasoning_delta,
+            } => {
+                let delta_tokens = estimate_tokens(&text_delta).max(1) as f32;
+                let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
+                self.push_token_rate_sample(sample);
+
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        msg.content.push_str(&text_delta);
+                        if let Some(r_delta) = reasoning_delta {
+                            msg.reasoning
+                                .get_or_insert_with(String::new)
+                                .push_str(&r_delta);
+                        }
+                        msg.status = MessageStatus::Streaming;
+                    }
+                    if let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                    {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id,
+                usage,
+                latency,
+                status,
+            } => {
+                if let Some(lat) = latency {
+                    self.push_token_rate_sample(lat.tokens_per_sec as f32);
+                }
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        msg.usage = usage;
+                        msg.latency = latency;
+                        msg.status = status;
+                    }
+                    if let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                    {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
+            CoreEvent::StreamError {
+                conversation_id,
+                message_id,
+                error,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        msg.status = MessageStatus::Error(error.clone());
+                    }
+                    if let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                    {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+                self.push_notification(NotificationLevel::Error, "Stream error", error);
+            }
+            CoreEvent::ArenaStarted { session } => {
+                self.arena_session = Some(*session);
+                self.mode = AppMode::Arena;
+            }
+            CoreEvent::ArenaDelta {
+                session_id,
+                column_index,
+                text_delta,
+                reasoning_delta,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                {
+                    let _ =
+                        session.append_delta(column_index, &text_delta, reasoning_delta.as_deref());
+                }
+            }
+            CoreEvent::ArenaColumnFinished {
+                session_id,
+                column_index,
+                usage,
+                latency,
+                cost_usd,
+                status,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                    && let Some(col) = session.columns.get_mut(column_index)
+                {
+                    col.usage = usage;
+                    col.latency = latency;
+                    col.cost_usd = cost_usd;
+                    col.status = status;
+                }
+            }
+            CoreEvent::ArenaWinnerPicked {
+                session_id,
+                column_index,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                {
+                    let _ = session.pick_winner(column_index);
+                }
+            }
+            CoreEvent::ToolApprovalRequested {
+                conversation_id,
+                message_id,
+                tool_call,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        upsert_tool_call(&mut msg.tool_calls, tool_call);
+                    }
+                    if let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                    {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
+            CoreEvent::ToolCallUpdated {
+                conversation_id,
+                message_id,
+                tool_call,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    if let Some(msg) = tree.get_mut(message_id) {
+                        upsert_tool_call(&mut msg.tool_calls, tool_call);
+                    }
+                    if let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                    {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
+            CoreEvent::McpServersUpdated { servers, tools } => {
+                self.mcp_servers = servers;
+                self.mcp_tools = tools;
+            }
+            CoreEvent::SearchResults {
+                query,
+                hits,
+                elapsed_ms,
+            } => {
+                self.search_query = query;
+                self.search_hits = hits;
+                self.search_elapsed_ms = elapsed_ms;
+            }
+            CoreEvent::ModelsUpdated { provider, models } => {
+                self.models.retain(|m| m.provider_kind != provider);
+                self.models.extend(models);
+            }
+            CoreEvent::ProvidersUpdated {
+                providers,
+                configured_keys,
+            } => {
+                self.providers = providers;
+                self.configured_keys = configured_keys;
+            }
+            CoreEvent::PresetsUpdated {
+                presets,
+                active_preset_id,
+            } => {
+                self.presets = presets;
+                self.active_preset_id = active_preset_id;
+            }
+            CoreEvent::CostSummaryUpdated { summary } => {
+                self.cost_summary = summary;
+            }
+            CoreEvent::ThemesImported { themes } => {
+                if let Some(first) = themes.first().cloned() {
+                    self.active_theme_name = first.name.clone();
+                    self.is_dark = first.appearance == shale_core::ThemeAppearance::Dark;
+                    effect.imported_theme = Some(first);
+                }
+                for theme in themes {
+                    if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.name == theme.name)
+                    {
+                        *slot = theme;
+                    } else {
+                        self.custom_themes.push(theme);
+                    }
+                }
+            }
+            CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } => {
+                self.push_notification(level, title, message);
+            }
+        }
+        effect
+    }
+
+    /// Records a token-rate sample for the live streaming sparkline (max 40 samples).
+    pub fn push_token_rate_sample(&mut self, tps: f32) {
+        if self.token_rate_samples.len() >= 40 {
+            self.token_rate_samples.remove(0);
+        }
+        self.token_rate_samples.push(tps.max(0.0));
+    }
+
+    /// Appends a transient notification toast, capping queue length to 4 items.
+    pub fn push_notification(
+        &mut self,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        if self.notifications.len() >= 4 {
+            self.notifications.remove(0);
+        }
+        self.notifications.push(ToastMessage {
+            level,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+}
+
+fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
+    if let Some(existing) = list.iter_mut().find(|tc| tc.id == updated.id) {
+        *existing = updated;
+    } else {
+        list.push(updated);
+    }
+}
+
+/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
+#[must_use]
+pub fn estimate_tokens(text: &str) -> usize {
+    let chars = text.chars().count();
+    if chars == 0 { 0 } else { chars.div_ceil(4) }
+}
+
+/// Shortens long model identifiers into compact pill labels.
+#[must_use]
+pub fn short_model_label(model_id: &str) -> String {
+    let stripped = model_id
+        .strip_prefix("anthropic/")
+        .or_else(|| model_id.strip_prefix("openai/"))
+        .or_else(|| model_id.strip_prefix("google/"))
+        .unwrap_or(model_id);
+    if stripped.len() > 26 {
+        format!("{}...", &stripped[..23])
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Formats relative elapsed time concisely for sidebar thread rows (`2m`, `2h`, `3d`).
+#[must_use]
+pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
+    let secs = (Utc::now() - ts).num_seconds().max(0);
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
+///
+/// Includes 12 threads (2 pinned, `"Shale / Rust"` folder), an active branched thread
+/// (`< 2/3 >`) with Rust syntax-highlighted code, a 4-column Markdown table, an inline
+/// pending MCP `filesystem/read_file` approval card, a streaming reply with live tok/s
+/// sparkline, a 4-column Arena session comparing Claude/GPT/Gemini/Llama with a starred
+/// winner, populated Usage & Cost analytics, and configured Providers & MCP servers.
+#[must_use]
+pub fn demo_showcase_state() -> ShaleUiState {
+    let now = Utc::now();
+    let rust_folder = Folder::new("Shale / Rust", 0);
+    let rust_folder_id = rust_folder.id;
+
+    let presets = builtin_presets();
+    let rust_preset_id = presets
+        .iter()
+        .find(|p| p.name.contains("Rust"))
+        .map(|p| p.id);
+
+    // Active conversation with 3 sibling branches so `< 2/3 >` and Inspector Branch Map light up.
+    let mut active_conv = Conversation::new("GPUI Virtualized Scroll & MCP Tools");
+    active_conv.pinned = true;
+    active_conv.folder_id = Some(rust_folder_id);
+    active_conv.preset_id = rust_preset_id;
+    active_conv.created_at = now - Duration::minutes(42);
+    active_conv.updated_at = now - Duration::seconds(18);
+    let active_conv_id = active_conv.id;
+
+    let mut tree = ConversationTree::new(active_conv);
+
+    let mut u1 = Message::user(
+        active_conv_id,
+        None,
+        "How should we structure variable-height message virtualization in GPUI so a 10,000-message transcript scrolls at 120 FPS without layout jitter during streaming?",
+    );
+    u1.created_at = now - Duration::minutes(41);
+    let u1_id = tree.insert_message(u1).unwrap_or_else(|_| MessageId::new());
+
+    // Branch 1 of 3 (earlier alternative answer)
+    let mut a1_alt1 = Message::assistant(
+        active_conv_id,
+        Some(u1_id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "You can render rows with `uniform_list`, but variable-height Markdown blocks will clip unless heights are precomputed.",
+        MessageStatus::Complete,
+    );
+    a1_alt1.created_at = now - Duration::minutes(40);
+    a1_alt1.usage = Some(TokenUsage {
+        input_tokens: 410,
+        output_tokens: 185,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    a1_alt1.latency = Some(ResponseLatency::from_metrics(290, 2100, 88));
+    let _ = tree.insert_message(a1_alt1);
+
+    // Branch 2 of 3 (active main branch with H3, list, Rust code block, and 4-column table)
+    let rich_markdown = r#"### Variable-Height Virtualization on GPUI `SumTree`
+
+- **Uniform height hint:** seed `.with_uniform_item_height(px(88.))` before measuring off-screen rows.
+- **Targeted remeasure:** coalesce stream deltas on an `8 ms` frame budget and remeasure only the active row.
+
+```rust
+pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, row_ix: usize, cx: &mut App) {
+    scroller.update(cx, |state, cx| state.remeasure_items(row_ix..row_ix + 1, cx));
+}
+```
+
+| Primitive | Layout Cost | Variable Height | Tail Follow |
+| --- | --- | --- | --- |
+| `MessageScroller` | O(log N) SumTree | Native | Built-in |
+| `v_virtual_list` | O(log N) prefix | Pre-measured | Manual |"#;
+
+    let mut a1_main = Message::assistant(
+        active_conv_id,
+        Some(u1_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        rich_markdown,
+        MessageStatus::Complete,
+    );
+    a1_main.created_at = now - Duration::minutes(38);
+    a1_main.reasoning = Some(
+        "Comparing GPUI ListState SumTree measurement against VirtualListScrollHandle prefix sums. ListState handles dynamic Markdown reflow and FollowMode::Tail natively without pre-computing every off-screen block height.".into(),
+    );
+    a1_main.usage = Some(TokenUsage {
+        input_tokens: 1_840,
+        output_tokens: 612,
+        reasoning_tokens: 190,
+        cached_tokens: 1_200,
+    });
+    a1_main.latency = Some(ResponseLatency::from_metrics(142, 7_280, 612));
+    let a1_main_id = tree
+        .insert_message(a1_main)
+        .unwrap_or_else(|_| MessageId::new());
+
+    // Branch 3 of 3 (third sibling so `< 2/3 >` shows 3 siblings with branch 2 active)
+    let mut a1_alt3 = Message::assistant(
+        active_conv_id,
+        Some(u1_id),
+        ProviderKind::Google,
+        "gemini-2.5-pro",
+        "Another option is pre-rendering Markdown paragraphs into cached text runs on a background worker and indexing block heights in a B-tree.",
+        MessageStatus::Complete,
+    );
+    a1_alt3.created_at = now - Duration::minutes(36);
+    a1_alt3.usage = Some(TokenUsage {
+        input_tokens: 420,
+        output_tokens: 210,
+        reasoning_tokens: 95,
+        cached_tokens: 0,
+    });
+    let _ = tree.insert_message(a1_alt3);
+
+    // Follow-up user turn under branch 2 (`a1_main_id`)
+    let mut u2 = Message::user(
+        active_conv_id,
+        Some(a1_main_id),
+        "Check `crates/shale-core/Cargo.toml` via MCP so we can verify zero network or disk dependencies leaked into the core crate.",
+    );
+    u2.created_at = now - Duration::minutes(4);
+    let u2_id = tree.insert_message(u2).unwrap_or_else(|_| MessageId::new());
+
+    // Assistant turn with a Pending MCP tool approval card + streaming text
+    let mut pending_call = ToolCallRecord::pending(
+        "filesystem",
+        "read_file",
+        json!({
+            "path": "crates/shale-core/Cargo.toml",
+            "max_lines": 120
+        }),
+    );
+    pending_call.provider_call_id = Some("toolu_01ShaleReadCargo".into());
+    pending_call.started_at = now - Duration::seconds(14);
+
+    let mut a2 = Message::assistant(
+        active_conv_id,
+        Some(u2_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Waiting for your approval on `filesystem/read_file` to inspect `crates/shale-core/Cargo.toml` and verify zero I/O dependencies",
+        MessageStatus::Streaming,
+    );
+    a2.created_at = now - Duration::seconds(18);
+    a2.reasoning = Some(
+        "The user wants to audit `shale-core` dependencies. Requesting explicit read approval on `crates/shale-core/Cargo.toml` before summarizing.".into(),
+    );
+    a2.tool_calls = vec![pending_call];
+    a2.usage = Some(TokenUsage {
+        input_tokens: 2_640,
+        output_tokens: 348,
+        reasoning_tokens: 112,
+        cached_tokens: 1_840,
+    });
+    a2.latency = Some(ResponseLatency::from_metrics(138, 4_120, 348));
+    let _ = tree.insert_message(a2);
+
+    // Sidebar conversations (12 realistic threads: 2 pinned, folder items, today, yesterday, earlier)
+    let make_summary = |id: ConversationId,
+                        title: &str,
+                        folder_id: Option<FolderId>,
+                        pinned: bool,
+                        ago: Duration,
+                        count: usize,
+                        preview: &str| ConversationSummary {
+        id,
+        title: title.into(),
+        folder_id,
+        pinned,
+        preset_id: rust_preset_id,
+        created_at: now - ago - Duration::minutes(10),
+        updated_at: now - ago,
+        message_count: count,
+        preview: Some(preview.into()),
+    };
+
+    let conversations = vec![
+        make_summary(
+            active_conv_id,
+            "GPUI Virtualized Scroll & MCP Tools",
+            Some(rust_folder_id),
+            true,
+            Duration::seconds(18),
+            6,
+            "Variable-height virtualization on GPUI SumTree...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "SQLite FTS5 BM25 Ranking & Snippets",
+            Some(rust_folder_id),
+            true,
+            Duration::minutes(35),
+            14,
+            "Using porter unicode61 tokenizer with safe quoting...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "SSE Parser Split UTF-8 Chunk Edge Cases",
+            Some(rust_folder_id),
+            false,
+            Duration::hours(2),
+            8,
+            "Buffer incomplete multi-byte sequences across frames...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "Anthropic Prompt Caching Cost Audit",
+            None,
+            false,
+            Duration::hours(3),
+            10,
+            "Cache read tokens billed at 10% of base input rate...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "Zero-Allocation Branch Tree Traversal",
+            Some(rust_folder_id),
+            false,
+            Duration::hours(5),
+            6,
+            "3-state DFS detects cycles in O(N) time...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "macOS Keychain & SecretKey Zeroize",
+            None,
+            false,
+            Duration::hours(7),
+            9,
+            "Volatile write across buffer capacity on Drop...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "Ollama Llama 3.3 70B Quantization Bench",
+            None,
+            false,
+            Duration::hours(26),
+            12,
+            "Q4_K_M sustains 54 tok/s on M3 Max...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "Zed Theme JSON Palette Importer",
+            None,
+            false,
+            Duration::hours(30),
+            5,
+            "Mapping Zed style tokens to GPUI ThemeColor...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "MCP Stdio Transport Environment Sandbox",
+            None,
+            false,
+            Duration::days(3),
+            11,
+            "Clear inherited API keys before spawning child...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "ChatGPT conversations.json Tree Import",
+            None,
+            false,
+            Duration::days(4),
+            7,
+            "Re-parent children through dropped tool nodes...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "WGPU Offscreen Screenshot Harness",
+            None,
+            false,
+            Duration::days(6),
+            4,
+            "HeadlessAppContext renders deterministic 1440x900 PNGs...",
+        ),
+        make_summary(
+            ConversationId::new(),
+            "Keyboard-First Command Palette Spec",
+            None,
+            false,
+            Duration::days(9),
+            8,
+            "Grouped actions, fuzzy matching, and live theme preview...",
+        ),
+    ];
+
+    // 4-Column Arena Session comparing Claude, GPT, Gemini, and local Llama
+    let mut arena_cols = vec![
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+    ];
+
+    arena_cols[0].content = "Use a single `mpsc` command channel from GPUI to a dedicated Tokio runtime, coalescing SSE deltas on an **8 ms** tick:\n\n```rust\nwhile let Some(chunk) = rx.recv().await {\n    buf.push_str(&chunk);\n    if last_flush.elapsed() >= Duration::from_millis(8) {\n        emit_delta(std::mem::take(&mut buf));\n    }\n}\n```\n\nThis bounds UI redraws to 120 Hz and avoids per-token layout thrash.".into();
+    arena_cols[0].status = MessageStatus::Complete;
+    arena_cols[0].usage = Some(TokenUsage {
+        input_tokens: 420,
+        output_tokens: 312,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    arena_cols[0].latency = Some(ResponseLatency::from_metrics(184, 3_620, 312));
+    arena_cols[0].cost_usd = estimate_cost_for_model(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        &arena_cols[0].usage.unwrap_or_default(),
+    );
+
+    arena_cols[1].content = "Keep the GPUI main thread completely non-blocking by batching stream chunks inside a ring buffer:\n\n```rust\npub struct StreamBatcher {\n    pending: String,\n    interval: Duration,\n}\n```\n\nFlush once per animation frame (`~8.3 ms`) and update only the active `TextViewState` via `push_str`.".into();
+    arena_cols[1].status = MessageStatus::Complete;
+    arena_cols[1].usage = Some(TokenUsage {
+        input_tokens: 420,
+        output_tokens: 288,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    arena_cols[1].latency = Some(ResponseLatency::from_metrics(246, 3_110, 288));
+    arena_cols[1].cost_usd = estimate_cost_for_model(
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        &arena_cols[1].usage.unwrap_or_default(),
+    );
+
+    arena_cols[2].content = "Separate transport parsing from frame scheduling:\n\n1. Parse SSE lines incrementally on a Tokio task.\n2. Accumulate UTF-8 deltas into a reusable `String`.\n3. Notify GPUI on an `8 ms` cadence so 4 parallel Arena columns never exceed `2 ms` of UI CPU work per frame.".into();
+    arena_cols[2].status = MessageStatus::Complete;
+    arena_cols[2].usage = Some(TokenUsage {
+        input_tokens: 420,
+        output_tokens: 355,
+        reasoning_tokens: 140,
+        cached_tokens: 0,
+    });
+    arena_cols[2].latency = Some(ResponseLatency::from_metrics(312, 4_290, 355));
+    arena_cols[2].cost_usd = estimate_cost_for_model(
+        ProviderKind::Google,
+        "gemini-2.5-pro",
+        &arena_cols[2].usage.unwrap_or_default(),
+    );
+
+    arena_cols[3].content = "Running locally via Ollama eliminates network RTT:\n\n- Spawn one stream task per column.\n- Coalesce tokens every `8 ms`.\n- Zero API cost and full offline privacy while sustaining smooth 120 FPS scrolling.".into();
+    arena_cols[3].status = MessageStatus::Streaming;
+    arena_cols[3].usage = Some(TokenUsage {
+        input_tokens: 420,
+        output_tokens: 194,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    arena_cols[3].latency = Some(ResponseLatency::from_metrics(118, 2_890, 194));
+    arena_cols[3].cost_usd = Some(0.0);
+
+    let mut arena_session = ArenaSession::new(
+        "Design an 8ms frame-coalesced token streaming pipeline in Rust + GPUI for 4 parallel LLM streams",
+        arena_cols,
+    )
+    .ok();
+    if let Some(session) = &mut arena_session {
+        let _ = session.pick_winner(0);
+    }
+
+    // Populated Usage & Cost Summary
+    let cost_summary = CostSummary::from_breakdowns(vec![
+        ModelCostBreakdown {
+            provider_kind: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            request_count: 68,
+            usage: TokenUsage {
+                input_tokens: 412_000,
+                output_tokens: 108_400,
+                reasoning_tokens: 24_000,
+                cached_tokens: 196_000,
+            },
+            cost_usd: 2.41,
+        },
+        ModelCostBreakdown {
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            request_count: 52,
+            usage: TokenUsage {
+                input_tokens: 328_000,
+                output_tokens: 89_200,
+                reasoning_tokens: 0,
+                cached_tokens: 84_000,
+            },
+            cost_usd: 1.37,
+        },
+        ModelCostBreakdown {
+            provider_kind: ProviderKind::Google,
+            model_id: "gemini-2.5-pro".into(),
+            request_count: 29,
+            usage: TokenUsage {
+                input_tokens: 264_000,
+                output_tokens: 58_600,
+                reasoning_tokens: 19_200,
+                cached_tokens: 60_000,
+            },
+            cost_usd: 0.78,
+        },
+        ModelCostBreakdown {
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "o4-mini".into(),
+            request_count: 19,
+            usage: TokenUsage {
+                input_tokens: 112_000,
+                output_tokens: 31_500,
+                reasoning_tokens: 14_800,
+                cached_tokens: 18_000,
+            },
+            cost_usd: 0.26,
+        },
+        ModelCostBreakdown {
+            provider_kind: ProviderKind::Ollama,
+            model_id: "llama3.3:70b".into(),
+            request_count: 41,
+            usage: TokenUsage {
+                input_tokens: 294_000,
+                output_tokens: 96_000,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            },
+            cost_usd: 0.0,
+        },
+    ]);
+
+    // MCP Servers & Tools
+    let mcp_servers = vec![
+        (
+            McpServerConfig {
+                id: "filesystem".into(),
+                name: "filesystem".into(),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec![
+                        "-y".into(),
+                        "@modelcontextprotocol/server-filesystem".into(),
+                        "./workspace".into(),
+                    ],
+                    env: BTreeMap::new(),
+                },
+                enabled: true,
+            },
+            McpServerStatus::Connected { tool_count: 7 },
+        ),
+        (
+            McpServerConfig {
+                id: "github".into(),
+                name: "github".into(),
+                transport: McpTransport::Http {
+                    url: "https://api.githubcopilot.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+                enabled: true,
+            },
+            McpServerStatus::Connected { tool_count: 12 },
+        ),
+        (
+            McpServerConfig {
+                id: "postgres".into(),
+                name: "postgres-readonly".into(),
+                transport: McpTransport::Stdio {
+                    command: "uvx".into(),
+                    args: vec!["mcp-server-postgres".into()],
+                    env: BTreeMap::new(),
+                },
+                enabled: false,
+            },
+            McpServerStatus::Disconnected,
+        ),
+    ];
+
+    let mcp_tools = vec![
+        McpToolSpec {
+            server_id: "filesystem".into(),
+            name: "read_file".into(),
+            description: "Read UTF-8 contents of a file inside the allowed workspace.".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        },
+        McpToolSpec {
+            server_id: "filesystem".into(),
+            name: "list_directory".into(),
+            description: "List entries in a directory.".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        },
+        McpToolSpec {
+            server_id: "github".into(),
+            name: "get_pull_request".into(),
+            description: "Fetch metadata and diff summary for a GitHub PR.".into(),
+            input_schema: json!({"type": "object", "properties": {"number": {"type": "integer"}}}),
+        },
+    ];
+
+    let composer_attachments = vec![Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "shale_architecture.md".into(),
+        mime_type: "text/markdown".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 14_540,
+        path: None,
+        data_base64: None,
+    }];
+
+    let quick_ask = QuickAskState {
+        prompt: "Fastest Rust link and release size flags on Linux?".into(),
+        response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
+        provider: ProviderKind::OpenAi,
+        model_id: "gpt-4.1-mini".into(),
+        is_streaming: false,
+        latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
+    };
+
+    let search_hits = vec![
+        SearchHit {
+            conversation_id: active_conv_id,
+            conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
+            message_id: a1_main_id,
+            snippet: "Use MessageScroller backed by GPUI's ListState (FollowMode::Tail) for 10,000-message virtualization...".into(),
+            role: Role::Assistant,
+            created_at: now - Duration::minutes(38),
+        },
+        SearchHit {
+            conversation_id: conversations[1].id,
+            conversation_title: "SQLite FTS5 BM25 Ranking & Snippets".into(),
+            message_id: MessageId::new(),
+            snippet: "FTS5 bm25() ranking over 100,000 messages executes in under 15 ms with WAL mode enabled...".into(),
+            role: Role::Assistant,
+            created_at: now - Duration::minutes(35),
+        },
+    ];
+
+    let mut state = ShaleUiState {
+        mode: AppMode::Chat,
+        settings_tab: SettingsTab::UsageCost,
+        sidebar_collapsed: false,
+        inspector_collapsed: false,
+        show_perf_chip: true,
+        conversations,
+        folders: vec![rust_folder],
+        active_tree: Some(tree),
+        active_provider: ProviderKind::Anthropic,
+        active_model_id: "claude-sonnet-4-20250514".into(),
+        model_params: ModelParams {
+            temperature: Some(0.4),
+            top_p: Some(0.95),
+            max_tokens: Some(8192),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            system_prompt: Some(
+                "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
+                    .into(),
+            ),
+        },
+        configured_keys: vec![
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAi,
+            ProviderKind::Google,
+        ],
+        presets,
+        active_preset_id: rust_preset_id,
+        mcp_servers,
+        mcp_tools,
+        mcp_enabled_in_composer: true,
+        composer_attachments,
+        arena_session,
+        quick_ask,
+        cost_summary,
+        search_query: "virtualized".into(),
+        search_hits,
+        search_elapsed_ms: 4,
+        perf: PerfMetrics {
+            rss_mb: 38.4,
+            fps: 120.0,
+        },
+        token_rate_samples: vec![
+            42., 48., 56., 61., 68., 72., 70., 76., 79., 82., 85., 81., 84., 88., 86., 83., 87.,
+            90., 85., 84., 86., 89., 87., 84.,
+        ],
+        ..Default::default()
+    };
+    state.models = builtin_model_catalog();
+    state
+}
+
+/// Builds a 10,000-message variable-height conversation state for virtualization tests.
+///
+/// Alternates short 1-line prompts, multi-paragraph technical explanations, 30–50 line
+/// fenced code blocks, and Markdown tables so `MessageScroller` exercises true variable
+/// row heights across 10,000 items.
+#[must_use]
+pub fn benchmark_10k_state() -> ShaleUiState {
+    let mut conv = Conversation::new("10,000-Message Virtualization Stress Test");
+    let conv_id = conv.id;
+    let base_time = Utc::now() - Duration::hours(12);
+    conv.created_at = base_time;
+
+    let mut tree = ConversationTree::new(conv);
+    let mut parent = None;
+
+    for i in 0..10_000usize {
+        let mut msg = if i % 2 == 0 {
+            Message::user(
+                conv_id,
+                parent,
+                format!("Turn #{i}: Summarize memory ownership and zero-copy parsing trade-offs."),
+            )
+        } else {
+            let content = match (i / 2) % 4 {
+                0 => format!(
+                    "Short reply #{i}: Keep buffers borrowed across frames and reuse allocations."
+                ),
+                1 => format!(
+                    "### Multi-paragraph analysis #{i}\n\nParagraph one explains how `SumTree` indexes variable-height list items in `O(log N)` time without measuring off-screen blocks.\n\nParagraph two covers coalescing streaming chunks every `8 ms` so frame times stay below `8.3 ms` at 120 Hz."
+                ),
+                2 => {
+                    let mut code = format!(
+                        "Code sample #{i}:\n\n```rust\npub fn bench_step_{i}() -> usize {{\n"
+                    );
+                    for line in 0..32 {
+                        code.push_str(&format!(
+                            "    let v{line} = {line}usize.wrapping_mul({i});\n"
+                        ));
+                    }
+                    code.push_str("    v0\n}\n```");
+                    code
+                }
+                _ => format!(
+                    "Metrics table #{i}:\n\n| Metric | Value | Budget | Status |\n| --- | --- | --- | --- |\n| Frame p50 | 2.1 ms | 8.3 ms | Pass |\n| RSS | 39 MB | 50 MB | Pass |\n| Row | #{i} | 10,000 | Active |"
+                ),
+            };
+            Message::assistant(
+                conv_id,
+                parent,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                content,
+                MessageStatus::Complete,
+            )
+        };
+        msg.created_at = base_time + Duration::milliseconds((i as i64) * 50);
+        if let Ok(id) = tree.insert_message(msg) {
+            parent = Some(id);
+        }
+    }
+
+    let summary = ConversationSummary {
+        id: conv_id,
+        title: tree.conversation().title.clone(),
+        folder_id: None,
+        pinned: true,
+        preset_id: None,
+        created_at: base_time,
+        updated_at: Utc::now(),
+        message_count: 10_000,
+        preview: Some("10,000 variable-height messages".into()),
+    };
+
+    ShaleUiState {
+        conversations: vec![summary],
+        active_tree: Some(tree),
+        ..Default::default()
+    }
+}

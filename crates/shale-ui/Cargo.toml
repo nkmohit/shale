@@ -15,6 +15,7 @@ workspace = true
 chrono.workspace = true
 gpui-kit.workspace = true
 pulldown-cmark.workspace = true
+serde_json.workspace = true
 shale-core.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
@@ -23,3 +24,7 @@ uuid.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 image.workspace = true
+
+[[test]]
+name = "render_screenshots"
+harness = false

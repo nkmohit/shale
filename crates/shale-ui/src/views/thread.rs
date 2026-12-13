@@ -1,0 +1,1001 @@
+//! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, and MCP approval cards.
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, Overflow,
+    ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement, Styled as _, Window,
+    canvas, div, point, prelude::*, px,
+};
+use shale_core::{
+    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
+    ToolCallRecord, estimate_cost_for_model,
+};
+
+use crate::theme::{
+    ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot_color,
+    provider_short_badge,
+};
+use crate::views::ShaleRootView;
+
+impl ShaleRootView {
+    pub(crate) fn render_thread(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.state.active_message_count() == 0 {
+            return self.render_empty_state(window, cx).into_any_element();
+        }
+
+        let p = ShalePalette::from_app(cx);
+        let view = cx.entity();
+        let row_style = StyleRefinement::default().px(px(0.)).pb(px(0.));
+        let list_style = StyleRefinement::default().pt(px(0.)).pb(px(12.));
+
+        let scroller = MessageScroller::new(
+            "shale-message-scroller",
+            self.scroller.clone(),
+            move |ix, window, cx| render_message_row(&view, ix, window, cx),
+        )
+        .scrollbar(true)
+        .jump_button(true)
+        .with_jump_button_label("Jump to latest")
+        .with_bottom_fade(p.background)
+        .with_row_style(row_style)
+        .with_list_style(list_style);
+
+        v_flex()
+            .id("shale-thread-pane")
+            .test_support()
+            .aria_label("Chat thread")
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .bg(p.background)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(scroller),
+            )
+            .child(self.render_composer(window, cx))
+            .into_any_element()
+    }
+}
+
+fn render_message_row(
+    view: &Entity<ShaleRootView>,
+    ix: usize,
+    _window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let p = ShalePalette::from_app(cx);
+    let mono = cx.theme().mono_font_family.clone();
+
+    let row_data = {
+        let root = view.read(cx);
+        let Some(tree) = root.state.active_tree.as_ref() else {
+            return div().into_any_element();
+        };
+        let path = tree.current_active_path();
+        let Some(msg) = path.get(ix).copied() else {
+            return div().into_any_element();
+        };
+        let conv_id = tree.conversation().id;
+        let (sib_idx, sib_total, _) = tree.siblings(msg.id);
+        let is_first_branched = path
+            .iter()
+            .position(|m| tree.siblings(m.id).1 > 1)
+            .is_some_and(|first_ix| first_ix == ix);
+        let first_pending_call_id = path.iter().find_map(|m| {
+            m.tool_calls
+                .iter()
+                .find(|tc| tc.approval == ToolApprovalState::Pending)
+                .map(|tc| tc.id)
+        });
+        let reasoning_open = root.state.expanded_reasoning.contains(&msg.id);
+        let copied = root.state.copied_message_id == Some(msg.id);
+        let highlighted = root.state.highlighted_message_id == Some(msg.id);
+        let sparkline_samples = if matches!(
+            msg.status,
+            MessageStatus::Pending | MessageStatus::Streaming
+        ) {
+            root.state.token_rate_samples.clone()
+        } else {
+            Vec::new()
+        };
+        let expanded_outputs = root.state.expanded_tool_outputs.clone();
+        let always_allow = root.state.always_allow_tools.clone();
+        let is_last = ix + 1 == path.len();
+        (
+            conv_id,
+            msg.clone(),
+            sib_idx,
+            sib_total,
+            is_first_branched,
+            first_pending_call_id,
+            reasoning_open,
+            copied,
+            highlighted,
+            sparkline_samples,
+            expanded_outputs,
+            always_allow,
+            is_last,
+        )
+    };
+
+    let (
+        conv_id,
+        msg,
+        sib_idx,
+        sib_total,
+        is_first_branched,
+        first_pending_call_id,
+        reasoning_open,
+        copied,
+        highlighted,
+        sparkline_samples,
+        expanded_outputs,
+        always_allow,
+        is_last,
+    ) = row_data;
+
+    let msg_id = msg.id;
+    let is_user = msg.role == Role::User;
+    let is_assistant = msg.role == Role::Assistant;
+    let is_streaming = matches!(
+        msg.status,
+        MessageStatus::Pending | MessageStatus::Streaming
+    );
+    let timestamp = msg.created_at.format("%H:%M").to_string();
+
+    // Header bar
+    let role_glyph = if is_user {
+        div()
+            .w(px(18.))
+            .h(px(18.))
+            .rounded(px(4.))
+            .bg(p.elevated)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(IconName::CircleUser)
+                    .xsmall()
+                    .text_color(p.muted_foreground),
+            )
+    } else {
+        let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
+        let dot = provider_dot_color(kind, p.is_dark);
+        div()
+            .w(px(18.))
+            .h(px(18.))
+            .rounded(px(4.))
+            .bg(dot.opacity(0.18))
+            .border_1()
+            .border_color(dot.opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.5))
+            .font_family(mono.clone())
+            .font_weight(FontWeight::BOLD)
+            .text_color(dot)
+            .child(provider_short_badge(kind))
+    };
+
+    let role_name: String = match msg.role {
+        Role::User => "You".into(),
+        Role::Assistant => msg
+            .model_id
+            .as_deref()
+            .map(friendly_model_name)
+            .unwrap_or_else(|| "Assistant".into()),
+        Role::System => "System".into(),
+        Role::Tool => "Tool".into(),
+    };
+
+    let provider_tag = msg.provider_id.map(|kind| {
+        Tag::custom(p.elevated, p.muted_foreground, p.border)
+            .outline()
+            .small()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(mono.clone())
+                    .child(kind.display_name().to_lowercase()),
+            )
+    });
+
+    // Assistant telemetry strip
+    let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
+    if is_assistant && is_streaming {
+        let current_tps = sparkline_samples
+            .last()
+            .copied()
+            .or_else(|| msg.latency.map(|l| l.tokens_per_sec as f32))
+            .unwrap_or(64.0);
+        telemetry = telemetry
+            .child(
+                h_flex()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(5.))
+                    .bg(p.primary.opacity(0.10))
+                    .border_1()
+                    .border_color(p.primary.opacity(0.28))
+                    .items_center()
+                    .child(render_sparkline(sparkline_samples, p.primary))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family(mono.clone())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .child(format!("{current_tps:.0} tok/s")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_family(mono.clone())
+                    .text_color(p.tertiary)
+                    .child(timestamp),
+            );
+    } else if is_assistant {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(lat) = msg.latency {
+            parts.push(format!("{}ms", lat.ttft_ms));
+            parts.push(format!("{:.0} tok/s", lat.tokens_per_sec));
+        }
+        if let Some(usage) = msg.usage {
+            parts.push(format!("{} tok", format_number(usage.total_tokens())));
+            if let (Some(prov), Some(model_id)) = (msg.provider_id, msg.model_id.as_deref())
+                && let Some(cost) = estimate_cost_for_model(prov, model_id, &usage)
+            {
+                parts.push(format_usd(cost));
+            }
+        }
+        if !parts.is_empty() {
+            telemetry = telemetry.child(
+                div()
+                    .text_size(px(11.))
+                    .font_family(mono.clone())
+                    .text_color(p.tertiary)
+                    .child(parts.join(" · ")),
+            );
+        }
+        telemetry = telemetry.child(
+            div()
+                .text_size(px(11.))
+                .font_family(mono.clone())
+                .text_color(p.tertiary)
+                .child(timestamp),
+        );
+    } else {
+        telemetry = telemetry.child(
+            div()
+                .text_size(px(11.))
+                .font_family(mono.clone())
+                .text_color(p.tertiary)
+                .child(timestamp),
+        );
+    }
+
+    let header = h_flex()
+        .h(px(22.))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .min_w_0()
+                .child(role_glyph)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(role_name),
+                )
+                .when_some(provider_tag, |this, tag| this.child(tag)),
+        )
+        .child(telemetry);
+
+    // Optional collapsible reasoning disclosure
+    let reasoning_block = msg.reasoning.as_ref().map(|reasoning| {
+        let view_toggle = view.clone();
+        let reasoning_text = reasoning.clone();
+        let tok_hint = msg
+            .usage
+            .map(|u| u.reasoning_tokens)
+            .filter(|&t| t > 0)
+            .map(|t| format!("Thought · {t} tok"))
+            .unwrap_or_else(|| "Thought process".into());
+
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id(("reasoning-toggle", ix))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .hover(|s| s.text_color(p.foreground))
+                    .on_click(move |_, _, cx| {
+                        view_toggle.update(cx, |this, cx| {
+                            if !this.state.expanded_reasoning.remove(&msg_id) {
+                                this.state.expanded_reasoning.insert(msg_id);
+                            }
+                            this.scroller.update(cx, |s, cx| {
+                                s.remeasure_items(ix..ix + 1, cx);
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(if reasoning_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    )
+                    .child(tok_hint),
+            )
+            .when(reasoning_open, |this| {
+                this.child(
+                    div()
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(p.border)
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(p.muted_foreground)
+                        .child(reasoning_text),
+                )
+            })
+    });
+
+    // Body content: flat prose for user or rich TextView Markdown for assistant
+    let body_el = if is_user {
+        div()
+            .w_full()
+            .text_size(px(14.))
+            .line_height(px(22.))
+            .text_color(p.foreground)
+            .child(msg.content.clone())
+            .into_any_element()
+    } else {
+        let md_style = build_markdown_style(p);
+        let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
+        let md_view = TextView::markdown(md_id, msg.content.clone())
+            .style(md_style)
+            .selectable(true)
+            .stream_fade(is_streaming)
+            .code_block_actions(|block, _, cx| {
+                let code = block.code();
+                let lang = block
+                    .lang()
+                    .map(|l| l.to_lowercase())
+                    .unwrap_or_else(|| "text".into());
+                let p = ShalePalette::from_app(cx);
+                let mono = cx.theme().mono_font_family.clone();
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(mono)
+                            .text_color(p.tertiary)
+                            .child(lang),
+                    )
+                    .child(
+                        Button::new("copy-code-block")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label("Copy")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    code.to_string(),
+                                ));
+                            }),
+                    )
+            });
+
+        v_flex()
+            .w_full()
+            .gap(px(4.))
+            .child(md_view)
+            .when(is_streaming, |this| {
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().w(px(2.)).h(px(15.)).rounded(px(1.)).bg(p.primary)),
+                )
+            })
+            .into_any_element()
+    };
+
+    // Error banner if message failed
+    let error_banner = match &msg.status {
+        MessageStatus::Error(err) => Some(
+            h_flex()
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(p.danger.opacity(0.10))
+                .border_1()
+                .border_color(p.danger.opacity(0.35))
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .small()
+                        .text_color(p.danger),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.danger)
+                        .child(err.clone()),
+                ),
+        ),
+        _ => None,
+    };
+
+    // Inline MCP Tool Approval Cards
+    let mut tool_cards = v_flex().w_full().gap(px(10.));
+    for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+        let is_primary_pending = first_pending_call_id == Some(tc.id);
+        let output_open = expanded_outputs.contains(&tc.id);
+        let allowed = always_allow.contains(&tc.tool_name);
+        tool_cards = tool_cards.child(render_tool_call_card(
+            view,
+            conv_id,
+            msg_id,
+            ix,
+            tc_idx,
+            tc,
+            is_primary_pending,
+            output_open,
+            allowed,
+            cx,
+        ));
+    }
+
+    // Action row (branch switcher `< 2/3 >`, copy, retry, edit & branch, fork)
+    let mut actions_row = h_flex().h(px(24.)).w_full().items_center().gap(px(6.));
+
+    if sib_total > 1 {
+        let view_prev = view.clone();
+        let view_next = view.clone();
+        let prev_id: gpui_kit::ElementId = if is_first_branched {
+            "branch-prev".into()
+        } else {
+            ("branch-prev", ix).into()
+        };
+        let next_id: gpui_kit::ElementId = if is_first_branched {
+            "branch-next".into()
+        } else {
+            ("branch-next", ix).into()
+        };
+
+        actions_row = actions_row.child(
+            h_flex()
+                .h(px(22.))
+                .px(px(4.))
+                .gap(px(2.))
+                .rounded(px(5.))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.border_subtle)
+                .items_center()
+                .child(
+                    Button::new(prev_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .accessibility_label("Previous branch")
+                        .disabled(sib_idx == 0)
+                        .on_click(move |_, _, cx| {
+                            view_prev.update(cx, |this, cx| {
+                                this.switch_branch(conv_id, msg_id, -1, cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .id(if is_first_branched {
+                            gpui_kit::ElementId::from("branch-counter")
+                        } else {
+                            ("branch-counter", ix).into()
+                        })
+                        .test_support()
+                        .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
+                        .px(px(4.))
+                        .text_size(px(11.))
+                        .font_family(mono)
+                        .text_color(p.foreground)
+                        .child(format!("{}/{}", sib_idx + 1, sib_total)),
+                )
+                .child(
+                    Button::new(next_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronRight)
+                        .accessibility_label("Next branch")
+                        .disabled(sib_idx + 1 >= sib_total)
+                        .on_click(move |_, _, cx| {
+                            view_next.update(cx, |this, cx| {
+                                this.switch_branch(conv_id, msg_id, 1, cx);
+                            });
+                        }),
+                ),
+        );
+    }
+
+    let copy_text = msg.content.clone();
+    let view_copy = view.clone();
+    actions_row = actions_row.child(
+        Button::new(("msg-copy", ix))
+            .ghost()
+            .xsmall()
+            .icon(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .tooltip("Copy message")
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()));
+                view_copy.update(cx, |this, cx| {
+                    this.state.copied_message_id = Some(msg_id);
+                    cx.notify();
+                });
+            }),
+    );
+
+    if is_assistant {
+        let view_regen = view.clone();
+        actions_row = actions_row.child(
+            Button::new(("msg-regen", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::RefreshCw)
+                .tooltip("Regenerate response")
+                .on_click(move |_, _, cx| {
+                    view_regen.update(cx, |this, _cx| {
+                        this.emit_command(AppCommand::Regenerate {
+                            conversation_id: conv_id,
+                            assistant_message_id: msg_id,
+                            provider: this.state.active_provider,
+                            model_id: this.state.active_model_id.clone(),
+                            params: this.state.model_params.clone(),
+                        });
+                    });
+                }),
+        );
+    }
+
+    if is_user {
+        let view_edit = view.clone();
+        let content_for_edit = msg.content.clone();
+        actions_row = actions_row.child(
+            Button::new(("msg-edit-branch", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Undo2)
+                .tooltip("Edit & branch")
+                .on_click(move |_, window, cx| {
+                    view_edit.update(cx, |this, cx| {
+                        this.state.editing_message_id = Some(msg_id);
+                        this.composer_input.update(cx, |s, cx| {
+                            s.set_value(content_for_edit.clone(), window, cx);
+                            s.focus(window, cx);
+                        });
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+
+    let inner = v_flex()
+        .w_full()
+        .max_w(px(760.))
+        .mx_auto()
+        .gap(px(8.))
+        .child(header)
+        .when_some(reasoning_block, |this, block| this.child(block))
+        .when(!msg.tool_calls.is_empty(), |this| this.child(tool_cards))
+        .child(body_el)
+        .when_some(error_banner, |this, err| this.child(err))
+        .when(sib_total > 1 || is_last || is_user, |this| {
+            this.child(div().pt(px(2.)).child(actions_row))
+        });
+
+    div()
+        .id(("msg-row", ix))
+        .w_full()
+        .px(px(28.))
+        .when(is_user, |this| {
+            this.py(px(16.))
+                .bg(p.muted)
+                .border_t_1()
+                .border_b_1()
+                .border_color(p.border_subtle)
+        })
+        .when(!is_user, |this| this.py(px(20.)).bg(p.background))
+        .when(highlighted, |this| this.bg(p.primary.opacity(0.12)))
+        .child(inner)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_call_card(
+    view: &Entity<ShaleRootView>,
+    conv_id: ConversationId,
+    msg_id: MessageId,
+    row_ix: usize,
+    tc_idx: usize,
+    tc: &ToolCallRecord,
+    is_primary_pending: bool,
+    output_open: bool,
+    always_allow: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let p = ShalePalette::from_app(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    let tc_id = tc.id;
+    let is_pending = tc.approval == ToolApprovalState::Pending;
+    let pretty_args =
+        serde_json::to_string_pretty(&tc.arguments).unwrap_or_else(|_| tc.arguments.to_string());
+
+    let state_tag = match &tc.approval {
+        ToolApprovalState::Pending => {
+            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
+                .outline()
+                .small()
+                .child("Pending approval")
+        }
+        ToolApprovalState::Approved => {
+            Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
+                .outline()
+                .small()
+                .child("Approved")
+        }
+        ToolApprovalState::Denied { .. } => {
+            Tag::custom(p.danger.opacity(0.14), p.danger, p.danger.opacity(0.45))
+                .outline()
+                .small()
+                .child("Denied")
+        }
+    };
+
+    let approve_id: gpui_kit::ElementId = if is_primary_pending {
+        "mcp-approve-btn".into()
+    } else {
+        ("mcp-approve", row_ix * 16 + tc_idx).into()
+    };
+    let deny_id: gpui_kit::ElementId = if is_primary_pending {
+        "mcp-deny-btn".into()
+    } else {
+        ("mcp-deny", row_ix * 16 + tc_idx).into()
+    };
+
+    let view_approve = view.clone();
+    let view_deny = view.clone();
+    let view_allow = view.clone();
+    let view_output = view.clone();
+    let tool_name_allow = tc.tool_name.clone();
+
+    v_flex()
+        .id(("mcp-card", row_ix * 16 + tc_idx))
+        .w_full()
+        .rounded(px(8.))
+        .bg(p.surface)
+        .border_1()
+        .border_color(if is_pending {
+            p.warning.opacity(0.55)
+        } else {
+            p.border
+        })
+        .when(is_pending, |this| this.border_l_4())
+        .overflow_hidden()
+        .child(
+            // Header strip (36px)
+            h_flex()
+                .h(px(36.))
+                .px(px(12.))
+                .border_b_1()
+                .border_color(p.border_subtle)
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(Icon::new(IconName::SquareTerminal).small().text_color(
+                            if is_pending {
+                                p.warning
+                            } else {
+                                p.muted_foreground
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted_foreground)
+                                .child(tc.server_id.clone()),
+                        )
+                        .child(div().text_size(px(12.)).text_color(p.tertiary).child("/"))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_family(mono.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child(tc.tool_name.clone()),
+                        ),
+                )
+                .child(state_tag),
+        )
+        .child(
+            // Pretty JSON arguments inset
+            div().p(px(10.)).child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(6.))
+                    .bg(p.muted)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .text_size(px(12.))
+                    .font_family(mono.clone())
+                    .line_height(px(18.))
+                    .text_color(p.foreground)
+                    .child(pretty_args),
+            ),
+        )
+        .when(is_pending, |this| {
+            this.child(
+                h_flex()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
+                            .small()
+                            .checked(always_allow)
+                            .label(format!("Always allow {}", tc.tool_name))
+                            .on_change(move |checked, _, cx| {
+                                let name = tool_name_allow.clone();
+                                view_allow.update(cx, |this, cx| {
+                                    if *checked {
+                                        this.state.always_allow_tools.insert(name);
+                                    } else {
+                                        this.state.always_allow_tools.remove(&name);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                Button::new(deny_id)
+                                    .ghost()
+                                    .danger()
+                                    .small()
+                                    .label("Deny")
+                                    .accessibility_label("Deny tool call")
+                                    .on_click(move |_, _, cx| {
+                                        view_deny.update(cx, |this, cx| {
+                                            this.deny_tool_call(
+                                                conv_id,
+                                                msg_id,
+                                                tc_id,
+                                                "Denied by user".into(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                            .child(
+                                Button::new(approve_id)
+                                    .primary()
+                                    .small()
+                                    .label("Approve")
+                                    .accessibility_label("Approve tool call")
+                                    .on_click(move |_, _, cx| {
+                                        view_approve.update(cx, |this, cx| {
+                                            this.approve_tool_call(conv_id, msg_id, tc_id, cx);
+                                        });
+                                    }),
+                            )
+                            .child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx)),
+                    ),
+            )
+        })
+        .when_some(tc.output.as_ref(), |this, output| {
+            let duration_label = tc
+                .duration_ms()
+                .map(|ms| format!("Output · {ms}ms"))
+                .unwrap_or_else(|| "Output".into());
+            let out_text = output.content.clone();
+            let is_err = output.is_error;
+            this.child(
+                v_flex()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.5))
+                            .font_family(mono.clone())
+                            .text_color(if is_err { p.danger } else { p.muted_foreground })
+                            .on_click(move |_, _, cx| {
+                                view_output.update(cx, |this, cx| {
+                                    if !this.state.expanded_tool_outputs.remove(&tc_id) {
+                                        this.state.expanded_tool_outputs.insert(tc_id);
+                                    }
+                                    this.scroller.update(cx, |s, cx| {
+                                        s.remeasure_items(row_ix..row_ix + 1, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                Icon::new(if output_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                            .child(duration_label),
+                    )
+                    .when(output_open, |el| {
+                        el.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .bg(p.muted)
+                                .border_1()
+                                .border_color(if is_err {
+                                    p.danger.opacity(0.45)
+                                } else {
+                                    p.border_subtle
+                                })
+                                .text_size(px(11.5))
+                                .font_family(mono.clone())
+                                .text_color(if is_err { p.danger } else { p.muted_foreground })
+                                .child(out_text),
+                        )
+                    }),
+            )
+        })
+}
+
+/// Renders a 48x14px live token-rate sparkline canvas for active streaming turns.
+fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| samples,
+        move |bounds, samples, window, _cx| {
+            if samples.len() < 2 {
+                return;
+            }
+            let min_v = samples.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let span = (max_v - min_v).max(10.0);
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 1.0 || h <= 1.0 {
+                return;
+            }
+            let step_x = w / (samples.len() - 1) as f32;
+            let mut builder = PathBuilder::stroke(px(1.25));
+            for (i, val) in samples.iter().enumerate() {
+                let x = bounds.origin.x + px(i as f32 * step_x);
+                let norm = ((val - min_v) / span).clamp(0.0, 1.0);
+                let y = bounds.origin.y + px(h - 1.5 - norm * (h - 3.0));
+                if i == 0 {
+                    builder.move_to(point(x, y));
+                } else {
+                    builder.line_to(point(x, y));
+                }
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, stroke_color);
+            }
+        },
+    )
+    .w(px(48.))
+    .h(px(14.))
+}
+
+/// Builds Shale's [`TextViewStyle`] with scrollable code blocks, adaptive tables, and tight headings.
+#[must_use]
+pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
+    let mut code_block = StyleRefinement::default()
+        .max_h(px(400.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.muted);
+    code_block.overflow.y = Some(Overflow::Scroll);
+
+    let mut table = StyleRefinement::default()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border);
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let table_head = StyleRefinement::default().bg(p.muted);
+
+    TextViewStyle::default()
+        .paragraph_gap(gpui_kit::rems(0.75))
+        .heading_font_size(|level, _base| match level {
+            1 => px(20.),
+            2 => px(17.),
+            3 => px(15.),
+            4 => px(14.),
+            _ => Pixels::from(13.5),
+        })
+        .code_block(code_block)
+        .table(table)
+        .table_head(table_head)
+}
+
+fn friendly_model_name(model_id: &str) -> String {
+    match model_id {
+        "claude-sonnet-4-20250514" => "Claude Sonnet 4".into(),
+        "claude-opus-4-20250514" => "Claude Opus 4".into(),
+        "gpt-4.1" => "GPT-4.1".into(),
+        "gpt-4.1-mini" => "GPT-4.1 Mini".into(),
+        "gpt-4o" => "GPT-4o".into(),
+        "o4-mini" => "o4-mini".into(),
+        "gemini-2.5-pro" => "Gemini 2.5 Pro".into(),
+        "gemini-2.5-flash" => "Gemini 2.5 Flash".into(),
+        "llama3.3:70b" => "Llama 3.3 70B".into(),
+        other => other.to_owned(),
+    }
+}
