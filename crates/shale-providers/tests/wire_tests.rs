@@ -1244,3 +1244,334 @@ async fn four_way_arena_parallel_streaming_with_8ms_coalescing() {
         h.await.expect("arena column task succeeded");
     }
 }
+
+#[tokio::test]
+async fn openai_non_reasoning_models_omit_reasoning_effort_and_400_fallback_strips_it() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let bodies_srv = Arc::clone(&bodies_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies_srv.lock().await.push(parsed.clone());
+
+                let model = parsed["model"].as_str().unwrap_or("");
+                // Reject `stream_options` first on custom-compat, then reject `reasoning_effort`.
+                if model == "compat-model" && parsed.get("stream_options").is_some() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unknown parameter: stream_options"}}"#,
+                    )
+                        .into_response();
+                }
+                if (model == "compat-model" || model == "o3-legacy")
+                    && parsed.get("reasoning_effort").is_some()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+                    )
+                        .into_response();
+                }
+
+                sse_response(vec![Bytes::from(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )])
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+
+    // 1. Non-reasoning OpenAI models must NEVER receive `reasoning_effort`.
+    let openai = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-openai-test")),
+    )
+    .expect("build openai");
+
+    for non_reasoning_model in ["gpt-4.1", "gpt-4o", "gpt-5-chat-latest"] {
+        let mut s = openai
+            .stream_chat(
+                ChatRequest::new(
+                    non_reasoning_model,
+                    vec![sample_user_msg("hi")],
+                    ModelParams {
+                        temperature: Some(0.5),
+                        reasoning_effort: Some(ReasoningEffort::Medium),
+                        ..ModelParams::default()
+                    },
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("non-reasoning OpenAI stream succeeds");
+        while let Some(ev) = s.next().await {
+            ev.expect("clean part");
+        }
+    }
+
+    // 2. OpenAI-compatible gateway: strips `stream_options` then `reasoning_effort` on HTTP 400.
+    let compat = build_provider(
+        &provider_cfg(ProviderKind::OpenAiCompatible, format!("{base}/v1")),
+        Some(SecretKey::new("sk-compat-test")),
+    )
+    .expect("build compat");
+
+    let mut s = compat
+        .stream_chat(
+            ChatRequest::new(
+                "compat-model",
+                vec![sample_user_msg("hi")],
+                ModelParams {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compat retries past stream_options and reasoning_effort 400s");
+    let mut text = String::new();
+    while let Some(ev) = s.next().await {
+        if let StreamPart::Text(t) = ev.expect("clean part") {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "ok");
+
+    // 3. OpenAI reasoning model (`o3-legacy`) sends `reasoning_effort` initially, then retries without it on 400.
+    let mut s = openai
+        .stream_chat(
+            ChatRequest::new(
+                "o3-legacy",
+                vec![sample_user_msg("hi")],
+                ModelParams {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("o3-legacy falls back without reasoning_effort");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    let recorded = bodies.lock().await;
+    // 3 non-reasoning OpenAI calls + 3 compat calls (400 stream_options -> 400 reasoning_effort -> 200)
+    // + 2 o3-legacy calls (400 reasoning_effort -> 200) = 8 requests total.
+    assert_eq!(recorded.len(), 8);
+
+    for idx in 0..3 {
+        assert!(
+            recorded[idx].get("reasoning_effort").is_none(),
+            "non-reasoning model {} must omit reasoning_effort",
+            recorded[idx]["model"]
+        );
+        assert_eq!(recorded[idx]["temperature"], 0.5);
+    }
+
+    // Compat sequence
+    assert!(recorded[3].get("stream_options").is_some());
+    assert_eq!(recorded[3]["reasoning_effort"], "high");
+    assert!(recorded[4].get("stream_options").is_none());
+    assert_eq!(recorded[4]["reasoning_effort"], "high");
+    assert!(recorded[5].get("stream_options").is_none());
+    assert!(recorded[5].get("reasoning_effort").is_none());
+
+    // OpenAI reasoning fallback sequence
+    assert_eq!(recorded[6]["reasoning_effort"], "high");
+    assert!(recorded[7].get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_never_emits_empty_text_blocks_and_guards_leading_assistant_turns() {
+    use base64::Engine as _;
+    use shale_core::ids::AttachmentId;
+    use shale_core::tree::{Attachment, AttachmentKind};
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let captured_srv = Arc::clone(&captured_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                captured_srv.lock().await.push(parsed);
+                sse_response(vec![Bytes::from(concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ack\"}}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ))])
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let anthropic = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-test")),
+    )
+    .expect("build anthropic");
+
+    let conv = ConversationId::new();
+
+    // Case 1: User message with empty content and an unencoded attachment -> non-empty placeholder, never "".
+    let mut empty_user = Message::user(conv, None, "");
+    empty_user.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "missing.bin".to_owned(),
+        mime_type: "application/octet-stream".to_owned(),
+        kind: AttachmentKind::File,
+        size_bytes: 128,
+        path: None,
+        data_base64: None,
+    });
+
+    let mut s = anthropic
+        .stream_chat(
+            ChatRequest::new(
+                "claude-sonnet-4-20250514",
+                vec![empty_user],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("case 1 stream");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    // Case 2: User message with whitespace-only content and valid PNG image -> only image block, no empty text block.
+    let mut img_only_user = Message::user(conv, None, "   ");
+    img_only_user.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "pixel.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        kind: AttachmentKind::Image,
+        size_bytes: 4,
+        path: None,
+        data_base64: Some(base64::engine::general_purpose::STANDARD.encode(b"\x89PNG")),
+    });
+    let mut s = anthropic
+        .stream_chat(
+            ChatRequest::new(
+                "claude-sonnet-4-20250514",
+                vec![img_only_user],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("case 2 stream");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    // Case 3: Leading assistant turn (even with a tool call) followed by a user turn -> dropped cleanly.
+    let mut leading_assistant = Message::assistant(
+        conv,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Orphaned greeting",
+        MessageStatus::Complete,
+    );
+    let mut tc = ToolCallRecord::pending("fs", "read", json!({"path": "a.txt"}));
+    tc.provider_call_id = Some("call_orphan".to_owned());
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(ToolCallOutput {
+        content: "file data".to_owned(),
+        is_error: false,
+        structured_content: None,
+    });
+    leading_assistant.tool_calls.push(tc);
+    let real_user = Message::user(conv, Some(leading_assistant.id), "Actual user question");
+
+    let mut s = anthropic
+        .stream_chat(
+            ChatRequest::new(
+                "claude-sonnet-4-20250514",
+                vec![leading_assistant, real_user],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("case 3 stream");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    // Case 4: History containing ONLY an assistant turn -> emits a valid leading user turn instead of assistant or [].
+    let only_assistant = Message::assistant(
+        conv,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Sole assistant message",
+        MessageStatus::Complete,
+    );
+    let mut s = anthropic
+        .stream_chat(
+            ChatRequest::new(
+                "claude-sonnet-4-20250514",
+                vec![only_assistant],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("case 4 stream");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 4);
+
+    // Case 1 assertions: non-empty placeholder text block.
+    let c1_msgs = reqs[0]["messages"].as_array().expect("messages array");
+    assert_eq!(c1_msgs.len(), 1);
+    assert_eq!(c1_msgs[0]["role"], "user");
+    let c1_text = c1_msgs[0]["content"][0]["text"]
+        .as_str()
+        .expect("text block");
+    assert!(!c1_text.trim().is_empty(), "text block must not be empty");
+    assert_eq!(c1_text, "[empty message]");
+
+    // Case 2 assertions: image block only, zero empty/whitespace text blocks.
+    let c2_blocks = reqs[1]["messages"][0]["content"]
+        .as_array()
+        .expect("content blocks");
+    assert_eq!(c2_blocks.len(), 1);
+    assert_eq!(c2_blocks[0]["type"], "image");
+
+    // Case 3 assertions: leading assistant + orphaned tool_result dropped; starts with user.
+    let c3_msgs = reqs[2]["messages"].as_array().expect("messages array");
+    assert_eq!(c3_msgs.len(), 1);
+    assert_eq!(c3_msgs[0]["role"], "user");
+    assert_eq!(c3_msgs[0]["content"].as_array().expect("blocks").len(), 1);
+    assert_eq!(c3_msgs[0]["content"][0]["text"], "Actual user question");
+
+    // Case 4 assertions: never empty array, never starts with assistant.
+    let c4_msgs = reqs[3]["messages"].as_array().expect("messages array");
+    assert_eq!(c4_msgs.len(), 1);
+    assert_eq!(c4_msgs[0]["role"], "user");
+    assert_eq!(c4_msgs[0]["content"][0]["text"], "[empty message]");
+}

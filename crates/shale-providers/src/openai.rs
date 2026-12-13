@@ -161,6 +161,7 @@ impl OpenAiProvider {
         &self,
         req: &ChatRequest,
         include_stream_options: bool,
+        include_reasoning_effort: bool,
     ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
@@ -179,7 +180,7 @@ impl OpenAiProvider {
             if let Some(max_tokens) = req.params.max_tokens {
                 body.insert("max_completion_tokens".into(), json!(max_tokens));
             }
-            if let Some(effort) = req.params.reasoning_effort {
+            if include_reasoning_effort && let Some(effort) = req.params.reasoning_effort {
                 body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
             }
         } else {
@@ -192,7 +193,12 @@ impl OpenAiProvider {
             if let Some(max_tokens) = req.params.max_tokens {
                 body.insert("max_tokens".into(), json!(max_tokens));
             }
-            if let Some(effort) = req.params.reasoning_effort {
+            // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
+            // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
+            if self.kind != ProviderKind::OpenAi
+                && include_reasoning_effort
+                && let Some(effort) = req.params.reasoning_effort
+            {
                 body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
             }
         }
@@ -370,38 +376,57 @@ impl LlmProvider for OpenAiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let body = self.build_request_body(&req, true)?;
-        let resp = match send_request(
-            || {
-                self.stream_client
-                    .post(&url)
-                    .headers(headers.clone())
-                    .json(&body)
-            },
-            &ctx,
-            &cancel,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(ProviderError::Http {
-                status: 400,
-                ref message,
-            }) if message.to_ascii_lowercase().contains("stream_options") => {
-                let fallback_body = self.build_request_body(&req, false)?;
-                send_request(
-                    || {
-                        self.stream_client
-                            .post(&url)
-                            .headers(headers.clone())
-                            .json(&fallback_body)
-                    },
-                    &ctx,
-                    &cancel,
-                )
-                .await?
+        let mut include_stream_options = true;
+        let mut include_reasoning_effort = true;
+        let resp = loop {
+            let body =
+                self.build_request_body(&req, include_stream_options, include_reasoning_effort)?;
+            match send_request(
+                || {
+                    self.stream_client
+                        .post(&url)
+                        .headers(headers.clone())
+                        .json(&body)
+                },
+                &ctx,
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status: 400,
+                    ref message,
+                }) => {
+                    let lower = message.to_ascii_lowercase();
+                    let mut changed = false;
+                    if include_stream_options && lower.contains("stream_options") {
+                        include_stream_options = false;
+                        changed = true;
+                    }
+                    if include_reasoning_effort
+                        && body.get("reasoning_effort").is_some()
+                        && lower.contains("reasoning_effort")
+                    {
+                        include_reasoning_effort = false;
+                        changed = true;
+                    }
+                    if changed {
+                        tracing::debug!(
+                            provider = self.label(),
+                            include_stream_options,
+                            include_reasoning_effort,
+                            "retrying OpenAI-compatible request without unsupported parameters"
+                        );
+                        continue;
+                    }
+                    return Err(ProviderError::Http {
+                        status: 400,
+                        message: message.clone(),
+                    });
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
