@@ -1,6 +1,6 @@
 //! Anthropic Messages API streaming SSE client and paginated model listing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    attachment_text, call_id, inline_image, object_schema, system_text, tool_result,
+    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema, system_text,
+    tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -254,24 +255,44 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                     continue;
                 }
                 let mut blocks = Vec::new();
-                // Replay stored thinking blocks verbatim before tool_use blocks when present.
-                for tc in &msg.tool_calls {
-                    let cid = call_id(tc);
-                    if let Some(state) = req.replay_state.get(&cid)
-                        && let Some(arr) = state.get("thinking_blocks").and_then(Value::as_array)
+                // Replay the leading thinking block(s) before any text/tool_use block so
+                // extended-thinking assistant turns always begin with thinking, while
+                // preserving interleaved thinking blocks attached to subsequent tool_use calls.
+                let first_thinking_emitted = if let Some(first_tc) = msg.tool_calls.first() {
+                    let cid = call_id(first_tc);
+                    if let Some(arr) = req
+                        .replay_state
+                        .get(&cid)
+                        .and_then(|s| s.get("thinking_blocks"))
+                        .and_then(Value::as_array)
+                        && !arr.is_empty()
                     {
                         blocks.extend(arr.iter().cloned());
-                        break;
+                        true
+                    } else {
+                        false
                     }
-                }
+                } else {
+                    false
+                };
                 if !msg.content.trim().is_empty() {
                     blocks.push(json!({ "type": "text", "text": msg.content }));
                 }
-                for tc in &msg.tool_calls {
+                for (idx, tc) in msg.tool_calls.iter().enumerate() {
+                    let cid = call_id(tc);
+                    if (idx > 0 || !first_thinking_emitted)
+                        && let Some(arr) = req
+                            .replay_state
+                            .get(&cid)
+                            .and_then(|s| s.get("thinking_blocks"))
+                            .and_then(Value::as_array)
+                    {
+                        blocks.extend(arr.iter().cloned());
+                    }
                     let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
                     blocks.push(json!({
                         "type": "tool_use",
-                        "id": call_id(tc),
+                        "id": cid,
                         "name": wire_name,
                         "input": args_object(&tc.arguments),
                     }));
@@ -381,6 +402,8 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let mut models = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_cursors = HashSet::new();
         let mut after_id: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
@@ -411,11 +434,11 @@ impl LlmProvider for AnthropicProvider {
                 Err(_) => break,
             };
             for item in page.data {
-                if item.id.trim().is_empty() {
+                let id = item.id.trim();
+                if id.is_empty() || !seen_ids.insert(id.to_owned()) {
                     continue;
                 }
-                let mut info =
-                    anthropic_model(item.id.trim(), item.display_name.as_deref().unwrap_or(""));
+                let mut info = anthropic_model(id, item.display_name.as_deref().unwrap_or(""));
                 if let Some(ctx_len) = item.max_input_tokens {
                     info.context_window = ctx_len;
                 }
@@ -428,7 +451,9 @@ impl LlmProvider for AnthropicProvider {
                 break;
             }
             match page.last_id {
-                Some(id) if !id.is_empty() => after_id = Some(id),
+                Some(id) if !id.is_empty() && seen_cursors.insert(id.clone()) => {
+                    after_id = Some(id);
+                }
                 _ => break,
             }
         }
@@ -452,60 +477,66 @@ impl LlmProvider for AnthropicProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let opts = RequestOptions::default();
-        let body = self.build_request_body(&req, opts)?;
-        let resp = match send_request(
-            || {
-                self.stream_client
-                    .post(&url)
-                    .headers(headers.clone())
-                    .json(&body)
-            },
-            &ctx,
-            &cancel,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(ProviderError::Http {
-                status: 400,
-                ref message,
-            }) => {
-                let lower = message.to_ascii_lowercase();
-                let mut retry_opts = opts;
-                let mut changed = false;
-                if lower.contains("temperature") {
-                    retry_opts.allow_temperature = false;
-                    changed = true;
+        let mut opts = RequestOptions::default();
+        let resp = loop {
+            let body = self.build_request_body(&req, opts)?;
+            let sent_thinking = body.get("thinking").is_some();
+            let sent_temp = body.get("temperature").is_some();
+            let sent_top_p = body.get("top_p").is_some();
+
+            match send_request(
+                || {
+                    self.stream_client
+                        .post(&url)
+                        .headers(headers.clone())
+                        .json(&body)
+                },
+                &ctx,
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status: 400,
+                    ref message,
+                }) => {
+                    let lower = message.to_ascii_lowercase();
+                    let mut changed = false;
+                    if sent_thinking
+                        && opts.allow_thinking
+                        && (lower.contains("thinking") || lower.contains("budget_tokens"))
+                    {
+                        opts.allow_thinking = false;
+                        changed = true;
+                    }
+                    let mentions_temp = lower.contains("temperature");
+                    let mentions_top_p = lower.contains("top_p");
+                    if mentions_temp && mentions_top_p && sent_temp && sent_top_p {
+                        // Drop `top_p` first so the user's `temperature` is preserved.
+                        if opts.allow_top_p {
+                            opts.allow_top_p = false;
+                            changed = true;
+                        }
+                    } else {
+                        if mentions_temp && sent_temp && opts.allow_temperature {
+                            opts.allow_temperature = false;
+                            changed = true;
+                        }
+                        if mentions_top_p && sent_top_p && opts.allow_top_p {
+                            opts.allow_top_p = false;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        return Err(ProviderError::Http {
+                            status: 400,
+                            message: message.clone(),
+                        });
+                    }
                 }
-                if lower.contains("top_p") {
-                    retry_opts.allow_top_p = false;
-                    changed = true;
-                }
-                if lower.contains("thinking") || lower.contains("budget_tokens") {
-                    retry_opts.allow_thinking = false;
-                    changed = true;
-                }
-                if !changed {
-                    return Err(ProviderError::Http {
-                        status: 400,
-                        message: message.clone(),
-                    });
-                }
-                let retry_body = self.build_request_body(&req, retry_opts)?;
-                send_request(
-                    || {
-                        self.stream_client
-                            .post(&url)
-                            .headers(headers.clone())
-                            .json(&retry_body)
-                    },
-                    &ctx,
-                    &cancel,
-                )
-                .await?
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
@@ -584,6 +615,7 @@ enum ActiveBlock {
         id: String,
         name: String,
         json_buf: String,
+        initial_input: Option<Value>,
     },
     Ignored,
 }
@@ -592,7 +624,6 @@ struct AnthropicSseDecoder {
     secret: Option<SecretKey>,
     blocks: HashMap<usize, ActiveBlock>,
     thinking_blocks: Vec<Value>,
-    attached_replay_state: bool,
     emitted_tool_calls: bool,
     tool_call_count: usize,
     base_input_tokens: u64,
@@ -610,7 +641,6 @@ impl AnthropicSseDecoder {
             secret,
             blocks: HashMap::new(),
             thinking_blocks: Vec::new(),
-            attached_replay_state: false,
             emitted_tool_calls: false,
             tool_call_count: 0,
             base_input_tokens: 0,
@@ -763,10 +793,28 @@ impl SseDecoder for AnthropicSseDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
+                        let initial_input = cb
+                            .and_then(|o| o.get("input"))
+                            .filter(|v| match v {
+                                Value::Object(map) => !map.is_empty(),
+                                Value::Null => false,
+                                _ => true,
+                            })
+                            .cloned();
+                        if let Some(ref input) = initial_input {
+                            let arg_bytes =
+                                serde_json::to_vec(input).map_or(usize::MAX, |v| v.len());
+                            if arg_bytes > MAX_TOOL_CALL_ARG_BYTES {
+                                return Err(ProviderError::Protocol(format!(
+                                    "Anthropic: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                                )));
+                            }
+                        }
                         ActiveBlock::ToolUse {
                             id,
                             name,
                             json_buf: String::new(),
+                            initial_input,
                         }
                     }
                     _ => ActiveBlock::Ignored,
@@ -844,23 +892,28 @@ impl SseDecoder for AnthropicSseDecoder {
                                 }));
                             }
                         }
-                        ActiveBlock::ToolUse { id, name, json_buf } => {
-                            let arguments = if json_buf.trim().is_empty() {
-                                json!({})
-                            } else {
+                        ActiveBlock::ToolUse {
+                            id,
+                            name,
+                            json_buf,
+                            initial_input,
+                        } => {
+                            let arguments = if !json_buf.trim().is_empty() {
                                 serde_json::from_str::<Value>(&json_buf)
                                     .unwrap_or(Value::String(json_buf))
-                            };
-                            let provider_state = if !self.attached_replay_state
-                                && !self.thinking_blocks.is_empty()
-                            {
-                                self.attached_replay_state = true;
-                                Some(json!({ "thinking_blocks": self.thinking_blocks }))
+                            } else if let Some(input) = initial_input {
+                                input
                             } else {
+                                json!({})
+                            };
+                            let pending_thinking = std::mem::take(&mut self.thinking_blocks);
+                            let provider_state = if pending_thinking.is_empty() {
                                 None
+                            } else {
+                                Some(json!({ "thinking_blocks": pending_thinking }))
                             };
                             let provider_call_id = if id.is_empty() {
-                                format!("shale_call_{index}")
+                                next_synthetic_call_id()
                             } else {
                                 id
                             };
