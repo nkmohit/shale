@@ -59,6 +59,7 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
     let mut cfg = CiRunConfig::default();
     let mut explicit_tree_msgs: Option<usize> = None;
     let mut explicit_fts_msgs: Option<usize> = None;
+    let mut explicit_knowledge_docs: Option<usize> = None;
     let mut out_md: Option<PathBuf> = None;
     let mut out_csv: Option<PathBuf> = None;
     let mut fail_on_budget = false;
@@ -103,6 +104,12 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "--require-binary" => {
                 cfg.require_binary = true;
             }
+            "--knowledge-docs" => {
+                explicit_knowledge_docs = Some(parse_next_usize(args, &mut i, "--knowledge-docs")?);
+            }
+            "--knowledge-top-k" => {
+                cfg.knowledge_top_k = parse_next_usize(args, &mut i, "--knowledge-top-k")?.max(1);
+            }
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
@@ -125,6 +132,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
     }
     if let Some(fts_n) = explicit_fts_msgs {
         cfg.fts_messages = fts_n.max(10);
+    }
+    if let Some(knowledge_n) = explicit_knowledge_docs {
+        cfg.knowledge_docs = knowledge_n.max(1);
     }
 
     println!(
@@ -534,6 +544,8 @@ OPTIONS:
     --arena-tokens <N>      Gate 4 tokens per Arena column [default: 200]
     --binary <PATH>         Path to stripped release binary for Gate 5 (< 30 MB)
     --require-binary        Fail Gate 5 when release binary is absent
+    --knowledge-docs <N>    Gate 7 local knowledge document count [default: 1000]
+    --knowledge-top-k <K>   Gate 7 top-K cited passages per hybrid query [default: 8]
     --seed <U64>            Deterministic 64-bit PRNG seed
     --out-md <PATH>         Write Markdown report (e.g. BENCHMARKS.md)
     --out-csv <PATH>        Write raw CSV gate metrics (e.g. bench_results.csv)

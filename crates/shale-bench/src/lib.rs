@@ -5,6 +5,7 @@
 pub mod budgets;
 pub mod compare;
 pub mod hardware;
+pub mod knowledge;
 pub mod mock_server;
 pub mod runner;
 pub mod seed;
@@ -18,6 +19,11 @@ pub use compare::{
 pub use hardware::{
     HardwareInfo, ProcessTreeMemory, read_self_pss_kb, read_self_rss_kb,
     sample_process_tree_memory, terminate_process_tree,
+};
+pub use knowledge::{
+    DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
+    KnowledgeBenchConfig, KnowledgeBenchDetail, KnowledgeCorpusSummary, KnowledgeDocKind,
+    generate_knowledge_corpus, run_knowledge_gate,
 };
 pub use mock_server::{
     ArenaColumnStreamResult, ArenaThroughputReport, IncrementalSseParser, MOCK_ARENA_MODELS,

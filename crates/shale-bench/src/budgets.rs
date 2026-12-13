@@ -23,6 +23,8 @@ pub struct CiBudgets {
     pub arena_flush_cpu_p95_ms: f64,
     /// Maximum stripped release binary size in bytes (`< 30_000_000` bytes / `< 30 MB`).
     pub release_binary_max_bytes: u64,
+    /// Maximum median (`p50`) hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
+    pub knowledge_1k_p50_ms: f64,
 }
 
 impl Default for CiBudgets {
@@ -35,6 +37,7 @@ impl Default for CiBudgets {
             working_set_rss_max_mb: 250.0,
             arena_flush_cpu_p95_ms: 2.0,
             release_binary_max_bytes: 30_000_000,
+            knowledge_1k_p50_ms: 200.0,
         }
     }
 }

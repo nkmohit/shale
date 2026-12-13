@@ -12,6 +12,10 @@ use tempfile::TempDir;
 
 use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 use crate::hardware::{HardwareInfo, read_self_pss_kb, read_self_rss_kb};
+use crate::knowledge::{
+    DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K, KnowledgeBenchConfig,
+    KnowledgeBenchDetail, run_knowledge_gate,
+};
 use crate::mock_server::{
     ArenaThroughputReport, MOCK_ARENA_MODELS, MockServerConfig, consume_arena_streams,
     spawn_mock_server,
@@ -48,6 +52,10 @@ pub struct CiRunConfig {
     pub binary_path: Option<PathBuf>,
     /// Fail Gate 5 if the release binary is missing rather than marking it `SKIPPED`.
     pub require_binary: bool,
+    /// Local document count for Gate 7 (`Knowledge Base Hybrid Search`). Default: `1,000`.
+    pub knowledge_docs: usize,
+    /// Number of top passages requested per Gate 7 hybrid query. Default: `8`.
+    pub knowledge_top_k: usize,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
 }
@@ -67,6 +75,8 @@ impl Default for CiRunConfig {
             arena_tokens_per_column: 200,
             binary_path: None,
             require_binary: false,
+            knowledge_docs: DEFAULT_KNOWLEDGE_DOC_COUNT,
+            knowledge_top_k: DEFAULT_KNOWLEDGE_TOP_K,
             budgets: CiBudgets::default(),
             desktop_budgets: DesktopBudgets::default(),
         }
@@ -86,6 +96,7 @@ impl CiRunConfig {
             let scaled_chats = (clamped / 100).clamp(4, 50);
             self.working_set_chats = scaled_chats;
             self.working_set_messages_per_chat = (clamped / scaled_chats).max(20);
+            self.knowledge_docs = (clamped / 5).clamp(50, DEFAULT_KNOWLEDGE_DOC_COUNT);
         }
         self
     }
@@ -98,6 +109,7 @@ pub struct CiSuiteReport {
     pub seed: u64,
     pub gates: Vec<GateMeasurement>,
     pub arena_detail: ArenaThroughputReport,
+    pub knowledge_detail: KnowledgeBenchDetail,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
 }
@@ -113,7 +125,7 @@ impl CiSuiteReport {
 /// Executes all deterministic CI performance gates and returns a [`CiSuiteReport`].
 pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     let hardware = HardwareInfo::detect();
-    let mut gates = Vec::with_capacity(6);
+    let mut gates = Vec::with_capacity(7);
 
     // Gate 1a & 1b: ConversationTree 10k reconstruction & depth-1000 sibling branch switch.
     let (gate_load, gate_switch) = bench_conversation_tree(config)?;
@@ -136,11 +148,21 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     let gate_binary = bench_release_binary_size(config);
     gates.push(gate_binary);
 
+    // Gate 7: Local knowledge base 1,000-document indexing & hybrid BM25+vector search (p50 < 200 ms).
+    let (gate_knowledge, knowledge_detail) = run_knowledge_gate(&KnowledgeBenchConfig {
+        seed: config.seed,
+        doc_count: config.knowledge_docs,
+        top_k: config.knowledge_top_k,
+        budget_p50_ms: config.budgets.knowledge_1k_p50_ms,
+    })?;
+    gates.push(gate_knowledge);
+
     Ok(CiSuiteReport {
         hardware,
         seed: config.seed,
         gates,
         arena_detail,
+        knowledge_detail,
         budgets: config.budgets,
         desktop_budgets: config.desktop_budgets,
     })
@@ -634,7 +656,44 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         );
     }
 
-    md.push_str("\n## 3. Desktop GPU & Cross-Application Comparison Targets\n\n");
+    let kd = &report.knowledge_detail;
+    let corpus_mib = (kd.corpus_bytes as f64) / (1024.0 * 1024.0);
+    let db_mib = (kd.db_bytes as f64) / (1024.0 * 1024.0);
+    md.push_str("\n## 3. Local Knowledge Base Indexing & Hybrid Search Telemetry\n\n");
+    md.push_str("| Metric | Value |\n");
+    md.push_str("| --- | ---: |\n");
+    let _ = writeln!(
+        md,
+        "| Documents Indexed | {} ({} `.md`, {} `.rs`, {} `.ts`, {} `.txt`) |",
+        kd.files_indexed, kd.markdown_docs, kd.rust_docs, kd.typescript_docs, kd.plaintext_docs
+    );
+    let _ = writeln!(md, "| Chunks Written | {} |", kd.chunks_written);
+    let _ = writeln!(
+        md,
+        "| Corpus / Index Size | {:.2} MiB corpus / {:.2} MiB SQLite+WAL |",
+        corpus_mib, db_mib
+    );
+    let _ = writeln!(md, "| Indexing Wall Time | {:.1} ms |", kd.index_elapsed_ms);
+    let _ = writeln!(
+        md,
+        "| Indexing Throughput | {:.1} docs/sec ({:.1} chunks/sec) |",
+        kd.index_docs_per_sec, kd.index_chunks_per_sec
+    );
+    let _ = writeln!(
+        md,
+        "| Hybrid Queries (BM25 + Vector RRF) | {}/{} with hits ({} cited passages) |",
+        kd.queries_with_hits, kd.query_count, kd.total_passages_returned
+    );
+    let _ = writeln!(
+        md,
+        "| Hybrid Query Latency (p50 / p95 / p99 / max) | {:.3} / {:.3} / {:.3} / {:.3} ms |",
+        kd.query_latency_ms.p50,
+        kd.query_latency_ms.p95,
+        kd.query_latency_ms.p99,
+        kd.query_latency_ms.max
+    );
+
+    md.push_str("\n## 4. Desktop GPU & Cross-Application Comparison Targets\n\n");
     md.push_str(
         "Headless CI VMs frequently run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) ",
     );
