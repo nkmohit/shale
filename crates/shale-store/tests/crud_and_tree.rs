@@ -21,11 +21,12 @@ fn file_store_pragmas_migrations_and_reopen_idempotency() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("nested").join("shale.db");
     let secrets = Arc::new(MemorySecretStore::new());
+    let latest = shale_store::migrations::latest_version();
 
     {
         let store = Store::open(&db_path, secrets.clone()).unwrap();
         assert_eq!(store.path(), Some(db_path.as_path()));
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), latest);
 
         // Built-in presets and default provider configs seeded on first init.
         let presets = store.list_presets().unwrap();
@@ -52,7 +53,7 @@ fn file_store_pragmas_migrations_and_reopen_idempotency() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, latest);
     }
 
     // Reopen: deleted built-ins stay deleted.
@@ -82,8 +83,8 @@ fn file_store_pragmas_migrations_and_reopen_idempotency() {
         err,
         StoreError::SchemaTooNew {
             found: 999,
-            supported: 1
-        }
+            supported
+        } if supported == latest
     ));
 }
 
@@ -91,7 +92,10 @@ fn file_store_pragmas_migrations_and_reopen_idempotency() {
 fn open_colon_memory_path_works() {
     let store = Store::open(":memory:", Arc::new(MemorySecretStore::new())).unwrap();
     assert!(store.path().is_none());
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        shale_store::migrations::latest_version()
+    );
 }
 
 #[test]

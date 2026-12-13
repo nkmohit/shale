@@ -1,0 +1,1965 @@
+//! Local folder knowledge base: safe file ingestion, line-aware chunking,
+//! pure-Rust on-device embeddings, hybrid BM25 + vector retrieval, and cited
+//! prompt context formatting.
+//!
+//! All indexing and retrieval run 100% offline inside Shale's local SQLite
+//! database with zero external model downloads or native vector extensions.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::db::Store;
+use crate::error::{StoreError, StoreResult};
+use crate::repo::{from_micros, to_micros};
+use crate::search::sanitize_fts_query;
+
+/// Dimensionality of the compact on-device feature-hashed embedding vector.
+pub const EMBEDDING_DIM: usize = 256;
+
+/// Maximum single-file size eligible for indexing (2 MiB).
+pub const MAX_INDEXABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Minimum preferred line count per chunk before searching for a split boundary.
+const MIN_CHUNK_LINES: usize = 35;
+/// Target line count per chunk.
+const TARGET_CHUNK_LINES: usize = 45;
+/// Maximum line count per chunk.
+const MAX_CHUNK_LINES: usize = 60;
+/// Line overlap between consecutive chunks from the same file.
+const CHUNK_OVERLAP_LINES: usize = 8;
+/// Maximum character budget for a single stored chunk (guards minified files).
+const MAX_CHUNK_CHARS: usize = 8_000;
+/// Maximum character length returned in a single passage excerpt.
+const MAX_EXCERPT_CHARS: usize = 4_000;
+
+/// RRF smoothing constant (`1 / (RRF_K + rank)`).
+const RRF_K: f32 = 60.0;
+/// Minimum cosine similarity required for a pure-vector (non-FTS5) hit.
+const MIN_VECTOR_SIMILARITY: f32 = 0.16;
+/// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
+const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
+/// Upper bound on rows scanned during pure-vector fallback for very large indexes.
+const MAX_VECTOR_FALLBACK_SCAN: i64 = 12_000;
+/// Maximum terms included in the disjunctive FTS5 fallback query.
+const MAX_OR_TERMS: usize = 12;
+
+/// Directories always skipped during recursive folder traversal.
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "__pycache__",
+];
+
+/// Supported lowercase file extensions (excluding `.pdf`, handled separately).
+const TEXT_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp", "h", "hpp", "sql", "sh", "css",
+    "html", "md", "markdown", "txt", "rst", "toml", "json", "yaml", "yml",
+];
+
+/// Common English stop words de-emphasized in vector hashing and OR-fallback FTS5.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from",
+    "has", "have", "how", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the",
+    "their", "then", "there", "these", "they", "this", "to", "was", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "you", "your",
+];
+
+/// A registered local directory indexed into Shale's knowledge base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeFolder {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub enabled: bool,
+    pub doc_count: u64,
+    pub chunk_count: u64,
+    pub last_indexed_at: Option<DateTime<Utc>>,
+}
+
+/// Summary metrics returned by [`Store::index_knowledge_folder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStats {
+    /// New or modified files parsed and written in this run.
+    pub files_indexed: usize,
+    /// Unchanged, binary, empty, or oversized eligible files skipped in this run.
+    pub files_skipped: usize,
+    /// Previously indexed files deleted from disk and pruned from the index.
+    pub files_removed: usize,
+    /// Total chunks inserted into SQLite in this run.
+    pub chunks_written: usize,
+    /// Wall-clock duration of the indexing run in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// A single retrieved passage with exact 1-indexed source citation coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CitedPassage {
+    /// 1-indexed citation number (`[1]`, `[2]`, …).
+    pub citation_index: usize,
+    /// Owning [`KnowledgeFolder::id`].
+    pub folder_id: String,
+    /// Forward-slash-normalized path relative to the knowledge folder root.
+    pub relative_path: String,
+    /// 1-indexed inclusive starting line number.
+    pub start_line: usize,
+    /// 1-indexed inclusive ending line number.
+    pub end_line: usize,
+    /// Retrieved passage text corresponding to `start_line..=end_line`.
+    pub excerpt: String,
+    /// Combined hybrid retrieval score (higher is more relevant).
+    pub score: f32,
+}
+
+/// Result of [`Store::query_knowledge`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSearchResult {
+    pub passages: Vec<CitedPassage>,
+    pub elapsed_ms: u64,
+}
+
+/// One line-accurate chunk produced by [`chunk_document`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineChunk {
+    /// 1-indexed inclusive starting line number.
+    pub start_line: usize,
+    /// 1-indexed inclusive ending line number.
+    pub end_line: usize,
+    /// Chunk text.
+    pub content: String,
+}
+
+// ---------------------------------------------------------------------------
+// Store CRUD, indexing, and hybrid query methods
+// ---------------------------------------------------------------------------
+
+impl Store {
+    /// Registers a local directory as a knowledge folder.
+    ///
+    /// The path must exist and refer to a directory. It is canonicalized before
+    /// being stored so incremental re-indexing has a stable root.
+    pub fn add_knowledge_folder(
+        &self,
+        name: &str,
+        root_path: impl AsRef<Path>,
+    ) -> StoreResult<KnowledgeFolder> {
+        let canonical = fs::canonicalize(root_path.as_ref())?;
+        if !canonical.is_dir() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "knowledge folder root path is not a directory",
+            )));
+        }
+        let root_str = canonical.to_string_lossy().into_owned();
+        let trimmed_name = name.trim();
+        let final_name = if trimmed_name.is_empty() {
+            canonical
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Knowledge Folder")
+                .to_owned()
+        } else {
+            trimmed_name.to_owned()
+        };
+
+        let folder = KnowledgeFolder {
+            id: Uuid::now_v7().to_string(),
+            name: final_name,
+            root_path: root_str,
+            enabled: true,
+            doc_count: 0,
+            chunk_count: 0,
+            last_indexed_at: None,
+        };
+
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO knowledge_folders
+                    (id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, NULL)",
+                params![folder.id, folder.name, folder.root_path, 1_i64],
+            )?;
+            Ok(())
+        })?;
+
+        Ok(folder)
+    }
+
+    /// Lists all registered knowledge folders ordered by name then id.
+    pub fn list_knowledge_folders(&self) -> StoreResult<Vec<KnowledgeFolder>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                 FROM knowledge_folders
+                 ORDER BY name COLLATE NOCASE ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], read_folder_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(FolderRow::into_folder).collect()
+        })
+    }
+
+    /// Fetches a single knowledge folder by id.
+    pub fn get_knowledge_folder(&self, folder_id: &str) -> StoreResult<KnowledgeFolder> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                     FROM knowledge_folders
+                     WHERE id = ?1",
+                    params![folder_id],
+                    read_folder_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
+            row.into_folder()
+        })
+    }
+
+    /// Removes a knowledge folder along with all of its indexed documents,
+    /// chunks, and FTS5 entries.
+    ///
+    /// Returns `Ok(true)` if the folder existed and was deleted.
+    pub fn remove_knowledge_folder(&self, folder_id: &str) -> StoreResult<bool> {
+        self.with_tx(|tx| {
+            // Explicitly delete chunks before parents so external-content FTS5
+            // DELETE triggers always run cleanly regardless of cascade behavior.
+            tx.execute(
+                "DELETE FROM knowledge_chunks WHERE folder_id = ?1",
+                params![folder_id],
+            )?;
+            tx.execute(
+                "DELETE FROM knowledge_documents WHERE folder_id = ?1",
+                params![folder_id],
+            )?;
+            let deleted = tx.execute(
+                "DELETE FROM knowledge_folders WHERE id = ?1",
+                params![folder_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Enables or disables a knowledge folder for search queries.
+    pub fn toggle_knowledge_folder(&self, folder_id: &str, enabled: bool) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE knowledge_folders SET enabled = ?1 WHERE id = ?2",
+                params![i64::from(enabled), folder_id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::not_found("knowledge folder", folder_id));
+            }
+            Ok(())
+        })
+    }
+
+    /// Incrementally indexes all eligible files under a registered knowledge folder.
+    ///
+    /// Unchanged files (matching deterministic 128-bit content hash) are skipped,
+    /// modified files have their chunks atomically replaced, and files deleted
+    /// from disk are pruned from SQLite and FTS5.
+    pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
+        let started = Instant::now();
+
+        let (root_path, existing_docs) = self.with_conn(|conn| {
+            let root: String = conn
+                .query_row(
+                    "SELECT root_path FROM knowledge_folders WHERE id = ?1",
+                    params![folder_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
+
+            let mut stmt = conn.prepare(
+                "SELECT id, relative_path, content_hash
+                 FROM knowledge_documents
+                 WHERE folder_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![folder_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut map = HashMap::with_capacity(rows.len());
+            for (doc_id, rel_path, content_hash) in rows {
+                map.insert(
+                    rel_path,
+                    ExistingDoc {
+                        id: doc_id,
+                        content_hash,
+                    },
+                );
+            }
+            Ok((PathBuf::from(root), map))
+        })?;
+
+        if !root_path.is_dir() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("knowledge folder root not found: {}", root_path.display()),
+            )));
+        }
+
+        // Walk disk, read, hash, chunk, and embed outside the write lock.
+        let discovered = walk_indexable_files(&root_path)?;
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+        let mut pending_writes: Vec<PendingDoc> = Vec::new();
+        let mut files_skipped: usize = 0;
+
+        for file in discovered {
+            let Some(rel_path) = normalize_relative_path(&root_path, &file.path) else {
+                files_skipped += 1;
+                continue;
+            };
+
+            let Ok(meta) = fs::symlink_metadata(&file.path) else {
+                files_skipped += 1;
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let byte_size = meta.len();
+            if byte_size == 0 || byte_size > MAX_INDEXABLE_FILE_BYTES {
+                files_skipped += 1;
+                continue;
+            }
+
+            let Ok(bytes) = fs::read(&file.path) else {
+                files_skipped += 1;
+                continue;
+            };
+            if bytes.is_empty() || (bytes.len() as u64) > MAX_INDEXABLE_FILE_BYTES {
+                files_skipped += 1;
+                continue;
+            }
+
+            let content_opt = if file.is_pdf {
+                extract_pdf_text(&bytes)
+            } else {
+                extract_utf8_text(&bytes)
+            };
+            let Some(text) = content_opt else {
+                files_skipped += 1;
+                continue;
+            };
+
+            let content_hash = content_hash_hex(&bytes);
+            seen_paths.insert(rel_path.clone());
+
+            if let Some(prev) = existing_docs.get(&rel_path)
+                && prev.content_hash == content_hash
+            {
+                files_skipped += 1;
+                continue;
+            }
+
+            let line_count = text.lines().count();
+            let raw_chunks = chunk_document(&text);
+            if raw_chunks.is_empty() {
+                files_skipped += 1;
+                continue;
+            }
+
+            let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
+            for chunk in raw_chunks {
+                let vector = embed_chunk(&rel_path, &chunk.content);
+                let quantized = quantize_embedding(&vector);
+                prepared_chunks.push(PreparedChunk {
+                    id: Uuid::now_v7().to_string(),
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    content: chunk.content,
+                    vector_blob: quantized.to_vec(),
+                });
+            }
+
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+
+            let doc_id = existing_docs
+                .get(&rel_path)
+                .map_or_else(|| Uuid::now_v7().to_string(), |prev| prev.id.clone());
+            let is_update = existing_docs.contains_key(&rel_path);
+
+            pending_writes.push(PendingDoc {
+                id: doc_id,
+                is_update,
+                relative_path: rel_path,
+                content_hash,
+                byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                modified_unix,
+                line_count: i64::try_from(line_count).unwrap_or(i64::MAX),
+                chunks: prepared_chunks,
+            });
+        }
+
+        let removed_doc_ids: Vec<String> = existing_docs
+            .iter()
+            .filter(|(rel_path, _)| !seen_paths.contains(*rel_path))
+            .map(|(_, doc)| doc.id.clone())
+            .collect();
+
+        let files_indexed = pending_writes.len();
+        let files_removed = removed_doc_ids.len();
+        let mut chunks_written: usize = 0;
+
+        self.with_tx(|tx| {
+            // 1. Prune removed documents and their chunks.
+            if !removed_doc_ids.is_empty() {
+                let mut del_chunks =
+                    tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
+                let mut del_doc =
+                    tx.prepare_cached("DELETE FROM knowledge_documents WHERE id = ?1")?;
+                for doc_id in &removed_doc_ids {
+                    del_chunks.execute(params![doc_id])?;
+                    del_doc.execute(params![doc_id])?;
+                }
+            }
+
+            // 2. Upsert new and modified documents and replace their chunks.
+            if !pending_writes.is_empty() {
+                let mut del_chunks =
+                    tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
+                let mut insert_doc = tx.prepare_cached(
+                    "INSERT INTO knowledge_documents
+                        (id, folder_id, relative_path, content_hash, byte_size, modified_unix, line_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                let mut update_doc = tx.prepare_cached(
+                    "UPDATE knowledge_documents
+                     SET content_hash = ?1, byte_size = ?2, modified_unix = ?3, line_count = ?4
+                     WHERE id = ?5",
+                )?;
+                let mut insert_chunk = tx.prepare_cached(
+                    "INSERT INTO knowledge_chunks
+                        (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+
+                for doc in &pending_writes {
+                    if doc.is_update {
+                        del_chunks.execute(params![doc.id])?;
+                        update_doc.execute(params![
+                            doc.content_hash,
+                            doc.byte_size,
+                            doc.modified_unix,
+                            doc.line_count,
+                            doc.id,
+                        ])?;
+                    } else {
+                        insert_doc.execute(params![
+                            doc.id,
+                            folder_id,
+                            doc.relative_path,
+                            doc.content_hash,
+                            doc.byte_size,
+                            doc.modified_unix,
+                            doc.line_count,
+                        ])?;
+                    }
+
+                    for chunk in &doc.chunks {
+                        insert_chunk.execute(params![
+                            chunk.id,
+                            folder_id,
+                            doc.id,
+                            doc.relative_path,
+                            i64::try_from(chunk.start_line).unwrap_or(i64::MAX),
+                            i64::try_from(chunk.end_line).unwrap_or(i64::MAX),
+                            chunk.content,
+                            chunk.vector_blob,
+                        ])?;
+                        chunks_written += 1;
+                    }
+                }
+            }
+
+            // 3. Refresh cached folder document/chunk counts and timestamp.
+            let doc_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )?;
+            let chunk_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE knowledge_folders
+                 SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3
+                 WHERE id = ?4",
+                params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
+            )?;
+
+            if chunks_written >= 64 || files_removed >= 32 {
+                tx.execute(
+                    "INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')",
+                    [],
+                )?;
+            }
+
+            Ok(())
+        })?;
+
+        Ok(IndexStats {
+            files_indexed,
+            files_skipped,
+            files_removed,
+            chunks_written,
+            elapsed_ms: elapsed_ms(started),
+        })
+    }
+
+    /// Queries the local knowledge base using hybrid FTS5 BM25 + on-device
+    /// vector cosine similarity fused with Reciprocal Rank Fusion (RRF).
+    ///
+    /// * When `folder_ids` is `None`, all enabled knowledge folders are searched.
+    /// * When `folder_ids` is `Some(ids)`, only enabled folders whose id appears
+    ///   in `ids` are searched.
+    /// * Empty or punctuation-only queries safely return an empty result set.
+    pub fn query_knowledge(
+        &self,
+        folder_ids: Option<&[String]>,
+        query: &str,
+        top_k: usize,
+    ) -> StoreResult<KnowledgeSearchResult> {
+        let started = Instant::now();
+        if top_k == 0 || !query.chars().any(char::is_alphanumeric) {
+            return Ok(KnowledgeSearchResult {
+                passages: Vec::new(),
+                elapsed_ms: elapsed_ms(started),
+            });
+        }
+
+        let filtered_folders: Option<Vec<String>> = folder_ids.map(|ids| {
+            let mut seen = HashSet::with_capacity(ids.len());
+            ids.iter()
+                .filter(|id| seen.insert((*id).clone()))
+                .cloned()
+                .collect()
+        });
+        if matches!(filtered_folders.as_deref(), Some([])) {
+            return Ok(KnowledgeSearchResult {
+                passages: Vec::new(),
+                elapsed_ms: elapsed_ms(started),
+            });
+        }
+
+        let query_vec = embed_text(query);
+        let strict_fts = sanitize_fts_query(query);
+        let relaxed_fts = sanitize_fts_or_query(query);
+        let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
+        let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
+
+        let passages = self.with_conn(|conn| {
+            let mut candidates: HashMap<i64, CandidateChunk> = HashMap::new();
+            let mut fts_order: Vec<i64> = Vec::new();
+            let mut seen_fts: HashSet<i64> = HashSet::new();
+
+            // Stage 1a: Exact/conjunctive FTS5 BM25 candidates.
+            if let Some(ref fts_expr) = strict_fts {
+                let hits =
+                    run_fts_candidates(conn, fts_expr, filtered_folders.as_deref(), fts_limit)?;
+                for hit in hits {
+                    if seen_fts.insert(hit.rowid) {
+                        fts_order.push(hit.rowid);
+                    }
+                    let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                    candidates
+                        .entry(hit.rowid)
+                        .or_insert_with(|| CandidateChunk {
+                            folder_id: hit.folder_id,
+                            relative_path: hit.relative_path,
+                            start_line: hit.start_line,
+                            end_line: hit.end_line,
+                            content: hit.content,
+                            fts_rank: None,
+                            cosine_sim: cos,
+                        });
+                }
+            }
+
+            // Stage 1b: Disjunctive FTS5 BM25 candidates for multi-word natural queries.
+            if fts_order.len() < fts_limit
+                && let Some(ref or_expr) = relaxed_fts
+                && relaxed_fts.as_deref() != strict_fts.as_deref()
+            {
+                let hits =
+                    run_fts_candidates(conn, or_expr, filtered_folders.as_deref(), fts_limit)?;
+                for hit in hits {
+                    if seen_fts.insert(hit.rowid) {
+                        fts_order.push(hit.rowid);
+                    }
+                    let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                    candidates
+                        .entry(hit.rowid)
+                        .or_insert_with(|| CandidateChunk {
+                            folder_id: hit.folder_id,
+                            relative_path: hit.relative_path,
+                            start_line: hit.start_line,
+                            end_line: hit.end_line,
+                            content: hit.content,
+                            fts_rank: None,
+                            cosine_sim: cos,
+                        });
+                }
+            }
+
+            for (idx, rowid) in fts_order.iter().enumerate() {
+                if let Some(cand) = candidates.get_mut(rowid) {
+                    cand.fts_rank = Some(idx + 1);
+                }
+            }
+
+            // Stage 2: On-device vector candidate augmentation (catches trigram /
+            // morphological / identifier similarity even when FTS5 stems miss).
+            let eligible_chunk_count = count_eligible_chunks(conn, filtered_folders.as_deref())?;
+            let need_vector_scan = eligible_chunk_count > 0
+                && (eligible_chunk_count <= VECTOR_FULL_SCAN_THRESHOLD
+                    || fts_order.len() < (top_k.saturating_mul(3)).max(15));
+
+            if need_vector_scan {
+                let top_vec_rowids = scan_vector_candidates(
+                    conn,
+                    &query_vec,
+                    filtered_folders.as_deref(),
+                    vec_limit,
+                    MAX_VECTOR_FALLBACK_SCAN,
+                )?;
+
+                let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
+                    .into_iter()
+                    .filter(|(rowid, _)| !candidates.contains_key(rowid))
+                    .collect();
+
+                if !missing_rowids.is_empty() {
+                    let fetched = fetch_chunks_by_rowids(conn, &missing_rowids)?;
+                    for (rowid, cand) in fetched {
+                        candidates.entry(rowid).or_insert(cand);
+                    }
+                }
+            }
+
+            // Stage 3: Reciprocal Rank Fusion (BM25 rank + cosine similarity rank).
+            let mut vec_ranked: Vec<(i64, f32)> = candidates
+                .iter()
+                .map(|(&rowid, c)| (rowid, c.cosine_sim))
+                .collect();
+            vec_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut vec_rank_map: HashMap<i64, usize> = HashMap::with_capacity(vec_ranked.len());
+            for (idx, (rowid, _)) in vec_ranked.iter().enumerate() {
+                vec_rank_map.insert(*rowid, idx + 1);
+            }
+
+            let mut scored: Vec<(f32, CandidateChunk)> = candidates
+                .into_iter()
+                .filter_map(|(rowid, cand)| {
+                    if cand.fts_rank.is_none() && cand.cosine_sim < MIN_VECTOR_SIMILARITY {
+                        return None;
+                    }
+                    let rrf_fts = cand
+                        .fts_rank
+                        .map_or(0.0_f32, |r| 1.0_f32 / (RRF_K + r as f32));
+                    let rrf_vec = if cand.cosine_sim > 0.05 {
+                        vec_rank_map
+                            .get(&rowid)
+                            .map_or(0.0_f32, |&r| 1.0_f32 / (RRF_K + r as f32))
+                    } else {
+                        0.0_f32
+                    };
+                    let score =
+                        0.60 * rrf_fts + 0.40 * rrf_vec + 0.02 * cand.cosine_sim.max(0.0_f32);
+                    Some((score, cand))
+                })
+                .collect();
+
+            scored.sort_by(|(sa, ca), (sb, cb)| {
+                sb.total_cmp(sa)
+                    .then_with(|| ca.relative_path.cmp(&cb.relative_path))
+                    .then_with(|| ca.start_line.cmp(&cb.start_line))
+            });
+            scored.truncate(top_k);
+
+            let passages = scored
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (score, cand))| CitedPassage {
+                    citation_index: idx + 1,
+                    folder_id: cand.folder_id,
+                    relative_path: cand.relative_path,
+                    start_line: cand.start_line,
+                    end_line: cand.end_line,
+                    excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
+                    score,
+                })
+                .collect();
+
+            Ok(passages)
+        })?;
+
+        Ok(KnowledgeSearchResult {
+            passages,
+            elapsed_ms: elapsed_ms(started),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Citation context formatting
+// ---------------------------------------------------------------------------
+
+/// Formats retrieved knowledge passages into a numbered citation context block
+/// suitable for injection into an LLM system or user prompt.
+///
+/// The output never exceeds `max_chars` Unicode scalar values and never splits
+/// multi-byte UTF-8 characters.
+#[must_use]
+pub fn format_cited_context(passages: &[CitedPassage], max_chars: usize) -> String {
+    if passages.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    const PREAMBLE: &str = "Use the following local knowledge passages to answer accurately. Cite sources inline using bracketed numbers like [1] or [2] matching the numbered blocks below.\n";
+
+    let mut out = String::new();
+    let preamble_len = PREAMBLE.chars().count();
+    if preamble_len + 24 < max_chars {
+        out.push_str(PREAMBLE);
+    }
+
+    let mut used_chars = out.chars().count();
+
+    for passage in passages {
+        let header = if passage.start_line == passage.end_line {
+            format!(
+                "\n[{}] {}:{}\n",
+                passage.citation_index, passage.relative_path, passage.start_line
+            )
+        } else {
+            format!(
+                "\n[{}] {}:{}-{}\n",
+                passage.citation_index, passage.relative_path, passage.start_line, passage.end_line
+            )
+        };
+        let header_chars = header.chars().count();
+        if used_chars + header_chars >= max_chars {
+            break;
+        }
+
+        let remaining = max_chars.saturating_sub(used_chars + header_chars);
+        if remaining < 8 {
+            break;
+        }
+
+        let body = passage.excerpt.trim_end();
+        let body_chars = body.chars().count();
+
+        out.push_str(&header);
+        used_chars += header_chars;
+
+        if body_chars <= remaining {
+            out.push_str(body);
+            used_chars += body_chars;
+            if used_chars < max_chars {
+                out.push('\n');
+                used_chars += 1;
+            }
+        } else {
+            let truncated = truncate_with_ellipsis(body, remaining);
+            out.push_str(&truncated);
+            break;
+        }
+    }
+
+    if out == PREAMBLE {
+        return String::new();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Line-aware chunker
+// ---------------------------------------------------------------------------
+
+/// Splits a text document into overlapping line-aware chunks while preserving
+/// exact 1-indexed `start_line` and `end_line` coordinates.
+#[must_use]
+pub fn chunk_document(content: &str) -> Vec<LineChunk> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+
+    while start < lines.len() {
+        let end = choose_chunk_end(&lines, start);
+        let raw = lines[start..end].join("\n");
+        if !raw.trim().is_empty() {
+            let clamped = if raw.chars().count() > MAX_CHUNK_CHARS {
+                truncate_chars(&raw, MAX_CHUNK_CHARS).to_owned()
+            } else {
+                raw
+            };
+            chunks.push(LineChunk {
+                start_line: start + 1,
+                end_line: end,
+                content: clamped,
+            });
+        }
+
+        if end >= lines.len() {
+            break;
+        }
+        let next_start = end.saturating_sub(CHUNK_OVERLAP_LINES);
+        start = next_start.max(start + 1);
+    }
+
+    chunks
+}
+
+fn choose_chunk_end(lines: &[&str], start: usize) -> usize {
+    let remaining = lines.len().saturating_sub(start);
+    let mut char_total = 0usize;
+    let mut hard_end = start;
+    while hard_end < lines.len() && hard_end < start + MAX_CHUNK_LINES {
+        let line_chars = lines[hard_end].chars().count() + 1;
+        if hard_end > start && char_total + line_chars > MAX_CHUNK_CHARS {
+            return hard_end;
+        }
+        char_total += line_chars;
+        hard_end += 1;
+    }
+
+    if remaining <= MAX_CHUNK_LINES && hard_end == lines.len() {
+        return lines.len();
+    }
+
+    let min_end = (start + MIN_CHUNK_LINES).min(hard_end);
+    let target_end = (start + TARGET_CHUNK_LINES).min(hard_end);
+
+    if min_end >= hard_end {
+        return hard_end;
+    }
+
+    let mut best_end = target_end;
+    let mut best_rank: i32 = -1;
+    let mut best_dist = usize::MAX;
+
+    for candidate in min_end..=hard_end {
+        let priority = boundary_priority(lines, candidate);
+        if priority <= 0 {
+            continue;
+        }
+        let dist = candidate.abs_diff(target_end);
+        if priority > best_rank || (priority == best_rank && dist < best_dist) {
+            best_rank = priority;
+            best_dist = dist;
+            best_end = candidate;
+        }
+    }
+
+    best_end.max(start + 1)
+}
+
+fn boundary_priority(lines: &[&str], split_idx: usize) -> i32 {
+    if split_idx >= lines.len() {
+        return 4;
+    }
+    let next_trimmed = lines[split_idx].trim_start();
+    let prev_trimmed = split_idx
+        .checked_sub(1)
+        .and_then(|i| lines.get(i))
+        .map_or("", |l| l.trim());
+
+    if is_heading_or_symbol_start(next_trimmed) {
+        if prev_trimmed.is_empty() {
+            return 4;
+        }
+        return 3;
+    }
+    if prev_trimmed.is_empty() {
+        return 2;
+    }
+    if lines
+        .get(split_idx.saturating_sub(1))
+        .is_some_and(|l| l.starts_with('}'))
+    {
+        return 1;
+    }
+    0
+}
+
+fn is_heading_or_symbol_start(trimmed: &str) -> bool {
+    trimmed.starts_with('#')
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub(crate) fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("async fn ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub struct ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("pub enum ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("pub trait ")
+        || trimmed.starts_with("trait ")
+        || trimmed.starts_with("impl ")
+        || trimmed.starts_with("impl<")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("class ")
+        || trimmed.starts_with("function ")
+        || trimmed.starts_with("export function ")
+        || trimmed.starts_with("export async function ")
+        || trimmed.starts_with("export class ")
+        || trimmed.starts_with("export interface ")
+        || trimmed.starts_with("interface ")
+        || trimmed.starts_with("func ")
+        || trimmed.starts_with("type ")
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust on-device embeddings (word + identifier + char-trigram hashing)
+// ---------------------------------------------------------------------------
+
+/// Computes an L2-normalized 256-dimensional local feature-hashed embedding
+/// combining whole words, split camelCase/snake_case sub-tokens, word bigrams,
+/// and character trigrams.
+#[must_use]
+pub fn embed_text(text: &str) -> [f32; EMBEDDING_DIM] {
+    let mut raw = [0.0_f32; EMBEDDING_DIM];
+    accumulate_features(&mut raw, text, 1.0);
+    finalize_embedding(raw)
+}
+
+fn embed_chunk(relative_path: &str, content: &str) -> [f32; EMBEDDING_DIM] {
+    let mut raw = [0.0_f32; EMBEDDING_DIM];
+    accumulate_features(&mut raw, content, 1.0);
+    accumulate_features(&mut raw, relative_path, 1.35);
+    finalize_embedding(raw)
+}
+
+fn accumulate_features(buckets: &mut [f32; EMBEDDING_DIM], text: &str, weight_scale: f32) {
+    let tokens = tokenize_with_identifiers(text);
+    let mut prev_content_tok: Option<&str> = None;
+
+    for tok in &tokens {
+        let is_stop = is_stop_word(tok);
+        let word_weight = if is_stop { 0.15 } else { 2.0 } * weight_scale;
+        hash_add(buckets, b"w:", tok.as_bytes(), word_weight);
+
+        if !is_stop {
+            if let Some(prev) = prev_content_tok {
+                hash_add_pair(
+                    buckets,
+                    b"b:",
+                    prev.as_bytes(),
+                    tok.as_bytes(),
+                    1.3 * weight_scale,
+                );
+            }
+            prev_content_tok = Some(tok.as_str());
+
+            // Character trigrams capture morphological variants, partial
+            // identifiers, and minor typos.
+            let chars: Vec<char> = tok.chars().collect();
+            if chars.len() >= 3 {
+                let mut padded = Vec::with_capacity(chars.len() + 2);
+                padded.push('^');
+                padded.extend_from_slice(&chars);
+                padded.push('$');
+
+                let mut trigram_buf = [0u8; 16];
+                for win in padded.windows(3) {
+                    let mut len = 0usize;
+                    for &ch in win {
+                        let encoded = ch.encode_utf8(&mut trigram_buf[len..]);
+                        len += encoded.len();
+                    }
+                    hash_add(buckets, b"t:", &trigram_buf[..len], 0.65 * weight_scale);
+                }
+            }
+        }
+    }
+}
+
+fn finalize_embedding(mut raw: [f32; EMBEDDING_DIM]) -> [f32; EMBEDDING_DIM] {
+    // Sublinear damping prevents a single repeated word from dominating cosine.
+    let mut norm_sq = 0.0_f32;
+    for val in &mut raw {
+        if *val != 0.0 {
+            let damped = val.signum() * (1.0 + val.abs()).ln();
+            *val = damped;
+            norm_sq += damped * damped;
+        }
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 {
+        for val in &mut raw {
+            *val /= norm;
+        }
+    }
+    raw
+}
+
+/// Quantizes an embedding vector into a compact 256-byte `i8` blob preserving
+/// full 8-bit dynamic range for cosine similarity.
+#[must_use]
+pub fn quantize_embedding(vec: &[f32; EMBEDDING_DIM]) -> [u8; EMBEDDING_DIM] {
+    let max_abs = vec
+        .iter()
+        .fold(0.0_f32, |acc, &v| if v.abs() > acc { v.abs() } else { acc });
+    let mut out = [0u8; EMBEDDING_DIM];
+    if max_abs <= f32::EPSILON {
+        return out;
+    }
+    let scale = 127.0_f32 / max_abs;
+    for (slot, &val) in out.iter_mut().zip(vec.iter()) {
+        let q = (val * scale).round().clamp(-127.0, 127.0) as i8;
+        *slot = q as u8;
+    }
+    out
+}
+
+/// Computes exact cosine similarity between an L2-normalized query vector and
+/// a quantized 256-byte chunk vector blob.
+#[must_use]
+pub fn cosine_similarity_quantized(query: &[f32; EMBEDDING_DIM], blob: &[u8]) -> f32 {
+    if blob.len() != EMBEDDING_DIM {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut norm_sq = 0.0_f32;
+    for (&q, &raw_byte) in query.iter().zip(blob.iter()) {
+        let v = f32::from(raw_byte as i8);
+        dot += q * v;
+        norm_sq += v * v;
+    }
+    let denom = norm_sq.sqrt();
+    if denom > f32::EPSILON {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn hash_add(buckets: &mut [f32; EMBEDDING_DIM], prefix: &[u8], bytes: &[u8], weight: f32) {
+    let h = fnv1a_64_pair(prefix, bytes);
+    let idx = (h as usize) & (EMBEDDING_DIM - 1);
+    let sign = if ((h >> 8) & 1) == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+    buckets[idx] += sign * weight;
+}
+
+fn hash_add_pair(
+    buckets: &mut [f32; EMBEDDING_DIM],
+    prefix: &[u8],
+    a: &[u8],
+    b: &[u8],
+    weight: f32,
+) {
+    let mut h = fnv1a_64_pair(prefix, a);
+    h ^= u64::from(b' ');
+    h = h.wrapping_mul(0x100000001b3);
+    for &byte in b {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let idx = (h as usize) & (EMBEDDING_DIM - 1);
+    let sign = if ((h >> 8) & 1) == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+    buckets[idx] += sign * weight;
+}
+
+fn fnv1a_64_pair(prefix: &[u8], bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in prefix.iter().chain(bytes.iter()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Deterministic 128-bit FNV-1a content hash rendered as 32 lowercase hex chars.
+fn content_hash_hex(bytes: &[u8]) -> String {
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+    }
+    format!("{hash:032x}")
+}
+
+/// Tokenizes prose and source code identifiers, emitting lowercased words as
+/// well as split `camelCase` and `snake_case` sub-tokens.
+fn tokenize_with_identifiers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.is_empty() {
+            continue;
+        }
+        let whole_lower = raw.to_lowercase();
+        let mut sub_tokens = Vec::new();
+        for snake_part in raw.split('_') {
+            if snake_part.is_empty() {
+                continue;
+            }
+            split_camel_case(snake_part, &mut sub_tokens);
+        }
+
+        if sub_tokens.len() > 1 {
+            if whole_lower.chars().count() >= 2 && whole_lower.chars().any(char::is_alphanumeric) {
+                out.push(whole_lower);
+            }
+            for sub in sub_tokens {
+                if sub.chars().count() >= 2 {
+                    out.push(sub);
+                }
+            }
+        } else if let Some(single) = sub_tokens.into_iter().next()
+            && single.chars().count() >= 2
+        {
+            out.push(single);
+        }
+    }
+    out
+}
+
+fn split_camel_case(ident: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = ident.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = (prev.is_lowercase() && curr.is_uppercase())
+            || (prev.is_alphabetic() && curr.is_numeric())
+            || (prev.is_numeric() && curr.is_alphabetic())
+            || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
+        if boundary {
+            let part: String = chars[start..i]
+                .iter()
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = i;
+        }
+    }
+    let tail: String = chars[start..]
+        .iter()
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+}
+
+fn is_stop_word(word: &str) -> bool {
+    STOP_WORDS.binary_search(&word).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Safe FTS5 OR fallback sanitizer & SQL helpers
+// ---------------------------------------------------------------------------
+
+fn sanitize_fts_or_query(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .chars()
+        .map(|c| if c == '\0' || c.is_control() { ' ' } else { c })
+        .collect();
+
+    let mut all_terms: Vec<String> = Vec::new();
+    let mut content_terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in cleaned.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let trimmed = raw.trim_matches('_');
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if !seen.insert(lower.clone()) {
+            continue;
+        }
+        let escaped = trimmed.replace('"', "\"\"");
+        let quoted = format!("\"{escaped}\"");
+        if all_terms.len() < MAX_OR_TERMS {
+            all_terms.push(quoted.clone());
+        }
+        if !is_stop_word(&lower) && lower.chars().count() >= 2 && content_terms.len() < MAX_OR_TERMS
+        {
+            content_terms.push(quoted);
+        }
+    }
+
+    let chosen = if content_terms.is_empty() {
+        all_terms
+    } else {
+        content_terms
+    };
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(chosen.join(" OR "))
+    }
+}
+
+struct FtsHitRow {
+    rowid: i64,
+    folder_id: String,
+    relative_path: String,
+    start_line: usize,
+    end_line: usize,
+    content: String,
+    vector_blob: Vec<u8>,
+}
+
+struct CandidateChunk {
+    folder_id: String,
+    relative_path: String,
+    start_line: usize,
+    end_line: usize,
+    content: String,
+    fts_rank: Option<usize>,
+    cosine_sim: f32,
+}
+
+fn run_fts_candidates(
+    conn: &rusqlite::Connection,
+    fts_expr: &str,
+    folder_ids: Option<&[String]>,
+    limit: usize,
+) -> StoreResult<Vec<FtsHitRow>> {
+    let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut sql = String::from(
+        "SELECT kc.rowid, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
+                kc.content, kc.vector_blob
+         FROM knowledge_chunks_fts
+         JOIN knowledge_chunks kc ON kc.rowid = knowledge_chunks_fts.rowid
+         JOIN knowledge_folders kf ON kf.id = kc.folder_id
+         WHERE knowledge_chunks_fts MATCH ?1
+           AND kf.enabled = 1",
+    );
+
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    bind_values.push(SqlValue::Text(fts_expr.to_owned()));
+
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND kc.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = idx + 2;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+
+    let limit_param = bind_values.len() + 1;
+    sql.push_str(" ORDER BY knowledge_chunks_fts.rank ASC LIMIT ?");
+    sql.push_str(&limit_param.to_string());
+    bind_values.push(SqlValue::Integer(limit_sql));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Vec<u8>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(rowid, folder_id, relative_path, start_line, end_line, content, vector_blob)| {
+                FtsHitRow {
+                    rowid,
+                    folder_id,
+                    relative_path,
+                    start_line: usize::try_from(start_line).unwrap_or(1),
+                    end_line: usize::try_from(end_line).unwrap_or(1),
+                    content,
+                    vector_blob,
+                }
+            },
+        )
+        .collect())
+}
+
+fn count_eligible_chunks(
+    conn: &rusqlite::Connection,
+    folder_ids: Option<&[String]>,
+) -> StoreResult<i64> {
+    let mut sql = String::from(
+        "SELECT COALESCE(SUM(chunk_count), 0) FROM knowledge_folders WHERE enabled = 1",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = idx + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+    let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
+    Ok(total)
+}
+
+fn scan_vector_candidates(
+    conn: &rusqlite::Connection,
+    query_vec: &[f32; EMBEDDING_DIM],
+    folder_ids: Option<&[String]>,
+    top_n: usize,
+    max_scan: i64,
+) -> StoreResult<Vec<(i64, f32)>> {
+    let mut sql = String::from(
+        "SELECT kc.rowid, kc.vector_blob
+         FROM knowledge_chunks kc
+         JOIN knowledge_folders kf ON kf.id = kc.folder_id
+         WHERE kf.enabled = 1",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND kc.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = idx + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+    let limit_param = bind_values.len() + 1;
+    sql.push_str(" LIMIT ?");
+    sql.push_str(&limit_param.to_string());
+    bind_values.push(SqlValue::Integer(max_scan));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_values))?;
+
+    let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
+    let mut min_kept = MIN_VECTOR_SIMILARITY;
+
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let blob = row
+            .get_ref(1)?
+            .as_blob_or_null()
+            .map_err(|e| StoreError::corrupt("knowledge chunk vector_blob", e))?;
+        let Some(blob) = blob else { continue };
+        let sim = cosine_similarity_quantized(query_vec, blob);
+        if sim < min_kept {
+            continue;
+        }
+        top.push((rowid, sim));
+        if top.len() > top_n.saturating_mul(2) {
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            top.truncate(top_n);
+            if let Some(&(_, lowest)) = top.last() {
+                min_kept = lowest.max(MIN_VECTOR_SIMILARITY);
+            }
+        }
+    }
+
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    top.truncate(top_n);
+    Ok(top)
+}
+
+fn fetch_chunks_by_rowids(
+    conn: &rusqlite::Connection,
+    rowids: &[(i64, f32)],
+) -> StoreResult<Vec<(i64, CandidateChunk)>> {
+    if rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sim_by_rowid: HashMap<i64, f32> = rowids.iter().copied().collect();
+    let mut sql = String::from(
+        "SELECT rowid, folder_id, relative_path, start_line, end_line, content
+         FROM knowledge_chunks
+         WHERE rowid IN (",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::with_capacity(rowids.len());
+    for (idx, &(rowid, _)) in rowids.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        let param_num = idx + 1;
+        sql.push('?');
+        sql.push_str(&param_num.to_string());
+        bind_values.push(SqlValue::Integer(rowid));
+    }
+    sql.push(')');
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(rowid, folder_id, relative_path, start_line, end_line, content)| {
+                let cosine_sim = sim_by_rowid.get(&rowid).copied().unwrap_or(0.0);
+                (
+                    rowid,
+                    CandidateChunk {
+                        folder_id,
+                        relative_path,
+                        start_line: usize::try_from(start_line).unwrap_or(1),
+                        end_line: usize::try_from(end_line).unwrap_or(1),
+                        content,
+                        fts_rank: None,
+                        cosine_sim,
+                    },
+                )
+            },
+        )
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Directory walker, binary filter, and pure-Rust PDF text-stream extraction
+// ---------------------------------------------------------------------------
+
+struct DiscoveredFile {
+    path: PathBuf,
+    is_pdf: bool,
+}
+
+struct ExistingDoc {
+    id: String,
+    content_hash: String,
+}
+
+struct PendingDoc {
+    id: String,
+    is_update: bool,
+    relative_path: String,
+    content_hash: String,
+    byte_size: i64,
+    modified_unix: i64,
+    line_count: i64,
+    chunks: Vec<PreparedChunk>,
+}
+
+struct PreparedChunk {
+    id: String,
+    start_line: usize,
+    end_line: usize,
+    content: String,
+    vector_blob: Vec<u8>,
+}
+
+fn walk_indexable_files(root: &Path) -> StoreResult<Vec<DiscoveredFile>> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut child_dirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Never follow symlinks (prevents directory loops and root escape).
+            if file_type.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                if name_str.starts_with('.') || SKIPPED_DIRS.contains(&name_str) {
+                    continue;
+                }
+                child_dirs.push(entry.path());
+            } else if file_type.is_file() {
+                if name_str.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let ext_lower = ext.to_ascii_lowercase();
+                if ext_lower == "pdf" {
+                    files.push(DiscoveredFile { path, is_pdf: true });
+                } else if TEXT_EXTENSIONS.contains(&ext_lower.as_str()) {
+                    files.push(DiscoveredFile {
+                        path,
+                        is_pdf: false,
+                    });
+                }
+            }
+        }
+        // Deterministic traversal order.
+        child_dirs.sort();
+        for d in child_dirs.into_iter().rev() {
+            stack.push(d);
+        }
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn normalize_relative_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_str()?;
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn extract_utf8_text(bytes: &[u8]) -> Option<String> {
+    // Reject binary payloads via NUL-byte detection before UTF-8 decoding.
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+/// Pure-Rust best-effort PDF text-stream extractor for uncompressed / simple
+/// PDFs. Safely returns `None` on binary or compressed streams without panicking.
+#[must_use]
+pub fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
+    let header_window = &bytes[..bytes.len().min(32)];
+    let header_str = std::str::from_utf8(header_window).ok()?;
+    if !header_str.contains("%PDF-") {
+        return None;
+    }
+
+    let mut extracted = String::new();
+    let mut pos = 0usize;
+
+    // Extract text from `stream`..`endstream` blocks when they are ASCII-safe
+    // (skipping compressed/binary FlateDecode streams cleanly).
+    let mut saw_stream = false;
+    while let Some(stream_rel) = find_subslice(&bytes[pos..], b"stream") {
+        saw_stream = true;
+        let mut body_start = pos + stream_rel + b"stream".len();
+        if bytes.get(body_start) == Some(&b'\r') {
+            body_start += 1;
+        }
+        if bytes.get(body_start) == Some(&b'\n') {
+            body_start += 1;
+        }
+        let Some(end_rel) = find_subslice(&bytes[body_start..], b"endstream") else {
+            break;
+        };
+        let body_end = body_start + end_rel;
+        let stream_bytes = &bytes[body_start..body_end];
+        if looks_like_text_pdf_stream(stream_bytes) {
+            extract_pdf_text_objects(stream_bytes, &mut extracted);
+        }
+        pos = body_end + b"endstream".len();
+    }
+
+    // Fallback for minimal synthetic PDFs with top-level BT..ET blocks.
+    if !saw_stream || extracted.trim().is_empty() {
+        extract_pdf_text_objects(bytes, &mut extracted);
+    }
+
+    let cleaned = cleanup_pdf_text(&extracted);
+    if cleaned.chars().any(char::is_alphanumeric) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn looks_like_text_pdf_stream(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    let sample_len = bytes.len().min(2048);
+    let printable = bytes[..sample_len]
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    printable.saturating_mul(10) >= sample_len.saturating_mul(8)
+}
+
+fn extract_pdf_text_objects(bytes: &[u8], out: &mut String) {
+    let mut i = 0usize;
+    let mut in_text = false;
+    let mut pending_strings: Vec<String> = Vec::new();
+    let mut in_array = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_text && b == b'(' {
+            let (parsed, next_i) = parse_pdf_literal_string(bytes, i);
+            if !parsed.is_empty() {
+                pending_strings.push(parsed);
+            }
+            i = next_i;
+            continue;
+        }
+
+        if in_text && b == b'<' && bytes.get(i + 1) != Some(&b'<') {
+            let (parsed, next_i) = parse_pdf_hex_string(bytes, i);
+            if !parsed.is_empty() {
+                pending_strings.push(parsed);
+            }
+            i = next_i;
+            continue;
+        }
+
+        if in_text && b == b'[' {
+            in_array = true;
+            i += 1;
+            continue;
+        }
+
+        if in_text && b == b']' {
+            in_array = false;
+            i += 1;
+            continue;
+        }
+
+        // Parse operator / keyword token.
+        let tok_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'(' | b')' | b'[' | b']' | b'<' | b'>' | b'%')
+        {
+            i += 1;
+        }
+        if i == tok_start {
+            i += 1;
+            continue;
+        }
+
+        let token = &bytes[tok_start..i];
+        match token {
+            b"BT" => {
+                in_text = true;
+                in_array = false;
+                pending_strings.clear();
+            }
+            b"ET" => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                in_text = false;
+                in_array = false;
+                pending_strings.clear();
+            }
+            b"Tj" | b"TJ" | b"'" | b"\"" if in_text && !in_array => {
+                if matches!(token, b"'" | b"\"") && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for seg in pending_strings.drain(..) {
+                    out.push_str(&seg);
+                }
+                if !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push('\n');
+                }
+            }
+            b"Td" | b"TD" | b"T*"
+                if in_text && !in_array && !out.is_empty() && !out.ends_with('\n') =>
+            {
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_pdf_literal_string(bytes: &[u8], start: usize) -> (String, usize) {
+    let mut i = start.saturating_add(1);
+    let mut depth = 1usize;
+    let mut out = String::new();
+
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                i += 1;
+                let Some(&esc) = bytes.get(i) else { break };
+                match esc {
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' | b'f' => out.push(' '),
+                    b'(' | b')' | b'\\' => out.push(char::from(esc)),
+                    b'\r' => {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
+                    b'\n' => {}
+                    b'0'..=b'7' => {
+                        let mut val: u8 = esc - b'0';
+                        for _ in 0..2 {
+                            if let Some(&next_d) = bytes.get(i + 1)
+                                && (b'0'..=b'7').contains(&next_d)
+                            {
+                                val = val.wrapping_mul(8).wrapping_add(next_d - b'0');
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (0x20..=0x7e).contains(&val) {
+                            out.push(char::from(val));
+                        }
+                    }
+                    other => {
+                        if (0x20..=0x7e).contains(&other) {
+                            out.push(char::from(other));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth > 0 {
+                    out.push(')');
+                }
+                i += 1;
+            }
+            other => {
+                if (0x20..=0x7e).contains(&other) || matches!(other, b'\n' | b'\r' | b'\t') {
+                    out.push(char::from(other));
+                }
+                i += 1;
+            }
+        }
+    }
+    (out, i)
+}
+
+fn parse_pdf_hex_string(bytes: &[u8], start: usize) -> (String, usize) {
+    let mut i = start.saturating_add(1);
+    let mut hex_digits = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if b == b'>' {
+            break;
+        }
+        if b.is_ascii_hexdigit() {
+            hex_digits.push(b);
+        }
+    }
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < hex_digits.len() {
+        let hi = hex_nibble(hex_digits[idx]).unwrap_or(0);
+        let lo = hex_digits
+            .get(idx + 1)
+            .and_then(|&b| hex_nibble(b))
+            .unwrap_or(0);
+        let byte = (hi << 4) | lo;
+        if (0x20..=0x7e).contains(&byte) || matches!(byte, b'\n' | b'\t') {
+            out.push(char::from(byte));
+        }
+        idx += 2;
+    }
+    (out, i)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn cleanup_pdf_text(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed);
+        }
+    }
+    lines.join("\n")
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------
+// Row decoding & UTF-8 safe utilities
+// ---------------------------------------------------------------------------
+
+struct FolderRow {
+    id: String,
+    name: String,
+    root_path: String,
+    enabled: bool,
+    doc_count: i64,
+    chunk_count: i64,
+    last_indexed_at: Option<i64>,
+}
+
+impl FolderRow {
+    fn into_folder(self) -> StoreResult<KnowledgeFolder> {
+        Ok(KnowledgeFolder {
+            id: self.id,
+            name: self.name,
+            root_path: self.root_path,
+            enabled: self.enabled,
+            doc_count: u64::try_from(self.doc_count).unwrap_or(0),
+            chunk_count: u64::try_from(self.chunk_count).unwrap_or(0),
+            last_indexed_at: self
+                .last_indexed_at
+                .map(|m| from_micros("knowledge folder last_indexed_at", m))
+                .transpose()?,
+        })
+    }
+}
+
+fn read_folder_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRow> {
+    Ok(FolderRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        root_path: r.get(2)?,
+        enabled: r.get(3)?,
+        doc_count: r.get(4)?,
+        chunk_count: r.get(5)?,
+        last_indexed_at: r.get(6)?,
+    })
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    s.char_indices()
+        .nth(max_chars)
+        .map_or(s, |(byte_idx, _)| &s[..byte_idx])
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let prefix = truncate_chars(s, max_chars - 1);
+    let mut out = String::with_capacity(prefix.len() + 3);
+    out.push_str(prefix);
+    out.push('…');
+    out
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
