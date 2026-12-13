@@ -205,12 +205,21 @@ impl fmt::Display for SecretKey {
 
 impl Drop for SecretKey {
     fn drop(&mut self) {
-        // SAFETY: Filling every byte of a UTF-8 buffer with 0x00 keeps it valid UTF-8.
-        unsafe {
-            self.0.as_bytes_mut().fill(0);
+        // Move the backing buffer out so we can overwrite every allocated byte
+        // (including spare capacity beyond `len`) with volatile writes before
+        // releasing memory.
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        let cap = bytes.capacity();
+        let ptr = bytes.as_mut_ptr();
+        for offset in 0..cap {
+            // SAFETY: `ptr` is uniquely owned by `bytes` and valid for writes
+            // across `0..cap` bytes. `write_volatile` prevents dead-store elimination.
+            unsafe {
+                std::ptr::write_volatile(ptr.add(offset), 0u8);
+            }
         }
         compiler_fence(Ordering::SeqCst);
-        self.0.clear();
+        bytes.clear();
     }
 }
 

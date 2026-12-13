@@ -548,4 +548,132 @@ mod tests {
         assert_eq!(tree.total_usage().input_tokens, 10_000);
         assert_eq!(tree.active_path_usage().input_tokens, 5_000);
     }
+
+    #[test]
+    fn rgba_color_rejects_non_ascii_without_panicking() {
+        // 3-, 4-, 6-, and 8-byte UTF-8 payloads that previously risked slicing inside a char
+        for bad in ["#🦀ab", "#ééé", "#🦀🦀", "#éééé", "#éa", "#🦀"] {
+            assert!(
+                matches!(RgbaColor::from_hex(bad), Err(CoreError::InvalidColor(_))),
+                "expected InvalidColor for {bad:?}"
+            );
+        }
+
+        // Verify Zed importer surfaces InvalidColor cleanly instead of panicking
+        let bad_theme_json = r##"{
+            "name": "Bad",
+            "themes": [
+                {
+                    "name": "Bad Dark",
+                    "appearance": "dark",
+                    "style": {
+                        "background": "#🦀ab"
+                    }
+                }
+            ]
+        }"##;
+        assert!(matches!(
+            import_zed_theme_json(bad_theme_json),
+            Err(CoreError::InvalidColor(_))
+        ));
+    }
+
+    #[test]
+    fn default_themes_match_shale_indigo_tokens() {
+        let dark = ShaleThemeTokens::shale_dark();
+        assert_eq!(dark.background, RgbaColor::from_hex("#0F1013").unwrap());
+        assert_eq!(dark.surface, RgbaColor::from_hex("#131418").unwrap());
+        assert_eq!(
+            dark.elevated_surface,
+            RgbaColor::from_hex("#1E2026").unwrap()
+        );
+        assert_eq!(dark.border, RgbaColor::from_hex("#25272E").unwrap());
+        assert_eq!(dark.text, RgbaColor::from_hex("#E8E9ED").unwrap());
+        assert_eq!(dark.accent, RgbaColor::from_hex("#7C8CFF").unwrap());
+        assert_eq!(
+            dark.accent_foreground,
+            RgbaColor::from_hex("#0F1013").unwrap()
+        );
+
+        let light = ShaleThemeTokens::shale_light();
+        assert_eq!(light.background, RgbaColor::from_hex("#FFFFFF").unwrap());
+        assert_eq!(light.surface, RgbaColor::from_hex("#F6F6F4").unwrap());
+        assert_eq!(
+            light.elevated_surface,
+            RgbaColor::from_hex("#E9E9E6").unwrap()
+        );
+        assert_eq!(light.border, RgbaColor::from_hex("#E3E3DF").unwrap());
+        assert_eq!(light.text, RgbaColor::from_hex("#17181C").unwrap());
+        assert_eq!(light.accent, RgbaColor::from_hex("#4A55D6").unwrap());
+        assert_eq!(
+            light.accent_foreground,
+            RgbaColor::from_hex("#FFFFFF").unwrap()
+        );
+    }
+
+    #[test]
+    fn tree_rejects_duplicate_message_ids() {
+        let conv = Conversation::new("Dup Check");
+        let conv_id = conv.id;
+        let msg = Message::user(conv_id, None, "First");
+        let dup = msg.clone();
+
+        let mut tree = ConversationTree::new(conv.clone());
+        tree.insert_message(msg.clone()).unwrap();
+        let err = tree.insert_message(dup.clone()).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidBranchTarget { .. }));
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.children_of(None).len(), 1);
+
+        let bulk_err = ConversationTree::from_messages(conv, vec![msg, dup]).unwrap_err();
+        assert!(matches!(bulk_err, CoreError::InvalidBranchTarget { .. }));
+    }
+
+    #[test]
+    fn tree_from_messages_loads_10k_linear_chain_under_50ms() {
+        let conv = Conversation::new("10k Linear");
+        let conv_id = conv.id;
+        let mut messages = Vec::with_capacity(10_000);
+        let mut parent = None;
+        for i in 0..10_000 {
+            let msg = Message::user(conv_id, parent, format!("message {i}"));
+            parent = Some(msg.id);
+            messages.push(msg);
+        }
+        let expected_leaf = parent.unwrap();
+
+        let start = std::time::Instant::now();
+        let tree = ConversationTree::from_messages(conv, messages).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(tree.len(), 10_000);
+        assert_eq!(tree.conversation().active_leaf, Some(expected_leaf));
+        assert_eq!(tree.current_active_path().len(), 10_000);
+        assert!(
+            elapsed.as_millis() < 50,
+            "from_messages(10_000) took {elapsed:?} (budget < 50 ms)"
+        );
+    }
+
+    #[test]
+    fn tree_from_messages_reports_missing_parent_and_disconnected_cycle() {
+        let conv = Conversation::new("Graph Validation");
+        let conv_id = conv.id;
+
+        // Missing parent error
+        let missing = MessageId::new();
+        let orphan = Message::user(conv_id, Some(missing), "orphan");
+        let err = ConversationTree::from_messages(conv.clone(), vec![orphan]).unwrap_err();
+        assert!(matches!(err, CoreError::ParentNotFound(id) if id == missing));
+
+        // Valid root alongside a disconnected 2-node cycle
+        let root = Message::user(conv_id, None, "valid root");
+        let mut c1 = Message::user(conv_id, None, "cycle 1");
+        let mut c2 = Message::user(conv_id, Some(c1.id), "cycle 2");
+        c1.parent_id = Some(c2.id);
+        c2.parent_id = Some(c1.id);
+
+        let cyc_err = ConversationTree::from_messages(conv, vec![root, c1, c2]).unwrap_err();
+        assert!(matches!(cyc_err, CoreError::CycleDetected(_)));
+    }
 }

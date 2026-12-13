@@ -40,6 +40,9 @@ impl RgbaColor {
     /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (with or without leading `#`).
     pub fn from_hex(input: &str) -> CoreResult<Self> {
         let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+        if !hex.is_ascii() {
+            return Err(CoreError::InvalidColor(input.to_owned()));
+        }
         match hex.len() {
             3 => {
                 let r = parse_hex_nibble(hex.as_bytes()[0], input)?;
@@ -223,74 +226,74 @@ pub struct ShaleThemeTokens {
 }
 
 impl ShaleThemeTokens {
-    /// Built-in crisp light theme.
+    /// Built-in paper-stone light theme with Shale Indigo accent.
     #[must_use]
     pub fn shale_light() -> Self {
         Self {
             name: "Shale Light".into(),
             appearance: ThemeAppearance::Light,
             background: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
-            surface: RgbaColor::rgb(0xF7, 0xF7, 0xF8),
-            elevated_surface: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
-            border: RgbaColor::rgb(0xE4, 0xE4, 0xE7),
-            border_subtle: RgbaColor::rgb(0xEF, 0xEF, 0xF2),
-            text: RgbaColor::rgb(0x11, 0x11, 0x13),
-            text_muted: RgbaColor::rgb(0x63, 0x63, 0x6E),
-            text_accent: RgbaColor::rgb(0x1D, 0x4E, 0xD8),
-            accent: RgbaColor::rgb(0x25, 0x63, 0xEB),
+            surface: RgbaColor::rgb(0xF6, 0xF6, 0xF4),
+            elevated_surface: RgbaColor::rgb(0xE9, 0xE9, 0xE6),
+            border: RgbaColor::rgb(0xE3, 0xE3, 0xDF),
+            border_subtle: RgbaColor::rgb(0xED, 0xED, 0xEA),
+            text: RgbaColor::rgb(0x17, 0x18, 0x1C),
+            text_muted: RgbaColor::rgb(0x63, 0x65, 0x6E),
+            text_accent: RgbaColor::rgb(0x3B, 0x45, 0xC2),
+            accent: RgbaColor::rgb(0x4A, 0x55, 0xD6),
             accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
-            selection: RgbaColor::rgba(0x25, 0x63, 0xEB, 0x26),
-            success: RgbaColor::rgb(0x15, 0x80, 0x3D),
-            warning: RgbaColor::rgb(0xB4, 0x53, 0x09),
-            error: RgbaColor::rgb(0xDC, 0x26, 0x26),
+            selection: RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26),
+            success: RgbaColor::rgb(0x1F, 0x8F, 0x55),
+            warning: RgbaColor::rgb(0xB7, 0x79, 0x1F),
+            error: RgbaColor::rgb(0xD2, 0x3F, 0x3F),
             syntax: SyntaxColors {
-                keyword: RgbaColor::rgb(0x7C, 0x3A, 0xED),
-                string: RgbaColor::rgb(0x15, 0x80, 0x3D),
-                comment: RgbaColor::rgb(0x71, 0x71, 0x7A),
-                function: RgbaColor::rgb(0x1D, 0x4E, 0xD8),
-                type_name: RgbaColor::rgb(0x0F, 0x76, 0x6E),
-                number: RgbaColor::rgb(0xC2, 0x41, 0x0C),
-                operator: RgbaColor::rgb(0x3F, 0x3F, 0x46),
-                constant: RgbaColor::rgb(0xB4, 0x53, 0x09),
-                variable: RgbaColor::rgb(0x18, 0x18, 0x1B),
-                punctuation: RgbaColor::rgb(0x52, 0x52, 0x5B),
+                keyword: RgbaColor::rgb(0x70, 0x46, 0xD6),
+                string: RgbaColor::rgb(0x2E, 0x7D, 0x4F),
+                comment: RgbaColor::rgb(0x9A, 0x9C, 0xA4),
+                function: RgbaColor::rgb(0x30, 0x46, 0xC9),
+                type_name: RgbaColor::rgb(0x0E, 0x7C, 0x72),
+                number: RgbaColor::rgb(0xB8, 0x5A, 0x1C),
+                operator: RgbaColor::rgb(0x4A, 0x4D, 0x57),
+                constant: RgbaColor::rgb(0xA8, 0x64, 0x12),
+                variable: RgbaColor::rgb(0x1E, 0x20, 0x26),
+                punctuation: RgbaColor::rgb(0x6B, 0x6E, 0x78),
             },
             typography: TypographyTokens::default(),
             layout: LayoutTokens::default(),
         }
     }
 
-    /// Built-in obsidian-slate dark theme.
+    /// Built-in cool-stone dark theme with Shale Indigo accent.
     #[must_use]
     pub fn shale_dark() -> Self {
         Self {
             name: "Shale Dark".into(),
             appearance: ThemeAppearance::Dark,
-            background: RgbaColor::rgb(0x11, 0x11, 0x13),
-            surface: RgbaColor::rgb(0x18, 0x18, 0x1B),
-            elevated_surface: RgbaColor::rgb(0x1F, 0x1F, 0x24),
-            border: RgbaColor::rgb(0x2C, 0x2C, 0x33),
-            border_subtle: RgbaColor::rgb(0x22, 0x22, 0x28),
-            text: RgbaColor::rgb(0xF4, 0xF4, 0xF5),
-            text_muted: RgbaColor::rgb(0x94, 0x94, 0x9E),
-            text_accent: RgbaColor::rgb(0x60, 0xA5, 0xFA),
-            accent: RgbaColor::rgb(0x3B, 0x82, 0xF6),
-            accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
-            selection: RgbaColor::rgba(0x3B, 0x82, 0xF6, 0x38),
-            success: RgbaColor::rgb(0x4A, 0xDE, 0x80),
-            warning: RgbaColor::rgb(0xFB, 0xBF, 0x24),
-            error: RgbaColor::rgb(0xF8, 0x71, 0x71),
+            background: RgbaColor::rgb(0x0F, 0x10, 0x13),
+            surface: RgbaColor::rgb(0x13, 0x14, 0x18),
+            elevated_surface: RgbaColor::rgb(0x1E, 0x20, 0x26),
+            border: RgbaColor::rgb(0x25, 0x27, 0x2E),
+            border_subtle: RgbaColor::rgb(0x1D, 0x1F, 0x25),
+            text: RgbaColor::rgb(0xE8, 0xE9, 0xED),
+            text_muted: RgbaColor::rgb(0x8B, 0x8F, 0x9A),
+            text_accent: RgbaColor::rgb(0x95, 0xA2, 0xFF),
+            accent: RgbaColor::rgb(0x7C, 0x8C, 0xFF),
+            accent_foreground: RgbaColor::rgb(0x0F, 0x10, 0x13),
+            selection: RgbaColor::rgba(0x7C, 0x8C, 0xFF, 0x33),
+            success: RgbaColor::rgb(0x4F, 0xD1, 0x8B),
+            warning: RgbaColor::rgb(0xE8, 0xB0, 0x4B),
+            error: RgbaColor::rgb(0xF0, 0x6A, 0x6A),
             syntax: SyntaxColors {
-                keyword: RgbaColor::rgb(0xC0, 0x84, 0xFC),
-                string: RgbaColor::rgb(0x86, 0xEF, 0xAC),
-                comment: RgbaColor::rgb(0x71, 0x71, 0x7A),
-                function: RgbaColor::rgb(0x60, 0xA5, 0xFA),
-                type_name: RgbaColor::rgb(0x5E, 0xEA, 0xD4),
-                number: RgbaColor::rgb(0xFB, 0x92, 0x3C),
-                operator: RgbaColor::rgb(0xD4, 0xD4, 0xD8),
-                constant: RgbaColor::rgb(0xFD, 0xBA, 0x74),
-                variable: RgbaColor::rgb(0xE4, 0xE4, 0xE7),
-                punctuation: RgbaColor::rgb(0xA1, 0xA1, 0xAA),
+                keyword: RgbaColor::rgb(0xB7, 0x9C, 0xFF),
+                string: RgbaColor::rgb(0x9B, 0xD8, 0xA4),
+                comment: RgbaColor::rgb(0x5D, 0x61, 0x6C),
+                function: RgbaColor::rgb(0x8F, 0xB4, 0xFF),
+                type_name: RgbaColor::rgb(0x6F, 0xD3, 0xC7),
+                number: RgbaColor::rgb(0xF0, 0xA4, 0x6A),
+                operator: RgbaColor::rgb(0xA9, 0xAD, 0xB8),
+                constant: RgbaColor::rgb(0xF2, 0xC2, 0x7B),
+                variable: RgbaColor::rgb(0xDA, 0xDC, 0xE2),
+                punctuation: RgbaColor::rgb(0x7E, 0x83, 0x8F),
             },
             typography: TypographyTokens::default(),
             layout: LayoutTokens::default(),

@@ -320,9 +320,14 @@ impl ConversationTree {
         }
     }
 
-    /// Reconstructs a validated [`ConversationTree`] from a flat message list.
+    /// Reconstructs a validated [`ConversationTree`] from a flat message list in `O(N)` time.
     pub fn from_messages(conversation: Conversation, messages: Vec<Message>) -> CoreResult<Self> {
-        let mut msg_map: HashMap<MessageId, Message> = HashMap::with_capacity(messages.len());
+        let count = messages.len();
+        let mut msg_map: HashMap<MessageId, Message> = HashMap::with_capacity(count);
+        let mut children: HashMap<Option<MessageId>, Vec<MessageId>> =
+            HashMap::with_capacity(count.min(1) + count);
+        let mut latest: Option<(DateTime<Utc>, MessageId)> = None;
+
         for msg in messages {
             if msg.conversation_id != conversation.id {
                 return Err(CoreError::ConversationMismatch {
@@ -331,39 +336,89 @@ impl ConversationTree {
                     actual: msg.conversation_id,
                 });
             }
-            msg_map.insert(msg.id, msg);
+            let id = msg.id;
+            let parent_id = msg.parent_id;
+            let created_at = msg.created_at;
+
+            if msg_map.insert(id, msg).is_some() {
+                return Err(CoreError::InvalidBranchTarget {
+                    message_id: id,
+                    reason: "duplicate message id in conversation message list".into(),
+                });
+            }
+            children.entry(parent_id).or_default().push(id);
+            if latest.is_none_or(|(ts, lid)| (created_at, id) > (ts, lid)) {
+                latest = Some((created_at, id));
+            }
         }
 
-        // Validate parent references and check for cycles.
-        for (&id, msg) in &msg_map {
-            if let Some(parent_id) = msg.parent_id
-                && !msg_map.contains_key(&parent_id)
-            {
-                return Err(CoreError::ParentNotFound(parent_id));
-            }
-            // Cycle check by walking ancestors with bounded hops.
-            let mut cursor = msg.parent_id;
-            let mut steps = 0usize;
-            while let Some(pid) = cursor {
-                if pid == id || steps > msg_map.len() {
-                    return Err(CoreError::CycleDetected(id));
+        // O(N) reachability check from all roots (`parent_id == None`). Because every
+        // node has at most one parent and duplicate IDs were rejected above, all nodes
+        // are reachable from roots iff every parent exists and the graph is acyclic.
+        let mut visited = 0usize;
+        if let Some(roots) = children.get(&None) {
+            let mut stack: Vec<MessageId> = Vec::with_capacity(roots.len());
+            stack.extend_from_slice(roots);
+            while let Some(id) = stack.pop() {
+                visited += 1;
+                if let Some(kids) = children.get(&Some(id)) {
+                    stack.extend_from_slice(kids);
                 }
-                steps += 1;
-                cursor = msg_map.get(&pid).and_then(|m| m.parent_id);
             }
         }
 
-        // Build child adjacency lists sorted chronologically, breaking ties by MessageId.
-        let mut children: HashMap<Option<MessageId>, Vec<MessageId>> = HashMap::new();
-        for msg in msg_map.values() {
-            children.entry(msg.parent_id).or_default().push(msg.id);
+        if visited != msg_map.len() {
+            // Distinguish missing parent references from cycles using an O(N)
+            // iterative 3-state (Unvisited / Visiting / Verified) memoized walk.
+            for msg in msg_map.values() {
+                if let Some(parent_id) = msg.parent_id
+                    && !msg_map.contains_key(&parent_id)
+                {
+                    return Err(CoreError::ParentNotFound(parent_id));
+                }
+            }
+
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum VisitState {
+                Visiting,
+                Verified,
+            }
+
+            let mut visit_state: HashMap<MessageId, VisitState> =
+                HashMap::with_capacity(msg_map.len());
+            let mut path_buf: Vec<MessageId> = Vec::new();
+            for &start_id in msg_map.keys() {
+                if visit_state.get(&start_id) == Some(&VisitState::Verified) {
+                    continue;
+                }
+                path_buf.clear();
+                let mut cursor = Some(start_id);
+                while let Some(id) = cursor {
+                    match visit_state.get(&id) {
+                        Some(VisitState::Verified) => break,
+                        Some(VisitState::Visiting) => return Err(CoreError::CycleDetected(id)),
+                        None => {
+                            let msg = msg_map.get(&id).ok_or(CoreError::ParentNotFound(id))?;
+                            visit_state.insert(id, VisitState::Visiting);
+                            path_buf.push(id);
+                            cursor = msg.parent_id;
+                        }
+                    }
+                }
+                for &id in &path_buf {
+                    visit_state.insert(id, VisitState::Verified);
+                }
+            }
         }
+
         for sibs in children.values_mut() {
-            sibs.sort_by(|a, b| {
-                let ma = &msg_map[a];
-                let mb = &msg_map[b];
-                ma.created_at.cmp(&mb.created_at).then_with(|| a.cmp(b))
-            });
+            if sibs.len() > 1 {
+                sibs.sort_by(|a, b| {
+                    let ma = &msg_map[a];
+                    let mb = &msg_map[b];
+                    ma.created_at.cmp(&mb.created_at).then_with(|| a.cmp(b))
+                });
+            }
         }
 
         let mut conv = conversation;
@@ -373,22 +428,15 @@ impl ConversationTree {
         {
             conv.active_leaf = None;
         }
-        if conv.active_leaf.is_none() && !msg_map.is_empty() {
-            conv.active_leaf = msg_map
-                .values()
-                .max_by(|a, b| {
-                    a.created_at
-                        .cmp(&b.created_at)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|m| m.id);
+        if conv.active_leaf.is_none() {
+            conv.active_leaf = latest.map(|(_, id)| id);
         }
 
         let mut tree = Self {
             conversation: conv,
             messages: msg_map,
             children,
-            preferred_child: HashMap::new(),
+            preferred_child: HashMap::with_capacity(count),
         };
 
         if let Some(leaf) = tree.conversation.active_leaf {
@@ -453,6 +501,12 @@ impl ConversationTree {
                 actual: message.conversation_id,
             });
         }
+        if self.messages.contains_key(&message.id) {
+            return Err(CoreError::InvalidBranchTarget {
+                message_id: message.id,
+                reason: "duplicate message id already exists in conversation tree".into(),
+            });
+        }
         if let Some(parent_id) = message.parent_id {
             if parent_id == message.id {
                 return Err(CoreError::CycleDetected(message.id));
@@ -466,11 +520,8 @@ impl ConversationTree {
         let parent_id = message.parent_id;
         let created_at = message.created_at;
 
-        let is_new = !self.messages.contains_key(&id);
         self.messages.insert(id, message);
-        if is_new {
-            self.children.entry(parent_id).or_default().push(id);
-        }
+        self.children.entry(parent_id).or_default().push(id);
         self.record_preferred_ancestry(id);
         self.conversation.active_leaf = Some(id);
         if created_at > self.conversation.updated_at {
