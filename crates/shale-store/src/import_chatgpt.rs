@@ -81,6 +81,19 @@ impl ImportReport {
 /// How often (in processed conversations) the progress callback fires.
 const PROGRESS_INTERVAL: u64 = 25;
 
+/// Hard nesting depth limit enforced during ChatGPT JSON deserialization and
+/// iterative marker stripping.
+pub const MAX_JSON_NESTING_DEPTH: usize = 64;
+
+/// Maximum number of `mapping` nodes accepted for a single imported conversation.
+pub const MAX_CONVERSATION_NODES: usize = 10_000;
+
+/// Maximum number of JSON values buffered while decoding one conversation.
+pub const MAX_CONVERSATION_JSON_VALUES: usize = 500_000;
+
+/// Maximum total UTF-8 string bytes buffered while decoding one conversation.
+pub const MAX_CONVERSATION_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -100,7 +113,7 @@ pub fn import_chatgpt_export_with_progress(
     let files = collect_input_files(path)?;
     let mut total = ImportReport::default();
     for file in files {
-        let reader = BufReader::with_capacity(256 * 1024, File::open(&file)?);
+        let reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(&file)?);
         let report = run_import(store, reader, &mut |partial| {
             let mut running = total;
             running.merge(*partial);
@@ -120,8 +133,52 @@ pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<I
     run_import(store, reader, &mut |_| {})
 }
 
+fn open_regular_file_nofollow(path: &Path) -> StoreResult<File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Import(format!(
+            "refusing to import symlink file: {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(StoreError::Import(format!(
+            "refusing to import non-regular file: {}",
+            path.display()
+        )));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::db::o_nofollow_flag());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(StoreError::Import(format!(
+            "refusing to import non-regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn is_conversations_shard_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
+}
+
 fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
-    let meta = std::fs::metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Import(format!(
+            "refusing to import symlink path: {}",
+            path.display()
+        )));
+    }
     if meta.is_file() {
         if path
             .extension()
@@ -135,16 +192,31 @@ fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
         }
         return Ok(vec![path.to_path_buf()]);
     }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(path)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
-        })
-        .collect();
+    if !meta.is_dir() {
+        return Err(StoreError::Import(format!(
+            "import path is neither a regular file nor a directory: {}",
+            path.display()
+        )));
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let p = entry.path();
+        if !is_conversations_shard_name(&p) {
+            continue;
+        }
+        let entry_meta = std::fs::symlink_metadata(&p)?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(StoreError::Import(format!(
+                "refusing to import symlink file: {}",
+                p.display()
+            )));
+        }
+        if entry_meta.file_type().is_file() {
+            files.push(p);
+        }
+    }
     files.sort();
     if files.is_empty() {
         return Err(StoreError::Import(format!(
@@ -188,14 +260,160 @@ fn run_import<R: Read>(
     Ok(report)
 }
 
+struct ValueBudget {
+    remaining_values: usize,
+    remaining_bytes: usize,
+}
+
+impl ValueBudget {
+    const fn new() -> Self {
+        Self {
+            remaining_values: MAX_CONVERSATION_JSON_VALUES,
+            remaining_bytes: MAX_CONVERSATION_TEXT_BYTES,
+        }
+    }
+
+    fn take_value<E: de::Error>(&mut self) -> Result<(), E> {
+        if self.remaining_values == 0 {
+            return Err(E::custom(format!(
+                "conversation exceeds maximum JSON value budget ({MAX_CONVERSATION_JSON_VALUES})"
+            )));
+        }
+        self.remaining_values -= 1;
+        Ok(())
+    }
+
+    fn take_bytes<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        if len > self.remaining_bytes {
+            return Err(E::custom(format!(
+                "conversation exceeds maximum JSON text size ({MAX_CONVERSATION_TEXT_BYTES} bytes)"
+            )));
+        }
+        self.remaining_bytes -= len;
+        Ok(())
+    }
+}
+
+struct BoundedValueSeed<'a> {
+    depth: usize,
+    budget: &'a mut ValueBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.budget.take_value()?;
+        deserializer.deserialize_any(BoundedValueVisitor {
+            depth: self.depth,
+            budget: self.budget,
+        })
+    }
+}
+
+struct BoundedValueVisitor<'a> {
+    depth: usize,
+    budget: &'a mut ValueBudget,
+}
+
+impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.budget.take_bytes(v.len())?;
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.budget.take_bytes(v.len())?;
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        BoundedValueSeed {
+            depth: self.depth,
+            budget: self.budget,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_JSON_NESTING_DEPTH {
+            return Err(de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum ({MAX_JSON_NESTING_DEPTH})"
+            )));
+        }
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BoundedValueSeed {
+            depth: self.depth + 1,
+            budget: self.budget,
+        })? {
+            out.push(elem);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if self.depth >= MAX_JSON_NESTING_DEPTH {
+            return Err(de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum ({MAX_JSON_NESTING_DEPTH})"
+            )));
+        }
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.budget.take_bytes(key.len())?;
+            let val = map.next_value_seed(BoundedValueSeed {
+                depth: self.depth + 1,
+                budget: self.budget,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
 /// Element wrapper that never fails on a type mismatch: it consumes the whole
-/// JSON value first so one malformed conversation cannot desynchronise the
-/// stream, then attempts the typed conversion.
+/// JSON value first (within strict depth and size budgets) so one malformed
+/// conversation cannot desynchronise the stream, then attempts the typed
+/// conversion.
 struct LenientConversation(Option<RawConversation>);
 
 impl<'de> Deserialize<'de> for LenientConversation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
+        let mut budget = ValueBudget::new();
+        let value = BoundedValueSeed {
+            depth: 0,
+            budget: &mut budget,
+        }
+        .deserialize(deserializer)?;
         Ok(Self(RawConversation::deserialize(value).ok()))
     }
 }
@@ -648,16 +866,96 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
     })
 }
 
-fn strip_markers_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(strip_markers(s)),
-        Value::Array(a) => Value::Array(a.iter().map(strip_markers_value).collect()),
-        Value::Object(o) => Value::Object(
-            o.iter()
-                .map(|(k, v)| (k.clone(), strip_markers_value(v)))
-                .collect(),
-        ),
-        other => other.clone(),
+/// Iteratively strips ChatGPT private-use markers from all string leaves in
+/// `root` without call-stack recursion. Subtrees deeper than
+/// [`MAX_JSON_NESTING_DEPTH`] are truncated to `Value::Null`.
+fn strip_markers_value(root: &Value) -> Value {
+    enum Frame<'a> {
+        Array {
+            iter: std::slice::Iter<'a, Value>,
+            out: Vec<Value>,
+        },
+        Object {
+            iter: serde_json::map::Iter<'a>,
+            out: serde_json::Map<String, Value>,
+            pending_key: Option<String>,
+        },
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut current: Option<&Value> = Some(root);
+
+    loop {
+        let produced = if let Some(val) = current.take() {
+            match val {
+                Value::Null => Value::Null,
+                Value::Bool(b) => Value::Bool(*b),
+                Value::Number(n) => Value::Number(n.clone()),
+                Value::String(s) => Value::String(strip_markers(s)),
+                Value::Array(items) => {
+                    if stack.len() >= MAX_JSON_NESTING_DEPTH {
+                        Value::Null
+                    } else {
+                        stack.push(Frame::Array {
+                            iter: items.iter(),
+                            out: Vec::with_capacity(items.len()),
+                        });
+                        continue;
+                    }
+                }
+                Value::Object(map) => {
+                    if stack.len() >= MAX_JSON_NESTING_DEPTH {
+                        Value::Null
+                    } else {
+                        stack.push(Frame::Object {
+                            iter: map.iter(),
+                            out: serde_json::Map::with_capacity(map.len()),
+                            pending_key: None,
+                        });
+                        continue;
+                    }
+                }
+            }
+        } else {
+            match stack.last_mut() {
+                None => return Value::Null,
+                Some(Frame::Array { iter, .. }) => {
+                    if let Some(next_val) = iter.next() {
+                        current = Some(next_val);
+                        continue;
+                    }
+                    match stack.pop() {
+                        Some(Frame::Array { out, .. }) => Value::Array(out),
+                        _ => Value::Null,
+                    }
+                }
+                Some(Frame::Object {
+                    iter, pending_key, ..
+                }) => {
+                    if let Some((k, next_val)) = iter.next() {
+                        *pending_key = Some(k.clone());
+                        current = Some(next_val);
+                        continue;
+                    }
+                    match stack.pop() {
+                        Some(Frame::Object { out, .. }) => Value::Object(out),
+                        _ => Value::Null,
+                    }
+                }
+            }
+        };
+
+        match stack.last_mut() {
+            None => return produced,
+            Some(Frame::Array { out, .. }) => out.push(produced),
+            Some(Frame::Object {
+                out, pending_key, ..
+            }) => {
+                if let Some(key) = pending_key.take() {
+                    out.insert(key, produced);
+                }
+            }
+        }
     }
 }
 
@@ -688,6 +986,11 @@ fn convert(
     let mapping = &raw.mapping;
     if mapping.is_empty() {
         return Err("empty mapping".into());
+    }
+    if mapping.len() > MAX_CONVERSATION_NODES {
+        return Err(format!(
+            "mapping exceeds maximum node count ({MAX_CONVERSATION_NODES})"
+        ));
     }
     let hop_cap = mapping.len() + 1;
     let default_model = raw.default_model_slug.as_deref().filter(|s| !s.is_empty());
@@ -960,5 +1263,66 @@ mod tests {
         assert!(t.chars().count() <= 61);
         assert!(t.ends_with('…'));
         assert_eq!(truncate_title("  hi\n there "), "hi there");
+    }
+
+    #[test]
+    fn strip_markers_value_is_iterative_and_depth_bounded() {
+        // Normal nested structure preserves scalars, arrays, objects, and strips markers.
+        let nested = serde_json::json!({
+            "thoughts": [
+                { "summary": "a \u{E200}cite\u{E201}b", "count": 2, "ok": true, "extra": null }
+            ]
+        });
+        let cleaned = strip_markers_value(&nested);
+        assert_eq!(
+            cleaned,
+            serde_json::json!({
+                "thoughts": [
+                    { "summary": "a b", "count": 2, "ok": true, "extra": null }
+                ]
+            })
+        );
+
+        // Deeply nested Value (20,000 levels) must not stack-overflow.
+        let mut deep = Value::String("leaf\u{E205}".to_owned());
+        for i in 0..20_000 {
+            deep = if i % 2 == 0 {
+                Value::Array(vec![deep])
+            } else {
+                let mut m = serde_json::Map::new();
+                m.insert("k".to_owned(), deep);
+                Value::Object(m)
+            };
+        }
+        let result = strip_markers_value(&deep);
+
+        // Walk the result iteratively to verify it is capped at MAX_JSON_NESTING_DEPTH.
+        let mut depth = 0usize;
+        let mut cursor = &result;
+        loop {
+            match cursor {
+                Value::Array(arr) if arr.len() == 1 => {
+                    depth += 1;
+                    cursor = &arr[0];
+                }
+                Value::Object(map) if map.len() == 1 => {
+                    depth += 1;
+                    cursor = &map["k"];
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(cursor, &Value::Null);
+        assert_eq!(depth, MAX_JSON_NESTING_DEPTH);
+
+        // Iteratively unwind `deep` so serde_json's recursive Drop does not overflow the test stack.
+        let mut to_drop = vec![deep];
+        while let Some(v) = to_drop.pop() {
+            match v {
+                Value::Array(arr) => to_drop.extend(arr),
+                Value::Object(map) => to_drop.extend(map.into_values()),
+                _ => {}
+            }
+        }
     }
 }
