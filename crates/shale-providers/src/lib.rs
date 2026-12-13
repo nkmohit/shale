@@ -1,31 +1,63 @@
-//! Streaming multi-provider LLM client implementations for Shale.
+//! Streaming multi-provider LLM HTTP/SSE clients, local server discovery,
+//! and frame-coalesced stream batching for Shale.
+//!
+//! All 7 [`ProviderKind`] backends are supported behind the unified
+//! [`LlmProvider`] trait via [`build_provider`]. API keys are read exclusively
+//! from [`SecretKey::expose`] when building sensitive headers, redirects are
+//! disabled (`reqwest::redirect::Policy::none()`), and every [`ProviderError`]
+//! is scrubbed of credentials and URL query strings.
 
-use thiserror::Error;
+pub mod anthropic;
+pub mod catalog;
+pub mod coalesce;
+mod convert;
+pub mod error;
+pub mod gemini;
+mod http;
+pub mod local_detect;
+pub mod openai;
+pub mod sse;
+pub mod tool_names;
+pub mod traits;
 
-/// Provider transport and protocol errors.
-#[derive(Debug, Error)]
-pub enum ProviderError {
-    #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+use std::sync::Arc;
 
-    #[error("serialization error: {0}")]
-    Json(#[from] serde_json::Error),
+use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 
-    #[error("invalid endpoint url: {0}")]
-    InvalidUrl(#[from] url::ParseError),
+pub use anthropic::AnthropicProvider;
+pub use catalog::{anthropic_fallback_catalog, gemini_fallback_catalog};
+pub use coalesce::{
+    CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,
+    StreamSummary, coalesce_stream,
+};
+pub use error::{ProviderError, ProviderResult, redact};
+pub use gemini::{GeminiProvider, sanitize_openapi_schema};
+pub use local_detect::{
+    LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
+    OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
+};
+pub use openai::OpenAiProvider;
+pub use sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
+pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
+pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
 
-    #[error("authentication failed for provider {provider}: {message}")]
-    Auth { provider: String, message: String },
-
-    #[error("provider returned status {status}: {message}")]
-    Api { status: u16, message: String },
-
-    #[error("stream interrupted: {0}")]
-    Stream(String),
-
-    #[error("request cancelled")]
-    Cancelled,
+/// Builds a concrete [`LlmProvider`] for any [`ProviderKind`].
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if the configured `base_url` is
+/// malformed or violates transport security rules (e.g. non-loopback `http://`
+/// with credentials).
+pub fn build_provider(
+    config: &ProviderConfig,
+    api_key: Option<SecretKey>,
+) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    match config.kind {
+        ProviderKind::OpenAi
+        | ProviderKind::OpenRouter
+        | ProviderKind::OpenAiCompatible
+        | ProviderKind::Ollama
+        | ProviderKind::LmStudio => Ok(Arc::new(OpenAiProvider::new(config, api_key)?)),
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(config, api_key)?)),
+        ProviderKind::Google => Ok(Arc::new(GeminiProvider::new(config, api_key)?)),
+    }
 }
-
-/// Result alias for `shale-providers`.
-pub type ProviderResult<T> = Result<T, ProviderError>;

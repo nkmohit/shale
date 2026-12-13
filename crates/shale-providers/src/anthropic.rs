@@ -1,0 +1,908 @@
+//! Anthropic Messages API streaming SSE client and paginated model listing.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use shale_core::provider::{ModelInfo, ProviderConfig, ProviderKind, SecretKey, TokenUsage};
+use shale_core::tree::{Message, Role};
+use tokio_util::sync::CancellationToken;
+
+use crate::catalog::{
+    anthropic_fallback_catalog, anthropic_max_output, anthropic_model, anthropic_supports_thinking,
+};
+use crate::convert::{
+    args_object, assistant_has_payload, attachment_text, call_id, inline_image, object_schema,
+    system_text, tool_result,
+};
+use crate::error::{ProviderError, redact};
+use crate::http::{
+    BaseUrl, CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, METADATA_TIMEOUT, ReqCtx, SseDecoder,
+    build_client, byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header,
+    validate_base_url,
+};
+use crate::sse::SseEvent;
+use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+
+/// Anthropic API version header value.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+const MAX_MODEL_PAGES: usize = 20;
+
+/// Client for the Anthropic Messages API.
+pub struct AnthropicProvider {
+    base_url: BaseUrl,
+    api_key: Option<SecretKey>,
+    stream_client: reqwest::Client,
+    meta_client: reqwest::Client,
+    idle_timeout: Duration,
+}
+
+impl AnthropicProvider {
+    /// Constructs a validated Anthropic client.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
+    /// `config.kind` is not [`ProviderKind::Anthropic`].
+    pub fn new(config: &ProviderConfig, api_key: Option<SecretKey>) -> Result<Self, ProviderError> {
+        if config.kind != ProviderKind::Anthropic {
+            return Err(ProviderError::InvalidConfig(format!(
+                "{} is not Anthropic",
+                config.kind.display_name()
+            )));
+        }
+        let api_key = api_key.filter(|k| !k.is_empty());
+        let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let bypass_proxy = base_url.bypass_proxy();
+        let stream_client = build_client(bypass_proxy, None, CONNECT_TIMEOUT)?;
+        let meta_client = build_client(bypass_proxy, Some(METADATA_TIMEOUT), CONNECT_TIMEOUT)?;
+        Ok(Self {
+            base_url,
+            api_key,
+            stream_client,
+            meta_client,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        })
+    }
+
+    /// Overrides the per-chunk stream idle timeout (primarily for tests).
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    fn label(&self) -> &'static str {
+        ProviderKind::Anthropic.display_name()
+    }
+
+    fn build_headers(&self, accept_sse: bool) -> Result<HeaderMap, ProviderError> {
+        let key = self.api_key.as_ref().ok_or_else(|| ProviderError::Auth {
+            message: format!("{}: API key is not configured", self.label()),
+        })?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
+        if accept_sse {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        }
+        let hv = sensitive_header("", key, self.label())?;
+        headers.insert(HeaderName::from_static("x-api-key"), hv);
+        Ok(headers)
+    }
+
+    fn build_request_body(&self, req: &ChatRequest, opts: RequestOptions) -> Value {
+        let model_max = anthropic_max_output(&req.model);
+        let mut max_tokens = req
+            .params
+            .max_tokens
+            .map(|m| m.max(1))
+            .unwrap_or_else(|| model_max.min(16_384));
+
+        let thinking_budget = if opts.allow_thinking && anthropic_supports_thinking(&req.model) {
+            req.params.reasoning_effort.and_then(|effort| {
+                let target: u32 = match effort {
+                    shale_core::provider::ReasoningEffort::Low => 2_048,
+                    shale_core::provider::ReasoningEffort::Medium => 8_192,
+                    shale_core::provider::ReasoningEffort::High => 16_384,
+                };
+                if max_tokens <= target && req.params.max_tokens.is_none() {
+                    max_tokens = target.saturating_add(4_096).min(model_max);
+                }
+                if max_tokens < 2_048 {
+                    let bumped = 2_048u32.min(model_max);
+                    if bumped < 2_048 {
+                        return None;
+                    }
+                    max_tokens = bumped;
+                }
+                let ceiling = max_tokens.saturating_sub(1_024);
+                if ceiling < 1_024 {
+                    None
+                } else {
+                    Some(target.clamp(1_024, ceiling))
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(req.model.clone()));
+        body.insert("max_tokens".into(), json!(max_tokens));
+        body.insert("stream".into(), Value::Bool(true));
+
+        if let Some(sys) = system_text(&req.params, &req.messages) {
+            body.insert("system".into(), Value::String(sys));
+        }
+
+        body.insert("messages".into(), Value::Array(serialize_messages(req)));
+
+        if let Some(budget) = thinking_budget {
+            body.insert(
+                "thinking".into(),
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }),
+            );
+        } else {
+            if opts.allow_temperature
+                && let Some(temp) = req.params.temperature
+            {
+                let clamped = temp.clamp(0.0, 1.0);
+                body.insert("temperature".into(), json!(clamped));
+            }
+            if opts.allow_top_p
+                && let Some(top_p) = req.params.top_p
+            {
+                let clamped = top_p.clamp(0.0, 1.0);
+                body.insert("top_p".into(), json!(clamped));
+            }
+        }
+
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .wire_tools()
+                .map(|(wire_name, spec)| {
+                    json!({
+                        "name": wire_name,
+                        "description": spec.description,
+                        "input_schema": object_schema(&spec.input_schema),
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), Value::Array(tools));
+        }
+
+        Value::Object(body)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RequestOptions {
+    allow_temperature: bool,
+    allow_top_p: bool,
+    allow_thinking: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            allow_temperature: true,
+            allow_top_p: true,
+            allow_thinking: true,
+        }
+    }
+}
+
+/// Converts conversation history into Anthropic's strict alternating user/assistant messages.
+fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
+    struct Turn {
+        role: &'static str,
+        blocks: Vec<Value>,
+    }
+
+    let mut turns: Vec<Turn> = Vec::new();
+    let push_turn = |turns: &mut Vec<Turn>, role: &'static str, blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = turns.last_mut()
+            && last.role == role
+        {
+            last.blocks.extend(blocks);
+            return;
+        }
+        turns.push(Turn { role, blocks });
+    };
+
+    for msg in &req.messages {
+        match msg.role {
+            Role::System | Role::Tool => {}
+            Role::User => {
+                let blocks = build_user_blocks(msg);
+                push_turn(&mut turns, "user", blocks);
+            }
+            Role::Assistant => {
+                if !assistant_has_payload(msg) {
+                    continue;
+                }
+                let mut blocks = Vec::new();
+                // Replay stored thinking blocks verbatim before tool_use blocks when present.
+                for tc in &msg.tool_calls {
+                    let cid = call_id(tc);
+                    if let Some(state) = req.replay_state.get(&cid)
+                        && let Some(arr) = state.get("thinking_blocks").and_then(Value::as_array)
+                    {
+                        blocks.extend(arr.iter().cloned());
+                        break;
+                    }
+                }
+                if !msg.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": msg.content }));
+                }
+                for tc in &msg.tool_calls {
+                    let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": call_id(tc),
+                        "name": wire_name,
+                        "input": args_object(&tc.arguments),
+                    }));
+                }
+                push_turn(&mut turns, "assistant", blocks);
+
+                if !msg.tool_calls.is_empty() {
+                    let result_blocks: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let (content, is_error) = tool_result(tc);
+                            json!({
+                                "type": "tool_result",
+                                "tool_use_id": call_id(tc),
+                                "content": content,
+                                "is_error": is_error,
+                            })
+                        })
+                        .collect();
+                    push_turn(&mut turns, "user", result_blocks);
+                }
+            }
+        }
+    }
+
+    turns
+        .into_iter()
+        .map(|t| {
+            // Keep tool_result blocks first within any merged user message.
+            let mut blocks = t.blocks;
+            if t.role == "user" {
+                blocks.sort_by_key(|b| {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                });
+            }
+            json!({
+                "role": t.role,
+                "content": blocks,
+            })
+        })
+        .collect()
+}
+
+fn build_user_blocks(msg: &Message) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for img in msg.attachments.iter().filter_map(inline_image) {
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime_type,
+                "data": img.data_base64,
+            }
+        }));
+    }
+    let mut text = msg.content.clone();
+    for att in &msg.attachments {
+        if let Some(inlined) = attachment_text(att) {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&inlined);
+        }
+    }
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let Ok(headers) = self.build_headers(false) else {
+            return Ok(anthropic_fallback_catalog());
+        };
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+
+        let mut models = Vec::new();
+        let mut after_id: Option<String> = None;
+
+        for _ in 0..MAX_MODEL_PAGES {
+            let url = match &after_id {
+                Some(cursor) => format!(
+                    "{}?limit=1000&after_id={}",
+                    join_url(&self.base_url.url, "models"),
+                    url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
+                ),
+                None => format!("{}?limit=1000", join_url(&self.base_url.url, "models")),
+            };
+            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!(error = %e, "anthropic model list failed; using fallback catalog");
+                    return Ok(if models.is_empty() {
+                        anthropic_fallback_catalog()
+                    } else {
+                        models
+                    });
+                }
+            };
+
+            let page: AnthropicModelsPage = match serde_json::from_value(json) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            for item in page.data {
+                if item.id.trim().is_empty() {
+                    continue;
+                }
+                let mut info =
+                    anthropic_model(item.id.trim(), item.display_name.as_deref().unwrap_or(""));
+                if let Some(ctx_len) = item.max_input_tokens {
+                    info.context_window = ctx_len;
+                }
+                if let Some(max_out) = item.max_tokens {
+                    info.max_output_tokens = max_out;
+                }
+                models.push(info);
+            }
+            if !page.has_more {
+                break;
+            }
+            match page.last_id {
+                Some(id) if !id.is_empty() => after_id = Some(id),
+                _ => break,
+            }
+        }
+
+        if models.is_empty() {
+            Ok(anthropic_fallback_catalog())
+        } else {
+            Ok(models)
+        }
+    }
+
+    async fn stream_chat(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<PartStream, ProviderError> {
+        let url = join_url(&self.base_url.url, "messages");
+        let headers = self.build_headers(true)?;
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+
+        let opts = RequestOptions::default();
+        let body = self.build_request_body(&req, opts);
+        let resp = match send_request(
+            || {
+                self.stream_client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(&body)
+            },
+            &ctx,
+            &cancel,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(ProviderError::Http {
+                status: 400,
+                ref message,
+            }) => {
+                let lower = message.to_ascii_lowercase();
+                let mut retry_opts = opts;
+                let mut changed = false;
+                if lower.contains("temperature") {
+                    retry_opts.allow_temperature = false;
+                    changed = true;
+                }
+                if lower.contains("top_p") {
+                    retry_opts.allow_top_p = false;
+                    changed = true;
+                }
+                if lower.contains("thinking") || lower.contains("budget_tokens") {
+                    retry_opts.allow_thinking = false;
+                    changed = true;
+                }
+                if !changed {
+                    return Err(ProviderError::Http {
+                        status: 400,
+                        message: message.clone(),
+                    });
+                }
+                let retry_body = self.build_request_body(&req, retry_opts);
+                send_request(
+                    || {
+                        self.stream_client
+                            .post(&url)
+                            .headers(headers.clone())
+                            .json(&retry_body)
+                    },
+                    &ctx,
+                    &cancel,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
+        let decoder = AnthropicSseDecoder::new(self.api_key.clone());
+        Ok(drive_sse(
+            bytes,
+            decoder,
+            cancel,
+            self.idle_timeout,
+            self.label(),
+        ))
+    }
+
+    async fn health_check(&self) -> Result<bool, ProviderError> {
+        let headers = self.build_headers(false)?;
+        let url = format!("{}?limit=1", join_url(&self.base_url.url, "models"));
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
+            Ok(_) => Ok(true),
+            Err(ProviderError::Network(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire deserialization & SSE decoder
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModelsPage {
+    #[serde(default)]
+    data: Vec<AnthropicModelItem>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    last_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModelItem {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    max_input_tokens: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireAnthropicUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+}
+
+enum ActiveBlock {
+    Text,
+    Thinking {
+        text: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        json_buf: String,
+    },
+    Ignored,
+}
+
+struct AnthropicSseDecoder {
+    secret: Option<SecretKey>,
+    blocks: HashMap<usize, ActiveBlock>,
+    thinking_blocks: Vec<Value>,
+    attached_replay_state: bool,
+    emitted_tool_calls: bool,
+    base_input_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    saw_usage: bool,
+    stop_reason: Option<FinishReason>,
+    saw_message_stop: bool,
+}
+
+impl AnthropicSseDecoder {
+    fn new(secret: Option<SecretKey>) -> Self {
+        Self {
+            secret,
+            blocks: HashMap::new(),
+            thinking_blocks: Vec::new(),
+            attached_replay_state: false,
+            emitted_tool_calls: false,
+            base_input_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            saw_usage: false,
+            stop_reason: None,
+            saw_message_stop: false,
+        }
+    }
+
+    fn apply_usage(&mut self, usage: &WireAnthropicUsage) {
+        self.saw_usage = true;
+        if let Some(v) = usage.input_tokens {
+            self.base_input_tokens = v;
+        }
+        if let Some(v) = usage.cache_creation_input_tokens {
+            self.cache_creation_tokens = v;
+        }
+        if let Some(v) = usage.cache_read_input_tokens {
+            self.cache_read_tokens = v;
+        }
+        if let Some(v) = usage.output_tokens {
+            self.output_tokens = v;
+        }
+    }
+
+    fn current_usage(&self) -> TokenUsage {
+        // Anthropic excludes cache_read and cache_creation from `input_tokens`;
+        // `shale-core` pricing expects `input_tokens` to be total input inclusive of cache.
+        let total_input = self
+            .base_input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens);
+        TokenUsage {
+            input_tokens: total_input,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: 0,
+            cached_tokens: self.cache_read_tokens,
+        }
+    }
+
+    fn map_stop_reason(reason: &str) -> FinishReason {
+        match reason {
+            "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
+            "max_tokens" => FinishReason::Length,
+            "tool_use" => FinishReason::ToolCalls,
+            "refusal" => FinishReason::ContentFilter,
+            other => FinishReason::Other(other.to_owned()),
+        }
+    }
+}
+
+impl SseDecoder for AnthropicSseDecoder {
+    fn on_event(
+        &mut self,
+        event: SseEvent,
+        out: &mut VecDeque<StreamPart>,
+    ) -> Result<crate::http::Flow, ProviderError> {
+        let data = event.data.trim();
+        if data.is_empty() {
+            return Ok(crate::http::Flow::Continue);
+        }
+        let val: Value = serde_json::from_str(data).map_err(|e| {
+            ProviderError::Protocol(format!(
+                "Anthropic: malformed SSE JSON ({})",
+                redact(&e.to_string(), self.secret.as_ref())
+            ))
+        })?;
+
+        let event_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event.event.as_deref())
+            .unwrap_or("");
+
+        match event_type {
+            "ping" => {}
+            "message_start" => {
+                if let Some(usage_val) = val.get("message").and_then(|m| m.get("usage"))
+                    && let Ok(usage) =
+                        serde_json::from_value::<WireAnthropicUsage>(usage_val.clone())
+                {
+                    self.apply_usage(&usage);
+                }
+            }
+            "content_block_start" => {
+                let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let cb = val.get("content_block").and_then(Value::as_object);
+                let cb_type = cb
+                    .and_then(|o| o.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let block = match cb_type {
+                    "text" => {
+                        if let Some(t) = cb.and_then(|o| o.get("text")).and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            out.push_back(StreamPart::Text(t.to_owned()));
+                        }
+                        ActiveBlock::Text
+                    }
+                    "thinking" => {
+                        let initial = cb
+                            .and_then(|o| o.get("thinking"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let signature = cb
+                            .and_then(|o| o.get("signature"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !initial.is_empty() {
+                            out.push_back(StreamPart::Reasoning(initial.clone()));
+                        }
+                        ActiveBlock::Thinking {
+                            text: initial,
+                            signature,
+                        }
+                    }
+                    "redacted_thinking" => {
+                        let data = cb
+                            .and_then(|o| o.get("data"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        ActiveBlock::RedactedThinking { data }
+                    }
+                    "tool_use" => {
+                        let id = cb
+                            .and_then(|o| o.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = cb
+                            .and_then(|o| o.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        ActiveBlock::ToolUse {
+                            id,
+                            name,
+                            json_buf: String::new(),
+                        }
+                    }
+                    _ => ActiveBlock::Ignored,
+                };
+                self.blocks.insert(index, block);
+            }
+            "content_block_delta" => {
+                let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(delta) = val.get("delta").and_then(Value::as_object) else {
+                    return Ok(crate::http::Flow::Continue);
+                };
+                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                match delta_type {
+                    "text_delta" => {
+                        if let Some(t) = delta.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            out.push_back(StreamPart::Text(t.to_owned()));
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            if let Some(ActiveBlock::Thinking { text, .. }) =
+                                self.blocks.get_mut(&index)
+                            {
+                                text.push_str(t);
+                            }
+                            out.push_back(StreamPart::Reasoning(t.to_owned()));
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && let Some(ActiveBlock::Thinking { signature, .. }) =
+                                self.blocks.get_mut(&index)
+                        {
+                            signature.push_str(sig);
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(ActiveBlock::ToolUse { json_buf, .. }) =
+                                self.blocks.get_mut(&index)
+                        {
+                            json_buf.push_str(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(block) = self.blocks.remove(&index) {
+                    match block {
+                        ActiveBlock::Thinking { text, signature } => {
+                            if !signature.is_empty() {
+                                self.thinking_blocks.push(json!({
+                                    "type": "thinking",
+                                    "thinking": text,
+                                    "signature": signature,
+                                }));
+                            }
+                        }
+                        ActiveBlock::RedactedThinking { data } => {
+                            if !data.is_empty() {
+                                self.thinking_blocks.push(json!({
+                                    "type": "redacted_thinking",
+                                    "data": data,
+                                }));
+                            }
+                        }
+                        ActiveBlock::ToolUse { id, name, json_buf } => {
+                            let arguments = if json_buf.trim().is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str::<Value>(&json_buf)
+                                    .unwrap_or(Value::String(json_buf))
+                            };
+                            let provider_state = if !self.attached_replay_state
+                                && !self.thinking_blocks.is_empty()
+                            {
+                                self.attached_replay_state = true;
+                                Some(json!({ "thinking_blocks": self.thinking_blocks }))
+                            } else {
+                                None
+                            };
+                            let provider_call_id = if id.is_empty() {
+                                format!("shale_call_{index}")
+                            } else {
+                                id
+                            };
+                            self.emitted_tool_calls = true;
+                            out.push_back(StreamPart::ToolCall {
+                                provider_call_id,
+                                name,
+                                arguments,
+                                provider_state,
+                            });
+                        }
+                        ActiveBlock::Text | ActiveBlock::Ignored => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = val
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(Self::map_stop_reason(reason));
+                }
+                if let Some(usage_val) = val.get("usage")
+                    && let Ok(usage) =
+                        serde_json::from_value::<WireAnthropicUsage>(usage_val.clone())
+                {
+                    self.apply_usage(&usage);
+                }
+            }
+            "message_stop" => {
+                self.saw_message_stop = true;
+                if self.saw_usage {
+                    out.push_back(StreamPart::Usage(self.current_usage()));
+                }
+                let reason = if self.emitted_tool_calls {
+                    FinishReason::ToolCalls
+                } else {
+                    self.stop_reason.take().unwrap_or(FinishReason::Stop)
+                };
+                out.push_back(StreamPart::Finish(reason));
+                return Ok(crate::http::Flow::Done);
+            }
+            "error" => {
+                let err_obj = val.get("error").and_then(Value::as_object);
+                let err_type = err_obj
+                    .and_then(|o| o.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_error");
+                let err_msg = err_obj
+                    .and_then(|o| o.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Anthropic stream error");
+                let clean = redact(err_msg, self.secret.as_ref());
+                return Err(match err_type {
+                    "authentication_error" | "permission_error" => ProviderError::Auth {
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    "rate_limit_error" => ProviderError::RateLimit {
+                        retry_after_secs: None,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    "overloaded_error" => ProviderError::Http {
+                        status: 529,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    "invalid_request_error" => ProviderError::Http {
+                        status: 400,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    "not_found_error" => ProviderError::Http {
+                        status: 404,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    "request_too_large" => ProviderError::Http {
+                        status: 413,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                    _ => ProviderError::Http {
+                        status: 500,
+                        message: format!("Anthropic: {clean}"),
+                    },
+                });
+            }
+            _ => {}
+        }
+
+        Ok(crate::http::Flow::Continue)
+    }
+
+    fn on_eof(&mut self, _out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
+        if self.saw_message_stop {
+            Ok(())
+        } else {
+            Err(ProviderError::Truncated(
+                "Anthropic: stream ended before message_stop".into(),
+            ))
+        }
+    }
+}

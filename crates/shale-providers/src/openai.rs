@@ -1,0 +1,947 @@
+//! OpenAI and OpenAI-compatible provider client.
+//!
+//! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (with `/v1`
+//! path normalization and `/api/tags` model discovery), and `LmStudio`.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use shale_core::provider::{
+    ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
+    default_model_pricing,
+};
+use shale_core::tree::{Message, Role};
+use tokio_util::sync::CancellationToken;
+
+use crate::catalog::{is_openai_chat_model, is_openai_reasoning_model, local_model, openai_meta};
+use crate::convert::{
+    assistant_has_payload, attachment_text, call_id, inline_image, object_schema, system_text,
+    tool_result,
+};
+use crate::error::{ProviderError, redact};
+use crate::http::{
+    BaseUrl, CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, METADATA_TIMEOUT, ReqCtx, SseDecoder,
+    build_client, byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header,
+    validate_base_url,
+};
+use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
+use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
+use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+
+/// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
+pub struct OpenAiProvider {
+    kind: ProviderKind,
+    base_url: BaseUrl,
+    api_key: Option<SecretKey>,
+    stream_client: reqwest::Client,
+    meta_client: reqwest::Client,
+    idle_timeout: Duration,
+}
+
+impl OpenAiProvider {
+    /// Constructs a validated client from [`ProviderConfig`] and an optional [`SecretKey`].
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
+    /// violates the HTTPS policy, or if `kind` is not an OpenAI-family provider.
+    pub fn new(config: &ProviderConfig, api_key: Option<SecretKey>) -> Result<Self, ProviderError> {
+        if !matches!(
+            config.kind,
+            ProviderKind::OpenAi
+                | ProviderKind::OpenRouter
+                | ProviderKind::OpenAiCompatible
+                | ProviderKind::Ollama
+                | ProviderKind::LmStudio
+        ) {
+            return Err(ProviderError::InvalidConfig(format!(
+                "{} is not an OpenAI-compatible provider",
+                config.kind.display_name()
+            )));
+        }
+        let api_key = api_key.filter(|k| !k.is_empty());
+        let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let bypass_proxy = config.kind.is_local() || base_url.bypass_proxy();
+        let stream_client = build_client(bypass_proxy, None, CONNECT_TIMEOUT)?;
+        let meta_client = build_client(bypass_proxy, Some(METADATA_TIMEOUT), CONNECT_TIMEOUT)?;
+        Ok(Self {
+            kind: config.kind,
+            base_url,
+            api_key,
+            stream_client,
+            meta_client,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        })
+    }
+
+    /// Overrides the per-chunk stream idle timeout (primarily for tests).
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    fn label(&self) -> &'static str {
+        self.kind.display_name()
+    }
+
+    /// Normalized OpenAI-compatible API base (appends `/v1` for Ollama when absent).
+    fn api_base(&self) -> String {
+        let base = self.base_url.url.trim_end_matches('/');
+        if self.kind == ProviderKind::Ollama && !base.ends_with("/v1") {
+            format!("{base}/v1")
+        } else {
+            base.to_owned()
+        }
+    }
+
+    /// Ollama native root URL (strips trailing `/v1` if configured).
+    fn ollama_root(&self) -> String {
+        self.base_url
+            .url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_owned()
+    }
+
+    fn require_key_if_needed(&self, for_model_list: bool) -> Result<(), ProviderError> {
+        let needs_key = match self.kind {
+            ProviderKind::OpenAi => true,
+            ProviderKind::OpenRouter => !for_model_list,
+            ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::LmStudio => false,
+            _ => true,
+        };
+        if needs_key && self.api_key.is_none() {
+            return Err(ProviderError::Auth {
+                message: format!("{}: API key is not configured", self.label()),
+            });
+        }
+        Ok(())
+    }
+
+    fn build_headers(&self, accept_sse: bool) -> Result<HeaderMap, ProviderError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if accept_sse {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        }
+        if let Some(key) = &self.api_key {
+            let hv = sensitive_header("Bearer ", key, self.label())?;
+            headers.insert(AUTHORIZATION, hv);
+        }
+        if self.kind == ProviderKind::OpenRouter {
+            headers.insert(
+                HeaderName::from_static("http-referer"),
+                HeaderValue::from_static("https://github.com/nkmohit/shale"),
+            );
+            headers.insert(
+                HeaderName::from_static("x-title"),
+                HeaderValue::from_static("Shale"),
+            );
+        }
+        Ok(headers)
+    }
+
+    fn build_request_body(&self, req: &ChatRequest, include_stream_options: bool) -> Value {
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(req.model.clone()));
+        body.insert("stream".into(), Value::Bool(true));
+        if include_stream_options {
+            body.insert("stream_options".into(), json!({ "include_usage": true }));
+        }
+
+        let messages = serialize_messages(req);
+        body.insert("messages".into(), Value::Array(messages));
+
+        let is_reasoning_family =
+            self.kind == ProviderKind::OpenAi && is_openai_reasoning_model(&req.model);
+
+        if is_reasoning_family {
+            if let Some(max_tokens) = req.params.max_tokens {
+                body.insert("max_completion_tokens".into(), json!(max_tokens));
+            }
+            if let Some(effort) = req.params.reasoning_effort {
+                body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+            }
+        } else {
+            if let Some(temp) = req.params.temperature {
+                body.insert("temperature".into(), json!(temp));
+            }
+            if let Some(top_p) = req.params.top_p {
+                body.insert("top_p".into(), json!(top_p));
+            }
+            if let Some(max_tokens) = req.params.max_tokens {
+                body.insert("max_tokens".into(), json!(max_tokens));
+            }
+            if let Some(effort) = req.params.reasoning_effort {
+                body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+            }
+        }
+
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .wire_tools()
+                .map(|(wire_name, spec)| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": wire_name,
+                            "description": spec.description,
+                            "parameters": object_schema(&spec.input_schema),
+                        }
+                    })
+                })
+                .collect();
+            body.insert("tools".into(), Value::Array(tools));
+        }
+
+        Value::Object(body)
+    }
+}
+
+fn serialize_messages(req: &ChatRequest) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(sys) = system_text(&req.params, &req.messages) {
+        out.push(json!({ "role": "system", "content": sys }));
+    }
+
+    for msg in &req.messages {
+        match msg.role {
+            Role::System | Role::Tool => {}
+            Role::User => {
+                out.push(serialize_user_message(msg));
+            }
+            Role::Assistant => {
+                if !assistant_has_payload(msg) {
+                    continue;
+                }
+                if msg.tool_calls.is_empty() {
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": msg.content,
+                    }));
+                } else {
+                    let calls: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                            let args_str = match &tc.arguments {
+                                Value::String(s) => s.clone(),
+                                other => {
+                                    serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned())
+                                }
+                            };
+                            json!({
+                                "id": call_id(tc),
+                                "type": "function",
+                                "function": {
+                                    "name": wire_name,
+                                    "arguments": args_str,
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if msg.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(msg.content.clone())
+                    };
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": calls,
+                    }));
+                    for tc in &msg.tool_calls {
+                        let (result_text, _is_err) = tool_result(tc);
+                        out.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id(tc),
+                            "content": result_text,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn serialize_user_message(msg: &Message) -> Value {
+    let images: Vec<_> = msg.attachments.iter().filter_map(inline_image).collect();
+    let mut text = msg.content.clone();
+    for att in &msg.attachments {
+        if let Some(inlined) = attachment_text(att) {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&inlined);
+        }
+    }
+    if images.is_empty() {
+        return json!({ "role": "user", "content": text });
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    for img in images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+            }
+        }));
+    }
+    json!({ "role": "user", "content": parts })
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.require_key_if_needed(true)?;
+        let headers = self.build_headers(false)?;
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+
+        if self.kind == ProviderKind::Ollama {
+            let tags_url = join_url(&self.ollama_root(), "api/tags");
+            if let Ok(json) = get_json(
+                || self.meta_client.get(&tags_url).headers(headers.clone()),
+                &ctx,
+            )
+            .await
+            {
+                return Ok(parse_ollama_tags(&json));
+            }
+        }
+
+        let url = join_url(&self.api_base(), "models");
+        let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
+        Ok(match self.kind {
+            ProviderKind::OpenAi => parse_openai_models(&json),
+            ProviderKind::OpenRouter => parse_openrouter_models(&json),
+            ProviderKind::LmStudio => parse_lm_studio_models(&json),
+            ProviderKind::Ollama => parse_ollama_v1_models(&json),
+            _ => parse_compat_models(self.kind, &json),
+        })
+    }
+
+    async fn stream_chat(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<PartStream, ProviderError> {
+        self.require_key_if_needed(false)?;
+        let url = join_url(&self.api_base(), "chat/completions");
+        let headers = self.build_headers(true)?;
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+
+        let body = self.build_request_body(&req, true);
+        let resp = match send_request(
+            || {
+                self.stream_client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(&body)
+            },
+            &ctx,
+            &cancel,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(ProviderError::Http {
+                status: 400,
+                ref message,
+            }) if message.to_ascii_lowercase().contains("stream_options") => {
+                let fallback_body = self.build_request_body(&req, false);
+                send_request(
+                    || {
+                        self.stream_client
+                            .post(&url)
+                            .headers(headers.clone())
+                            .json(&fallback_body)
+                    },
+                    &ctx,
+                    &cancel,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
+        let decoder = OpenAiSseDecoder::new(self.label(), self.api_key.clone());
+        Ok(drive_sse(
+            bytes,
+            decoder,
+            cancel,
+            self.idle_timeout,
+            self.label(),
+        ))
+    }
+
+    async fn health_check(&self) -> Result<bool, ProviderError> {
+        match self.list_models().await {
+            Ok(_) => Ok(true),
+            Err(ProviderError::Network(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire deserialization & SSE decoder
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ChunkEnvelope {
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    delta: Option<ChunkDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+struct PendingToolCall {
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[derive(Default)]
+struct ToolCallAccumulator {
+    calls: Vec<PendingToolCall>,
+    index_map: HashMap<usize, usize>,
+}
+
+impl ToolCallAccumulator {
+    fn push(&mut self, delta: WireToolCallDelta) {
+        let incoming_id = delta.id.filter(|s| !s.is_empty());
+        let slot = match delta.index {
+            Some(idx) => {
+                if let Some(&existing_slot) = self.index_map.get(&idx) {
+                    let existing_id = &self.calls[existing_slot].id;
+                    let is_new_call = matches!(
+                        (&incoming_id, existing_id.is_empty()),
+                        (Some(new_id), false) if new_id != existing_id
+                    );
+                    if is_new_call {
+                        let new_slot = self.calls.len();
+                        self.calls.push(PendingToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            args: String::new(),
+                        });
+                        self.index_map.insert(idx, new_slot);
+                        new_slot
+                    } else {
+                        existing_slot
+                    }
+                } else {
+                    let new_slot = self.calls.len();
+                    self.calls.push(PendingToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        args: String::new(),
+                    });
+                    self.index_map.insert(idx, new_slot);
+                    new_slot
+                }
+            }
+            None => {
+                if let Some(ref new_id) = incoming_id {
+                    if let Some(pos) = self.calls.iter().position(|c| c.id == *new_id) {
+                        pos
+                    } else {
+                        let new_slot = self.calls.len();
+                        self.calls.push(PendingToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            args: String::new(),
+                        });
+                        new_slot
+                    }
+                } else if self.calls.is_empty() {
+                    self.calls.push(PendingToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        args: String::new(),
+                    });
+                    0
+                } else {
+                    self.calls.len() - 1
+                }
+            }
+        };
+
+        let call = &mut self.calls[slot];
+        if let Some(id) = incoming_id
+            && call.id.is_empty()
+        {
+            call.id = id;
+        }
+        if let Some(func) = delta.function {
+            if let Some(name) = func.name
+                && !name.is_empty()
+            {
+                call.name = name;
+            }
+            if let Some(args) = func.arguments {
+                call.args.push_str(&args);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.calls
+            .iter()
+            .all(|c| c.name.is_empty() && c.args.is_empty())
+    }
+
+    fn drain_into(&mut self, out: &mut VecDeque<StreamPart>) -> bool {
+        let mut emitted = false;
+        for (idx, call) in self.calls.drain(..).enumerate() {
+            if call.name.is_empty() && call.args.is_empty() {
+                continue;
+            }
+            let provider_call_id = if call.id.is_empty() {
+                format!("shale_call_{idx}")
+            } else {
+                call.id
+            };
+            let arguments = if call.args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str::<Value>(&call.args).unwrap_or(Value::String(call.args))
+            };
+            out.push_back(StreamPart::ToolCall {
+                provider_call_id,
+                name: call.name,
+                arguments,
+                provider_state: None,
+            });
+            emitted = true;
+        }
+        self.index_map.clear();
+        emitted
+    }
+}
+
+struct OpenAiSseDecoder {
+    label: &'static str,
+    secret: Option<SecretKey>,
+    think: ThinkTagSplitter,
+    tool_calls: ToolCallAccumulator,
+    last_usage: Option<TokenUsage>,
+    finish_reason: Option<FinishReason>,
+    finished: bool,
+}
+
+impl OpenAiSseDecoder {
+    fn new(label: &'static str, secret: Option<SecretKey>) -> Self {
+        Self {
+            label,
+            secret,
+            think: ThinkTagSplitter::new(),
+            tool_calls: ToolCallAccumulator::default(),
+            last_usage: None,
+            finish_reason: None,
+            finished: false,
+        }
+    }
+
+    fn emit_think_segments(&mut self, segs: Vec<ThinkSegment>, out: &mut VecDeque<StreamPart>) {
+        for seg in segs {
+            match seg {
+                ThinkSegment::Text(t) if !t.is_empty() => out.push_back(StreamPart::Text(t)),
+                ThinkSegment::Reasoning(r) if !r.is_empty() => {
+                    out.push_back(StreamPart::Reasoning(r));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finalize(&mut self, out: &mut VecDeque<StreamPart>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let mut tail = Vec::new();
+        self.think.finish(&mut tail);
+        self.emit_think_segments(tail, out);
+
+        let had_tools = self.tool_calls.drain_into(out);
+        if let Some(usage) = self.last_usage.take() {
+            out.push_back(StreamPart::Usage(usage));
+        }
+        let reason = if had_tools {
+            FinishReason::ToolCalls
+        } else {
+            self.finish_reason.take().unwrap_or(FinishReason::Stop)
+        };
+        out.push_back(StreamPart::Finish(reason));
+    }
+}
+
+impl SseDecoder for OpenAiSseDecoder {
+    fn on_event(
+        &mut self,
+        event: SseEvent,
+        out: &mut VecDeque<StreamPart>,
+    ) -> Result<crate::http::Flow, ProviderError> {
+        let data = event.data.trim();
+        if data.is_empty() {
+            return Ok(crate::http::Flow::Continue);
+        }
+        if data == "[DONE]" {
+            self.finalize(out);
+            return Ok(crate::http::Flow::Done);
+        }
+
+        let chunk: ChunkEnvelope = serde_json::from_str(data).map_err(|e| {
+            ProviderError::Protocol(format!(
+                "{}: malformed SSE JSON chunk ({})",
+                self.label,
+                redact(&e.to_string(), self.secret.as_ref())
+            ))
+        })?;
+
+        if let Some(err_val) = chunk.error {
+            let msg = match &err_val {
+                Value::String(s) => s.clone(),
+                Value::Object(obj) => obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream stream error")
+                    .to_owned(),
+                _ => "upstream stream error".to_owned(),
+            };
+            let status = err_val
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok());
+            let clean = redact(&msg, self.secret.as_ref());
+            return Err(match status {
+                Some(401 | 403) => ProviderError::Auth {
+                    message: format!("{}: {clean}", self.label),
+                },
+                Some(429) => ProviderError::RateLimit {
+                    retry_after_secs: None,
+                    message: format!("{}: {clean}", self.label),
+                },
+                Some(code) => ProviderError::Http {
+                    status: code,
+                    message: format!("{}: {clean}", self.label),
+                },
+                None => ProviderError::Protocol(format!("{}: {clean}", self.label)),
+            });
+        }
+
+        if let Some(usage) = chunk.usage {
+            self.last_usage = Some(TokenUsage {
+                input_tokens: usage.prompt_tokens.unwrap_or(0),
+                output_tokens: usage.completion_tokens.unwrap_or(0),
+                reasoning_tokens: usage
+                    .completion_tokens_details
+                    .and_then(|d| d.reasoning_tokens)
+                    .unwrap_or(0),
+                cached_tokens: usage
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .unwrap_or(0),
+            });
+        }
+
+        if let Some(choice) = chunk.choices.into_iter().next() {
+            if let Some(delta) = choice.delta {
+                let explicit_reasoning = delta
+                    .reasoning_content
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+                if let Some(r) = explicit_reasoning {
+                    out.push_back(StreamPart::Reasoning(r));
+                }
+                if let Some(content) = delta.content
+                    && !content.is_empty()
+                {
+                    let mut segs = Vec::new();
+                    self.think.push(&content, &mut segs);
+                    self.emit_think_segments(segs, out);
+                }
+                if let Some(calls) = delta.tool_calls {
+                    for tc in calls {
+                        self.tool_calls.push(tc);
+                    }
+                }
+            }
+            if let Some(reason) = choice.finish_reason
+                && !reason.is_empty()
+            {
+                if reason == "error" {
+                    return Err(ProviderError::Protocol(format!(
+                        "{}: stream terminated with error finish_reason",
+                        self.label
+                    )));
+                }
+                self.finish_reason = Some(FinishReason::from_openai(&reason));
+            }
+        }
+
+        Ok(crate::http::Flow::Continue)
+    }
+
+    fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
+        if self.finish_reason.is_none() && self.tool_calls.is_empty() {
+            let mut tail = Vec::new();
+            self.think.finish(&mut tail);
+            self.emit_think_segments(tail, out);
+            return Err(ProviderError::Truncated(format!(
+                "{}: stream ended before completion",
+                self.label
+            )));
+        }
+        self.finalize(out);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model-list parsers
+// ---------------------------------------------------------------------------
+
+fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models: Vec<ModelInfo> = items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            if !is_openai_chat_model(id) {
+                return None;
+            }
+            let m = openai_meta(id);
+            Some(ModelInfo {
+                id: id.to_owned(),
+                provider_kind: ProviderKind::OpenAi,
+                display_name: id.to_owned(),
+                context_window: m.context_window,
+                max_output_tokens: m.max_output_tokens,
+                supports_vision: m.vision,
+                supports_tools: true,
+                supports_reasoning: m.reasoning,
+                pricing: default_model_pricing(id),
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models
+}
+
+fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let context_window = item
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(128_000);
+            let max_output_tokens = item
+                .get("top_provider")
+                .and_then(|tp| tp.get("max_completion_tokens"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or_else(|| context_window.min(16_384));
+            let supports_vision = item
+                .get("architecture")
+                .and_then(|a| a.get("input_modalities"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+                });
+            let supported_params = item.get("supported_parameters").and_then(Value::as_array);
+            let supports_tools = supported_params
+                .is_none_or(|arr| arr.iter().any(|p| p.as_str().is_some_and(|s| s == "tools")));
+            let supports_reasoning = supported_params.is_some_and(|arr| {
+                arr.iter().any(|p| {
+                    p.as_str()
+                        .is_some_and(|s| s == "reasoning" || s == "include_reasoning")
+                })
+            });
+            let pricing =
+                parse_openrouter_pricing(item.get("pricing")).or_else(|| default_model_pricing(id));
+            Some(ModelInfo {
+                id: id.to_owned(),
+                provider_kind: ProviderKind::OpenRouter,
+                display_name,
+                context_window,
+                max_output_tokens,
+                supports_vision,
+                supports_tools,
+                supports_reasoning,
+                pricing,
+            })
+        })
+        .collect()
+}
+
+/// Converts OpenRouter per-token USD pricing strings into per-million-token [`ModelPricing`].
+fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
+    let obj = pricing?.as_object()?;
+    let parse_per_million = |field: &str| -> Option<f64> {
+        let val = obj.get(field)?;
+        let per_token = match val {
+            Value::String(s) => s.trim().parse::<f64>().ok()?,
+            Value::Number(n) => n.as_f64()?,
+            _ => return None,
+        };
+        if !per_token.is_finite() || per_token < 0.0 {
+            return None;
+        }
+        Some(per_token * 1_000_000.0)
+    };
+    let input = parse_per_million("prompt")?;
+    let output = parse_per_million("completion")?;
+    let cached = parse_per_million("input_cache_read");
+    Some(ModelPricing {
+        input_per_million_usd: input,
+        output_per_million_usd: output,
+        cached_input_per_million_usd: cached,
+    })
+}
+
+fn parse_ollama_v1_models(json: &Value) -> Vec<ModelInfo> {
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() || id.to_ascii_lowercase().contains("embed") {
+                return None;
+            }
+            Some(local_model(ProviderKind::Ollama, id, None))
+        })
+        .collect()
+}
+
+fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let m = openai_meta(id);
+            Some(ModelInfo {
+                id: id.to_owned(),
+                provider_kind: kind,
+                display_name: id.to_owned(),
+                context_window: m.context_window,
+                max_output_tokens: m.max_output_tokens,
+                supports_vision: m.vision,
+                supports_tools: true,
+                supports_reasoning: m.reasoning,
+                pricing: default_model_pricing(id),
+            })
+        })
+        .collect()
+}

@@ -1,0 +1,347 @@
+//! Frame-coalesced stream batcher and latency/cost tracker.
+//!
+//! Rapid `StreamPart::Text` and `StreamPart::Reasoning` chunks are buffered and
+//! emitted at most once per configurable window (default **8 ms**, matching a
+//! 120 Hz frame budget). Non-text events (`ToolCall`, `Usage`, `Finish`, or
+//! errors) flush any buffered text immediately so ordering is preserved and no
+//! characters are ever dropped.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use futures::{Stream, StreamExt};
+use serde_json::Value;
+use shale_core::provider::{
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+};
+
+use crate::error::ProviderError;
+use crate::traits::{FinishReason, PartStream, StreamPart};
+
+/// Default coalescing window (8 ms) aligned to a 120 Hz display vsync budget.
+pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(8);
+
+/// Configuration for [`coalesce_stream`].
+#[derive(Debug, Clone)]
+pub struct CoalesceConfig {
+    /// Maximum delay before flushing buffered text/reasoning deltas.
+    pub window: Duration,
+    /// Provider kind used for default cost estimation.
+    pub provider_kind: ProviderKind,
+    /// Model identifier used for default cost estimation.
+    pub model_id: String,
+    /// Optional explicit pricing (e.g. from OpenRouter's live catalog) overriding
+    /// the static table in `shale-core`.
+    pub pricing: Option<ModelPricing>,
+    /// Monotonic timestamp when the request was initiated (for TTFT / total_ms).
+    pub started_at: Instant,
+}
+
+impl CoalesceConfig {
+    /// Creates a config with [`DEFAULT_COALESCE_WINDOW`] and `started_at = Instant::now()`.
+    #[must_use]
+    pub fn new(provider_kind: ProviderKind, model_id: impl Into<String>) -> Self {
+        Self {
+            window: DEFAULT_COALESCE_WINDOW,
+            provider_kind,
+            model_id: model_id.into(),
+            pricing: None,
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Sets the coalescing window duration.
+    #[must_use]
+    pub const fn with_window(mut self, window: Duration) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Sets an explicit pricing override.
+    #[must_use]
+    pub const fn with_pricing(mut self, pricing: Option<ModelPricing>) -> Self {
+        self.pricing = pricing;
+        self
+    }
+
+    /// Sets the request start timestamp used to compute TTFT and total duration.
+    #[must_use]
+    pub const fn with_started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = started_at;
+        self
+    }
+}
+
+/// One coalesced batch of text and/or reasoning deltas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedDelta {
+    /// Concatenated visible text deltas (may be empty if only reasoning arrived).
+    pub text: String,
+    /// Concatenated reasoning deltas, if any arrived in this window.
+    pub reasoning: Option<String>,
+}
+
+/// Final summary produced when a coalesced stream completes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamSummary {
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
+    pub latency: ResponseLatency,
+    pub cost_usd: Option<f64>,
+}
+
+/// Output items produced by [`coalesce_stream`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoalescedEvent {
+    /// A coalesced batch of text and/or reasoning deltas.
+    Delta(CoalescedDelta),
+    /// A complete tool call (flushed immediately after any preceding text).
+    ToolCall {
+        provider_call_id: String,
+        name: String,
+        arguments: Value,
+        provider_state: Option<Value>,
+    },
+    /// Token usage update (flushed immediately after any preceding text).
+    Usage(TokenUsage),
+    /// Stream completion with final usage, latency, and estimated USD cost.
+    Finished(StreamSummary),
+}
+
+/// Boxed stream of [`CoalescedEvent`] items.
+pub type CoalescedStream =
+    Pin<Box<dyn Stream<Item = Result<CoalescedEvent, ProviderError>> + Send>>;
+
+struct CoalesceState {
+    inner: PartStream,
+    config: CoalesceConfig,
+    pending_text: String,
+    pending_reasoning: String,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    timer_active: bool,
+    ttft_ms: Option<u64>,
+    last_usage: Option<TokenUsage>,
+    ready: VecDeque<Result<CoalescedEvent, ProviderError>>,
+    done: bool,
+}
+
+impl CoalesceState {
+    fn has_pending(&self) -> bool {
+        !self.pending_text.is_empty() || !self.pending_reasoning.is_empty()
+    }
+
+    fn record_first_token(&mut self) {
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = Some(self.config.started_at.elapsed().as_millis() as u64);
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        self.timer_active = false;
+        if !self.has_pending() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        let reasoning = if self.pending_reasoning.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending_reasoning))
+        };
+        self.ready
+            .push_back(Ok(CoalescedEvent::Delta(CoalescedDelta {
+                text,
+                reasoning,
+            })));
+    }
+
+    fn arm_timer_if_needed(&mut self) {
+        if !self.has_pending() {
+            return;
+        }
+        if self.config.window.is_zero() {
+            self.flush_pending();
+        } else if !self.timer_active {
+            self.timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + self.config.window);
+            self.timer_active = true;
+        }
+    }
+
+    fn estimate_cost(&self, usage: Option<TokenUsage>) -> Option<f64> {
+        let usage = usage?;
+        if let Some(pricing) = self.config.pricing {
+            Some(pricing.estimate_cost_usd(&usage))
+        } else {
+            estimate_cost_for_model(self.config.provider_kind, &self.config.model_id, &usage)
+        }
+    }
+
+    fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
+        match item {
+            Some(Ok(StreamPart::Text(s))) => {
+                if !s.is_empty() {
+                    self.record_first_token();
+                    self.pending_text.push_str(&s);
+                    self.arm_timer_if_needed();
+                }
+            }
+            Some(Ok(StreamPart::Reasoning(s))) => {
+                if !s.is_empty() {
+                    self.record_first_token();
+                    self.pending_reasoning.push_str(&s);
+                    self.arm_timer_if_needed();
+                }
+            }
+            Some(Ok(StreamPart::ToolCall {
+                provider_call_id,
+                name,
+                arguments,
+                provider_state,
+            })) => {
+                self.record_first_token();
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::ToolCall {
+                    provider_call_id,
+                    name,
+                    arguments,
+                    provider_state,
+                }));
+            }
+            Some(Ok(StreamPart::Usage(usage))) => {
+                self.flush_pending();
+                self.last_usage = Some(usage);
+                self.ready.push_back(Ok(CoalescedEvent::Usage(usage)));
+            }
+            Some(Ok(StreamPart::Finish(reason))) => {
+                self.flush_pending();
+                let total_ms = self.config.started_at.elapsed().as_millis() as u64;
+                let ttft_ms = self.ttft_ms.unwrap_or(total_ms).min(total_ms);
+                let output_tokens = self.last_usage.map_or(0, |u| u.output_tokens);
+                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+                let cost_usd = self.estimate_cost(self.last_usage);
+                self.ready
+                    .push_back(Ok(CoalescedEvent::Finished(StreamSummary {
+                        finish_reason: reason,
+                        usage: self.last_usage,
+                        latency,
+                        cost_usd,
+                    })));
+                self.done = true;
+            }
+            Some(Err(err)) => {
+                self.flush_pending();
+                self.ready.push_back(Err(err));
+                self.done = true;
+            }
+            None => {
+                self.flush_pending();
+                self.done = true;
+            }
+        }
+    }
+}
+
+/// Wraps a [`PartStream`] in a frame-coalescing batcher that computes exact
+/// [`ResponseLatency`] and `cost_usd`.
+pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedStream {
+    let state = CoalesceState {
+        inner,
+        config,
+        pending_text: String::new(),
+        pending_reasoning: String::new(),
+        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        timer_active: false,
+        ttft_ms: None,
+        last_usage: None,
+        ready: VecDeque::new(),
+        done: false,
+    };
+
+    Box::pin(futures::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(ev) = st.ready.pop_front() {
+                return Some((ev, st));
+            }
+            if st.done {
+                return None;
+            }
+            if st.timer_active {
+                tokio::select! {
+                    biased;
+                    () = &mut st.timer => {
+                        st.flush_pending();
+                    }
+                    item = st.inner.next() => {
+                        st.handle_item(item);
+                    }
+                }
+            } else {
+                let item = st.inner.next().await;
+                st.handle_item(item);
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn flushes_immediately_before_tool_call_and_computes_metrics() {
+        let parts: Vec<Result<StreamPart, ProviderError>> = vec![
+            Ok(StreamPart::Reasoning("think ".into())),
+            Ok(StreamPart::Reasoning("more".into())),
+            Ok(StreamPart::Text("Hello ".into())),
+            Ok(StreamPart::Text("world".into())),
+            Ok(StreamPart::ToolCall {
+                provider_call_id: "call_1".into(),
+                name: "fs__read".into(),
+                arguments: json!({"path": "a.txt"}),
+                provider_state: None,
+            }),
+            Ok(StreamPart::Usage(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                reasoning_tokens: 100,
+                cached_tokens: 0,
+            })),
+            Ok(StreamPart::Finish(FinishReason::ToolCalls)),
+        ];
+        let stream: PartStream = Box::pin(futures::stream::iter(parts));
+        let cfg = CoalesceConfig::new(ProviderKind::OpenAi, "gpt-4.1")
+            .with_window(Duration::from_millis(50));
+        let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0],
+            CoalescedEvent::Delta(CoalescedDelta {
+                text: "Hello world".into(),
+                reasoning: Some("think more".into()),
+            })
+        );
+        assert!(matches!(events[1], CoalescedEvent::ToolCall { .. }));
+        assert!(matches!(events[2], CoalescedEvent::Usage(_)));
+        match &events[3] {
+            CoalescedEvent::Finished(summary) => {
+                assert_eq!(summary.finish_reason, FinishReason::ToolCalls);
+                assert_eq!(summary.usage.unwrap().output_tokens, 500);
+                // gpt-4.1: $2/1M input + $8/1M output => 0.002 + 0.004 = 0.006
+                let cost = summary.cost_usd.unwrap();
+                assert!((cost - 0.006).abs() < 1e-9, "cost={cost}");
+                assert!(summary.latency.tokens_per_sec > 0.0);
+                assert!(summary.latency.ttft_ms <= summary.latency.total_ms);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}

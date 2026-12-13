@@ -1,0 +1,170 @@
+//! Unified provider trait, request, and streaming part types.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use futures::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use shale_core::mcp::McpToolSpec;
+use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
+use shale_core::tree::Message;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::ProviderError;
+use crate::tool_names::{ToolNameMap, ToolRef};
+
+/// Boxed stream of provider parts returned by [`LlmProvider::stream_chat`].
+pub type PartStream = Pin<Box<dyn Stream<Item = Result<StreamPart, ProviderError>> + Send>>;
+
+/// Why the model stopped generating.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// Natural end of turn or stop sequence.
+    Stop,
+    /// Output token limit reached (response is truncated).
+    Length,
+    /// The model requested one or more tool calls.
+    ToolCalls,
+    /// Output blocked by a provider safety/content filter.
+    ContentFilter,
+    /// Any other provider-specific reason.
+    Other(String),
+}
+
+impl FinishReason {
+    /// Maps an OpenAI-style `finish_reason` string.
+    #[must_use]
+    pub fn from_openai(reason: &str) -> Self {
+        match reason {
+            "stop" | "end_turn" | "eos" => Self::Stop,
+            "length" | "max_tokens" => Self::Length,
+            "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
+            "content_filter" | "safety" => Self::ContentFilter,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// One incremental unit of a streamed model response.
+///
+/// Providers emit zero or more `Text`/`Reasoning`/`ToolCall` parts, then an
+/// optional `Usage`, then exactly one `Finish` as the final item of a
+/// successful stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamPart {
+    /// Visible answer text delta.
+    Text(String),
+    /// Reasoning / thinking text delta.
+    Reasoning(String),
+    /// A complete tool call.
+    ///
+    /// `name` is the provider wire name; resolve it with
+    /// [`ChatRequest::resolve_tool`] / [`ToolNameMap::resolve`]. `arguments`
+    /// is the parsed JSON object; if the model produced invalid JSON it is a
+    /// [`Value::String`] holding the raw text so the engine can return a
+    /// tool-error result instead of executing. `provider_state` carries opaque
+    /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`).
+    ToolCall {
+        provider_call_id: String,
+        name: String,
+        arguments: Value,
+        provider_state: Option<Value>,
+    },
+    /// Final (cumulative) token usage.
+    Usage(TokenUsage),
+    /// End of the response.
+    Finish(FinishReason),
+}
+
+/// A provider-agnostic chat completion request.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    /// Model identifier as understood by the provider.
+    pub model: String,
+    /// Conversation history (active path), oldest first.
+    pub messages: Vec<Message>,
+    /// Sampling and generation parameters.
+    pub params: ModelParams,
+    /// MCP tools offered to the model.
+    pub tools: Vec<McpToolSpec>,
+    /// Wire-name map for `tools` (kept in sync by [`ChatRequest::with_tools`]).
+    pub tool_names: ToolNameMap,
+    /// Opaque replay metadata keyed by `provider_call_id`, as previously
+    /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
+    /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
+    pub replay_state: HashMap<String, Value>,
+}
+
+impl ChatRequest {
+    /// Creates a request without tools.
+    #[must_use]
+    pub fn new(model: impl Into<String>, messages: Vec<Message>, params: ModelParams) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            params,
+            tools: Vec::new(),
+            tool_names: ToolNameMap::default(),
+            replay_state: HashMap::new(),
+        }
+    }
+
+    /// Attaches MCP tools and rebuilds the wire-name map.
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<McpToolSpec>) -> Self {
+        self.tool_names = ToolNameMap::new(&tools);
+        self.tools = tools;
+        self
+    }
+
+    /// Attaches replay metadata keyed by provider call id.
+    #[must_use]
+    pub fn with_replay_state(mut self, state: HashMap<String, Value>) -> Self {
+        self.replay_state = state;
+        self
+    }
+
+    /// Resolves a model-returned tool wire name back to its MCP tool.
+    #[must_use]
+    pub fn resolve_tool(&self, wire_name: &str) -> Option<&ToolRef> {
+        self.tool_names.resolve(wire_name)
+    }
+
+    /// Returns `(wire_name, spec)` pairs for every offered tool.
+    pub fn wire_tools(&self) -> impl Iterator<Item = (String, &McpToolSpec)> {
+        self.tools
+            .iter()
+            .map(|t| (self.tool_names.wire_name(&t.server_id, &t.name), t))
+    }
+}
+
+/// A streaming LLM provider backend.
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    /// Provider family implemented by this client.
+    fn kind(&self) -> ProviderKind;
+
+    /// Lists models available from this provider.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;
+
+    /// Starts a streaming chat completion.
+    ///
+    /// Pre-stream failures (bad status, auth, connect) are returned as `Err`;
+    /// mid-stream failures arrive as an `Err` item, after which the stream ends.
+    /// Cancelling `cancel` (or dropping the stream) closes the connection.
+    async fn stream_chat(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<PartStream, ProviderError>;
+
+    /// Checks reachability and credentials.
+    ///
+    /// Returns `Ok(true)` when the provider answered successfully, `Ok(false)`
+    /// when it is unreachable, and `Err` for actionable failures such as
+    /// rejected credentials.
+    async fn health_check(&self) -> Result<bool, ProviderError>;
+}

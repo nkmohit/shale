@@ -1,0 +1,361 @@
+//! Byte-safe incremental Server-Sent Events parser and inline `<think>` splitter.
+//!
+//! The SSE parser buffers raw **bytes** and only UTF-8-decodes complete lines,
+//! so multi-byte characters split across network chunks are never corrupted.
+//! It accepts `\n`, `\r\n`, and lone `\r` line terminators (including a `\r\n`
+//! pair split across two chunks), strips a leading UTF-8 BOM, joins multi-line
+//! `data:` fields with `\n`, ignores `:` comment keep-alives, and flushes a
+//! final unterminated event at EOF.
+
+use crate::error::ProviderError;
+
+/// Maximum accepted length of a single SSE line (8 MiB).
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A single dispatched Server-Sent Event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseEvent {
+    /// Value of the `event:` field, if present.
+    pub event: Option<String>,
+    /// Concatenated `data:` lines joined with `\n`.
+    pub data: String,
+    /// Last seen `id:` value, if any.
+    pub id: Option<String>,
+}
+
+/// Incremental, byte-level SSE parser.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    line: Vec<u8>,
+    skip_lf: bool,
+    first_line_done: bool,
+    data: String,
+    has_data: bool,
+    event: Option<String>,
+    last_id: Option<String>,
+}
+
+impl SseParser {
+    /// Creates an empty parser.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds a network chunk and returns all events completed by it.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`].
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
+        let mut out = Vec::new();
+        self.push_into(chunk, &mut out)?;
+        Ok(out)
+    }
+
+    /// Feeds a network chunk, appending completed events to `out`.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::Protocol`] if a single line exceeds [`MAX_LINE_BYTES`].
+    pub fn push_into(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<SseEvent>,
+    ) -> Result<(), ProviderError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut start = 0;
+        if self.skip_lf {
+            self.skip_lf = false;
+            if chunk[0] == b'\n' {
+                start = 1;
+            }
+        }
+        let mut i = start;
+        while i < chunk.len() {
+            let b = chunk[i];
+            if b == b'\n' || b == b'\r' {
+                self.line.extend_from_slice(&chunk[start..i]);
+                self.process_line(out);
+                if b == b'\r' {
+                    if i + 1 < chunk.len() {
+                        if chunk[i + 1] == b'\n' {
+                            i += 1;
+                        }
+                    } else {
+                        self.skip_lf = true;
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < chunk.len() {
+            self.line.extend_from_slice(&chunk[start..]);
+            if self.line.len() > MAX_LINE_BYTES {
+                self.line.clear();
+                return Err(ProviderError::Protocol(format!(
+                    "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Signals end of stream, returning a final event that lacked its blank-line terminator.
+    pub fn finish(&mut self) -> Option<SseEvent> {
+        let mut out = Vec::new();
+        if !self.line.is_empty() {
+            self.process_line(&mut out);
+        }
+        self.dispatch(&mut out);
+        out.pop()
+    }
+
+    fn process_line(&mut self, out: &mut Vec<SseEvent>) {
+        let bytes = std::mem::take(&mut self.line);
+        let decoded = String::from_utf8_lossy(&bytes);
+        let mut line: &str = &decoded;
+        if !self.first_line_done {
+            self.first_line_done = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        if line.is_empty() {
+            self.dispatch(out);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.find(':') {
+            Some(idx) => {
+                let value = &line[idx + 1..];
+                (&line[..idx], value.strip_prefix(' ').unwrap_or(value))
+            }
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
+            "event" => self.event = Some(value.to_owned()),
+            "id" if !value.contains('\0') => {
+                self.last_id = Some(value.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
+        if self.has_data {
+            out.push(SseEvent {
+                event: self.event.take(),
+                data: std::mem::take(&mut self.data),
+                id: self.last_id.clone(),
+            });
+            self.has_data = false;
+        } else {
+            self.event = None;
+            self.data.clear();
+        }
+    }
+}
+
+/// A routed segment produced by [`ThinkTagSplitter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinkSegment {
+    /// Visible answer text (outside `<think>` tags).
+    Text(String),
+    /// Reasoning text (inside `<think>…</think>`).
+    Reasoning(String),
+}
+
+const OPEN_TAG: &str = "<think>";
+const CLOSE_TAG: &str = "</think>";
+
+/// Streaming state machine that routes text inside inline `<think>…</think>`
+/// tags (DeepSeek-R1 distills, QwQ, LM Studio/Ollama defaults) to reasoning.
+///
+/// Tags split across chunks are handled by holding back any trailing partial
+/// tag prefix until the next chunk disambiguates it.
+#[derive(Debug, Default)]
+pub struct ThinkTagSplitter {
+    inside: bool,
+    pending: String,
+    trim_leading: bool,
+}
+
+impl ThinkTagSplitter {
+    /// Creates a splitter in the "outside tags" state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` while inside an open `<think>` block.
+    #[must_use]
+    pub const fn is_inside(&self) -> bool {
+        self.inside
+    }
+
+    /// Feeds a content delta and appends routed segments to `out`.
+    pub fn push(&mut self, input: &str, out: &mut Vec<ThinkSegment>) {
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(input);
+        let mut rest: &str = &buf;
+        loop {
+            let tag = if self.inside { CLOSE_TAG } else { OPEN_TAG };
+            if let Some(pos) = rest.find(tag) {
+                self.emit(&rest[..pos], out);
+                self.inside = !self.inside;
+                self.trim_leading = true;
+                rest = &rest[pos + tag.len()..];
+                continue;
+            }
+            let hold = partial_suffix_len(rest, tag);
+            let (emit, keep) = rest.split_at(rest.len() - hold);
+            self.emit(emit, out);
+            self.pending = keep.to_owned();
+            break;
+        }
+    }
+
+    /// Flushes any held-back partial tag as literal text of the current mode.
+    pub fn finish(&mut self, out: &mut Vec<ThinkSegment>) {
+        let pending = std::mem::take(&mut self.pending);
+        self.emit(&pending, out);
+    }
+
+    fn emit(&mut self, text: &str, out: &mut Vec<ThinkSegment>) {
+        let mut text = text;
+        if self.trim_leading {
+            text = text.trim_start_matches(['\n', '\r']);
+            if text.is_empty() {
+                return;
+            }
+            self.trim_leading = false;
+        }
+        if text.is_empty() {
+            return;
+        }
+        match (out.last_mut(), self.inside) {
+            (Some(ThinkSegment::Reasoning(prev)), true)
+            | (Some(ThinkSegment::Text(prev)), false) => {
+                prev.push_str(text);
+            }
+            (_, true) => out.push(ThinkSegment::Reasoning(text.to_owned())),
+            (_, false) => out.push(ThinkSegment::Text(text.to_owned())),
+        }
+    }
+}
+
+/// Length of the longest proper suffix of `text` that is a prefix of `tag`.
+fn partial_suffix_len(text: &str, tag: &str) -> usize {
+    let max = (tag.len() - 1).min(text.len());
+    (1..=max)
+        .rev()
+        .find(|&k| {
+            let start = text.len() - k;
+            text.is_char_boundary(start) && tag.starts_with(&text[start..])
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(chunks: &[&[u8]]) -> Vec<SseEvent> {
+        let mut p = SseParser::new();
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(p.push(c).unwrap());
+        }
+        out.extend(p.finish());
+        out
+    }
+
+    #[test]
+    fn splits_multibyte_utf8_across_chunks() {
+        let full = "data: hi 🦀 é\n\n".as_bytes();
+        // Split at every possible byte offset.
+        for cut in 1..full.len() {
+            let ev = parse_all(&[&full[..cut], &full[cut..]]);
+            assert_eq!(ev.len(), 1, "cut={cut}");
+            assert_eq!(ev[0].data, "hi 🦀 é");
+        }
+    }
+
+    #[test]
+    fn handles_crlf_cr_lf_bom_comments_and_multiline() {
+        let input = "\u{feff}: OPENROUTER PROCESSING\r\n\r\nevent: a\r\ndata: one\r\ndata:two\r\n\r\ndata: three\rdata: four\r\rdata: five\n\n";
+        let bytes = input.as_bytes();
+        for cut in 1..bytes.len() {
+            let ev = parse_all(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(ev.len(), 3, "cut={cut}");
+            assert_eq!(ev[0].event.as_deref(), Some("a"));
+            assert_eq!(ev[0].data, "one\ntwo");
+            assert_eq!(ev[1].data, "three\nfour");
+            assert_eq!(ev[2].data, "five");
+        }
+    }
+
+    #[test]
+    fn flushes_final_event_without_blank_line() {
+        let ev = parse_all(&[b"data: tail"]);
+        assert_eq!(
+            ev,
+            vec![SseEvent {
+                event: None,
+                data: "tail".into(),
+                id: None
+            }]
+        );
+        assert!(parse_all(&[b": only a comment\n"]).is_empty());
+    }
+
+    fn split_all(chunks: &[&str]) -> (String, String) {
+        let mut s = ThinkTagSplitter::new();
+        let mut out = Vec::new();
+        for c in chunks {
+            s.push(c, &mut out);
+        }
+        s.finish(&mut out);
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        for seg in out {
+            match seg {
+                ThinkSegment::Text(t) => text.push_str(&t),
+                ThinkSegment::Reasoning(r) => reasoning.push_str(&r),
+            }
+        }
+        (text, reasoning)
+    }
+
+    #[test]
+    fn think_tags_split_at_every_offset() {
+        let full = "<think>\nLet me reason 🤔.\n</think>\n\nThe answer is 42 < 43.";
+        let idx: Vec<usize> = full.char_indices().map(|(i, _)| i).skip(1).collect();
+        for &a in &idx {
+            let (text, reasoning) = split_all(&[&full[..a], &full[a..]]);
+            assert_eq!(reasoning, "Let me reason 🤔.\n", "cut={a}");
+            assert_eq!(text, "The answer is 42 < 43.", "cut={a}");
+        }
+        let chars: Vec<String> = full.chars().map(String::from).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let (text, reasoning) = split_all(&refs);
+        assert_eq!(reasoning, "Let me reason 🤔.\n");
+        assert_eq!(text, "The answer is 42 < 43.");
+    }
+
+    #[test]
+    fn unterminated_partial_tag_is_literal_text() {
+        let (text, reasoning) = split_all(&["a <thi"]);
+        assert_eq!(text, "a <thi");
+        assert!(reasoning.is_empty());
+    }
+}
