@@ -1,0 +1,366 @@
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use serde_json::json;
+use shale_core::{ToolApprovalState, ToolCallId, ToolCallRecord};
+use shale_mcp::{
+    ApprovalError, MAX_ARGUMENT_BYTES, MAX_OUTPUT_BYTES, McpManager, TRUNCATION_MARKER,
+};
+use support::http_server::TestHttpServer;
+use support::{StdioFixture, eventually, http_config};
+
+#[tokio::test]
+async fn pending_call_never_executes_until_approved_even_with_readonly_hint() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    // `read_file` advertises `annotations.readOnlyHint = true` on the server;
+    // Shale MUST still require explicit approval and never execute early.
+    let rec = ToolCallRecord::pending("fs", "read_file", json!({"path": "hello.txt"}));
+    let id = manager.request_approval(rec).unwrap();
+
+    let handle = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(5)).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fx.tool_call_count(),
+        0,
+        "server must not receive tools/call while Pending"
+    );
+    assert!(!handle.is_finished());
+
+    // Now approve and verify execution succeeds.
+    manager.approve(id).unwrap();
+    let finished = handle.await.unwrap().unwrap();
+    assert_eq!(finished.approval, ToolApprovalState::Approved);
+    assert!(finished.finished_at.is_some());
+    let output = finished.output.expect("output");
+    assert!(!output.is_error);
+    assert_eq!(output.content, "hello from the sandbox");
+    assert_eq!(fx.tool_call_count(), 1);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn denied_call_never_hits_server_and_returns_user_denied_error() {
+    let fx = StdioFixture::new();
+    let http = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager
+        .upsert_server(http_config("http", &http.url(), BTreeMap::new()))
+        .await;
+    manager.connect("fs").await.unwrap();
+    manager.connect("http").await.unwrap();
+
+    // Deny over stdio
+    let id_stdio = manager
+        .request_approval(ToolCallRecord::pending(
+            "fs",
+            "read_file",
+            json!({"path": "hello.txt"}),
+        ))
+        .unwrap();
+    let h1 = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id_stdio, Duration::from_secs(5)).await }
+    });
+    manager.deny(id_stdio, "sensitive file").unwrap();
+    let res1 = h1.await.unwrap().unwrap();
+    assert_eq!(
+        res1.approval,
+        ToolApprovalState::Denied {
+            reason: "sensitive file".into()
+        }
+    );
+    let out1 = res1.output.expect("output");
+    assert!(out1.is_error);
+    assert_eq!(out1.content, "User denied this tool call: sensitive file");
+    assert_eq!(fx.tool_call_count(), 0);
+
+    // Deny over HTTP
+    let id_http = manager
+        .request_approval(ToolCallRecord::pending(
+            "http",
+            "fetch",
+            json!({"url": "https://example.com"}),
+        ))
+        .unwrap();
+    let h2 = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id_http, Duration::from_secs(5)).await }
+    });
+    manager.deny(id_http, "not allowed").unwrap();
+    let res2 = h2.await.unwrap().unwrap();
+    let out2 = res2.output.expect("output");
+    assert!(out2.is_error);
+    assert_eq!(out2.content, "User denied this tool call: not allowed");
+    assert_eq!(http.state.tool_calls.load(Ordering::SeqCst), 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn double_approve_approve_after_deny_and_unknown_ids_are_rejected() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    // Unknown tool call id
+    assert!(matches!(
+        manager.approve(ToolCallId::new()),
+        Err(ApprovalError::UnknownToolCall(_))
+    ));
+    assert!(matches!(
+        manager.deny(ToolCallId::new(), "no"),
+        Err(ApprovalError::UnknownToolCall(_))
+    ));
+
+    // Double approve + deny after approve
+    let id1 = manager
+        .request_approval(ToolCallRecord::pending("fs", "list_dir", json!({})))
+        .unwrap();
+    manager.approve(id1).unwrap();
+    assert_eq!(
+        manager.approve(id1),
+        Err(ApprovalError::AlreadyDecided(id1))
+    );
+    assert_eq!(
+        manager.deny(id1, "too late"),
+        Err(ApprovalError::AlreadyDecided(id1))
+    );
+
+    // Approve after deny + double deny
+    let id2 = manager
+        .request_approval(ToolCallRecord::pending("fs", "list_dir", json!({})))
+        .unwrap();
+    manager.deny(id2, "nope").unwrap();
+    assert_eq!(
+        manager.approve(id2),
+        Err(ApprovalError::AlreadyDecided(id2))
+    );
+    assert_eq!(
+        manager.deny(id2, "again"),
+        Err(ApprovalError::AlreadyDecided(id2))
+    );
+
+    // Executing id1 once succeeds, and after completion id1 is removed so replay fails.
+    let done = manager
+        .await_and_execute(id1, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(!done.output.unwrap().is_error);
+    assert_eq!(
+        manager.approve(id1),
+        Err(ApprovalError::UnknownToolCall(id1))
+    );
+    assert_eq!(
+        manager.await_and_execute(id1, Duration::from_secs(5)).await,
+        Err(ApprovalError::UnknownToolCall(id1))
+    );
+    assert_eq!(fx.tool_call_count(), 1);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_tool_and_oversized_args_rejected_before_server_call() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    // Unknown tool rejected at request_approval time
+    let err = manager
+        .request_approval(ToolCallRecord::pending("fs", "rm_rf", json!({})))
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ApprovalError::UnknownTool {
+            server: "fs".into(),
+            tool: "rm_rf".into()
+        }
+    );
+
+    // Oversized args (> 256 KiB) rejected
+    let huge = "a".repeat(MAX_ARGUMENT_BYTES + 16);
+    let err = manager
+        .request_approval(ToolCallRecord::pending("fs", "fetch", json!({"url": huge})))
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::ArgumentsTooLarge { .. }));
+
+    // Disabled server rejected
+    manager.set_enabled("fs", false).await.unwrap();
+    let err = manager
+        .request_approval(ToolCallRecord::pending("fs", "list_dir", json!({})))
+        .unwrap_err();
+    assert_eq!(err, ApprovalError::ServerDisabled("fs".into()));
+
+    assert_eq!(fx.tool_call_count(), 0);
+}
+
+#[tokio::test]
+async fn oversized_output_is_truncated_cleanly_on_utf8_boundary() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    // Ask for ~700 KiB of 3-byte UTF-8 '€' characters (> 512 KiB cap).
+    let id = manager
+        .request_approval(ToolCallRecord::pending(
+            "fs",
+            "big_output",
+            json!({"bytes": 700 * 1024}),
+        ))
+        .unwrap();
+    manager.approve(id).unwrap();
+    let finished = manager
+        .await_and_execute(id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let out = finished.output.expect("output");
+    assert!(!out.is_error);
+    assert!(
+        out.content.len() <= MAX_OUTPUT_BYTES,
+        "output len {} > {}",
+        out.content.len(),
+        MAX_OUTPUT_BYTES
+    );
+    assert!(out.content.ends_with(TRUNCATION_MARKER));
+    assert!(out.content.starts_with("€€€"));
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_sends_notifications_cancelled_and_returns_error_output() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("fs", "sleep", json!({"ms": 5000})))
+        .unwrap();
+    manager.approve(id).unwrap();
+    let finished = manager
+        .await_and_execute(id, Duration::from_millis(120))
+        .await
+        .unwrap();
+    let out = finished.output.expect("output");
+    assert!(out.is_error);
+    assert!(out.content.contains("timed out"), "got: {}", out.content);
+
+    // Server observed `notifications/cancelled` and aborted its sleep task.
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("notification notifications/cancelled")
+                && fx.log_contains("sleep aborted after cancellation")
+        })
+        .await,
+        "cancellation not observed by server: {:?}",
+        fx.log_lines()
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_all_pending_denies_waiters_without_touching_server() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id1 = manager
+        .request_approval(ToolCallRecord::pending("fs", "list_dir", json!({})))
+        .unwrap();
+    let id2 = manager
+        .request_approval(ToolCallRecord::pending(
+            "fs",
+            "fetch",
+            json!({"url": "https://a"}),
+        ))
+        .unwrap();
+
+    let h1 = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id1, Duration::from_secs(5)).await }
+    });
+    let h2 = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id2, Duration::from_secs(5)).await }
+    });
+
+    assert_eq!(manager.cancel_all_pending("generation stopped"), 2);
+    for h in [h1, h2] {
+        let rec = h.await.unwrap().unwrap();
+        assert_eq!(
+            rec.approval,
+            ToolApprovalState::Denied {
+                reason: "generation stopped".into()
+            }
+        );
+        let out = rec.output.unwrap();
+        assert!(out.is_error);
+        assert_eq!(
+            out.content,
+            "User denied this tool call: generation stopped"
+        );
+    }
+    assert_eq!(fx.tool_call_count(), 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn filesystem_sandbox_lists_and_blocks_traversal() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id_list = manager
+        .request_approval(ToolCallRecord::pending("fs", "list_dir", json!({})))
+        .unwrap();
+    manager.approve(id_list).unwrap();
+    let list_out = manager
+        .await_and_execute(id_list, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(!list_out.is_error);
+    assert_eq!(list_out.content, "hello.txt\nsub/");
+
+    // Attempted traversal outside sandbox returns tool-level error (`isError: true`).
+    let id_escape = manager
+        .request_approval(ToolCallRecord::pending(
+            "fs",
+            "read_file",
+            json!({"path": "../secret.txt"}),
+        ))
+        .unwrap();
+    manager.approve(id_escape).unwrap();
+    let escape_out = manager
+        .await_and_execute(id_escape, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(escape_out.is_error);
+    assert!(escape_out.content.contains("sandbox"));
+
+    manager.shutdown().await;
+}

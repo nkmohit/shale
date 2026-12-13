@@ -11,7 +11,15 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "shale-mcp-reference-server"
+path = "tests/support/reference_server.rs"
+test = false
+doc = false
+
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -21,3 +29,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
