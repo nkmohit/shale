@@ -14,6 +14,7 @@ pub mod db;
 pub mod error;
 pub mod export;
 pub mod import_chatgpt;
+pub mod knowledge;
 pub mod migrations;
 pub mod repo;
 pub mod search;
@@ -23,6 +24,11 @@ pub use db::Store;
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
+pub use knowledge::{
+    CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeFolder, KnowledgeSearchResult, LineChunk,
+    MAX_INDEXABLE_FILE_BYTES, chunk_document, cosine_similarity_quantized, embed_text,
+    extract_pdf_text, format_cited_context, quantize_embedding,
+};
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

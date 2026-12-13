@@ -127,12 +127,85 @@ CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id ON m
 END;
 "#;
 
+/// Schema version 2: local folder knowledge base tables, vector blobs, and
+/// external-content FTS5 index with sync triggers.
+const V2_LOCAL_KNOWLEDGE: &str = r#"
+CREATE TABLE knowledge_folders (
+    id              TEXT PRIMARY KEY NOT NULL,
+    name            TEXT NOT NULL,
+    root_path       TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    doc_count       INTEGER NOT NULL DEFAULT 0,
+    chunk_count     INTEGER NOT NULL DEFAULT 0,
+    last_indexed_at INTEGER
+);
+CREATE INDEX idx_knowledge_folders_enabled ON knowledge_folders(enabled, name);
+
+CREATE TABLE knowledge_documents (
+    id            TEXT PRIMARY KEY NOT NULL,
+    folder_id     TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
+    relative_path TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    byte_size     INTEGER NOT NULL,
+    modified_unix INTEGER NOT NULL,
+    line_count    INTEGER NOT NULL,
+    UNIQUE(folder_id, relative_path)
+);
+CREATE INDEX idx_knowledge_documents_folder ON knowledge_documents(folder_id);
+
+CREATE TABLE knowledge_chunks (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id            TEXT NOT NULL UNIQUE,
+    folder_id     TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
+    document_id   TEXT NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
+    relative_path TEXT NOT NULL,
+    start_line    INTEGER NOT NULL,
+    end_line      INTEGER NOT NULL,
+    content       TEXT NOT NULL,
+    vector_blob   BLOB NOT NULL
+);
+CREATE INDEX idx_knowledge_chunks_folder   ON knowledge_chunks(folder_id);
+CREATE INDEX idx_knowledge_chunks_document ON knowledge_chunks(document_id);
+
+CREATE VIRTUAL TABLE knowledge_chunks_fts USING fts5(
+    content,
+    relative_path,
+    content='knowledge_chunks',
+    content_rowid='seq',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER knowledge_chunks_fts_insert AFTER INSERT ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(rowid, content, relative_path)
+    VALUES (new.seq, new.content, new.relative_path);
+END;
+
+CREATE TRIGGER knowledge_chunks_fts_delete AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, relative_path)
+    VALUES ('delete', old.seq, old.content, old.relative_path);
+END;
+
+CREATE TRIGGER knowledge_chunks_fts_update AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, relative_path)
+    VALUES ('delete', old.seq, old.content, old.relative_path);
+    INSERT INTO knowledge_chunks_fts(rowid, content, relative_path)
+    VALUES (new.seq, new.content, new.relative_path);
+END;
+"#;
+
 /// All migrations in ascending version order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: V1_INITIAL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: V1_INITIAL,
+    },
+    Migration {
+        version: 2,
+        name: "local_knowledge_base",
+        sql: V2_LOCAL_KNOWLEDGE,
+    },
+];
 
 /// Latest schema version known to this build.
 #[must_use]
