@@ -41,18 +41,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
 async-trait = "0.1"
-smol = "2"
 
 # HTTP, SSE streaming & mock server
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
-eventsource-stream = "0.2"
 bytes = "1"
 url = "2"
 axum = "0.8"
 
 # Persistence & OS secret storage
-rusqlite = { version = "0.34", features = ["bundled", "modern_sqlite", "chrono", "serde_json"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+rusqlite = { version = "0.34", features = ["bundled", "modern_sqlite"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 dirs = "6"
 
 # Core data, serialization, errors & observability
@@ -64,8 +62,6 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-pulldown-cmark = { version = "0.13", default-features = false }
-smallvec = { version = "1", features = ["serde"] }
 base64 = "0.22"
 
 # Testing & screenshot tooling

@@ -8,6 +8,8 @@
     <string>Shale</string>
     <key>CFBundleExecutable</key>
     <string>shale</string>
+    <key>CFBundleIconFile</key>
+    <string>Shale</string>
     <key>CFBundleIdentifier</key>
     <string>dev.shale.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

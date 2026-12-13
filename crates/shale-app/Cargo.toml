@@ -31,7 +31,6 @@ shale-mcp.workspace = true
 shale-providers.workspace = true
 shale-store.workspace = true
 shale-ui.workspace = true
-smol.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

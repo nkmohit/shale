@@ -14,10 +14,8 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 gpui-kit.workspace = true
-pulldown-cmark.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
-smallvec.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
