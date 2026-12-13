@@ -5,9 +5,11 @@
 //! sessions on a dedicated Tokio multi-thread runtime. The UI communicates
 //! exclusively via [`AppCommand`] and [`CoreEvent`] channels.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,11 +18,11 @@ use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, AssistantPreset,
-    Attachment, Conversation, ConversationId, CoreEvent, ExportFormat, FolderId, MAX_ARENA_COLUMNS,
-    McpServerConfig, Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
-    ToolApprovalState, ToolCallOutput, ToolCallRecord, builtin_model_catalog,
-    import_zed_theme_json,
+    Attachment, Conversation, ConversationId, ConversationTree, CoreEvent, ExportFormat,
+    MAX_ARENA_COLUMNS, McpServerConfig, Message, MessageId, MessageStatus, ModelInfo, ModelParams,
+    NotificationLevel, PresetId, ProviderConfig, ProviderKind, ResponseLatency, SecretKey,
+    SecretStore, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    builtin_model_catalog, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
@@ -33,7 +35,7 @@ use shale_store::{
     export_conversation_markdown,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::rss::sample_process_rss_bytes;
@@ -46,6 +48,12 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 
 /// Default interval for background process RSS sampling.
 pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bounded timeout when draining a superseded or cancelled stream before mutating SQLite.
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum number of recently finished stream snapshots retained for load-tree overlay.
+const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
@@ -159,6 +167,227 @@ impl Drop for EngineHandle {
     }
 }
 
+/// Serialization key for non-blocking off-loop command lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LaneKey {
+    Conversation(ConversationId),
+    Providers,
+    Secrets,
+    Presets,
+    Mcp,
+    Themes,
+    Arena,
+}
+
+type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Lightweight keyed FIFO task executor keeping `run_engine_loop` strictly non-blocking
+/// while preserving per-conversation and per-subsystem command ordering.
+struct KeyedLaneMap {
+    queues: Mutex<HashMap<LaneKey, VecDeque<BoxedTask>>>,
+}
+
+impl KeyedLaneMap {
+    fn new() -> Self {
+        Self {
+            queues: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn enqueue<F>(self: &Arc<Self>, key: LaneKey, shutdown: &CancellationToken, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let task: BoxedTask = Box::pin(fut);
+        let should_spawn = {
+            let Ok(mut queues) = self.queues.lock() else {
+                tracing::error!("command lane mutex poisoned");
+                return;
+            };
+            if let Some(queue) = queues.get_mut(&key) {
+                queue.push_back(task);
+                false
+            } else {
+                let mut queue = VecDeque::new();
+                queue.push_back(task);
+                queues.insert(key, queue);
+                true
+            }
+        };
+
+        if should_spawn {
+            Self::spawn_worker(Arc::clone(self), key, shutdown.clone());
+        }
+    }
+
+    fn spawn_worker(lanes: Arc<Self>, key: LaneKey, shutdown: CancellationToken) {
+        tokio::spawn(async move {
+            struct WorkerGuard {
+                lanes: Arc<KeyedLaneMap>,
+                key: LaneKey,
+                shutdown: CancellationToken,
+                completed: bool,
+            }
+
+            impl Drop for WorkerGuard {
+                fn drop(&mut self) {
+                    if self.completed {
+                        return;
+                    }
+                    let has_more = {
+                        let Ok(mut queues) = self.lanes.queues.lock() else {
+                            return;
+                        };
+                        if self.shutdown.is_cancelled() {
+                            queues.remove(&self.key);
+                            false
+                        } else if queues.get(&self.key).is_some_and(|q| !q.is_empty()) {
+                            true
+                        } else {
+                            queues.remove(&self.key);
+                            false
+                        }
+                    };
+                    if has_more && tokio::runtime::Handle::try_current().is_ok() {
+                        KeyedLaneMap::spawn_worker(
+                            Arc::clone(&self.lanes),
+                            self.key,
+                            self.shutdown.clone(),
+                        );
+                    }
+                }
+            }
+
+            let mut guard = WorkerGuard {
+                lanes: Arc::clone(&lanes),
+                key,
+                shutdown: shutdown.clone(),
+                completed: false,
+            };
+
+            loop {
+                let next_task = {
+                    let Ok(mut queues) = lanes.queues.lock() else {
+                        break;
+                    };
+                    if shutdown.is_cancelled() {
+                        queues.remove(&key);
+                        break;
+                    }
+                    match queues.get_mut(&key).and_then(VecDeque::pop_front) {
+                        Some(task) => Some(task),
+                        None => {
+                            queues.remove(&key);
+                            None
+                        }
+                    }
+                };
+                let Some(task) = next_task else {
+                    break;
+                };
+                task.await;
+            }
+
+            guard.completed = true;
+        });
+    }
+}
+
+/// Live in-memory state for an actively streaming assistant message.
+struct ActiveStream {
+    message_id: MessageId,
+    cancel: CancellationToken,
+    done_tx: watch::Sender<bool>,
+    suppress_events: Arc<AtomicBool>,
+    persist_lock: Arc<AsyncMutex<()>>,
+    content: String,
+    reasoning: Option<String>,
+    tool_calls: Vec<ToolCallRecord>,
+    persisted_content_len: usize,
+    persisted_reasoning_len: usize,
+}
+
+/// Recently finished stream message kept briefly to overlay stale `load_tree` snapshots.
+struct TerminalStreamSnapshot {
+    seq: u64,
+    message: Message,
+}
+
+/// Synchronized state for active conversation streams, recent terminal snapshots, and deletions.
+struct StreamRegistry {
+    active: HashMap<ConversationId, ActiveStream>,
+    last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
+    deleted_conversations: HashSet<ConversationId>,
+    next_terminal_seq: u64,
+}
+
+impl StreamRegistry {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            last_terminal: HashMap::new(),
+            deleted_conversations: HashSet::new(),
+            next_terminal_seq: 0,
+        }
+    }
+
+    fn record_terminal(&mut self, conversation_id: ConversationId, message: Message) {
+        self.next_terminal_seq = self.next_terminal_seq.saturating_add(1);
+        let seq = self.next_terminal_seq;
+        self.last_terminal
+            .insert(conversation_id, TerminalStreamSnapshot { seq, message });
+        if self.last_terminal.len() > MAX_TERMINAL_SNAPSHOTS
+            && let Some(oldest_key) = self
+                .last_terminal
+                .iter()
+                .min_by_key(|(_, snap)| snap.seq)
+                .map(|(cid, _)| *cid)
+        {
+            self.last_terminal.remove(&oldest_key);
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring every spawned stream task always clears its active
+/// registry entry and notifies any waiting mutation/delete drainer even on early exit.
+struct ActiveStreamGuard {
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.state
+            .remove_active_stream(self.conversation_id, self.message_id);
+        let _ = self.done_tx.send(true);
+    }
+}
+
+struct SearchRequest {
+    seq: u64,
+    query: String,
+    limit: usize,
+}
+
+/// Single-flight latest-wins coordinator for `AppCommand::SearchConversations`.
+struct SearchCoordinator {
+    latest_seq: AtomicU64,
+    pending: Mutex<Option<SearchRequest>>,
+    notify: Notify,
+}
+
+impl SearchCoordinator {
+    fn new() -> Self {
+        Self {
+            latest_seq: AtomicU64::new(0),
+            pending: Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+}
+
 /// Shared internal state owned by the background Tokio engine loop.
 struct EngineState {
     store: Arc<Store>,
@@ -167,7 +396,10 @@ struct EngineState {
     event_tx: mpsc::UnboundedSender<CoreEvent>,
     config: EngineConfig,
     shutdown: CancellationToken,
-    active_streams: Mutex<HashMap<ConversationId, (MessageId, CancellationToken)>>,
+    streams: Mutex<StreamRegistry>,
+    lanes: Arc<KeyedLaneMap>,
+    search: SearchCoordinator,
+    selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
@@ -240,7 +472,10 @@ impl ShaleEngine {
             event_tx,
             config,
             shutdown: shutdown.clone(),
-            active_streams: Mutex::new(HashMap::new()),
+            streams: Mutex::new(StreamRegistry::new()),
+            lanes: Arc::new(KeyedLaneMap::new()),
+            search: SearchCoordinator::new(),
+            selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             model_catalog: Mutex::new(initial_model_catalog_map()),
@@ -262,6 +497,12 @@ impl ShaleEngine {
                     }
                 }
             }
+        });
+
+        // Dedicated single-flight latest-wins search worker (caps concurrent searches to 1).
+        let search_state = Arc::clone(&state);
+        rt.spawn(async move {
+            run_search_worker(search_state).await;
         });
 
         // Main command loop + startup bootstrap.
@@ -289,6 +530,32 @@ fn initial_model_catalog_map() -> HashMap<ProviderKind, Vec<ModelInfo>> {
     map
 }
 
+fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
+    if let Some(slot) = list.iter_mut().find(|existing| existing.id == record.id) {
+        *slot = record;
+    } else {
+        list.push(record);
+    }
+}
+
+fn reconcile_tree_in_progress_messages(
+    store: &Store,
+    tree: &mut ConversationTree,
+) -> shale_store::StoreResult<()> {
+    let stale_ids: Vec<MessageId> = tree
+        .all_messages()
+        .filter(|m| m.status.is_in_progress())
+        .map(|m| m.id)
+        .collect();
+    for mid in stale_ids {
+        store.update_message_status(mid, &MessageStatus::Cancelled)?;
+        if let Some(msg) = tree.get_mut(mid) {
+            msg.status = MessageStatus::Cancelled;
+        }
+    }
+    Ok(())
+}
+
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
         let _ = self.event_tx.send(event);
@@ -305,6 +572,75 @@ impl EngineState {
             title: title.into(),
             message: message.into(),
         });
+    }
+
+    fn report_persistence_error(&self, context: &str, err: impl std::fmt::Display) {
+        tracing::error!(context, error = %err, "SQLite persistence failed");
+        self.notify(
+            NotificationLevel::Error,
+            "Storage Error",
+            format!("{context}: {err}"),
+        );
+    }
+
+    fn next_selection_seq(&self) -> u64 {
+        self.selection_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn current_selection_seq(&self) -> u64 {
+        self.selection_seq.load(Ordering::SeqCst)
+    }
+
+    fn enqueue_lane<F>(&self, key: LaneKey, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.lanes.enqueue(key, &self.shutdown, fut);
+    }
+
+    fn enqueue_conversation_task<F>(&self, conversation_id: ConversationId, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.enqueue_lane(LaneKey::Conversation(conversation_id), fut);
+    }
+
+    fn enqueue_search(&self, query: String, limit: usize) {
+        if let Ok(mut pending) = self.search.pending.lock() {
+            let seq = self.search.latest_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            *pending = Some(SearchRequest { seq, query, limit });
+        }
+        self.search.notify.notify_one();
+    }
+
+    fn emit_search_result_if_latest(
+        &self,
+        seq: u64,
+        query: String,
+        hits: Vec<shale_core::SearchHit>,
+        elapsed_ms: u64,
+    ) {
+        let Ok(_guard) = self.search.pending.lock() else {
+            return;
+        };
+        if seq != self.search.latest_seq.load(Ordering::SeqCst) {
+            return;
+        }
+        self.emit(CoreEvent::SearchResults {
+            query,
+            hits,
+            elapsed_ms,
+        });
+    }
+
+    fn notify_search_error_if_latest(&self, seq: u64, message: String) {
+        let Ok(_guard) = self.search.pending.lock() else {
+            return;
+        };
+        if seq != self.search.latest_seq.load(Ordering::SeqCst) {
+            return;
+        }
+        self.notify(NotificationLevel::Error, "Search Failed", message);
     }
 
     fn sync_active_arena_count(&self, count: usize) {
@@ -340,43 +676,380 @@ impl EngineState {
         }
     }
 
+    fn is_conversation_deleted(&self, conversation_id: ConversationId) -> bool {
+        self.streams
+            .lock()
+            .ok()
+            .is_some_and(|reg| reg.deleted_conversations.contains(&conversation_id))
+    }
+
+    fn clear_conversation_deleted(&self, conversation_id: ConversationId) {
+        if let Ok(mut reg) = self.streams.lock() {
+            reg.deleted_conversations.remove(&conversation_id);
+        }
+    }
+
+    fn current_terminal_seq(&self) -> u64 {
+        self.streams
+            .lock()
+            .ok()
+            .map_or(0, |reg| reg.next_terminal_seq)
+    }
+
     fn cancel_conversation_stream(
         &self,
         conversation_id: ConversationId,
         only_msg: Option<MessageId>,
     ) -> bool {
-        if let Ok(mut guard) = self.active_streams.lock() {
-            let should_remove = match guard.get(&conversation_id) {
-                Some((active_msg, _)) => only_msg.is_none_or(|target| target == *active_msg),
-                None => false,
-            };
-            if should_remove && let Some((_, token)) = guard.remove(&conversation_id) {
-                token.cancel();
-                return true;
-            }
+        if let Ok(reg) = self.streams.lock()
+            && let Some(active) = reg.active.get(&conversation_id)
+            && only_msg.is_none_or(|target| target == active.message_id)
+        {
+            active.cancel.cancel();
+            return true;
         }
         false
+    }
+
+    async fn cancel_and_drain_conversation_stream(
+        &self,
+        conversation_id: ConversationId,
+        only_msg: Option<MessageId>,
+        mark_deleted: bool,
+        cancel_reason: &str,
+    ) {
+        let waiter = {
+            let Ok(mut reg) = self.streams.lock() else {
+                return;
+            };
+            if mark_deleted {
+                reg.deleted_conversations.insert(conversation_id);
+                reg.last_terminal.remove(&conversation_id);
+            }
+            match reg.active.get(&conversation_id) {
+                Some(active) if only_msg.is_none_or(|target| target == active.message_id) => {
+                    if mark_deleted {
+                        active.suppress_events.store(true, Ordering::SeqCst);
+                    }
+                    active.cancel.cancel();
+                    Some((active.message_id, active.done_tx.subscribe()))
+                }
+                _ => None,
+            }
+        };
+
+        self.mcp
+            .cancel_pending_for_conversation(conversation_id, cancel_reason);
+
+        if let Some((mid, mut done_rx)) = waiter {
+            let drained =
+                tokio::time::timeout(STREAM_DRAIN_TIMEOUT, done_rx.wait_for(|&done| done)).await;
+            if drained.is_err() {
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    message_id = %mid,
+                    "timed out waiting for superseded stream to finish draining"
+                );
+                self.remove_active_stream(conversation_id, mid);
+            }
+        }
     }
 
     fn register_conversation_stream(
         &self,
         conversation_id: ConversationId,
         message_id: MessageId,
-        token: CancellationToken,
+        cancel: CancellationToken,
+        done_tx: watch::Sender<bool>,
+        suppress_events: Arc<AtomicBool>,
+        persist_lock: Arc<AsyncMutex<()>>,
     ) {
-        if let Ok(mut guard) = self.active_streams.lock()
-            && let Some((_, prev)) = guard.insert(conversation_id, (message_id, token))
-        {
-            prev.cancel();
+        if let Ok(mut reg) = self.streams.lock() {
+            reg.deleted_conversations.remove(&conversation_id);
+            let entry = ActiveStream {
+                message_id,
+                cancel,
+                done_tx,
+                suppress_events,
+                persist_lock,
+                content: String::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                persisted_content_len: 0,
+                persisted_reasoning_len: 0,
+            };
+            if let Some(prev) = reg.active.insert(conversation_id, entry) {
+                prev.cancel.cancel();
+            }
         }
     }
 
-    fn finish_conversation_stream(&self, conversation_id: ConversationId, message_id: MessageId) {
-        if let Ok(mut guard) = self.active_streams.lock()
-            && matches!(guard.get(&conversation_id), Some((mid, _)) if *mid == message_id)
+    fn remove_active_stream(&self, conversation_id: ConversationId, message_id: MessageId) {
+        if let Ok(mut reg) = self.streams.lock()
+            && matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
         {
-            guard.remove(&conversation_id);
+            reg.active.remove(&conversation_id);
         }
+    }
+
+    fn record_stream_delta_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        text_delta: String,
+        reasoning_delta: Option<String>,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return false;
+        }
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !text_delta.is_empty() {
+                active.content.push_str(&text_delta);
+            }
+            if let Some(ref r) = reasoning_delta
+                && !r.is_empty()
+            {
+                active.reasoning.get_or_insert_with(String::new).push_str(r);
+            }
+        }
+        self.emit(CoreEvent::StreamDelta {
+            conversation_id,
+            message_id,
+            text_delta,
+            reasoning_delta,
+        });
+        true
+    }
+
+    fn record_tool_call_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_call: ToolCallRecord,
+        is_approval_request: bool,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return false;
+        }
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            upsert_tool_call_record(&mut active.tool_calls, tool_call.clone());
+        }
+        if is_approval_request {
+            self.emit(CoreEvent::ToolApprovalRequested {
+                conversation_id,
+                message_id,
+                tool_call,
+            });
+        } else {
+            self.emit(CoreEvent::ToolCallUpdated {
+                conversation_id,
+                message_id,
+                tool_call,
+            });
+        }
+        true
+    }
+
+    fn mark_stream_persisted(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_len: usize,
+        reasoning_len: usize,
+    ) {
+        if let Ok(mut reg) = self.streams.lock()
+            && let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            active.persisted_content_len = active.persisted_content_len.max(content_len);
+            active.persisted_reasoning_len = active.persisted_reasoning_len.max(reasoning_len);
+        }
+    }
+
+    async fn flush_dirty_active_streams(self: &Arc<Self>) {
+        let candidates: Vec<(ConversationId, MessageId, Arc<AsyncMutex<()>>)> = {
+            let Ok(reg) = self.streams.lock() else {
+                return;
+            };
+            reg.active
+                .iter()
+                .filter_map(|(&cid, active)| {
+                    if reg.deleted_conversations.contains(&cid)
+                        || active.suppress_events.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
+                    let reasoning_len = active.reasoning.as_deref().map_or(0, str::len);
+                    let dirty = active.content.len() != active.persisted_content_len
+                        || reasoning_len != active.persisted_reasoning_len;
+                    dirty.then(|| (cid, active.message_id, Arc::clone(&active.persist_lock)))
+                })
+                .collect()
+        };
+
+        for (cid, mid, persist_lock) in candidates {
+            let _persist_guard = persist_lock.lock().await;
+            let snapshot = {
+                let Ok(reg) = self.streams.lock() else {
+                    return;
+                };
+                if reg.deleted_conversations.contains(&cid) {
+                    continue;
+                }
+                reg.active.get(&cid).and_then(|active| {
+                    if active.message_id != mid || active.suppress_events.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let reasoning_len = active.reasoning.as_deref().map_or(0, str::len);
+                    let dirty = active.content.len() != active.persisted_content_len
+                        || reasoning_len != active.persisted_reasoning_len;
+                    dirty.then(|| {
+                        (
+                            active.content.clone(),
+                            active.reasoning.clone(),
+                            active.content.len(),
+                            reasoning_len,
+                        )
+                    })
+                })
+            };
+
+            let Some((content_snap, reasoning_snap, content_len, reasoning_len)) = snapshot else {
+                continue;
+            };
+
+            let store = Arc::clone(&self.store);
+            match tokio::task::spawn_blocking(move || {
+                store.update_message_content(mid, &content_snap, reasoning_snap.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    self.mark_stream_persisted(cid, mid, content_len, reasoning_len);
+                }
+                Ok(Err(shale_store::StoreError::NotFound { .. }))
+                    if self.is_conversation_deleted(cid) => {}
+                Ok(Err(err)) => {
+                    self.report_persistence_error("Failed to flush buffered stream tokens", err);
+                }
+                Err(err) => {
+                    self.report_persistence_error("Stream buffer flush task failed", err);
+                }
+            }
+        }
+    }
+
+    fn overlay_live_stream_onto_tree(
+        &self,
+        conversation_id: ConversationId,
+        tree: &mut ConversationTree,
+    ) {
+        let Ok(reg) = self.streams.lock() else {
+            return;
+        };
+        if let Some(active) = reg.active.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(active.message_id)
+        {
+            msg.content.clone_from(&active.content);
+            msg.reasoning.clone_from(&active.reasoning);
+            msg.tool_calls.clone_from(&active.tool_calls);
+            msg.status = MessageStatus::Streaming;
+        } else if let Some(term) = reg.last_terminal.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(term.message.id)
+            && msg.status.is_in_progress()
+        {
+            msg.content.clone_from(&term.message.content);
+            msg.reasoning.clone_from(&term.message.reasoning);
+            msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.usage = term.message.usage;
+            msg.latency = term.message.latency;
+            msg.status = term.message.status.clone();
+        }
+    }
+
+    fn overlay_and_emit_selected_conversation(
+        &self,
+        mut tree: ConversationTree,
+        conversation_id: ConversationId,
+        selection_seq: u64,
+        pre_load_terminal_seq: u64,
+    ) {
+        let Ok(reg) = self.streams.lock() else {
+            return;
+        };
+        if self.current_selection_seq() != selection_seq
+            || reg.deleted_conversations.contains(&conversation_id)
+        {
+            return;
+        }
+        if let Some(active) = reg.active.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(active.message_id)
+        {
+            msg.content.clone_from(&active.content);
+            msg.reasoning.clone_from(&active.reasoning);
+            msg.tool_calls.clone_from(&active.tool_calls);
+            msg.status = MessageStatus::Streaming;
+        } else if let Some(term) = reg.last_terminal.get(&conversation_id)
+            && (term.seq > pre_load_terminal_seq
+                || tree
+                    .get(term.message.id)
+                    .is_some_and(|m| m.status.is_in_progress()))
+            && let Some(msg) = tree.get_mut(term.message.id)
+        {
+            msg.content.clone_from(&term.message.content);
+            msg.reasoning.clone_from(&term.message.reasoning);
+            msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.usage = term.message.usage;
+            msg.latency = term.message.latency;
+            msg.status = term.message.status.clone();
+        }
+
+        // Emit while holding the stream registry lock so no StreamDelta or StreamFinished
+        // can interleave out-of-order with the overlaid snapshot.
+        self.emit(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+    }
+
+    fn finalize_stream_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        suppress_events: &AtomicBool,
+        terminal_snapshot: &Message,
+        event: CoreEvent,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        let is_suppressed = suppress_events.load(Ordering::SeqCst)
+            || reg.deleted_conversations.contains(&conversation_id);
+        if matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
+        {
+            reg.active.remove(&conversation_id);
+        }
+        if is_suppressed {
+            return false;
+        }
+        reg.record_terminal(conversation_id, terminal_snapshot.clone());
+        self.emit(event);
+        true
     }
 
     fn cached_pricing(
@@ -567,26 +1240,95 @@ impl EngineState {
     }
 }
 
+async fn run_search_worker(state: Arc<EngineState>) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => break,
+            _ = state.search.notify.notified() => {}
+        }
+
+        loop {
+            if state.shutdown.is_cancelled() {
+                return;
+            }
+            let next_req = state
+                .search
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            let Some(req) = next_req else {
+                break;
+            };
+            if req.seq != state.search.latest_seq.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let store = Arc::clone(&state.store);
+            let q = req.query.clone();
+            let limit = req.limit;
+            let res = tokio::task::spawn_blocking(move || store.search_messages(&q, limit)).await;
+
+            if state.shutdown.is_cancelled() {
+                return;
+            }
+            if req.seq != state.search.latest_seq.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            match res {
+                Ok(Ok((hits, elapsed_ms))) => {
+                    state.emit_search_result_if_latest(req.seq, req.query, hits, elapsed_ms);
+                }
+                Ok(Err(err)) => {
+                    state.notify_search_error_if_latest(
+                        req.seq,
+                        format!("FTS5 query failed: {err}"),
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "search task panicked");
+                }
+            }
+        }
+    }
+}
+
 async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>) {
-    bootstrap(&state).await;
+    tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => {
+            shutdown_engine(&state).await;
+            return;
+        }
+        _ = bootstrap(&state) => {}
+    }
 
     loop {
         tokio::select! {
+            biased;
             _ = state.shutdown.cancelled() => break,
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
-                handle_command(&state, cmd).await;
+                dispatch_command(&state, cmd);
             }
         }
     }
 
+    shutdown_engine(&state).await;
+}
+
+async fn shutdown_engine(state: &Arc<EngineState>) {
     // Cancel all in-flight streams and shut down MCP child processes cleanly.
-    if let Ok(mut streams) = state.active_streams.lock() {
-        for (_, (_, token)) in streams.drain() {
-            token.cancel();
+    if let Ok(mut reg) = state.streams.lock() {
+        for (_, active) in reg.active.drain() {
+            active.cancel.cancel();
+            let _ = active.done_tx.send(true);
         }
+        reg.last_terminal.clear();
     }
     if let Ok(mut arenas) = state.active_arenas.lock() {
         for (_, run) in arenas.drain() {
@@ -601,11 +1343,17 @@ async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedRec
 async fn bootstrap(state: &Arc<EngineState>) {
     // 1. Recover any pending/streaming rows left from a crashed prior process.
     let store = Arc::clone(&state.store);
-    if let Ok(Ok(repaired)) =
-        tokio::task::spawn_blocking(move || store.recover_interrupted_messages()).await
-        && repaired > 0
-    {
-        tracing::info!(repaired, "marked interrupted messages as cancelled");
+    match tokio::task::spawn_blocking(move || store.recover_interrupted_messages()).await {
+        Ok(Ok(repaired)) if repaired > 0 => {
+            tracing::info!(repaired, "marked interrupted messages as cancelled");
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to recover interrupted messages during bootstrap");
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking task panicked while recovering interrupted messages");
+        }
     }
 
     // 2. Emit initial conversations (plus the first persisted tree if non-empty),
@@ -662,20 +1410,28 @@ async fn bootstrap(state: &Arc<EngineState>) {
     }
 
     let store = Arc::clone(&state.store);
-    if let Ok(Ok(servers)) = tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
-        for cfg in servers {
-            state.mcp.upsert_server(cfg).await;
-        }
-        state.emit_mcp_snapshot();
-
-        let mcp_state = Arc::clone(state);
-        tokio::spawn(async move {
-            let errors = mcp_state.mcp.connect_all_enabled().await;
-            for (server_id, err) in errors {
-                tracing::warn!(server_id = %server_id, error = %err, "MCP server failed to connect");
+    match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
+        Ok(Ok(servers)) => {
+            for cfg in servers {
+                state.mcp.upsert_server(cfg).await;
             }
-            mcp_state.emit_mcp_snapshot();
-        });
+            state.emit_mcp_snapshot();
+
+            let mcp_state = Arc::clone(state);
+            tokio::spawn(async move {
+                let errors = mcp_state.mcp.connect_all_enabled().await;
+                for (server_id, err) in errors {
+                    tracing::warn!(server_id = %server_id, error = %err, "MCP server failed to connect");
+                }
+                mcp_state.emit_mcp_snapshot();
+            });
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to load MCP server configs during bootstrap");
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking task panicked while loading MCP servers");
+        }
     }
 
     // 4. Emit persisted cost analytics.
@@ -683,13 +1439,21 @@ async fn bootstrap(state: &Arc<EngineState>) {
 
     // 5. Emit any saved imported Zed themes.
     let store = Arc::clone(&state.store);
-    if let Ok(Ok(Some(themes))) = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(IMPORTED_THEMES_SETTING_KEY)
     })
     .await
-        && !themes.is_empty()
     {
-        state.emit(CoreEvent::ThemesImported { themes });
+        Ok(Ok(Some(themes))) if !themes.is_empty() => {
+            state.emit(CoreEvent::ThemesImported { themes });
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to load persisted Zed themes during bootstrap");
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking task panicked while loading persisted Zed themes");
+        }
     }
 
     // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
@@ -716,7 +1480,12 @@ async fn bootstrap(state: &Arc<EngineState>) {
     }
 }
 
-async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
+/// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
+///
+/// Urgent control commands (`StopGeneration`, `ApproveToolCall`, `DenyToolCall`,
+/// `SearchConversations`) complete synchronously in microseconds; all SQLite,
+/// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
+fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
     match cmd {
         AppCommand::SendMessage {
             conversation_id,
@@ -727,17 +1496,20 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             params,
         } => {
-            handle_send_message(
-                state,
-                conversation_id,
-                parent_id,
-                content,
-                attachments,
-                provider,
-                model_id,
-                params,
-            )
-            .await;
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_send_message(
+                    &s,
+                    conversation_id,
+                    parent_id,
+                    content,
+                    attachments,
+                    provider,
+                    model_id,
+                    params,
+                )
+                .await;
+            });
         }
         AppCommand::EditAndBranch {
             conversation_id,
@@ -748,17 +1520,21 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             params,
         } => {
-            handle_edit_and_branch(
-                state,
-                conversation_id,
-                target_message_id,
-                new_content,
-                attachments,
-                provider,
-                model_id,
-                params,
-            )
-            .await;
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_edit_and_branch(
+                    &s,
+                    conversation_id,
+                    target_message_id,
+                    new_content,
+                    attachments,
+                    provider,
+                    model_id,
+                    params,
+                )
+                .await;
+            });
         }
         AppCommand::Regenerate {
             conversation_id,
@@ -767,30 +1543,40 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             params,
         } => {
-            handle_regenerate(
-                state,
-                conversation_id,
-                assistant_message_id,
-                provider,
-                model_id,
-                params,
-            )
-            .await;
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_regenerate(
+                    &s,
+                    conversation_id,
+                    assistant_message_id,
+                    provider,
+                    model_id,
+                    params,
+                )
+                .await;
+            });
         }
         AppCommand::StopGeneration {
             conversation_id,
             message_id,
         } => {
-            handle_stop_generation(state, conversation_id, message_id).await;
+            dispatch_stop_generation(state, conversation_id, message_id);
         }
         AppCommand::RunArena { prompt, targets } => {
-            handle_run_arena(state, prompt, targets).await;
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_run_arena(&s, prompt, targets).await;
+            });
         }
         AppCommand::PickArenaWinner {
             session_id,
             column_index,
         } => {
-            handle_pick_arena_winner(state, session_id, column_index).await;
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_pick_arena_winner(&s, session_id, column_index).await;
+            });
         }
         AppCommand::PromoteQuickAsk {
             prompt,
@@ -798,238 +1584,96 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             provider,
             model_id,
         } => {
-            handle_promote_quick_ask(state, prompt, response, provider, model_id).await;
-        }
-        AppCommand::SearchConversations { query, limit } => {
+            state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                let store = Arc::clone(&s.store);
-                let q = query.clone();
-                match tokio::task::spawn_blocking(move || store.search_messages(&q, limit)).await {
-                    Ok(Ok((hits, elapsed_ms))) => {
-                        s.emit(CoreEvent::SearchResults {
-                            query,
-                            hits,
-                            elapsed_ms,
-                        });
-                    }
-                    Ok(Err(err)) => {
-                        s.notify(
-                            NotificationLevel::Error,
-                            "Search Failed",
-                            format!("FTS5 query failed: {err}"),
-                        );
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "search task panicked");
-                    }
-                }
+                handle_promote_quick_ask(&s, prompt, response, provider, model_id).await;
             });
         }
+        AppCommand::SearchConversations { query, limit } => {
+            state.enqueue_search(query, limit);
+        }
         AppCommand::SelectConversation { conversation_id } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || store.load_tree(conversation_id)).await {
-                Ok(Ok(tree)) => {
-                    state.emit(CoreEvent::ConversationLoaded {
-                        tree: Box::new(tree),
-                    });
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Load Failed",
-                        format!("Could not load conversation: {err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "load_tree panicked"),
-            }
+            let selection_seq = state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_select_conversation(&s, conversation_id, selection_seq).await;
+            });
         }
         AppCommand::CreateConversation {
             title,
             folder_id,
             preset_id,
         } => {
-            handle_create_conversation(state, title, folder_id, preset_id).await;
+            state.next_selection_seq();
+            let mut conv = Conversation::new(
+                title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "New Chat".into()),
+            );
+            conv.folder_id = folder_id;
+            conv.preset_id = preset_id;
+            let cid = conv.id;
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(cid, async move {
+                handle_create_conversation(&s, conv).await;
+            });
         }
         AppCommand::RenameConversation {
             conversation_id,
             title,
         } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                match store.rename_conversation(conversation_id, &title) {
-                    Ok(()) => {}
-                    Err(shale_store::StoreError::NotFound { .. }) => {
-                        let mut conv = Conversation::new(title);
-                        conv.id = conversation_id;
-                        store.create_conversation(&conv)?;
-                    }
-                    Err(err) => return Err(err),
-                }
-                store.get_conversation(conversation_id)
-            })
-            .await
-            {
-                Ok(Ok(conversation)) => {
-                    state.emit(CoreEvent::ConversationUpdated { conversation });
-                    state.emit_conversations_loaded().await;
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Rename Failed",
-                        format!("Could not rename conversation: {err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "rename task panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_rename_conversation(&s, conversation_id, title).await;
+            });
         }
         AppCommand::DeleteConversation { conversation_id } => {
-            state.cancel_conversation_stream(conversation_id, None);
-            state
-                .mcp
-                .cancel_pending_for_conversation(conversation_id, "conversation deleted");
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id))
-                .await
-            {
-                Ok(Ok(_)) => {
-                    state.emit(CoreEvent::ConversationDeleted { conversation_id });
-                    state.emit_conversations_loaded().await;
-                    state.emit_cost_summary().await;
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Delete Failed",
-                        format!("Could not delete conversation: {err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "delete task panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_delete_conversation(&s, conversation_id).await;
+            });
         }
         AppCommand::PinConversation {
             conversation_id,
             pinned,
         } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                match store.set_conversation_pinned(conversation_id, pinned) {
-                    Ok(()) => {}
-                    Err(shale_store::StoreError::NotFound { .. }) => {
-                        let mut conv = Conversation::new("New Chat");
-                        conv.id = conversation_id;
-                        conv.pinned = pinned;
-                        store.create_conversation(&conv)?;
-                    }
-                    Err(err) => return Err(err),
-                }
-                store.get_conversation(conversation_id)
-            })
-            .await
-            {
-                Ok(Ok(conversation)) => {
-                    state.emit(CoreEvent::ConversationUpdated { conversation });
-                    state.emit_conversations_loaded().await;
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Pin Failed",
-                        format!("Could not update pin state: {err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "pin task panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_pin_conversation(&s, conversation_id, pinned).await;
+            });
         }
         AppCommand::SwitchBranch {
             conversation_id,
             message_id,
             delta,
         } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                let mut tree = store.load_tree(conversation_id)?;
-                let leaf = tree.switch_sibling(message_id, delta)?;
-                store.set_active_leaf(conversation_id, Some(leaf))?;
-                Ok::<_, shale_store::StoreError>(tree)
-            })
-            .await
-            {
-                Ok(Ok(tree)) => {
-                    let conv = tree.conversation().clone();
-                    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-                    state.emit(CoreEvent::ConversationLoaded {
-                        tree: Box::new(tree),
-                    });
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Warning,
-                        "Branch Switch Failed",
-                        format!("{err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "switch_branch panicked"),
-            }
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_switch_branch(&s, conversation_id, message_id, delta).await;
+            });
         }
         AppCommand::SelectBranchNode {
             conversation_id,
             message_id,
         } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                let mut tree = store.load_tree(conversation_id)?;
-                let leaf = tree.switch_to_branch(message_id)?;
-                store.set_active_leaf(conversation_id, Some(leaf))?;
-                Ok::<_, shale_store::StoreError>(tree)
-            })
-            .await
-            {
-                Ok(Ok(tree)) => {
-                    let conv = tree.conversation().clone();
-                    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-                    state.emit(CoreEvent::ConversationLoaded {
-                        tree: Box::new(tree),
-                    });
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Warning,
-                        "Branch Selection Failed",
-                        format!("{err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "select_branch_node panicked"),
-            }
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_select_branch_node(&s, conversation_id, message_id).await;
+            });
         }
         AppCommand::ForkConversation {
             conversation_id,
             pivot_message_id,
             new_title,
         } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                let tree = store.load_tree(conversation_id)?;
-                let title =
-                    new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
-                let forked = tree.fork_from(pivot_message_id, title)?;
-                store.save_tree(&forked)?;
-                Ok::<_, shale_store::StoreError>(forked)
-            })
-            .await
-            {
-                Ok(Ok(forked)) => {
-                    state.emit(CoreEvent::ConversationLoaded {
-                        tree: Box::new(forked),
-                    });
-                    state.emit_conversations_loaded().await;
-                }
-                Ok(Err(err)) => {
-                    state.notify(NotificationLevel::Error, "Fork Failed", format!("{err}"));
-                }
-                Err(err) => tracing::error!(error = %err, "fork task panicked"),
-            }
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_fork_conversation(&s, conversation_id, pivot_message_id, new_title).await;
+            });
         }
         AppCommand::ApproveToolCall {
             conversation_id,
@@ -1037,11 +1681,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             tool_call_id,
         } => match state.mcp.approve(tool_call_id) {
             Ok(record) => {
-                state.emit(CoreEvent::ToolCallUpdated {
-                    conversation_id,
-                    message_id,
-                    tool_call: record,
-                });
+                state.record_tool_call_and_emit(conversation_id, message_id, record, false);
             }
             Err(err) => {
                 state.notify(
@@ -1058,11 +1698,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
             reason,
         } => match state.mcp.deny(tool_call_id, reason) {
             Ok(record) => {
-                state.emit(CoreEvent::ToolCallUpdated {
-                    conversation_id,
-                    message_id,
-                    tool_call: record,
-                });
+                state.record_tool_call_and_emit(conversation_id, message_id, record, false);
             }
             Err(err) => {
                 state.notify(
@@ -1101,165 +1737,132 @@ async fn handle_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 }
             });
         }
-        AppCommand::SaveProviderConfig { mut config } => {
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                let existing = store.list_provider_configs()?;
-                if !existing.iter().any(|c| c.id == config.id)
-                    && let Some(matched) = existing.iter().find(|c| c.kind == config.kind)
-                {
-                    config.id = matched.id;
-                }
-                store.upsert_provider_config(&config)
-            })
-            .await
-            {
-                Ok(Ok(())) => {
-                    state.emit_providers_updated().await;
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Provider Save Failed",
-                        format!("{err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "save provider task panicked"),
-            }
+        AppCommand::SaveProviderConfig { config } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_save_provider_config(&s, config).await;
+            });
         }
         AppCommand::SaveApiKey {
             provider,
             account,
             api_key,
         } => {
-            let secrets = Arc::clone(&state.secrets);
-            let acct = account.clone();
-            match tokio::task::spawn_blocking(move || secrets.set(&acct, &api_key)).await {
-                Ok(Ok(())) => {
-                    state.emit_providers_updated().await;
-                    state.notify(
-                        NotificationLevel::Success,
-                        "API Key Saved",
-                        format!(
-                            "Stored credential for {} in secret store.",
-                            provider.display_name()
-                        ),
-                    );
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Keychain Error",
-                        format!(
-                            "Could not store credential for {}: {err}",
-                            provider.display_name()
-                        ),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "save api key task panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_save_api_key(&s, provider, account, api_key).await;
+            });
         }
         AppCommand::DeleteApiKey { provider, account } => {
-            let secrets = Arc::clone(&state.secrets);
-            match tokio::task::spawn_blocking(move || secrets.delete(&account)).await {
-                Ok(Ok(())) => {
-                    state.emit_providers_updated().await;
-                    state.notify(
-                        NotificationLevel::Info,
-                        "API Key Removed",
-                        format!(
-                            "Removed credential for {} from secret store.",
-                            provider.display_name()
-                        ),
-                    );
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "Keychain Error",
-                        format!("Could not remove credential: {err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_delete_api_key(&s, provider, account).await;
+            });
         }
         AppCommand::ExportConversation {
             conversation_id,
             format,
             destination_path,
         } => {
-            handle_export_conversation(state, conversation_id, format, destination_path).await;
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_export_conversation(&s, conversation_id, format, destination_path).await;
+            });
         }
         AppCommand::ImportChatGpt { source_path } => {
-            handle_import_chatgpt(state, source_path).await;
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_import_chatgpt(&s, source_path).await;
+            });
         }
         AppCommand::SelectPreset { preset_id } => {
-            let store = Arc::clone(&state.store);
-            let id_str = preset_id.to_string();
-            match tokio::task::spawn_blocking(move || {
-                store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str)
-            })
-            .await
-            {
-                Ok(Ok(())) => state.emit_presets_updated().await,
-                Ok(Err(err)) => {
-                    state.notify(NotificationLevel::Error, "Preset Error", format!("{err}"));
-                }
-                Err(err) => tracing::error!(error = %err, "select preset panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_select_preset(&s, preset_id).await;
+            });
         }
         AppCommand::SavePreset { preset } => {
-            handle_save_preset(state, preset).await;
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_save_preset(&s, preset).await;
+            });
         }
         AppCommand::SaveMcpServer { config } => {
-            handle_save_mcp_server(state, config).await;
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_save_mcp_server(&s, config).await;
+            });
         }
         AppCommand::DeleteMcpServer { server_id } => {
-            let store = Arc::clone(&state.store);
-            let sid = server_id.clone();
-            match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
-                Ok(Ok(_)) => {
-                    state.mcp.remove_server(&server_id).await;
-                    state.emit_mcp_snapshot();
-                }
-                Ok(Err(err)) => {
-                    state.notify(
-                        NotificationLevel::Error,
-                        "MCP Delete Failed",
-                        format!("{err}"),
-                    );
-                }
-                Err(err) => tracing::error!(error = %err, "delete mcp server panicked"),
-            }
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_delete_mcp_server(&s, server_id).await;
+            });
         }
         AppCommand::ImportZedTheme { json } => {
-            handle_import_zed_theme(state, json).await;
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Themes, async move {
+                handle_import_zed_theme(&s, json).await;
+            });
         }
         AppCommand::RequestCostSummary => {
-            state.emit_cost_summary().await;
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                s.emit_cost_summary().await;
+            });
         }
     }
 }
 
-async fn handle_create_conversation(
+async fn handle_select_conversation(
     state: &Arc<EngineState>,
-    title: Option<String>,
-    folder_id: Option<FolderId>,
-    preset_id: Option<PresetId>,
+    conversation_id: ConversationId,
+    selection_seq: u64,
 ) {
-    let mut conv = Conversation::new(
-        title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "New Chat".into()),
-    );
-    conv.folder_id = folder_id;
-    conv.preset_id = preset_id;
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
 
+    // Flush dirty buffered tokens from any active stream before reading SQLite so
+    // switching away never risks losing up to 500 ms of streamed content.
+    state.flush_dirty_active_streams().await;
+
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    let pre_load_terminal_seq = state.current_terminal_seq();
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.load_tree(conversation_id)).await {
+        Ok(Ok(tree)) => {
+            state.overlay_and_emit_selected_conversation(
+                tree,
+                conversation_id,
+                selection_seq,
+                pre_load_terminal_seq,
+            );
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            if state.current_selection_seq() == selection_seq {
+                state.notify(
+                    NotificationLevel::Error,
+                    "Load Failed",
+                    format!("Could not load conversation: {err}"),
+                );
+            }
+        }
+        Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+    }
+}
+
+async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
     let store = Arc::clone(&state.store);
     let conv_clone = conv.clone();
     match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
         Ok(Ok(())) => {
-            let tree = shale_core::ConversationTree::new(conv);
+            let tree = ConversationTree::new(conv);
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
@@ -1276,7 +1879,340 @@ async fn handle_create_conversation(
     }
 }
 
-async fn handle_stop_generation(
+async fn handle_rename_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    title: String,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        match store.rename_conversation(conversation_id, &title) {
+            Ok(()) => {}
+            Err(shale_store::StoreError::NotFound { .. }) => {
+                let mut conv = Conversation::new(title);
+                conv.id = conversation_id;
+                store.create_conversation(&conv)?;
+            }
+            Err(err) => return Err(err),
+        }
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.clear_conversation_deleted(conversation_id);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Rename Failed",
+                format!("Could not rename conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "rename task panicked"),
+    }
+}
+
+async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: ConversationId) {
+    state
+        .cancel_and_drain_conversation_stream(conversation_id, None, true, "conversation deleted")
+        .await;
+
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id)).await {
+        Ok(Ok(_)) => {
+            state.emit(CoreEvent::ConversationDeleted { conversation_id });
+            state.emit_conversations_loaded().await;
+            state.emit_cost_summary().await;
+        }
+        Ok(Err(err)) => {
+            state.clear_conversation_deleted(conversation_id);
+            state.notify(
+                NotificationLevel::Error,
+                "Delete Failed",
+                format!("Could not delete conversation: {err}"),
+            );
+        }
+        Err(err) => {
+            state.clear_conversation_deleted(conversation_id);
+            tracing::error!(error = %err, "delete task panicked");
+        }
+    }
+}
+
+async fn handle_pin_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    pinned: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        match store.set_conversation_pinned(conversation_id, pinned) {
+            Ok(()) => {}
+            Err(shale_store::StoreError::NotFound { .. }) => {
+                let mut conv = Conversation::new("New Chat");
+                conv.id = conversation_id;
+                conv.pinned = pinned;
+                store.create_conversation(&conv)?;
+            }
+            Err(err) => return Err(err),
+        }
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.clear_conversation_deleted(conversation_id);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Pin Failed",
+                format!("Could not update pin state: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "pin task panicked"),
+    }
+}
+
+async fn handle_switch_branch(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    delta: isize,
+) {
+    state
+        .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
+        .await;
+
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        let leaf = tree.switch_sibling(message_id, delta)?;
+        store.set_active_leaf(conversation_id, Some(leaf))?;
+        Ok::<_, shale_store::StoreError>(tree)
+    })
+    .await
+    {
+        Ok(Ok(tree)) => {
+            let conv = tree.conversation().clone();
+            state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Branch Switch Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "switch_branch panicked"),
+    }
+}
+
+async fn handle_select_branch_node(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    state
+        .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
+        .await;
+
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        let leaf = tree.switch_to_branch(message_id)?;
+        store.set_active_leaf(conversation_id, Some(leaf))?;
+        Ok::<_, shale_store::StoreError>(tree)
+    })
+    .await
+    {
+        Ok(Ok(tree)) => {
+            let conv = tree.conversation().clone();
+            state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Branch Selection Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "select_branch_node panicked"),
+    }
+}
+
+async fn handle_fork_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    pivot_message_id: MessageId,
+    new_title: Option<String>,
+) {
+    state.flush_dirty_active_streams().await;
+    let store = Arc::clone(&state.store);
+    let state_for_overlay = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = store.load_tree(conversation_id)?;
+        state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        let title = new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
+        let mut forked = tree.fork_from(pivot_message_id, title)?;
+        let in_progress_ids: Vec<MessageId> = forked
+            .all_messages()
+            .filter(|m| m.status.is_in_progress())
+            .map(|m| m.id)
+            .collect();
+        for mid in in_progress_ids {
+            if let Some(msg) = forked.get_mut(mid) {
+                msg.status = MessageStatus::Cancelled;
+            }
+        }
+        store.save_tree(&forked)?;
+        Ok::<_, shale_store::StoreError>(forked)
+    })
+    .await
+    {
+        Ok(Ok(forked)) => {
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(forked),
+            });
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Fork Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "fork task panicked"),
+    }
+}
+
+async fn handle_save_provider_config(state: &Arc<EngineState>, mut config: ProviderConfig) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_provider_configs()?;
+        if !existing.iter().any(|c| c.id == config.id)
+            && let Some(matched) = existing.iter().find(|c| c.kind == config.kind)
+        {
+            config.id = matched.id;
+        }
+        store.upsert_provider_config(&config)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.emit_providers_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save provider task panicked"),
+    }
+}
+
+async fn handle_save_api_key(
+    state: &Arc<EngineState>,
+    provider: ProviderKind,
+    account: String,
+    api_key: SecretKey,
+) {
+    let secrets = Arc::clone(&state.secrets);
+    match tokio::task::spawn_blocking(move || secrets.set(&account, &api_key)).await {
+        Ok(Ok(())) => {
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "API Key Saved",
+                format!(
+                    "Stored credential for {} in secret store.",
+                    provider.display_name()
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Keychain Error",
+                format!(
+                    "Could not store credential for {}: {err}",
+                    provider.display_name()
+                ),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save api key task panicked"),
+    }
+}
+
+async fn handle_delete_api_key(state: &Arc<EngineState>, provider: ProviderKind, account: String) {
+    let secrets = Arc::clone(&state.secrets);
+    match tokio::task::spawn_blocking(move || secrets.delete(&account)).await {
+        Ok(Ok(())) => {
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Info,
+                "API Key Removed",
+                format!(
+                    "Removed credential for {} from secret store.",
+                    provider.display_name()
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Keychain Error",
+                format!("Could not remove credential: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
+    }
+}
+
+async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
+    let store = Arc::clone(&state.store);
+    let id_str = preset_id.to_string();
+    match tokio::task::spawn_blocking(move || store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str))
+        .await
+    {
+        Ok(Ok(())) => state.emit_presets_updated().await,
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Preset Error", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "select preset panicked"),
+    }
+}
+
+async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+        Ok(Ok(_)) => {
+            state.mcp.remove_server(&server_id).await;
+            state.emit_mcp_snapshot();
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete mcp server panicked"),
+    }
+}
+
+fn dispatch_stop_generation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     message_id: Option<MessageId>,
@@ -1290,9 +2226,29 @@ async fn handle_stop_generation(
         return;
     }
 
-    // Reconcile any interrupted Streaming/Pending rows in SQLite so none remain stuck.
+    if message_id.is_none() {
+        state.cancel_all_active_arenas();
+    }
+
+    // Reconcile any orphaned Streaming/Pending rows in SQLite off the command loop.
+    let s = Arc::clone(state);
+    state.enqueue_conversation_task(conversation_id, async move {
+        reconcile_orphaned_streaming_messages(&s, conversation_id, message_id).await;
+    });
+}
+
+async fn reconcile_orphaned_streaming_messages(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: Option<MessageId>,
+) {
+    // If a live stream is currently registered for this conversation, let it finish cleanly.
+    if state.cancel_conversation_stream(conversation_id, message_id) {
+        return;
+    }
+
     let store = Arc::clone(&state.store);
-    if let Ok(Ok(reconciled)) = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let mut updated = Vec::new();
         let tree = match store.load_tree(conversation_id) {
             Ok(tree) => tree,
@@ -1301,12 +2257,7 @@ async fn handle_stop_generation(
         };
         for msg in tree.all_messages() {
             let matches_target = message_id.is_none_or(|target| target == msg.id);
-            if matches_target
-                && matches!(
-                    msg.status,
-                    MessageStatus::Streaming | MessageStatus::Pending
-                )
-            {
+            if matches_target && msg.status.is_in_progress() {
                 store.update_message_status(msg.id, &MessageStatus::Cancelled)?;
                 updated.push((msg.id, msg.usage, msg.latency));
             }
@@ -1315,19 +2266,23 @@ async fn handle_stop_generation(
     })
     .await
     {
-        for (mid, usage, latency) in reconciled {
-            state.emit(CoreEvent::StreamFinished {
-                conversation_id,
-                message_id: mid,
-                usage,
-                latency,
-                status: MessageStatus::Cancelled,
-            });
+        Ok(Ok(reconciled)) => {
+            for (mid, usage, latency) in reconciled {
+                state.emit(CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id: mid,
+                    usage,
+                    latency,
+                    status: MessageStatus::Cancelled,
+                });
+            }
         }
-    }
-
-    if message_id.is_none() {
-        state.cancel_all_active_arenas();
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to reconcile interrupted messages", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Interrupted message reconciliation task failed", err);
+        }
     }
 }
 
@@ -1342,6 +2297,15 @@ async fn handle_send_message(
     model_id: String,
     params: ModelParams,
 ) {
+    state
+        .cancel_and_drain_conversation_stream(
+            conversation_id,
+            None,
+            false,
+            "superseded by new message",
+        )
+        .await;
+
     let store = Arc::clone(&state.store);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
@@ -1355,10 +2319,13 @@ async fn handle_send_message(
                 let mut conv = Conversation::new(title);
                 conv.id = conversation_id;
                 store.create_conversation(&conv)?;
-                (shale_core::ConversationTree::new(conv), true)
+                (ConversationTree::new(conv), true)
             }
             Err(err) => return Err(err),
         };
+        if !created_conversation {
+            reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        }
         let effective_parent = if created_conversation {
             None
         } else {
@@ -1422,6 +2389,7 @@ async fn handle_send_message(
         }
     };
 
+    state.clear_conversation_deleted(conversation_id);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -1431,9 +2399,6 @@ async fn handle_send_message(
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-    if conversations_changed {
-        state.emit_conversations_loaded().await;
-    }
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -1444,6 +2409,10 @@ async fn handle_send_message(
         model_id,
         params,
     );
+
+    if conversations_changed {
+        state.emit_conversations_loaded().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1457,11 +2426,21 @@ async fn handle_edit_and_branch(
     model_id: String,
     params: ModelParams,
 ) {
+    state
+        .cancel_and_drain_conversation_stream(
+            conversation_id,
+            None,
+            false,
+            "superseded by edit and branch",
+        )
+        .await;
+
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = store.load_tree(conversation_id)?;
+        reconcile_tree_in_progress_messages(&store, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -1528,11 +2507,21 @@ async fn handle_regenerate(
     model_id: String,
     params: ModelParams,
 ) {
+    state
+        .cancel_and_drain_conversation_stream(
+            conversation_id,
+            None,
+            false,
+            "superseded by regenerate",
+        )
+        .await;
+
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = store.load_tree(conversation_id)?;
+        reconcile_tree_in_progress_messages(&store, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -1606,12 +2595,31 @@ fn spawn_assistant_stream(
 ) {
     let message_id = assistant_msg.id;
     let cancel = state.shutdown.child_token();
-    state.register_conversation_stream(conversation_id, message_id, cancel.clone());
+    let (done_tx, _done_rx) = watch::channel(false);
+    let suppress_events = Arc::new(AtomicBool::new(false));
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+
+    state.register_conversation_stream(
+        conversation_id,
+        message_id,
+        cancel.clone(),
+        done_tx.clone(),
+        Arc::clone(&suppress_events),
+        Arc::clone(&persist_lock),
+    );
 
     tokio::spawn(async move {
+        let _stream_guard = ActiveStreamGuard {
+            state: Arc::clone(&state),
+            conversation_id,
+            message_id,
+            done_tx,
+        };
+
         let overall_started = Instant::now();
         let mut first_token_ms: Option<u64> = None;
         let mut total_usage: Option<TokenUsage> = None;
+        let mut checkpoint_error_reported = false;
 
         if cancel.is_cancelled() {
             finalize_cancelled(
@@ -1620,9 +2628,10 @@ fn spawn_assistant_stream(
                 total_usage,
                 first_token_ms,
                 overall_started,
+                &suppress_events,
+                &persist_lock,
             )
             .await;
-            state.finish_conversation_stream(conversation_id, message_id);
             return;
         }
 
@@ -1636,12 +2645,20 @@ fn spawn_assistant_stream(
                         total_usage,
                         first_token_ms,
                         overall_started,
+                        &suppress_events,
+                        &persist_lock,
                     )
                     .await;
                 } else {
-                    persist_and_emit_stream_error(&state, &mut assistant_msg, err).await;
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        err,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
                 }
-                state.finish_conversation_stream(conversation_id, message_id);
                 return;
             }
         };
@@ -1658,9 +2675,10 @@ fn spawn_assistant_stream(
                     total_usage,
                     first_token_ms,
                     overall_started,
+                    &suppress_events,
+                    &persist_lock,
                 )
                 .await;
-                state.finish_conversation_stream(conversation_id, message_id);
                 return;
             }
 
@@ -1679,9 +2697,10 @@ fn spawn_assistant_stream(
                         total_usage,
                         first_token_ms,
                         overall_started,
+                        &suppress_events,
+                        &persist_lock,
                     )
                     .await;
-                    state.finish_conversation_stream(conversation_id, message_id);
                     return;
                 }
                 Err(err) => {
@@ -1692,13 +2711,20 @@ fn spawn_assistant_stream(
                             total_usage,
                             first_token_ms,
                             overall_started,
+                            &suppress_events,
+                            &persist_lock,
                         )
                         .await;
                     } else {
-                        persist_and_emit_stream_error(&state, &mut assistant_msg, err.to_string())
-                            .await;
+                        persist_and_emit_stream_error(
+                            &state,
+                            &mut assistant_msg,
+                            err.to_string(),
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
                     }
-                    state.finish_conversation_stream(conversation_id, message_id);
                     return;
                 }
             };
@@ -1719,12 +2745,12 @@ fn spawn_assistant_stream(
                 && !assistant_msg.content.ends_with('\n')
             {
                 assistant_msg.content.push_str("\n\n");
-                state.emit(CoreEvent::StreamDelta {
+                state.record_stream_delta_and_emit(
                     conversation_id,
                     message_id,
-                    text_delta: "\n\n".to_owned(),
-                    reasoning_delta: None,
-                });
+                    "\n\n".to_owned(),
+                    None,
+                );
             }
 
             loop {
@@ -1758,26 +2784,79 @@ fn spawn_assistant_stream(
                                 .push_str(r);
                         }
 
-                        state.emit(CoreEvent::StreamDelta {
+                        state.record_stream_delta_and_emit(
                             conversation_id,
                             message_id,
-                            text_delta: delta.text,
-                            reasoning_delta: delta.reasoning,
-                        });
+                            delta.text,
+                            delta.reasoning,
+                        );
 
-                        if last_persist.elapsed() >= state.config.stream_persist_interval {
-                            let store = Arc::clone(&state.store);
-                            let mid = message_id;
-                            let content_snap = assistant_msg.content.clone();
-                            let reasoning_snap = assistant_msg.reasoning.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                store.update_message_content(
-                                    mid,
-                                    &content_snap,
-                                    reasoning_snap.as_deref(),
-                                )
-                            })
-                            .await;
+                        if last_persist.elapsed() >= state.config.stream_persist_interval
+                            && !suppress_events.load(Ordering::SeqCst)
+                            && !state.is_conversation_deleted(conversation_id)
+                        {
+                            let _persist_guard = persist_lock.lock().await;
+                            if !suppress_events.load(Ordering::SeqCst)
+                                && !state.is_conversation_deleted(conversation_id)
+                            {
+                                let store = Arc::clone(&state.store);
+                                let mid = message_id;
+                                let content_snap = assistant_msg.content.clone();
+                                let reasoning_snap = assistant_msg.reasoning.clone();
+                                let content_len = content_snap.len();
+                                let reasoning_len = reasoning_snap.as_deref().map_or(0, str::len);
+                                match tokio::task::spawn_blocking(move || {
+                                    store.update_message_content(
+                                        mid,
+                                        &content_snap,
+                                        reasoning_snap.as_deref(),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        state.mark_stream_persisted(
+                                            conversation_id,
+                                            message_id,
+                                            content_len,
+                                            reasoning_len,
+                                        );
+                                    }
+                                    Ok(Err(shale_store::StoreError::NotFound { .. }))
+                                        if suppress_events.load(Ordering::SeqCst)
+                                            || state.is_conversation_deleted(conversation_id) => {}
+                                    Ok(Err(err)) => {
+                                        if !checkpoint_error_reported {
+                                            checkpoint_error_reported = true;
+                                            state.report_persistence_error(
+                                                "Failed to checkpoint streamed message",
+                                                err,
+                                            );
+                                        } else {
+                                            tracing::error!(
+                                                error = %err,
+                                                message_id = %message_id,
+                                                "failed to checkpoint streamed message"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if !checkpoint_error_reported {
+                                            checkpoint_error_reported = true;
+                                            state.report_persistence_error(
+                                                "Stream checkpoint persistence task failed",
+                                                err,
+                                            );
+                                        } else {
+                                            tracing::error!(
+                                                error = %err,
+                                                message_id = %message_id,
+                                                "stream checkpoint persistence task failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             last_persist = Instant::now();
                         }
                     }
@@ -1807,9 +2886,10 @@ fn spawn_assistant_stream(
                             combine_usage(total_usage, round_usage),
                             first_token_ms,
                             overall_started,
+                            &suppress_events,
+                            &persist_lock,
                         )
                         .await;
-                        state.finish_conversation_stream(conversation_id, message_id);
                         return;
                     }
                     Err(err) => {
@@ -1820,6 +2900,8 @@ fn spawn_assistant_stream(
                                 combine_usage(total_usage, round_usage),
                                 first_token_ms,
                                 overall_started,
+                                &suppress_events,
+                                &persist_lock,
                             )
                             .await;
                         } else {
@@ -1827,10 +2909,11 @@ fn spawn_assistant_stream(
                                 &state,
                                 &mut assistant_msg,
                                 err.to_string(),
+                                &suppress_events,
+                                &persist_lock,
                             )
                             .await;
                         }
-                        state.finish_conversation_stream(conversation_id, message_id);
                         return;
                     }
                 }
@@ -1845,14 +2928,21 @@ fn spawn_assistant_stream(
                     total_usage,
                     first_token_ms,
                     overall_started,
+                    &suppress_events,
+                    &persist_lock,
                 )
                 .await;
-                state.finish_conversation_stream(conversation_id, message_id);
                 return;
             }
 
             // If no tool calls were requested, or we hit the round cap, finish the turn!
             if pending_calls.is_empty() || round + 1 >= max_rounds {
+                if suppress_events.load(Ordering::SeqCst)
+                    || state.is_conversation_deleted(conversation_id)
+                {
+                    return;
+                }
+
                 let total_ms = overall_started.elapsed().as_millis() as u64;
                 let ttft_ms = first_token_ms.unwrap_or(total_ms);
                 let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
@@ -1862,20 +2952,55 @@ fn spawn_assistant_stream(
                 assistant_msg.usage = total_usage;
                 assistant_msg.latency = Some(latency);
 
-                let store = Arc::clone(&state.store);
-                let snap = assistant_msg.clone();
-                let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+                {
+                    let _persist_guard = persist_lock.lock().await;
+                    if suppress_events.load(Ordering::SeqCst)
+                        || state.is_conversation_deleted(conversation_id)
+                    {
+                        return;
+                    }
+                    let store = Arc::clone(&state.store);
+                    let snap = assistant_msg.clone();
+                    match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(shale_store::StoreError::NotFound { .. }))
+                            if suppress_events.load(Ordering::SeqCst)
+                                || state.is_conversation_deleted(conversation_id) =>
+                        {
+                            return;
+                        }
+                        Ok(Err(err)) => {
+                            state.report_persistence_error(
+                                "Failed to persist completed message",
+                                err,
+                            );
+                        }
+                        Err(err) => {
+                            state.report_persistence_error(
+                                "Completed message persistence task failed",
+                                err,
+                            );
+                        }
+                    }
+                }
 
-                state.emit(CoreEvent::StreamFinished {
+                let emitted = state.finalize_stream_and_emit(
                     conversation_id,
                     message_id,
-                    usage: total_usage,
-                    latency: Some(latency),
-                    status: MessageStatus::Complete,
-                });
-                state.emit_cost_summary().await;
-                state.emit_conversations_loaded().await;
-                state.finish_conversation_stream(conversation_id, message_id);
+                    &suppress_events,
+                    &assistant_msg,
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: total_usage,
+                        latency: Some(latency),
+                        status: MessageStatus::Complete,
+                    },
+                );
+                if emitted {
+                    state.emit_cost_summary().await;
+                    state.emit_conversations_loaded().await;
+                }
                 return;
             }
 
@@ -1900,12 +3025,17 @@ fn spawn_assistant_stream(
                     });
                     failed.finished_at = Some(Utc::now());
                     assistant_msg.tool_calls.push(failed.clone());
-                    round_records.push(failed.clone());
-                    state.emit(CoreEvent::ToolCallUpdated {
+                    persist_tool_calls(
+                        &state,
                         conversation_id,
                         message_id,
-                        tool_call: failed,
-                    });
+                        &assistant_msg.tool_calls,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    round_records.push(failed.clone());
+                    state.record_tool_call_and_emit(conversation_id, message_id, failed, false);
                     continue;
                 };
 
@@ -1923,12 +3053,16 @@ fn spawn_assistant_stream(
                     Ok(tc_id) => {
                         let idx = assistant_msg.tool_calls.len();
                         assistant_msg.tool_calls.push(record.clone());
-                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
-                        state.emit(CoreEvent::ToolApprovalRequested {
+                        persist_tool_calls(
+                            &state,
                             conversation_id,
                             message_id,
-                            tool_call: record,
-                        });
+                            &assistant_msg.tool_calls,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                        state.record_tool_call_and_emit(conversation_id, message_id, record, true);
 
                         let completed = tokio::select! {
                             _ = cancel.cancelled() => {
@@ -1963,12 +3097,21 @@ fn spawn_assistant_stream(
                         };
 
                         assistant_msg.tool_calls[idx] = completed.clone();
-                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
-                        state.emit(CoreEvent::ToolCallUpdated {
+                        persist_tool_calls(
+                            &state,
                             conversation_id,
                             message_id,
-                            tool_call: completed.clone(),
-                        });
+                            &assistant_msg.tool_calls,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                        state.record_tool_call_and_emit(
+                            conversation_id,
+                            message_id,
+                            completed.clone(),
+                            false,
+                        );
                         round_records.push(completed);
                         if cancel.is_cancelled() {
                             break;
@@ -1985,12 +3128,21 @@ fn spawn_assistant_stream(
                         });
                         record.finished_at = Some(Utc::now());
                         assistant_msg.tool_calls.push(record.clone());
-                        persist_tool_calls(&state, message_id, &assistant_msg.tool_calls).await;
-                        state.emit(CoreEvent::ToolCallUpdated {
+                        persist_tool_calls(
+                            &state,
                             conversation_id,
                             message_id,
-                            tool_call: record.clone(),
-                        });
+                            &assistant_msg.tool_calls,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                        state.record_tool_call_and_emit(
+                            conversation_id,
+                            message_id,
+                            record.clone(),
+                            false,
+                        );
                         round_records.push(record);
                         if cancel.is_cancelled() {
                             break;
@@ -2006,9 +3158,10 @@ fn spawn_assistant_stream(
                     total_usage,
                     first_token_ms,
                     overall_started,
+                    &suppress_events,
+                    &persist_lock,
                 )
                 .await;
-                state.finish_conversation_stream(conversation_id, message_id);
                 return;
             }
 
@@ -2033,14 +3186,35 @@ fn spawn_assistant_stream(
 
 async fn persist_tool_calls(
     state: &Arc<EngineState>,
+    conversation_id: ConversationId,
     message_id: MessageId,
     tool_calls: &[ToolCallRecord],
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
 ) {
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let _persist_guard = persist_lock.lock().await;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
     let store = Arc::clone(&state.store);
     let owned = tool_calls.to_vec();
-    let _ =
-        tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
-            .await;
+    match tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if suppress_events.load(Ordering::SeqCst)
+                || state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist tool call state", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Tool call persistence task failed", err);
+        }
+    }
 }
 
 async fn finalize_cancelled(
@@ -2049,7 +3223,15 @@ async fn finalize_cancelled(
     usage: Option<TokenUsage>,
     first_token_ms: Option<u64>,
     started: Instant,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
 ) {
+    let conversation_id = assistant_msg.conversation_id;
+    let message_id = assistant_msg.id;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+
     let total_ms = started.elapsed().as_millis() as u64;
     let latency = ResponseLatency::from_metrics(
         first_token_ms.unwrap_or(total_ms),
@@ -2060,35 +3242,99 @@ async fn finalize_cancelled(
     assistant_msg.usage = usage;
     assistant_msg.latency = Some(latency);
 
-    let store = Arc::clone(&state.store);
-    let snap = assistant_msg.clone();
-    let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+    {
+        let _persist_guard = persist_lock.lock().await;
+        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
+        {
+            return;
+        }
+        let store = Arc::clone(&state.store);
+        let snap = assistant_msg.clone();
+        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(shale_store::StoreError::NotFound { .. }))
+                if suppress_events.load(Ordering::SeqCst)
+                    || state.is_conversation_deleted(conversation_id) =>
+            {
+                return;
+            }
+            Ok(Err(err)) => {
+                state.report_persistence_error("Failed to persist cancelled message", err);
+            }
+            Err(err) => {
+                state.report_persistence_error("Cancelled message persistence task failed", err);
+            }
+        }
+    }
 
-    state.emit(CoreEvent::StreamFinished {
-        conversation_id: assistant_msg.conversation_id,
-        message_id: assistant_msg.id,
-        usage,
-        latency: Some(latency),
-        status: MessageStatus::Cancelled,
-    });
-    state.emit_cost_summary().await;
+    let emitted = state.finalize_stream_and_emit(
+        conversation_id,
+        message_id,
+        suppress_events,
+        assistant_msg,
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            usage,
+            latency: Some(latency),
+            status: MessageStatus::Cancelled,
+        },
+    );
+    if emitted {
+        state.emit_cost_summary().await;
+    }
 }
 
 async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     error: String,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
 ) {
-    assistant_msg.status = MessageStatus::Error(error.clone());
-    let store = Arc::clone(&state.store);
-    let snap = assistant_msg.clone();
-    let _ = tokio::task::spawn_blocking(move || store.update_message(&snap)).await;
+    let conversation_id = assistant_msg.conversation_id;
+    let message_id = assistant_msg.id;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
 
-    state.emit(CoreEvent::StreamError {
-        conversation_id: assistant_msg.conversation_id,
-        message_id: assistant_msg.id,
-        error,
-    });
+    assistant_msg.status = MessageStatus::Error(error.clone());
+    {
+        let _persist_guard = persist_lock.lock().await;
+        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
+        {
+            return;
+        }
+        let store = Arc::clone(&state.store);
+        let snap = assistant_msg.clone();
+        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(shale_store::StoreError::NotFound { .. }))
+                if suppress_events.load(Ordering::SeqCst)
+                    || state.is_conversation_deleted(conversation_id) =>
+            {
+                return;
+            }
+            Ok(Err(err)) => {
+                state.report_persistence_error("Failed to persist stream error state", err);
+            }
+            Err(err) => {
+                state.report_persistence_error("Stream error persistence task failed", err);
+            }
+        }
+    }
+
+    state.finalize_stream_and_emit(
+        conversation_id,
+        message_id,
+        suppress_events,
+        assistant_msg,
+        CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error,
+        },
+    );
 }
 
 fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
@@ -2110,9 +3356,6 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
         return;
     }
 
-    // Cancel any previously streaming Arena run before starting a new one.
-    state.cancel_all_active_arenas();
-
     let columns: Vec<ArenaColumn> = targets
         .iter()
         .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
@@ -2132,14 +3375,23 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
     {
         let store = Arc::clone(&state.store);
         let sess_snap = session.clone();
-        if let Ok(Err(err)) =
-            tokio::task::spawn_blocking(move || store.save_arena_session(&sess_snap)).await
-        {
-            tracing::warn!(error = %err, "failed to persist initial arena session");
+        match tokio::task::spawn_blocking(move || store.save_arena_session(&sess_snap)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                state.report_persistence_error("Failed to persist initial Arena session", err);
+            }
+            Err(err) => {
+                state.report_persistence_error("Arena session persistence task failed", err);
+            }
         }
     }
 
+    // Atomically cancel any previously streaming Arena run, register the new session,
+    // and emit ArenaStarted before superseded columns can finish and emit ArenaColumnFinished.
     if let Ok(mut guard) = state.active_arenas.lock() {
+        for run in guard.values() {
+            run.cancel.cancel();
+        }
         guard.insert(
             session_id,
             ArenaRun {
@@ -2149,11 +3401,10 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
             },
         );
         state.sync_active_arena_count(guard.len());
+        state.emit(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        });
     }
-
-    state.emit(CoreEvent::ArenaStarted {
-        session: Box::new(session),
-    });
 
     // Spawn up to 4 concurrent streaming column tasks, each with its own 8 ms coalescer.
     for (col_idx, target) in targets.into_iter().enumerate() {
@@ -2429,7 +3680,15 @@ async fn finish_arena_column(
 
     if let Some(sess) = snapshot {
         let store = Arc::clone(&state.store);
-        let _ = tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await;
+        match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                state.report_persistence_error("Failed to persist Arena session", err);
+            }
+            Err(err) => {
+                state.report_persistence_error("Arena session persistence task failed", err);
+            }
+        }
     }
 
     state.emit(CoreEvent::ArenaColumnFinished {
@@ -2595,9 +3854,11 @@ async fn handle_export_conversation(
     destination_path: String,
 ) {
     let store = Arc::clone(&state.store);
+    let state_for_overlay = Arc::clone(state);
     let dest = PathBuf::from(&destination_path);
     let res = tokio::task::spawn_blocking(move || {
-        let tree = store.load_tree(conversation_id)?;
+        let mut tree = store.load_tree(conversation_id)?;
+        state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let payload = match format {
             ExportFormat::Markdown => export_conversation_markdown(&tree),
             ExportFormat::Json => export_conversation_json(&tree)?,
@@ -2626,47 +3887,44 @@ async fn handle_export_conversation(
 }
 
 async fn handle_import_chatgpt(state: &Arc<EngineState>, source_path: String) {
-    let s = Arc::clone(state);
-    tokio::spawn(async move {
-        let store = Arc::clone(&s.store);
-        let event_tx = s.event_tx.clone();
-        let path = PathBuf::from(&source_path);
-        let mut last_reported = 0u64;
+    let store = Arc::clone(&state.store);
+    let event_tx = state.event_tx.clone();
+    let path = PathBuf::from(&source_path);
+    let mut last_reported = 0u64;
 
-        let res = tokio::task::spawn_blocking(move || {
-            import_chatgpt_export_with_progress(&store, &path, |report| {
-                if report.imported_conversations >= last_reported + 25 {
-                    last_reported = report.imported_conversations;
-                    let _ = event_tx.send(CoreEvent::Notification {
-                        level: NotificationLevel::Info,
-                        title: "Importing ChatGPT Export".into(),
-                        message: report.summary(),
-                    });
-                }
-            })
+    let res = tokio::task::spawn_blocking(move || {
+        import_chatgpt_export_with_progress(&store, &path, |report| {
+            if report.imported_conversations >= last_reported + 25 {
+                last_reported = report.imported_conversations;
+                let _ = event_tx.send(CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Importing ChatGPT Export".into(),
+                    message: report.summary(),
+                });
+            }
         })
-        .await;
+    })
+    .await;
 
-        match res {
-            Ok(Ok(report)) => {
-                s.emit_conversations_loaded().await;
-                s.emit_cost_summary().await;
-                s.notify(
-                    NotificationLevel::Success,
-                    "ChatGPT Import Complete",
-                    report.summary(),
-                );
-            }
-            Ok(Err(err)) => {
-                s.notify(
-                    NotificationLevel::Error,
-                    "ChatGPT Import Failed",
-                    format!("{err}"),
-                );
-            }
-            Err(err) => tracing::error!(error = %err, "import_chatgpt task panicked"),
+    match res {
+        Ok(Ok(report)) => {
+            state.emit_conversations_loaded().await;
+            state.emit_cost_summary().await;
+            state.notify(
+                NotificationLevel::Success,
+                "ChatGPT Import Complete",
+                report.summary(),
+            );
         }
-    });
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "ChatGPT Import Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "import_chatgpt task panicked"),
+    }
 }
 
 async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
@@ -2725,7 +3983,7 @@ async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
             let count = themes.len();
             let store = Arc::clone(&state.store);
             let to_save = themes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 let mut existing: BTreeMap<String, shale_core::ShaleThemeTokens> = store
                     .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
                         IMPORTED_THEMES_SETTING_KEY,
@@ -2740,14 +3998,33 @@ async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
                 let merged: Vec<_> = existing.into_values().collect();
                 store.set_setting_json(IMPORTED_THEMES_SETTING_KEY, &merged)
             })
-            .await;
-
-            state.emit(CoreEvent::ThemesImported { themes });
-            state.notify(
-                NotificationLevel::Success,
-                "Theme Imported",
-                format!("Imported {count} Zed theme(s)."),
-            );
+            .await
+            {
+                Ok(Ok(())) => {
+                    state.emit(CoreEvent::ThemesImported { themes });
+                    state.notify(
+                        NotificationLevel::Success,
+                        "Theme Imported",
+                        format!("Imported {count} Zed theme(s)."),
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "failed to persist imported Zed themes");
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Theme Import Failed",
+                        format!("Could not persist imported theme(s): {err}"),
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "import_zed_theme persistence task panicked");
+                    state.notify(
+                        NotificationLevel::Error,
+                        "Theme Import Failed",
+                        format!("Theme persistence task failed: {err}"),
+                    );
+                }
+            }
         }
         Err(err) => {
             state.notify(
