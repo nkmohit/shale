@@ -445,6 +445,148 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
     }
 }
 
+/// Internal result returned by [`import_chatgpt_in_tx`] for the universal importer.
+pub(crate) struct ChatGptTxReport {
+    pub imported_conversations: u64,
+    pub imported_messages: u64,
+    pub skipped: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Streams a ChatGPT JSON export slice inside an existing SQLite transaction
+/// with a hard cumulative message bound so oversized or truncated exports roll
+/// back atomically.
+pub(crate) fn import_chatgpt_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    bytes: &[u8],
+    skip_existing: bool,
+    max_messages: usize,
+    existing_messages: u64,
+) -> StoreResult<ChatGptTxReport> {
+    const MAX_WARNINGS: usize = 256;
+
+    let mut report = ChatGptTxReport {
+        imported_conversations: 0,
+        imported_messages: 0,
+        skipped: 0,
+        warnings: Vec::new(),
+    };
+    let max_messages_u64 = u64::try_from(max_messages).unwrap_or(u64::MAX);
+
+    let push_warning = |warnings: &mut Vec<String>, msg: String| {
+        if warnings.len() < MAX_WARNINGS {
+            warnings.push(msg);
+        }
+    };
+
+    let mut process_raw = |raw: Option<RawConversation>| -> StoreResult<()> {
+        let Some(raw) = raw else {
+            report.skipped += 1;
+            push_warning(
+                &mut report.warnings,
+                "skipped malformed ChatGPT conversation entry".to_owned(),
+            );
+            return Ok(());
+        };
+
+        let Some(orig_conv_id) = conversation_id_for(&raw) else {
+            report.skipped += 1;
+            push_warning(
+                &mut report.warnings,
+                "skipped ChatGPT conversation without id".to_owned(),
+            );
+            return Ok(());
+        };
+
+        let (conv_id, force_derived_ids) = if conversation_exists_tx(tx, orig_conv_id)? {
+            if skip_existing {
+                report.skipped += 1;
+                return Ok(());
+            }
+            (ConversationId::new(), true)
+        } else {
+            (orig_conv_id, false)
+        };
+
+        let mut tree = match convert(&raw, conv_id, force_derived_ids) {
+            Ok(t) => t,
+            Err(reason) => {
+                report.skipped += 1;
+                push_warning(
+                    &mut report.warnings,
+                    format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
+                );
+                return Ok(());
+            }
+        };
+
+        let msg_count = tree.len() as u64;
+        if existing_messages
+            .saturating_add(report.imported_messages)
+            .saturating_add(msg_count)
+            > max_messages_u64
+        {
+            return Err(StoreError::Import(format!(
+                "import exceeds maximum allowed message count of {max_messages}"
+            )));
+        }
+
+        if !force_derived_ids {
+            let mut collides = false;
+            for msg in tree.all_messages() {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM messages WHERE id = ?1",
+                        [msg.id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if exists.is_some() {
+                    collides = true;
+                    break;
+                }
+            }
+            if collides {
+                tree = match convert(&raw, conv_id, true) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        report.skipped += 1;
+                        push_warning(
+                            &mut report.warnings,
+                            format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
+                        );
+                        return Ok(());
+                    }
+                };
+            }
+        }
+
+        let mut messages: Vec<&Message> = tree.all_messages().collect();
+        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        insert_conversation_tx(tx, tree.conversation())?;
+        for m in &messages {
+            insert_message_tx(tx, m)?;
+        }
+        report.imported_conversations += 1;
+        report.imported_messages += messages.len() as u64;
+        Ok(())
+    };
+
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &bytes[idx..]);
+    if trimmed.first() == Some(&b'{') {
+        let single: RawConversation = serde_json::from_slice(trimmed)
+            .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
+        process_raw(Some(single))?;
+    } else {
+        stream_conversations(trimmed, process_raw)?;
+    }
+
+    Ok(report)
+}
+
 struct Kept {
     role: Role,
     text: String,
