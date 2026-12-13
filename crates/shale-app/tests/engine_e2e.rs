@@ -834,3 +834,1089 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
 
     handle.shutdown();
 }
+
+/// Spawns a tiny local OpenAI-compatible SSE server that returns `calls_per_turn`
+/// MCP tool calls on Round 1 (picking tool wire names from the incoming `tools`
+/// schema) and streams a normal text reply on Round 2 once a `role: "tool"`
+/// message appears in `messages`.
+async fn spawn_tool_call_mock_server(
+    calls_per_turn: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tool-call mock server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+
+                let body_bytes = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+
+                let has_tool_result = req_json
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("tool"))
+                    });
+
+                let mut sse = String::new();
+                if has_tool_result {
+                    let chunk1 = serde_json::json!({
+                        "id": "chatcmpl-round2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": "Tool round finished cleanly." },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let chunk2 = serde_json::json!({
+                        "id": "chatcmpl-round2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+                    });
+                    sse.push_str(&format!("data: {chunk1}\n\n"));
+                    sse.push_str(&format!("data: {chunk2}\n\n"));
+                    sse.push_str("data: [DONE]\n\n");
+                } else {
+                    let wire_names: Vec<String> = req_json
+                        .get("tools")
+                        .and_then(|t| t.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    item.get("function")
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(|n| n.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut tool_calls_json = Vec::new();
+                    for idx in 0..calls_per_turn {
+                        let name = wire_names
+                            .get(idx % wire_names.len().max(1))
+                            .cloned()
+                            .unwrap_or_else(|| "echo_tool".to_owned());
+                        tool_calls_json.push(serde_json::json!({
+                            "index": idx,
+                            "id": format!("call_mock_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": serde_json::json!({"msg": format!("call-{idx}")}).to_string()
+                            }
+                        }));
+                    }
+                    let chunk1 = serde_json::json!({
+                        "id": "chatcmpl-round1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "tool_calls": tool_calls_json },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let chunk2 = serde_json::json!({
+                        "id": "chatcmpl-round1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                    });
+                    sse.push_str(&format!("data: {chunk1}\n\n"));
+                    sse.push_str(&format!("data: {chunk2}\n\n"));
+                    sse.push_str("data: [DONE]\n\n");
+                }
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (base_url, task)
+}
+
+/// Builds a minimal Python 3 stdio MCP server config advertising `echo_tool` and
+/// `second_tool`. If `crash_flag` is created on disk, the server immediately
+/// aborts with `os._exit(1)` to simulate an abrupt subprocess crash.
+fn mock_stdio_mcp_config(
+    server_id: &str,
+    crash_flag: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, os, sys, threading, time
+
+crash_flag = sys.argv[1]
+def watch_crash():
+    while True:
+        if os.path.exists(crash_flag):
+            os._exit(1)
+        time.sleep(0.02)
+
+threading.Thread(target=watch_crash, daemon=True).start()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-mcp", "version": "0.1.0"}
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo_tool",
+                        "description": "Echoes a message",
+                        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                    },
+                    {
+                        "name": "second_tool",
+                        "description": "Second mock tool",
+                        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                    }
+                ]
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": "echo:" + str(args.get("msg", ""))}],
+                "isError": False
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif msg_id is not None:
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                crash_flag.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+    }
+}
+
+#[tokio::test]
+async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    // Issue SendMessage with a phantom ConversationId that was never created in SQLite.
+    let phantom_id = shale_core::ConversationId::new();
+    let model = MOCK_ARENA_MODELS[0].0.to_owned();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: phantom_id,
+            parent_id: None,
+            content: "First prompt on a brand new phantom conversation.".into(),
+            attachments: Vec::new(),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    let mut saw_in_sidebar = false;
+    let msg_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationsLoaded { conversations, .. } => {
+            if conversations.iter().any(|c| c.id == phantom_id) {
+                saw_in_sidebar = true;
+            }
+            None
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("unexpected error notification {title}: {message}"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == phantom_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(message_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    assert!(
+        saw_in_sidebar,
+        "auto-created conversation should appear in ConversationsLoaded"
+    );
+    let persisted_tree = store
+        .load_tree(phantom_id)
+        .expect("phantom conversation must be persisted in SQLite");
+    assert_eq!(persisted_tree.len(), 2);
+    assert!(
+        persisted_tree
+            .conversation()
+            .title
+            .starts_with("First prompt on a brand new phantom"),
+        "expected derived title, got {:?}",
+        persisted_tree.conversation().title
+    );
+    let persisted_msg = persisted_tree.get(msg_id).unwrap();
+    assert_eq!(persisted_msg.status, MessageStatus::Complete);
+    let expected: String = expected_response_tokens(&model, 16, DEFAULT_SEED).concat();
+    assert_eq!(persisted_msg.content, expected);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn demo_seed_bootstrap_loads_real_sqlite_tree_and_accepts_send_and_branch_switch() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let seeded = seed_demo_data(&store).unwrap();
+    assert_eq!(seeded, 2);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+
+    // Bootstrap must emit ConversationLoaded for the real persisted flagship demo tree.
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    let mut initial_tree: Option<Box<shale_core::ConversationTree>> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_convs && got_providers && got_cost && initial_tree.is_some()) {
+            match rx.recv().await.expect("channel closed during bootstrap") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::ConversationLoaded { tree } => initial_tree = Some(tree),
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap did not emit initial demo ConversationLoaded");
+
+    let tree = initial_tree.expect("initial demo tree");
+    let conv_id = tree.conversation().id;
+    assert!(
+        tree.conversation().title.contains("Zero-Allocation SSE"),
+        "flagship branching demo conversation should load first, got {:?}",
+        tree.conversation().title
+    );
+    // Verify the loaded tree exists in SQLite with the exact same ConversationId.
+    assert!(store.conversation_exists(conv_id).unwrap());
+
+    // Find the branched message (siblings > 1) and test SwitchBranch immediately.
+    let active_path = tree.current_active_path();
+    let branched_msg_id = active_path
+        .iter()
+        .find(|m| tree.siblings(m.id).1 > 1)
+        .expect("demo flagship tree should contain a branched turn")
+        .id;
+    let original_leaf = tree.conversation().active_leaf;
+
+    handle
+        .send(AppCommand::SwitchBranch {
+            conversation_id: conv_id,
+            message_id: branched_msg_id,
+            delta: -1,
+        })
+        .unwrap();
+    let switched = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning | NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("branch switch failed ({title}): {message}"),
+        _ => None,
+    })
+    .await;
+    assert_ne!(
+        switched.conversation().active_leaf,
+        original_leaf,
+        "SwitchBranch should move active_leaf to sibling branch"
+    );
+
+    // Now send a follow-up message directly onto the hydrated demo conversation.
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: switched.conversation().active_leaf,
+            content: "Follow-up question on the seeded demo thread.".into(),
+            attachments: Vec::new(),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(()),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("send on demo conversation failed ({title}): {message}"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let reloaded = store.load_tree(conv_id).unwrap();
+    assert_eq!(reloaded.len(), tree.len() + 2);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_approval_untouched() {
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_flag = tmp.path().join("no_crash");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    // Connect our mock stdio MCP server.
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_mcp_config("mock-fs", &crash_flag),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_a = shale_core::ConversationId::new();
+    let conv_b = shale_core::ConversationId::new();
+
+    for (cid, prompt) in [(conv_a, "Run tool for A"), (conv_b, "Run tool for B")] {
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: cid,
+                parent_id: None,
+                content: prompt.into(),
+                attachments: Vec::new(),
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "gpt-4.1".into(),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+    }
+
+    // Wait until BOTH conversations have pending MCP tool approval requests.
+    let mut approval_a = None;
+    let mut approval_b = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while approval_a.is_none() || approval_b.is_none() {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                } => {
+                    if conversation_id == conv_a {
+                        approval_a = Some((message_id, tool_call.id));
+                    } else if conversation_id == conv_b {
+                        approval_b = Some((message_id, tool_call.id));
+                    }
+                }
+                CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for both ToolApprovalRequested events");
+
+    let (msg_a, _tc_a) = approval_a.unwrap();
+    let (msg_b, tc_b) = approval_b.unwrap();
+
+    // Stop generation in Conversation A ONLY.
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_a,
+            message_id: Some(msg_a),
+        })
+        .unwrap();
+
+    // Conversation A must finish as Cancelled, while Conversation B must NOT be cancelled or denied.
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status,
+            ..
+        } if conversation_id == conv_a => {
+            assert_eq!(status, MessageStatus::Cancelled);
+            Some(())
+        }
+        CoreEvent::StreamFinished {
+            conversation_id, ..
+        } if conversation_id == conv_b => {
+            panic!("Conversation B must not be stopped when Conversation A stops");
+        }
+        CoreEvent::ToolCallUpdated {
+            conversation_id,
+            tool_call,
+            ..
+        } if conversation_id == conv_b
+            && matches!(
+                tool_call.approval,
+                shale_core::ToolApprovalState::Denied { .. }
+            ) =>
+        {
+            panic!("Conversation B's pending MCP approval was wrongly denied!");
+        }
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(
+        store.get_message(msg_a).unwrap().status,
+        MessageStatus::Cancelled
+    );
+
+    // Approve Conversation B's still-pending tool call and verify it executes and finishes cleanly.
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_b,
+            message_id: msg_b,
+            tool_call_id: tc_b,
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == conv_b && message_id == msg_b => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(())
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error on B: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let persisted_b = store.get_message(msg_b).unwrap();
+    assert_eq!(persisted_b.status, MessageStatus::Complete);
+    assert!(persisted_b.content.contains("Tool round finished cleanly."));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_approvals() {
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(2).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_flag = tmp.path().join("no_crash");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_mcp_config("mock-multi", &crash_flag),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-multi"
+                    && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && tools.len() >= 2 =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Invoke two tools in one turn.".into(),
+            attachments: Vec::new(),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    // Wait for the FIRST tool approval request, then immediately stop generation.
+    let first_msg_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id,
+            message_id,
+            ..
+        } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: Some(first_msg_id),
+        })
+        .unwrap();
+
+    let mut extra_approval_requests = 0usize;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id, ..
+        } if conversation_id == conv_id => {
+            extra_approval_requests += 1;
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == conv_id && message_id == first_msg_id => {
+            assert_eq!(status, MessageStatus::Cancelled);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(
+        extra_approval_requests, 0,
+        "cancelled multi-tool loop must never request approval for subsequent tool calls"
+    );
+    assert_eq!(
+        store.get_message(first_msg_id).unwrap().status,
+        MessageStatus::Cancelled
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_arenas() {
+    // Slow stream (10 tok/s, 80 tokens -> ~8s) so cancellation deterministically cuts it short.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(10.0, 5, 80))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let targets: Vec<ArenaTarget> = MOCK_ARENA_MODELS
+        .iter()
+        .map(|(model_id, _, _, _)| ArenaTarget {
+            provider_kind: ProviderKind::OpenAiCompatible,
+            model_id: (*model_id).to_owned(),
+            params: ModelParams::default(),
+        })
+        .collect();
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Long Arena run to be cancelled.".into(),
+            targets: targets.clone(),
+        })
+        .unwrap();
+
+    let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        _ => None,
+    })
+    .await;
+
+    // Wait for at least one ArenaDelta so we know streams are actively running.
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaDelta {
+            session_id: sid, ..
+        } if sid == session_id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(handle.active_arena_count(), 1);
+
+    // Issue StopGeneration with no active chat stream -> must cancel the active Arena.
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: shale_core::ConversationId::new(),
+            message_id: None,
+        })
+        .unwrap();
+
+    let mut cancelled_cols = 0usize;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while cancelled_cols < 4 {
+            if let CoreEvent::ArenaColumnFinished {
+                session_id: sid,
+                status,
+                ..
+            } = rx.recv().await.expect("channel closed")
+                && sid == session_id
+            {
+                assert_eq!(status, MessageStatus::Cancelled);
+                cancelled_cols += 1;
+            }
+        }
+    })
+    .await
+    .expect("all 4 Arena columns should cancel promptly");
+
+    assert_eq!(
+        handle.active_arena_count(),
+        0,
+        "active_arenas must be completely empty after Arena cancellation"
+    );
+
+    // Also verify starting a second Arena cancels the first and leaves active_arenas empty once finished.
+    let fast_mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 8))
+        .await
+        .expect("spawn fast mock");
+    // Run a slow Arena 1, then immediately supersede with Arena 2.
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Superseded Arena 1".into(),
+            targets: targets.clone(),
+        })
+        .unwrap();
+    let sess1 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        _ => None,
+    })
+    .await;
+
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        fast_mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Superseding Arena 2".into(),
+            targets,
+        })
+        .unwrap();
+    let sess2 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } if session.id != sess1 => Some(session.id),
+        _ => None,
+    })
+    .await;
+
+    let mut sess1_done = 0usize;
+    let mut sess2_done = 0usize;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sess1_done < 4 || sess2_done < 4 {
+            if let CoreEvent::ArenaColumnFinished {
+                session_id: sid,
+                status,
+                ..
+            } = rx.recv().await.expect("channel closed")
+            {
+                if sid == sess1 {
+                    assert_eq!(status, MessageStatus::Cancelled);
+                    sess1_done += 1;
+                } else if sid == sess2 {
+                    assert_eq!(status, MessageStatus::Complete);
+                    sess2_done += 1;
+                }
+            }
+        }
+    })
+    .await
+    .expect("superseded Arena 1 should cancel and Arena 2 should complete");
+
+    assert_eq!(
+        handle.active_arena_count(),
+        0,
+        "active_arenas must be empty after superseded + completed Arena sessions"
+    );
+
+    handle.shutdown();
+    mock.shutdown().await;
+    fast_mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_subprocess_crash_emits_mcp_servers_updated_with_error_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_flag = tmp.path().join("trigger_crash");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_mcp_config("crash-test-mcp", &crash_flag),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "crash-test-mcp"
+                    && matches!(st, shale_core::McpServerStatus::Connected { tool_count: 2 })
+            }) && tools.len() == 2 =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Trigger an abrupt subprocess exit (`os._exit(1)`) without any engine command.
+    std::fs::write(&crash_flag, "boom").unwrap();
+
+    // The engine's background `subscribe_changes()` listener must emit McpServersUpdated
+    // with Error/Disconnected status and zero exposed tools.
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "crash-test-mcp"
+                    && matches!(
+                        st,
+                        shale_core::McpServerStatus::Error(_)
+                            | shale_core::McpServerStatus::Disconnected
+                    )
+            }) && tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_quick_ask_streams() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // 1. SaveProviderConfig with a fresh ProviderId updates the existing Ollama row in place
+    //    without duplicating ProviderKind::Ollama.
+    let mut custom_ollama = ProviderConfig::for_kind(ProviderKind::Ollama);
+    custom_ollama.base_url = "http://127.0.0.1:19999".into();
+    custom_ollama.enabled = true;
+    handle
+        .send(AppCommand::SaveProviderConfig {
+            config: custom_ollama,
+        })
+        .unwrap();
+    let updated_providers = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| {
+                p.kind == ProviderKind::Ollama && p.base_url == "http://127.0.0.1:19999"
+            }) =>
+        {
+            Some(providers)
+        }
+        _ => None,
+    })
+    .await;
+    let ollama_rows: Vec<&ProviderConfig> = updated_providers
+        .iter()
+        .filter(|p| p.kind == ProviderKind::Ollama)
+        .collect();
+    assert_eq!(
+        ollama_rows.len(),
+        1,
+        "SaveProviderConfig must update existing kind row in place without duplicates"
+    );
+    assert_eq!(ollama_rows[0].base_url, "http://127.0.0.1:19999");
+
+    // 2. StopGeneration reconciles an orphaned MessageStatus::Streaming row in SQLite to Cancelled.
+    let orphan_conv = shale_core::Conversation::new("Orphaned Stream");
+    let orphan_cid = orphan_conv.id;
+    let mut orphan_tree = shale_core::ConversationTree::new(orphan_conv);
+    let u_id = orphan_tree
+        .insert_message(shale_core::Message::user(orphan_cid, None, "Hello"))
+        .unwrap();
+    let stuck_msg = shale_core::Message::assistant(
+        orphan_cid,
+        Some(u_id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "partial...",
+        MessageStatus::Streaming,
+    );
+    let stuck_mid = stuck_msg.id;
+    orphan_tree.insert_message(stuck_msg).unwrap();
+    store.save_tree(&orphan_tree).unwrap();
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: orphan_cid,
+            message_id: Some(stuck_mid),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Cancelled,
+            ..
+        } if conversation_id == orphan_cid && message_id == stuck_mid => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        store.get_message(stuck_mid).unwrap().status,
+        MessageStatus::Cancelled
+    );
+
+    // 3. PromoteQuickAsk with empty response persists and triggers live streaming generation.
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+    let model = MOCK_ARENA_MODELS[0].0.to_owned();
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            prompt: "What does Pin guarantee in Rust?".into(),
+            response: String::new(),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+        })
+        .unwrap();
+
+    let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree }
+            if tree
+                .conversation()
+                .title
+                .contains("What does Pin guarantee") =>
+        {
+            Some(tree)
+        }
+        _ => None,
+    })
+    .await;
+    let qa_cid = promoted_tree.conversation().id;
+
+    let qa_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == qa_cid => Some(message_id),
+        CoreEvent::StreamError { error, .. } => {
+            panic!("unexpected quick ask stream error: {error}")
+        }
+        _ => None,
+    })
+    .await;
+
+    let persisted_qa = store.get_message(qa_assistant_id).unwrap();
+    assert_eq!(persisted_qa.status, MessageStatus::Complete);
+    let expected: String = expected_response_tokens(&model, 16, DEFAULT_SEED).concat();
+    assert_eq!(persisted_qa.content, expected);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}

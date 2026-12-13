@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::Utc;
-use shale_core::{ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord};
+use shale_core::{ConversationId, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord};
 use thiserror::Error;
 use tokio::sync::oneshot;
 
@@ -68,6 +68,7 @@ pub(crate) enum Decision {
 
 struct Entry {
     record: ToolCallRecord,
+    conversation_id: Option<ConversationId>,
     decision_tx: Option<oneshot::Sender<Decision>>,
     decision_rx: Option<oneshot::Receiver<Decision>>,
     executing: bool,
@@ -107,6 +108,15 @@ impl ApprovalGate {
 
     /// Registers a pending call. The record must be `Pending` with no output.
     pub fn register(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
+        self.register_for_conversation(None, record)
+    }
+
+    /// Registers a pending call optionally scoped to a specific [`ConversationId`].
+    pub fn register_for_conversation(
+        &self,
+        conversation_id: Option<ConversationId>,
+        record: ToolCallRecord,
+    ) -> Result<ToolCallId, ApprovalError> {
         if record.approval != ToolApprovalState::Pending
             || record.output.is_some()
             || record.finished_at.is_some()
@@ -138,6 +148,7 @@ impl ApprovalGate {
             id,
             Entry {
                 record,
+                conversation_id,
                 decision_tx: Some(tx),
                 decision_rx: Some(rx),
                 executing: false,
@@ -192,15 +203,31 @@ impl ApprovalGate {
         self.cancel_where(reason, |_| true)
     }
 
+    /// Denies every pending call registered for `conversation_id`, leaving
+    /// pending calls in other conversations untouched. Returns how many were denied.
+    pub fn cancel_pending_for_conversation(
+        &self,
+        conversation_id: ConversationId,
+        reason: &str,
+    ) -> usize {
+        self.cancel_entries_where(reason, |entry| {
+            entry.conversation_id == Some(conversation_id)
+        })
+    }
+
     pub(crate) fn cancel_where(
         &self,
         reason: &str,
         predicate: impl Fn(&ToolCallRecord) -> bool,
     ) -> usize {
+        self.cancel_entries_where(reason, |entry| predicate(&entry.record))
+    }
+
+    fn cancel_entries_where(&self, reason: &str, predicate: impl Fn(&Entry) -> bool) -> usize {
         let mut entries = self.entries();
         let mut count = 0;
         for entry in entries.values_mut() {
-            if entry.record.approval == ToolApprovalState::Pending && predicate(&entry.record) {
+            if entry.record.approval == ToolApprovalState::Pending && predicate(entry) {
                 entry.record.approval = ToolApprovalState::Denied {
                     reason: reason.to_owned(),
                 };
@@ -226,6 +253,22 @@ impl ApprovalGate {
             .entries()
             .values()
             .filter(|e| e.record.approval == ToolApprovalState::Pending)
+            .map(|e| e.record.clone())
+            .collect();
+        out.sort_by_key(|r| r.started_at);
+        out
+    }
+
+    /// Returns all calls currently waiting for a decision within `conversation_id`.
+    #[must_use]
+    pub fn pending_for_conversation(&self, conversation_id: ConversationId) -> Vec<ToolCallRecord> {
+        let mut out: Vec<ToolCallRecord> = self
+            .entries()
+            .values()
+            .filter(|e| {
+                e.record.approval == ToolApprovalState::Pending
+                    && e.conversation_id == Some(conversation_id)
+            })
             .map(|e| e.record.clone())
             .collect();
         out.sort_by_key(|r| r.started_at);
@@ -400,5 +443,50 @@ mod tests {
             }
         );
         assert_eq!(gate.get(b).unwrap().approval, ToolApprovalState::Approved);
+    }
+
+    #[test]
+    fn cancel_pending_for_conversation_is_isolated() {
+        let gate = ApprovalGate::new();
+        let conv_a = ConversationId::new();
+        let conv_b = ConversationId::new();
+
+        let a1 = gate
+            .register_for_conversation(Some(conv_a), record())
+            .unwrap();
+        let a2 = gate
+            .register_for_conversation(Some(conv_a), record())
+            .unwrap();
+        let b1 = gate
+            .register_for_conversation(Some(conv_b), record())
+            .unwrap();
+        let unscoped = gate.register(record()).unwrap();
+
+        assert_eq!(gate.pending_for_conversation(conv_a).len(), 2);
+        assert_eq!(gate.pending_for_conversation(conv_b).len(), 1);
+
+        assert_eq!(
+            gate.cancel_pending_for_conversation(conv_a, "generation stopped"),
+            2
+        );
+        assert_eq!(
+            gate.get(a1).unwrap().approval,
+            ToolApprovalState::Denied {
+                reason: "generation stopped".into()
+            }
+        );
+        assert_eq!(
+            gate.get(a2).unwrap().approval,
+            ToolApprovalState::Denied {
+                reason: "generation stopped".into()
+            }
+        );
+        assert_eq!(gate.get(b1).unwrap().approval, ToolApprovalState::Pending);
+        assert_eq!(
+            gate.get(unscoped).unwrap().approval,
+            ToolApprovalState::Pending
+        );
+        assert!(gate.pending_for_conversation(conv_a).is_empty());
+        assert_eq!(gate.pending_for_conversation(conv_b).len(), 1);
     }
 }
