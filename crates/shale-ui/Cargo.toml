@@ -1,0 +1,25 @@
+[package]
+name = "shale-ui"
+description = "GPU-native GPUI views, virtualized timeline, arena, inspector, and theme layer for Shale."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+gpui-kit.workspace = true
+pulldown-cmark.workspace = true
+shale-core.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+image.workspace = true

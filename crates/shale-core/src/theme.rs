@@ -1,0 +1,486 @@
+//! Design tokens, light/dark built-in themes, and Zed theme JSON importer.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::error::{CoreError, CoreResult};
+
+/// Light or dark visual appearance of a theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeAppearance {
+    Light,
+    Dark,
+}
+
+/// 8-bit sRGBA color value serialized as `#RRGGBB` or `#RRGGBBAA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RgbaColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl RgbaColor {
+    /// Constructs an opaque RGB color (`a = 255`).
+    #[must_use]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    /// Constructs an RGBA color.
+    #[must_use]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (with or without leading `#`).
+    pub fn from_hex(input: &str) -> CoreResult<Self> {
+        let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+        match hex.len() {
+            3 => {
+                let r = parse_hex_nibble(hex.as_bytes()[0], input)?;
+                let g = parse_hex_nibble(hex.as_bytes()[1], input)?;
+                let b = parse_hex_nibble(hex.as_bytes()[2], input)?;
+                Ok(Self::rgb(r * 17, g * 17, b * 17))
+            }
+            4 => {
+                let r = parse_hex_nibble(hex.as_bytes()[0], input)?;
+                let g = parse_hex_nibble(hex.as_bytes()[1], input)?;
+                let b = parse_hex_nibble(hex.as_bytes()[2], input)?;
+                let a = parse_hex_nibble(hex.as_bytes()[3], input)?;
+                Ok(Self::rgba(r * 17, g * 17, b * 17, a * 17))
+            }
+            6 => {
+                let r = parse_hex_byte(&hex[0..2], input)?;
+                let g = parse_hex_byte(&hex[2..4], input)?;
+                let b = parse_hex_byte(&hex[4..6], input)?;
+                Ok(Self::rgb(r, g, b))
+            }
+            8 => {
+                let r = parse_hex_byte(&hex[0..2], input)?;
+                let g = parse_hex_byte(&hex[2..4], input)?;
+                let b = parse_hex_byte(&hex[4..6], input)?;
+                let a = parse_hex_byte(&hex[6..8], input)?;
+                Ok(Self::rgba(r, g, b, a))
+            }
+            _ => Err(CoreError::InvalidColor(input.to_owned())),
+        }
+    }
+
+    /// Formats the color as `#rrggbb` when opaque or `#rrggbbaa` when translucent.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        if self.a == 255 {
+            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, self.a)
+        }
+    }
+
+    /// Returns packed `0x00RRGGBB`.
+    #[must_use]
+    pub const fn to_u32_rgb(&self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    /// Returns packed `0xRRGGBBAA`.
+    #[must_use]
+    pub const fn to_u32_rgba(&self) -> u32 {
+        ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
+    }
+
+    /// Returns normalized `[r, g, b, a]` channels in `0.0..=1.0`.
+    #[must_use]
+    pub fn to_f32_rgba(&self) -> [f32; 4] {
+        [
+            f32::from(self.r) / 255.0,
+            f32::from(self.g) / 255.0,
+            f32::from(self.b) / 255.0,
+            f32::from(self.a) / 255.0,
+        ]
+    }
+}
+
+impl fmt::Display for RgbaColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for RgbaColor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for RgbaColor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_hex(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_hex_nibble(byte: u8, original: &str) -> CoreResult<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(CoreError::InvalidColor(original.to_owned())),
+    }
+}
+
+fn parse_hex_byte(pair: &str, original: &str) -> CoreResult<u8> {
+    u8::from_str_radix(pair, 16).map_err(|_| CoreError::InvalidColor(original.to_owned()))
+}
+
+/// Syntax highlighting palette for fenced code blocks and inline code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxColors {
+    pub keyword: RgbaColor,
+    pub string: RgbaColor,
+    pub comment: RgbaColor,
+    pub function: RgbaColor,
+    pub type_name: RgbaColor,
+    pub number: RgbaColor,
+    pub operator: RgbaColor,
+    pub constant: RgbaColor,
+    pub variable: RgbaColor,
+    pub punctuation: RgbaColor,
+}
+
+/// Typography design tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypographyTokens {
+    pub sans_font: String,
+    pub mono_font: String,
+    pub prose_size_px: f32,
+    pub code_size_px: f32,
+    pub line_height: f32,
+}
+
+impl Default for TypographyTokens {
+    fn default() -> Self {
+        Self {
+            sans_font: "Inter".into(),
+            mono_font: "JetBrains Mono".into(),
+            prose_size_px: 14.0,
+            code_size_px: 13.0,
+            line_height: 1.55,
+        }
+    }
+}
+
+/// Spacing, corner radius, and hairline border tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutTokens {
+    pub grid_unit_px: f32,
+    pub radius_px: f32,
+    pub border_width_px: f32,
+}
+
+impl Default for LayoutTokens {
+    fn default() -> Self {
+        Self {
+            grid_unit_px: 4.0,
+            radius_px: 8.0,
+            border_width_px: 1.0,
+        }
+    }
+}
+
+/// Complete visual theme definition consumed by `shale-ui`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShaleThemeTokens {
+    pub name: String,
+    pub appearance: ThemeAppearance,
+    pub background: RgbaColor,
+    pub surface: RgbaColor,
+    pub elevated_surface: RgbaColor,
+    pub border: RgbaColor,
+    pub border_subtle: RgbaColor,
+    pub text: RgbaColor,
+    pub text_muted: RgbaColor,
+    pub text_accent: RgbaColor,
+    pub accent: RgbaColor,
+    pub accent_foreground: RgbaColor,
+    pub selection: RgbaColor,
+    pub success: RgbaColor,
+    pub warning: RgbaColor,
+    pub error: RgbaColor,
+    pub syntax: SyntaxColors,
+    pub typography: TypographyTokens,
+    pub layout: LayoutTokens,
+}
+
+impl ShaleThemeTokens {
+    /// Built-in crisp light theme.
+    #[must_use]
+    pub fn shale_light() -> Self {
+        Self {
+            name: "Shale Light".into(),
+            appearance: ThemeAppearance::Light,
+            background: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            surface: RgbaColor::rgb(0xF7, 0xF7, 0xF8),
+            elevated_surface: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            border: RgbaColor::rgb(0xE4, 0xE4, 0xE7),
+            border_subtle: RgbaColor::rgb(0xEF, 0xEF, 0xF2),
+            text: RgbaColor::rgb(0x11, 0x11, 0x13),
+            text_muted: RgbaColor::rgb(0x63, 0x63, 0x6E),
+            text_accent: RgbaColor::rgb(0x1D, 0x4E, 0xD8),
+            accent: RgbaColor::rgb(0x25, 0x63, 0xEB),
+            accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            selection: RgbaColor::rgba(0x25, 0x63, 0xEB, 0x26),
+            success: RgbaColor::rgb(0x15, 0x80, 0x3D),
+            warning: RgbaColor::rgb(0xB4, 0x53, 0x09),
+            error: RgbaColor::rgb(0xDC, 0x26, 0x26),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0x7C, 0x3A, 0xED),
+                string: RgbaColor::rgb(0x15, 0x80, 0x3D),
+                comment: RgbaColor::rgb(0x71, 0x71, 0x7A),
+                function: RgbaColor::rgb(0x1D, 0x4E, 0xD8),
+                type_name: RgbaColor::rgb(0x0F, 0x76, 0x6E),
+                number: RgbaColor::rgb(0xC2, 0x41, 0x0C),
+                operator: RgbaColor::rgb(0x3F, 0x3F, 0x46),
+                constant: RgbaColor::rgb(0xB4, 0x53, 0x09),
+                variable: RgbaColor::rgb(0x18, 0x18, 0x1B),
+                punctuation: RgbaColor::rgb(0x52, 0x52, 0x5B),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+
+    /// Built-in obsidian-slate dark theme.
+    #[must_use]
+    pub fn shale_dark() -> Self {
+        Self {
+            name: "Shale Dark".into(),
+            appearance: ThemeAppearance::Dark,
+            background: RgbaColor::rgb(0x11, 0x11, 0x13),
+            surface: RgbaColor::rgb(0x18, 0x18, 0x1B),
+            elevated_surface: RgbaColor::rgb(0x1F, 0x1F, 0x24),
+            border: RgbaColor::rgb(0x2C, 0x2C, 0x33),
+            border_subtle: RgbaColor::rgb(0x22, 0x22, 0x28),
+            text: RgbaColor::rgb(0xF4, 0xF4, 0xF5),
+            text_muted: RgbaColor::rgb(0x94, 0x94, 0x9E),
+            text_accent: RgbaColor::rgb(0x60, 0xA5, 0xFA),
+            accent: RgbaColor::rgb(0x3B, 0x82, 0xF6),
+            accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            selection: RgbaColor::rgba(0x3B, 0x82, 0xF6, 0x38),
+            success: RgbaColor::rgb(0x4A, 0xDE, 0x80),
+            warning: RgbaColor::rgb(0xFB, 0xBF, 0x24),
+            error: RgbaColor::rgb(0xF8, 0x71, 0x71),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0xC0, 0x84, 0xFC),
+                string: RgbaColor::rgb(0x86, 0xEF, 0xAC),
+                comment: RgbaColor::rgb(0x71, 0x71, 0x7A),
+                function: RgbaColor::rgb(0x60, 0xA5, 0xFA),
+                type_name: RgbaColor::rgb(0x5E, 0xEA, 0xD4),
+                number: RgbaColor::rgb(0xFB, 0x92, 0x3C),
+                operator: RgbaColor::rgb(0xD4, 0xD4, 0xD8),
+                constant: RgbaColor::rgb(0xFD, 0xBA, 0x74),
+                variable: RgbaColor::rgb(0xE4, 0xE4, 0xE7),
+                punctuation: RgbaColor::rgb(0xA1, 0xA1, 0xAA),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+}
+
+/// Imports one or more themes from a standard Zed theme family JSON document.
+///
+/// Missing keys gracefully inherit sensible defaults from [`ShaleThemeTokens::shale_dark`]
+/// or [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
+pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
+    let root: Value = serde_json::from_str(json)
+        .map_err(|e| CoreError::InvalidThemeJson(format!("failed to parse JSON: {e}")))?;
+
+    let themes_arr = root
+        .get("themes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::InvalidThemeJson("missing top-level \"themes\" array".into()))?;
+
+    if themes_arr.is_empty() {
+        return Err(CoreError::InvalidThemeJson(
+            "\"themes\" array must contain at least one theme".into(),
+        ));
+    }
+
+    let family_name = root
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Imported Theme");
+
+    let mut result = Vec::with_capacity(themes_arr.len());
+
+    for (idx, entry) in themes_arr.iter().enumerate() {
+        let obj = entry.as_object().ok_or_else(|| {
+            CoreError::InvalidThemeJson(format!("themes[{idx}] must be a JSON object"))
+        })?;
+
+        let appearance = match obj.get("appearance").and_then(Value::as_str) {
+            Some("light") => ThemeAppearance::Light,
+            Some("dark") => ThemeAppearance::Dark,
+            Some(other) => {
+                return Err(CoreError::InvalidThemeJson(format!(
+                    "themes[{idx}].appearance has unsupported value \"{other}\""
+                )));
+            }
+            None => ThemeAppearance::Dark,
+        };
+
+        let mut tokens = match appearance {
+            ThemeAppearance::Light => ShaleThemeTokens::shale_light(),
+            ThemeAppearance::Dark => ShaleThemeTokens::shale_dark(),
+        };
+
+        tokens.name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{family_name} #{}", idx + 1));
+
+        let style = obj.get("style").and_then(Value::as_object).ok_or_else(|| {
+            CoreError::InvalidThemeJson(format!("themes[{idx}] is missing \"style\" object"))
+        })?;
+
+        if let Some(c) = style_color(style, &["editor.background", "background"])? {
+            tokens.background = c;
+        }
+        if let Some(c) = style_color(
+            style,
+            &["surface.background", "panel.background", "background"],
+        )? {
+            tokens.surface = c;
+        }
+        if let Some(c) = style_color(
+            style,
+            &["elevated_surface.background", "surface.background"],
+        )? {
+            tokens.elevated_surface = c;
+        }
+        if let Some(c) = style_color(style, &["border"])? {
+            tokens.border = c;
+        }
+        if let Some(c) = style_color(style, &["border.variant", "border.disabled", "border"])? {
+            tokens.border_subtle = c;
+        }
+        if let Some(c) = style_color(style, &["text"])? {
+            tokens.text = c;
+        }
+        if let Some(c) = style_color(style, &["text.muted", "text.placeholder"])? {
+            tokens.text_muted = c;
+        }
+        if let Some(c) = style_color(style, &["text.accent"])? {
+            tokens.text_accent = c;
+            tokens.accent = c;
+        }
+        if let Some(c) = style_color(style, &["element.selected", "ghost_element.selected"])? {
+            tokens.selection = c;
+        } else if let Some(c) = first_player_selection(style)? {
+            tokens.selection = c;
+        }
+        if let Some(c) = style_color(style, &["success", "created"])? {
+            tokens.success = c;
+        }
+        if let Some(c) = style_color(style, &["warning", "modified"])? {
+            tokens.warning = c;
+        }
+        if let Some(c) = style_color(style, &["error", "deleted"])? {
+            tokens.error = c;
+        }
+
+        if let Some(syntax) = style.get("syntax").and_then(Value::as_object) {
+            if let Some(c) = syntax_color(syntax, &["keyword"])? {
+                tokens.syntax.keyword = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["string", "string.escape"])? {
+                tokens.syntax.string = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["comment", "comment.doc"])? {
+                tokens.syntax.comment = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["function", "function.method"])? {
+                tokens.syntax.function = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["type", "constructor"])? {
+                tokens.syntax.type_name = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["number"])? {
+                tokens.syntax.number = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["operator"])? {
+                tokens.syntax.operator = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["constant", "boolean"])? {
+                tokens.syntax.constant = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["variable", "property"])? {
+                tokens.syntax.variable = c;
+            }
+            if let Some(c) = syntax_color(syntax, &["punctuation", "punctuation.bracket"])? {
+                tokens.syntax.punctuation = c;
+            }
+        }
+
+        result.push(tokens);
+    }
+
+    Ok(result)
+}
+
+fn style_color(
+    style: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> CoreResult<Option<RgbaColor>> {
+    for &key in keys {
+        if let Some(val) = style.get(key)
+            && let Some(hex) = val.as_str()
+            && !hex.trim().is_empty()
+        {
+            return Ok(Some(RgbaColor::from_hex(hex)?));
+        }
+    }
+    Ok(None)
+}
+
+fn syntax_color(
+    syntax: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> CoreResult<Option<RgbaColor>> {
+    for &key in keys {
+        if let Some(entry) = syntax.get(key).and_then(Value::as_object)
+            && let Some(hex) = entry.get("color").and_then(Value::as_str)
+            && !hex.trim().is_empty()
+        {
+            return Ok(Some(RgbaColor::from_hex(hex)?));
+        }
+    }
+    Ok(None)
+}
+
+fn first_player_selection(style: &serde_json::Map<String, Value>) -> CoreResult<Option<RgbaColor>> {
+    let Some(players) = style.get("players").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(first) = players.first().and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if let Some(hex) = first.get("selection").and_then(Value::as_str)
+        && !hex.trim().is_empty()
+    {
+        return Ok(Some(RgbaColor::from_hex(hex)?));
+    }
+    Ok(None)
+}

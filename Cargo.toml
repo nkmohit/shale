@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shale-core",
+    "crates/shale-store",
+    "crates/shale-providers",
+    "crates/shale-mcp",
+    "crates/shale-ui",
+    "crates/shale-app",
+    "crates/shale-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/nkmohit/shale"
+authors = ["Shale Contributors"]
+rust-version = "1.88"
+
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+redundant_clone = "warn"
+
+[workspace.dependencies]
+# Internal workspace crates
+shale-core = { path = "crates/shale-core" }
+shale-store = { path = "crates/shale-store" }
+shale-providers = { path = "crates/shale-providers" }
+shale-mcp = { path = "crates/shale-mcp" }
+shale-ui = { path = "crates/shale-ui" }
+
+# GPU UI (official gpui = "=0.3.0" via gpui-kit with lightweight syntect highlighting)
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "5b27044858b2c29dfc3dfaccd119e474b8625738", features = ["syntect"] }
+
+# Async runtimes & utilities
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+async-trait = "0.1"
+smol = "2"
+
+# HTTP, SSE streaming & mock server
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+eventsource-stream = "0.2"
+bytes = "1"
+url = "2"
+axum = "0.8"
+
+# Persistence & OS secret storage
+rusqlite = { version = "0.34", features = ["bundled", "modern_sqlite", "chrono", "serde_json"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+dirs = "6"
+
+# Core data, serialization, errors & observability
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+smallvec = { version = "1", features = ["serde"] }
+base64 = "0.22"
+
+# Testing & screenshot tooling
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+opt-level = "z"

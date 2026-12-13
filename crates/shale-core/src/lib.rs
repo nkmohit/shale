@@ -1,0 +1,551 @@
+//! Pure domain models, conversation tree engine, provider contracts, theme tokens,
+//! and UI/backend event protocol for Shale.
+//!
+//! This crate intentionally contains zero UI, networking, or disk I/O dependencies.
+
+pub mod analytics;
+pub mod arena;
+pub mod error;
+pub mod events;
+pub mod ids;
+pub mod mcp;
+pub mod preset;
+pub mod provider;
+pub mod theme;
+pub mod tree;
+
+pub use analytics::{CostSummary, ModelCostBreakdown, SearchHit};
+pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
+pub use error::{CoreError, CoreResult};
+pub use events::{
+    AppCommand, ArenaTarget, ConversationSummary, CoreEvent, ExportFormat, NotificationLevel,
+};
+pub use ids::{
+    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
+    ToolCallId,
+};
+pub use mcp::{
+    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolApprovalState, ToolCallOutput,
+    ToolCallRecord,
+};
+pub use preset::{AssistantPreset, builtin_presets};
+pub use provider::{
+    ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort,
+    ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
+    default_model_pricing, estimate_cost_for_model,
+};
+pub use theme::{
+    LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
+    import_zed_theme_json,
+};
+pub use tree::{
+    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, Message, MessageStatus,
+    Role, SubtreeNode,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn ids_roundtrip_display_parse_and_serde() {
+        let conv_id = ConversationId::new();
+        let serialized = serde_json::to_string(&conv_id).expect("serialize id");
+        let deserialized: ConversationId = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(conv_id, deserialized);
+
+        let parsed: ConversationId = conv_id.to_string().parse().expect("parse display string");
+        assert_eq!(conv_id, parsed);
+    }
+
+    #[test]
+    fn secret_key_redacts_debug_display_and_app_command() {
+        let secret = SecretKey::new("sk-live-super-secret-value-9999");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert_eq!(secret.expose(), "sk-live-super-secret-value-9999");
+
+        let cmd = AppCommand::SaveApiKey {
+            provider: ProviderKind::OpenAi,
+            account: "provider:openai".into(),
+            api_key: secret,
+        };
+        let debug_str = format!("{cmd:?}");
+        assert!(!debug_str.contains("sk-live-super-secret"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn mcp_transport_redacts_env_and_headers_in_debug() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer top-secret-token".into());
+        let http = McpTransport::Http {
+            url: "https://mcp.example.com".into(),
+            headers,
+        };
+        let dbg = format!("{http:?}");
+        assert!(!dbg.contains("top-secret-token"));
+        assert!(dbg.contains("Authorization"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let mut env = BTreeMap::new();
+        env.insert("GITHUB_TOKEN".into(), "ghp_secret_abc123".into());
+        let stdio = McpTransport::Stdio {
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+            env,
+        };
+        let stdio_dbg = format!("{stdio:?}");
+        assert!(!stdio_dbg.contains("ghp_secret_abc123"));
+        assert!(stdio_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn tree_branching_edit_sibling_navigation_and_preferred_path() {
+        let conv = Conversation::new("Rust Ownership");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        // Root user message -> assistant reply -> follow-up user -> follow-up assistant
+        let u1 = tree
+            .insert_message(Message::user(conv_id, None, "Explain lifetimes"))
+            .unwrap();
+        let a1 = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u1),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Lifetimes track borrow validity.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let u2 = tree
+            .insert_message(Message::user(conv_id, Some(a1), "Give an example"))
+            .unwrap();
+        let a2 = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "fn longest<'a>(x: &'a str, y: &'a str) -> &'a str",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            tree.current_active_path()
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            vec![u1, a1, u2, a2]
+        );
+
+        // Edit u2 non-destructively -> creates sibling u2_b under a1
+        let u2_b = tree
+            .edit_and_branch(u2, "Explain HRTBs instead".into(), Vec::new())
+            .unwrap();
+        let a2_b = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u2_b),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Higher-ranked trait bounds use `for<'a>`.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+
+        // Create a third sibling branch u2_c under a1
+        let u2_c = tree
+            .edit_and_branch(u2_b, "Explain Pin and Unpin".into(), Vec::new())
+            .unwrap();
+
+        let (idx, total, sibs) = tree.siblings(u2_b);
+        assert_eq!(idx, 1);
+        assert_eq!(total, 3);
+        assert_eq!(sibs, vec![u2, u2_b, u2_c]);
+
+        // Active path currently ends at u2_c (3/3)
+        assert_eq!(tree.conversation().active_leaf, Some(u2_c));
+
+        // Switch -1 from u2_c -> moves to u2_b and descends to its preferred leaf a2_b
+        let leaf = tree.switch_sibling(u2_c, -1).unwrap();
+        assert_eq!(leaf, a2_b);
+        assert_eq!(
+            tree.active_path(leaf)
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            vec![u1, a1, u2_b, a2_b]
+        );
+
+        // Switch -1 again from u2_b -> moves to u2 and descends to a2
+        let leaf = tree.switch_sibling(u2_b, -1).unwrap();
+        assert_eq!(leaf, a2);
+
+        // Out-of-bounds sibling navigation returns typed error
+        let err = tree.switch_sibling(u2, -1).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidBranchTarget { .. }));
+
+        // Verify subtree_map contains all 7 messages with accurate depths and active flags
+        let map = tree.subtree_map();
+        assert_eq!(map.len(), 7);
+        let active_nodes: Vec<MessageId> = map
+            .iter()
+            .filter(|n| n.is_on_active_path)
+            .map(|n| n.message_id)
+            .collect();
+        assert_eq!(active_nodes, vec![u1, a1, u2, a2]);
+        let u2_node = map.iter().find(|n| n.message_id == u2).unwrap();
+        assert_eq!(u2_node.depth, 2);
+        assert_eq!(u2_node.sibling_index, 0);
+        assert_eq!(u2_node.sibling_count, 3);
+    }
+
+    #[test]
+    fn tree_fork_from_creates_clean_independent_conversation() {
+        let conv = Conversation::new("Original");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        let u1 = tree
+            .insert_message(Message::user(conv_id, None, "First prompt"))
+            .unwrap();
+        let a1 = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "First answer",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let _u2 = tree
+            .insert_message(Message::user(conv_id, Some(a1), "Second prompt"))
+            .unwrap();
+
+        let forked = tree.fork_from(a1, "Forked at First Answer").unwrap();
+        assert_ne!(forked.conversation().id, tree.conversation().id);
+        assert_eq!(forked.conversation().title, "Forked at First Answer");
+        assert_eq!(forked.len(), 2);
+
+        let path = forked.current_active_path();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].content, "First prompt");
+        assert_eq!(path[1].content, "First answer");
+        assert_eq!(path[1].parent_id, Some(path[0].id));
+        assert_ne!(path[0].id, u1);
+        assert_ne!(path[1].id, a1);
+        assert_eq!(path[0].conversation_id, forked.conversation().id);
+    }
+
+    #[test]
+    fn tree_from_messages_detects_cycle_and_restores_order() {
+        let conv = Conversation::new("Cycle Test");
+        let conv_id = conv.id;
+        let mut m1 = Message::user(conv_id, None, "A");
+        let mut m2 = Message::user(conv_id, Some(m1.id), "B");
+        m1.parent_id = Some(m2.id);
+        m2.parent_id = Some(m1.id);
+
+        let err = ConversationTree::from_messages(conv, vec![m1, m2]).unwrap_err();
+        assert!(matches!(err, CoreError::CycleDetected(_)));
+    }
+
+    #[test]
+    fn pricing_and_cost_calculation_matches_expected_rates() {
+        let pricing = default_model_pricing("claude-sonnet-4-20250514").expect("sonnet pricing");
+        let usage = TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            reasoning_tokens: 2_000,
+            cached_tokens: 50_000,
+        };
+        // Uncached input: 50k * $3.00 / 1M = $0.15
+        // Cached input:   50k * $0.30 / 1M = $0.015
+        // Output:         10k * $15.00 / 1M = $0.15
+        // Total = $0.315
+        let cost = pricing.estimate_cost_usd(&usage);
+        assert!((cost - 0.315).abs() < 1e-9, "got {cost}");
+
+        // OpenRouter prefixed model resolves cleanly
+        let or_pricing = default_model_pricing("openai/gpt-4o-mini").expect("gpt-4o-mini pricing");
+        let simple_usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        };
+        let or_cost = or_pricing.estimate_cost_usd(&simple_usage);
+        assert!((or_cost - 0.75).abs() < 1e-9, "got {or_cost}");
+
+        // Local providers are free
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::Ollama, "llama3.3:70b", &simple_usage),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn arena_session_validates_bounds_and_accumulates_deltas() {
+        let empty = ArenaSession::new("Compare", Vec::new());
+        assert!(matches!(empty, Err(CoreError::InvalidArenaConfig(_))));
+
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+        ];
+        let mut session = ArenaSession::new("Compare sorting algorithms", cols).unwrap();
+        session
+            .append_delta(0, "Quicksort ", Some("Thinking..."))
+            .unwrap();
+        session
+            .append_delta(0, "averages O(n log n).", None)
+            .unwrap();
+        assert_eq!(session.columns[0].content, "Quicksort averages O(n log n).");
+        assert_eq!(session.columns[0].reasoning.as_deref(), Some("Thinking..."));
+        assert_eq!(session.columns[0].status, MessageStatus::Streaming);
+
+        session.pick_winner(1).unwrap();
+        assert_eq!(
+            session.winning_column().map(|c| c.model_id.as_str()),
+            Some("claude-sonnet-4-20250514")
+        );
+    }
+
+    #[test]
+    fn zed_theme_json_import_parses_dark_and_light_variants() {
+        let zed_json = r##"{
+            "name": "One",
+            "author": "Zed Industries",
+            "themes": [
+                {
+                    "name": "One Dark",
+                    "appearance": "dark",
+                    "style": {
+                        "background": "#282c33ff",
+                        "surface.background": "#2f343eff",
+                        "elevated_surface.background": "#353b45ff",
+                        "border": "#464b57ff",
+                        "border.variant": "#363c46ff",
+                        "text": "#dce0e5ff",
+                        "text.muted": "#a9afbcff",
+                        "text.accent": "#74ade8ff",
+                        "success": "#a1c181ff",
+                        "warning": "#dec184ff",
+                        "error": "#d07277ff",
+                        "syntax": {
+                            "keyword": { "color": "#b477cfff" },
+                            "string": { "color": "#a1c181ff" },
+                            "comment": { "color": "#5d636fff" },
+                            "function": { "color": "#73ade9ff" },
+                            "type": { "color": "#6eb4bfff" }
+                        }
+                    }
+                },
+                {
+                    "name": "One Light",
+                    "appearance": "light",
+                    "style": {
+                        "background": "#fafafaff",
+                        "surface.background": "#f0f0f1ff",
+                        "text": "#383a42ff",
+                        "text.muted": "#696c77ff",
+                        "border": "#d0d1d4ff",
+                        "text.accent": "#4078f2ff"
+                    }
+                }
+            ]
+        }"##;
+
+        let imported = import_zed_theme_json(zed_json).expect("valid Zed theme JSON");
+        assert_eq!(imported.len(), 2);
+
+        let dark = &imported[0];
+        assert_eq!(dark.name, "One Dark");
+        assert_eq!(dark.appearance, ThemeAppearance::Dark);
+        assert_eq!(dark.background, RgbaColor::rgb(0x28, 0x2c, 0x33));
+        assert_eq!(dark.surface, RgbaColor::rgb(0x2f, 0x34, 0x3e));
+        assert_eq!(dark.text, RgbaColor::rgb(0xdc, 0xe0, 0xe5));
+        assert_eq!(dark.text_accent, RgbaColor::rgb(0x74, 0xad, 0xe8));
+        assert_eq!(dark.syntax.keyword, RgbaColor::rgb(0xb4, 0x77, 0xcf));
+        assert_eq!(dark.typography.sans_font, "Inter");
+        assert_eq!(dark.typography.mono_font, "JetBrains Mono");
+        assert_eq!(dark.typography.prose_size_px, 14.0);
+        assert_eq!(dark.typography.code_size_px, 13.0);
+
+        let light = &imported[1];
+        assert_eq!(light.name, "One Light");
+        assert_eq!(light.appearance, ThemeAppearance::Light);
+        assert_eq!(light.background, RgbaColor::rgb(0xfa, 0xfa, 0xfa));
+        assert_eq!(light.text_accent, RgbaColor::rgb(0x40, 0x78, 0xf2));
+        // Unspecified syntax keys fall back to Shale Light defaults
+        assert_eq!(
+            light.syntax.keyword,
+            ShaleThemeTokens::shale_light().syntax.keyword
+        );
+
+        // Invalid JSON fails cleanly
+        assert!(matches!(
+            import_zed_theme_json("{bad json"),
+            Err(CoreError::InvalidThemeJson(_))
+        ));
+    }
+
+    #[test]
+    fn core_event_and_domain_types_serde_roundtrip() {
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), 5);
+        let presets_json = serde_json::to_string(&presets).unwrap();
+        let presets_back: Vec<AssistantPreset> = serde_json::from_str(&presets_json).unwrap();
+        assert_eq!(presets, presets_back);
+
+        let tool_call =
+            ToolCallRecord::pending("filesystem", "read_file", json!({"path": "Cargo.toml"}));
+        let event = CoreEvent::ToolApprovalRequested {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            tool_call,
+        };
+        let event_json = serde_json::to_string(&event).unwrap();
+        let event_back: CoreEvent = serde_json::from_str(&event_json).unwrap();
+        assert_eq!(event, event_back);
+
+        let theme = ShaleThemeTokens::shale_dark();
+        let theme_json = serde_json::to_string(&theme).unwrap();
+        let theme_back: ShaleThemeTokens = serde_json::from_str(&theme_json).unwrap();
+        assert_eq!(theme, theme_back);
+
+        let summary = CostSummary::from_breakdowns(vec![
+            ModelCostBreakdown {
+                provider_kind: ProviderKind::OpenAi,
+                model_id: "gpt-4.1".into(),
+                request_count: 3,
+                usage: TokenUsage {
+                    input_tokens: 1000,
+                    output_tokens: 500,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                },
+                cost_usd: 0.006,
+            },
+            ModelCostBreakdown {
+                provider_kind: ProviderKind::Anthropic,
+                model_id: "claude-opus-4-20250514".into(),
+                request_count: 1,
+                usage: TokenUsage {
+                    input_tokens: 2000,
+                    output_tokens: 1000,
+                    reasoning_tokens: 400,
+                    cached_tokens: 500,
+                },
+                cost_usd: 0.10,
+            },
+        ]);
+        assert_eq!(summary.total_requests, 4);
+        assert_eq!(summary.total_usage.total_tokens(), 4500);
+        assert_eq!(summary.by_model[0].model_id, "claude-opus-4-20250514");
+    }
+
+    #[test]
+    fn rgba_color_parses_short_long_and_rejects_invalid() {
+        assert_eq!(
+            RgbaColor::from_hex("#0f8").unwrap(),
+            RgbaColor::rgb(0x00, 0xFF, 0x88)
+        );
+        assert_eq!(
+            RgbaColor::from_hex("#0f8a").unwrap(),
+            RgbaColor::rgba(0x00, 0xFF, 0x88, 0xAA)
+        );
+        assert_eq!(
+            RgbaColor::from_hex("112233").unwrap(),
+            RgbaColor::rgb(0x11, 0x22, 0x33)
+        );
+        assert_eq!(
+            RgbaColor::from_hex("#11223344").unwrap().to_hex(),
+            "#11223344"
+        );
+        assert_eq!(RgbaColor::rgb(0x11, 0x22, 0x33).to_u32_rgb(), 0x0011_2233);
+        assert!(matches!(
+            RgbaColor::from_hex("#zzzzzz"),
+            Err(CoreError::InvalidColor(_))
+        ));
+        assert!(matches!(
+            RgbaColor::from_hex("#12345"),
+            Err(CoreError::InvalidColor(_))
+        ));
+    }
+
+    #[test]
+    fn latency_provider_defaults_and_tree_usage_aggregation() {
+        let lat = ResponseLatency::from_metrics(200, 1_200, 100);
+        assert_eq!(lat.ttft_ms, 200);
+        assert_eq!(lat.total_ms, 1_200);
+        assert!((lat.tokens_per_sec - 100.0).abs() < 1e-6);
+
+        let configs = ProviderConfig::default_configs();
+        assert_eq!(configs.len(), ProviderKind::ALL.len());
+        assert!(!builtin_model_catalog().is_empty());
+
+        let conv = Conversation::new("Deep Tree");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        // Build a 1,000-message chain with a branch at message 500
+        let mut parent = None;
+        let mut branch_point = None;
+        for i in 0..1_000 {
+            let mut msg = Message::user(conv_id, parent, format!("msg {i}"));
+            msg.usage = Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+            });
+            let id = tree.insert_message(msg).unwrap();
+            if i == 500 {
+                branch_point = Some(id);
+            }
+            parent = Some(id);
+        }
+        let orig_leaf = parent.unwrap();
+        let pivot = branch_point.unwrap();
+
+        let alt_branch = tree
+            .edit_and_branch(pivot, "alt msg 500".into(), Vec::new())
+            .unwrap();
+        let alt_leaf = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(alt_branch),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "alt reply",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let switched_back = tree.switch_sibling(alt_branch, -1).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(switched_back, orig_leaf);
+        assert!(elapsed.as_millis() < 50, "branch switch took {elapsed:?}");
+
+        let switched_alt = tree.switch_to_branch(alt_branch).unwrap();
+        assert_eq!(switched_alt, alt_leaf);
+
+        assert_eq!(tree.total_usage().input_tokens, 10_000);
+        assert_eq!(tree.active_path_usage().input_tokens, 5_000);
+    }
+}

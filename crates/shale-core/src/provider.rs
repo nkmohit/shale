@@ -1,0 +1,636 @@
+//! LLM provider definitions, secret handling, model metadata, usage, pricing, and latency.
+
+use std::fmt;
+use std::ops::{Add, AddAssign};
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::CoreResult;
+use crate::ids::ProviderId;
+
+/// Supported model provider backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Google,
+    OpenRouter,
+    OpenAiCompatible,
+    Ollama,
+    LmStudio,
+}
+
+impl ProviderKind {
+    /// All built-in provider kinds in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Google,
+        Self::OpenRouter,
+        Self::OpenAiCompatible,
+        Self::Ollama,
+        Self::LmStudio,
+    ];
+
+    /// Human-readable provider display name.
+    #[must_use]
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Google => "Google Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::OpenAiCompatible => "OpenAI-Compatible",
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+        }
+    }
+
+    /// Default API base URL for this provider.
+    #[must_use]
+    pub const fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::OpenAiCompatible => "",
+            Self::Ollama => "http://localhost:11434",
+            Self::LmStudio => "http://localhost:1234/v1",
+        }
+    }
+
+    /// Whether this provider runs locally without cloud API billing.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Ollama | Self::LmStudio)
+    }
+
+    /// Whether an API key is typically required for requests.
+    #[must_use]
+    pub const fn requires_api_key(&self) -> bool {
+        !self.is_local()
+    }
+
+    /// Standard environment variable name checked as a fallback for this provider.
+    #[must_use]
+    pub const fn env_var_name(&self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::Google => Some("GEMINI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::OpenAiCompatible | Self::Ollama | Self::LmStudio => None,
+        }
+    }
+
+    /// Default OS keychain account slug for this provider.
+    #[must_use]
+    pub const fn default_keychain_account(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "provider:openai",
+            Self::Anthropic => "provider:anthropic",
+            Self::Google => "provider:google",
+            Self::OpenRouter => "provider:openrouter",
+            Self::OpenAiCompatible => "provider:openai_compatible",
+            Self::Ollama => "provider:ollama",
+            Self::LmStudio => "provider:lm_studio",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Persisted configuration for an LLM provider.
+///
+/// Raw API keys are intentionally excluded from this struct; credentials are
+/// referenced exclusively by [`keychain_account`](Self::keychain_account) and
+/// stored via a [`SecretStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: ProviderId,
+    pub kind: ProviderKind,
+    pub display_name: String,
+    pub base_url: String,
+    pub enabled: bool,
+    pub keychain_account: String,
+}
+
+impl ProviderConfig {
+    /// Creates a new configuration with defaults for the given [`ProviderKind`].
+    #[must_use]
+    pub fn for_kind(kind: ProviderKind) -> Self {
+        Self {
+            id: ProviderId::new(),
+            kind,
+            display_name: kind.display_name().to_owned(),
+            base_url: kind.default_base_url().to_owned(),
+            enabled: matches!(
+                kind,
+                ProviderKind::OpenAi
+                    | ProviderKind::Anthropic
+                    | ProviderKind::Google
+                    | ProviderKind::Ollama
+            ),
+            keychain_account: kind.default_keychain_account().to_owned(),
+        }
+    }
+
+    /// Returns a deterministic default set of provider configurations.
+    #[must_use]
+    pub fn default_configs() -> Vec<Self> {
+        ProviderKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(idx, &kind)| {
+                let mut cfg = Self::for_kind(kind);
+                cfg.id = ProviderId::from_uuid(Uuid::from_u128(
+                    0x54a1_e000_0000_7000_8000_0000_0001_0000 + idx as u128,
+                ));
+                cfg
+            })
+            .collect()
+    }
+}
+
+/// Sensitive API key wrapper that redacts itself in [`Debug`] and [`Display`],
+/// refuses serialization, and zeroes its memory on [`Drop`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretKey(String);
+
+impl SecretKey {
+    /// Wraps a raw secret string.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Exposes the underlying secret value at the point of authenticated use.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if the secret is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the byte length of the secret.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        // SAFETY: Filling every byte of a UTF-8 buffer with 0x00 keeps it valid UTF-8.
+        unsafe {
+            self.0.as_bytes_mut().fill(0);
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+/// Abstract secret storage backend implemented by OS keychain or in-memory test stores.
+pub trait SecretStore: Send + Sync {
+    /// Retrieves the secret stored under `account`, if present.
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>>;
+
+    /// Stores or overwrites the secret under `account`.
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()>;
+
+    /// Deletes the secret stored under `account`. Succeeds if already absent.
+    fn delete(&self, account: &str) -> CoreResult<()>;
+
+    /// Returns `true` if a non-empty secret exists for `account`.
+    fn has(&self, account: &str) -> CoreResult<bool> {
+        Ok(self.get(account)?.is_some_and(|k| !k.is_empty()))
+    }
+}
+
+/// Reasoning effort level for reasoning-capable models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Low => f.write_str("low"),
+            Self::Medium => f.write_str("medium"),
+            Self::High => f.write_str("high"),
+        }
+    }
+}
+
+/// Token consumption metrics for a model invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Total billed tokens (`input_tokens + output_tokens`).
+    #[must_use]
+    pub const fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+impl Add for TokenUsage {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
+            cached_tokens: self.cached_tokens.saturating_add(rhs.cached_tokens),
+        }
+    }
+}
+
+impl AddAssign for TokenUsage {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+/// Per-million-token pricing for a model in USD.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPricing {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_million_usd: Option<f64>,
+}
+
+impl ModelPricing {
+    /// Constructs standard input/output pricing without a distinct cached rate.
+    #[must_use]
+    pub const fn new(input_per_million_usd: f64, output_per_million_usd: f64) -> Self {
+        Self {
+            input_per_million_usd,
+            output_per_million_usd,
+            cached_input_per_million_usd: None,
+        }
+    }
+
+    /// Constructs pricing including a discounted cached-input token rate.
+    #[must_use]
+    pub const fn with_cached(
+        input_per_million_usd: f64,
+        output_per_million_usd: f64,
+        cached_input_per_million_usd: f64,
+    ) -> Self {
+        Self {
+            input_per_million_usd,
+            output_per_million_usd,
+            cached_input_per_million_usd: Some(cached_input_per_million_usd),
+        }
+    }
+
+    /// Zero-cost pricing for local inference models.
+    #[must_use]
+    pub const fn free() -> Self {
+        Self::new(0.0, 0.0)
+    }
+
+    /// Estimates the USD cost of the given [`TokenUsage`].
+    ///
+    /// When `cached_input_per_million_usd` is configured, `cached_tokens` (clamped
+    /// to `input_tokens`) are billed at the cached rate while the remainder are
+    /// billed at `input_per_million_usd`. `output_tokens` represent total billed
+    /// output tokens (including reasoning tokens where billed as output).
+    #[must_use]
+    pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
+        let input_cost = match self.cached_input_per_million_usd {
+            Some(cached_rate) if usage.cached_tokens > 0 => {
+                let cached = usage.cached_tokens.min(usage.input_tokens);
+                let uncached = usage.input_tokens.saturating_sub(cached);
+                (uncached as f64 * self.input_per_million_usd + cached as f64 * cached_rate)
+                    / 1_000_000.0
+            }
+            _ => (usage.input_tokens as f64 * self.input_per_million_usd) / 1_000_000.0,
+        };
+        let output_cost = (usage.output_tokens as f64 * self.output_per_million_usd) / 1_000_000.0;
+        input_cost + output_cost
+    }
+}
+
+/// Latency and throughput measurements for a streamed model response.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResponseLatency {
+    /// Time to first token in milliseconds.
+    pub ttft_ms: u64,
+    /// Total wall-clock response duration in milliseconds.
+    pub total_ms: u64,
+    /// Generation throughput in output tokens per second.
+    pub tokens_per_sec: f64,
+}
+
+impl ResponseLatency {
+    /// Computes [`ResponseLatency`] from raw timing and output token count.
+    #[must_use]
+    pub fn from_metrics(ttft_ms: u64, total_ms: u64, output_tokens: u64) -> Self {
+        let gen_ms = total_ms.saturating_sub(ttft_ms).max(1);
+        let tokens_per_sec = if output_tokens == 0 {
+            0.0
+        } else {
+            (output_tokens as f64) / (gen_ms as f64 / 1000.0)
+        };
+        Self {
+            ttft_ms,
+            total_ms,
+            tokens_per_sec,
+        }
+    }
+}
+
+/// Capabilities and metadata describing an available model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider_kind: ProviderKind,
+    pub display_name: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub supports_vision: bool,
+    pub supports_tools: bool,
+    pub supports_reasoning: bool,
+    pub pricing: Option<ModelPricing>,
+}
+
+/// Sampling and generation parameters for a request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelParams {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub system_prompt: Option<String>,
+}
+
+impl Default for ModelParams {
+    fn default() -> Self {
+        Self {
+            temperature: Some(0.7),
+            top_p: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            system_prompt: None,
+        }
+    }
+}
+
+/// Looks up built-in default pricing for major OpenAI, Anthropic, Google, and
+/// open-weights models. Strips provider prefixes such as `"openai/"` or
+/// `"anthropic/"` (common on OpenRouter) before matching.
+#[must_use]
+pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let normalized = lower.rsplit('/').next().unwrap_or(&lower);
+
+    // Order more-specific prefixes before general prefixes.
+    const TABLE: &[(&str, ModelPricing)] = &[
+        // OpenAI
+        ("gpt-5-mini", ModelPricing::with_cached(0.25, 2.00, 0.025)),
+        ("gpt-5-nano", ModelPricing::with_cached(0.05, 0.40, 0.005)),
+        ("gpt-5", ModelPricing::with_cached(1.25, 10.00, 0.125)),
+        ("gpt-4.1-nano", ModelPricing::with_cached(0.10, 0.40, 0.025)),
+        ("gpt-4.1-mini", ModelPricing::with_cached(0.40, 1.60, 0.10)),
+        ("gpt-4.1", ModelPricing::with_cached(2.00, 8.00, 0.50)),
+        ("gpt-4o-mini", ModelPricing::with_cached(0.15, 0.60, 0.075)),
+        ("gpt-4o", ModelPricing::with_cached(2.50, 10.00, 1.25)),
+        ("o4-mini", ModelPricing::with_cached(1.10, 4.40, 0.275)),
+        ("o3-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
+        ("o3", ModelPricing::with_cached(2.00, 8.00, 0.50)),
+        ("o1-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
+        ("o1", ModelPricing::with_cached(15.00, 60.00, 7.50)),
+        // Anthropic
+        (
+            "claude-opus-4",
+            ModelPricing::with_cached(15.00, 75.00, 1.50),
+        ),
+        (
+            "claude-sonnet-4",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-3-7-sonnet",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-3.7-sonnet",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-3-5-sonnet",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-3.5-sonnet",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-3-5-haiku",
+            ModelPricing::with_cached(0.80, 4.00, 0.08),
+        ),
+        (
+            "claude-3.5-haiku",
+            ModelPricing::with_cached(0.80, 4.00, 0.08),
+        ),
+        (
+            "claude-haiku-4",
+            ModelPricing::with_cached(0.80, 4.00, 0.08),
+        ),
+        // Google Gemini
+        (
+            "gemini-2.5-pro",
+            ModelPricing::with_cached(1.25, 10.00, 0.3125),
+        ),
+        (
+            "gemini-2.5-flash-lite",
+            ModelPricing::with_cached(0.10, 0.40, 0.025),
+        ),
+        (
+            "gemini-2.5-flash",
+            ModelPricing::with_cached(0.30, 2.50, 0.075),
+        ),
+        ("gemini-2.0-flash-lite", ModelPricing::new(0.075, 0.30)),
+        (
+            "gemini-2.0-flash",
+            ModelPricing::with_cached(0.10, 0.40, 0.025),
+        ),
+        (
+            "gemini-1.5-pro",
+            ModelPricing::with_cached(1.25, 5.00, 0.3125),
+        ),
+        (
+            "gemini-1.5-flash",
+            ModelPricing::with_cached(0.075, 0.30, 0.01875),
+        ),
+        // Open-weight hosted models
+        ("deepseek-r1", ModelPricing::with_cached(0.55, 2.19, 0.14)),
+        ("deepseek-chat", ModelPricing::with_cached(0.27, 1.10, 0.07)),
+    ];
+
+    for &(prefix, pricing) in TABLE {
+        if normalized == prefix || normalized.starts_with(prefix) {
+            return Some(pricing);
+        }
+    }
+    None
+}
+
+/// Estimates USD cost for a specific provider and model, returning `Some(0.0)`
+/// for local providers.
+#[must_use]
+pub fn estimate_cost_for_model(
+    provider: ProviderKind,
+    model_id: &str,
+    usage: &TokenUsage,
+) -> Option<f64> {
+    if provider.is_local() {
+        return Some(0.0);
+    }
+    default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
+}
+
+/// Returns a curated built-in catalog of commonly used models across providers.
+#[must_use]
+pub fn builtin_model_catalog() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            id: "gpt-4.1".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "GPT-4.1".into(),
+            context_window: 1_047_576,
+            max_output_tokens: 32_768,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: default_model_pricing("gpt-4.1"),
+        },
+        ModelInfo {
+            id: "gpt-4o".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "GPT-4o".into(),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: default_model_pricing("gpt-4o"),
+        },
+        ModelInfo {
+            id: "o4-mini".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "o4-mini".into(),
+            context_window: 200_000,
+            max_output_tokens: 100_000,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: default_model_pricing("o4-mini"),
+        },
+        ModelInfo {
+            id: "claude-sonnet-4-20250514".into(),
+            provider_kind: ProviderKind::Anthropic,
+            display_name: "Claude Sonnet 4".into(),
+            context_window: 200_000,
+            max_output_tokens: 64_000,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: default_model_pricing("claude-sonnet-4-20250514"),
+        },
+        ModelInfo {
+            id: "claude-opus-4-20250514".into(),
+            provider_kind: ProviderKind::Anthropic,
+            display_name: "Claude Opus 4".into(),
+            context_window: 200_000,
+            max_output_tokens: 32_000,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: default_model_pricing("claude-opus-4-20250514"),
+        },
+        ModelInfo {
+            id: "claude-3-5-haiku-20241022".into(),
+            provider_kind: ProviderKind::Anthropic,
+            display_name: "Claude 3.5 Haiku".into(),
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: default_model_pricing("claude-3-5-haiku-20241022"),
+        },
+        ModelInfo {
+            id: "gemini-2.5-pro".into(),
+            provider_kind: ProviderKind::Google,
+            display_name: "Gemini 2.5 Pro".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: default_model_pricing("gemini-2.5-pro"),
+        },
+        ModelInfo {
+            id: "gemini-2.5-flash".into(),
+            provider_kind: ProviderKind::Google,
+            display_name: "Gemini 2.5 Flash".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: default_model_pricing("gemini-2.5-flash"),
+        },
+        ModelInfo {
+            id: "qwen2.5-coder:14b".into(),
+            provider_kind: ProviderKind::Ollama,
+            display_name: "Qwen 2.5 Coder 14B (Local)".into(),
+            context_window: 32_768,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: Some(ModelPricing::free()),
+        },
+    ]
+}

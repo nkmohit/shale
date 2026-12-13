@@ -1,0 +1,29 @@
+[package]
+name = "shale-app"
+description = "Desktop application binary wiring Shale's GPUI UI to storage, provider, and MCP engines."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "shale"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+shale-core.workspace = true
+shale-mcp.workspace = true
+shale-providers.workspace = true
+shale-store.workspace = true
+shale-ui.workspace = true
+smol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

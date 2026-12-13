@@ -1,0 +1,9 @@
+/target
+/vendor
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.profraw
+*.swp
+.env
