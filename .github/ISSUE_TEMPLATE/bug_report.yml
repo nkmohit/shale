@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a bug, crash, or rendering issue in Shale
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **Shale**. Please make sure you never include API keys, access tokens, or private credentials in logs or screenshots.
+
+  - type: input
+    id: version
+    attributes:
+      label: Shale Version
+      description: Release version or git commit SHA.
+      placeholder: "e.g. 0.1.0 or commit abc1234"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System & Display Server
+      options:
+        - macOS (Apple Silicon / Metal)
+        - macOS (Intel / Metal)
+        - Linux (Wayland / Vulkan)
+        - Linux (X11 / Vulkan)
+        - Windows 11 (DirectX / Vulkan)
+        - Windows 10 (DirectX / Vulkan)
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What Happened?
+      description: Concise description of the bug or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal sequence of actions that triggers the issue.
+      placeholder: |
+        1. Open Shale and start a conversation with ...
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Crash Output
+      description: Relevant terminal output or `RUST_LOG=shale=debug` logs (redact any personal paths or secrets).
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,355 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version label (without leading v); does not publish a GitHub Release"
+        required: false
+        default: "0.1.0-dev"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+          - target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Resolve release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION:-0.1.0-dev}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version: ${VERSION}"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RUST_TARGET: ${{ matrix.target }}
+        run: cargo build --release -p shale-app --locked --target "${RUST_TARGET}"
+
+      - name: Assemble Shale.app bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          APP_DIR="dist/Shale.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp "target/${RUST_TARGET}/release/shale" "${APP_DIR}/Contents/MacOS/shale"
+          chmod +x "${APP_DIR}/Contents/MacOS/shale"
+          cp packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_DIR}/Contents/Info.plist"
+
+      - name: Sign Shale.app (optional Apple Developer credentials)
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE_P12:-}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Apple signing secrets not configured; performing ad-hoc local signature for fork/unsigned build."
+            codesign --force --deep --sign - dist/Shale.app
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/shale-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/shale-cert.p12"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          cleanup() {
+            rm -f "${CERT_PATH}"
+            security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          printf '%s' "${APPLE_CERTIFICATE_P12}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          codesign --force --deep --options runtime --timestamp \
+            --sign "${APPLE_SIGNING_IDENTITY}" \
+            dist/Shale.app
+          codesign --verify --deep --strict --verbose=2 dist/Shale.app
+
+      - name: Create DMG and app archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dmg-root dist/artifacts
+          cp -R dist/Shale.app dist/dmg-root/Shale.app
+          ln -s /Applications dist/dmg-root/Applications
+
+          DMG_PATH="dist/artifacts/shale-${VERSION}-${RUST_TARGET}.dmg"
+          hdiutil create \
+            -volname "Shale" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            "${DMG_PATH}"
+
+          tar -C dist -czf "dist/artifacts/shale-${VERSION}-${RUST_TARGET}.app.tar.gz" Shale.app
+
+      - name: Notarize DMG (optional Apple Developer credentials)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RUST_TARGET: ${{ matrix.target }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+            echo "Apple notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+
+          DMG_PATH="dist/artifacts/shale-${VERSION}-${RUST_TARGET}.dmg"
+          xcrun notarytool submit "${DMG_PATH}" \
+            --apple-id "${APPLE_ID}" \
+            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --wait
+          xcrun stapler staple "${DMG_PATH}"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.target }}
+          path: dist/artifacts/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: rui314/setup-mold@v1
+
+      - name: Install Linux build & GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            desktop-file-utils \
+            file
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-x86_64-unknown-linux-gnu
+
+      - name: Resolve release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION:-0.1.0-dev}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version: ${VERSION}"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release -p shale-app --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package tarball and AppImage
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/shale"
+          STAGE="dist/shale-${VERSION}-x86_64-unknown-linux-gnu"
+          mkdir -p "${STAGE}" dist/artifacts
+
+          cp "${BIN}" "${STAGE}/shale"
+          chmod +x "${STAGE}/shale"
+          cp LICENSE "${STAGE}/LICENSE"
+          cp packaging/linux/shale.desktop "${STAGE}/shale.desktop"
+
+          tar -C dist -czf "dist/artifacts/shale-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "shale-${VERSION}-x86_64-unknown-linux-gnu"
+
+          FETCH_APPIMAGETOOL=1 bash packaging/linux/build-appimage.sh \
+            "${BIN}" \
+            "dist/artifacts/shale-${VERSION}-x86_64.AppImage" \
+            "${VERSION}"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/artifacts/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-x86_64-pc-windows-msvc
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION:-0.1.0-dev}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version: ${VERSION}"
+            exit 1
+          fi
+          # Strip prerelease suffix for MSI semantic ProductVersion (MAJOR.MINOR.PATCH)
+          MSI_VERSION="${VERSION%%-*}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "msi_version=${MSI_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
+
+      - name: Package ZIP archive
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $stage = "dist/shale-$version-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path $stage, "dist/artifacts" | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/shale.exe" "$stage/shale.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/artifacts/shale-$version-x86_64-pc-windows-msvc.zip" -Force
+
+      - name: Build MSI installer via WiX Toolset
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          MSI_VERSION: ${{ steps.version.outputs.msi_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $msiVersion = $env:MSI_VERSION
+          dotnet tool install --global wix --version 5.*
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix build packaging/windows/shale.wxs `
+            -arch x64 `
+            -d Version="$msiVersion" `
+            -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
+            -d LicensePath="LICENSE" `
+            -o "dist/artifacts/shale-$version-x86_64.msi"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-assets/*

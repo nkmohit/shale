@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Drop debug info in CI dev builds to keep link times fast and caches small.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: rui314/setup-mold@v1
+
+      - name: Install Linux build & GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fmt-and-clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Run Linux on pull requests for fast feedback; run the full cross-platform
+        # matrix on pushes to main.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup mold linker
+        if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+
+      - name: Install Linux build & GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  perf-and-size-gates:
+    name: Performance & Size Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: rui314/setup-mold@v1
+
+      - name: Install Linux build, GPUI & headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libssl-dev \
+            libzstd-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xvfb
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-and-size-gates
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build stripped release binary
+        run: cargo build --release -p shale-app --locked
+
+      - name: Enforce release binary size budget (< 30 MB)
+        run: |
+          set -euo pipefail
+          BIN="target/release/shale"
+          if [ ! -x "$BIN" ]; then
+            echo "::error::Expected release binary at $BIN"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$BIN")
+          MAX_BYTES=30000000
+          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE} / 1000000 }")
+          echo "Stripped release binary size: ${SIZE} bytes (${SIZE_MB} MB) — budget: < ${MAX_BYTES} bytes (30.00 MB)"
+          if [ "$SIZE" -ge "$MAX_BYTES" ]; then
+            echo "::error::Stripped binary size ${SIZE} bytes exceeds 30 MB (${MAX_BYTES} bytes) budget"
+            exit 1
+          fi
+
+      - name: Run deterministic CI benchmark gates
+        run: |
+          set -euo pipefail
+          if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          fi
+          xvfb-run -a cargo run --release -p shale-bench --locked -- ci --fail-on-budget
