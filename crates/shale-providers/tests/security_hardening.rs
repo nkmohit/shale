@@ -866,8 +866,21 @@ async fn text_attachment_fenced_formatting_truncation_and_binary_skip_across_pro
     let big_att = text_attachment("huge.txt", oversized_text.as_bytes());
     // 3. Binary file containing NUL bytes (must be ignored, not injected as text)
     let bin_att = text_attachment("blob.bin", b"\x00\x01\x02ELF\x00binary");
+    // 4. Oversized non-ASCII `data_base64` payload (must never panic on UTF-8 boundary slicing)
+    let non_ascii_b64_att = Attachment {
+        id: AttachmentId::new(),
+        name: "non_ascii_b64.txt".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 0,
+        path: None,
+        data_base64: Some(format!("a{}", "🦀".repeat(200_000))),
+    };
 
-    let msg = user_msg_with_attachments("Review these files", vec![code_att, big_att, bin_att]);
+    let msg = user_msg_with_attachments(
+        "Review these files",
+        vec![code_att, big_att, bin_att, non_ascii_b64_att],
+    );
 
     // Send to all three providers
     let openai = build_provider(
@@ -959,10 +972,14 @@ async fn text_attachment_fenced_formatting_truncation_and_binary_skip_across_pro
             "{provider_name}: rendered length {} exceeded bounded cap",
             rendered.len()
         );
-        // Binary attachment skipped
+        // Binary & invalid non-ASCII base64 attachments skipped cleanly without panic
         assert!(
             !rendered.contains("blob.bin"),
             "{provider_name}: binary file should not be inlined"
+        );
+        assert!(
+            !rendered.contains("non_ascii_b64.txt"),
+            "{provider_name}: non-ASCII base64 attachment should not be inlined"
         );
     }
 }

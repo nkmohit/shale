@@ -231,15 +231,16 @@ pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
         return None;
     }
     let data = att.data_base64.as_deref()?.trim();
-    if data.is_empty() {
+    if data.is_empty() || !data.is_ascii() {
         return None;
     }
-    let truncated = data.len() > MAX_INLINE_TEXT_BASE64_BYTES;
+    let raw_bytes = data.as_bytes();
+    let truncated = raw_bytes.len() > MAX_INLINE_TEXT_BASE64_BYTES;
     let bytes = if truncated {
         // Decode only a bounded 4-byte-aligned prefix without allocating for the full payload.
         let prefix_len = (MAX_INLINE_TEXT_BASE64_BYTES / 4) * 4;
         let mut decoded = base64::engine::general_purpose::STANDARD
-            .decode(&data[..prefix_len])
+            .decode(&raw_bytes[..prefix_len])
             .ok()?;
         if decoded.len() > MAX_INLINE_TEXT_BYTES {
             decoded.truncate(MAX_INLINE_TEXT_BYTES);
@@ -247,7 +248,7 @@ pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
         decoded
     } else {
         let mut decoded = base64::engine::general_purpose::STANDARD
-            .decode(data)
+            .decode(raw_bytes)
             .ok()?;
         if decoded.len() > MAX_INLINE_TEXT_BYTES {
             decoded.truncate(MAX_INLINE_TEXT_BYTES);
