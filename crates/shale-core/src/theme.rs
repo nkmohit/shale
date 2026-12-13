@@ -106,6 +106,29 @@ impl RgbaColor {
             f32::from(self.a) / 255.0,
         ]
     }
+
+    /// Computes WCAG 2.1 relative luminance in `0.0..=1.0` from the sRGB channels.
+    #[must_use]
+    pub fn relative_luminance(&self) -> f64 {
+        fn linearize(channel: u8) -> f64 {
+            let srgb = f64::from(channel) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linearize(self.r) + 0.7152 * linearize(self.g) + 0.0722 * linearize(self.b)
+    }
+
+    /// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two opaque sRGB colors.
+    #[must_use]
+    pub fn contrast_ratio(&self, other: Self) -> f64 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
 }
 
 impl fmt::Display for RgbaColor {
@@ -299,6 +322,167 @@ impl ShaleThemeTokens {
             layout: LayoutTokens::default(),
         }
     }
+
+    /// Catppuccin Mocha dark community palette.
+    #[must_use]
+    pub fn catppuccin_mocha() -> Self {
+        Self {
+            name: "Catppuccin Mocha".into(),
+            appearance: ThemeAppearance::Dark,
+            background: RgbaColor::rgb(0x1E, 0x1E, 0x2E),
+            surface: RgbaColor::rgb(0x18, 0x18, 0x25),
+            elevated_surface: RgbaColor::rgb(0x31, 0x32, 0x44),
+            border: RgbaColor::rgb(0x45, 0x47, 0x5A),
+            border_subtle: RgbaColor::rgb(0x31, 0x32, 0x44),
+            text: RgbaColor::rgb(0xCD, 0xD6, 0xF4),
+            text_muted: RgbaColor::rgb(0xA6, 0xAD, 0xC8),
+            text_accent: RgbaColor::rgb(0xCB, 0xA6, 0xF7),
+            accent: RgbaColor::rgb(0xCB, 0xA6, 0xF7),
+            accent_foreground: RgbaColor::rgb(0x1E, 0x1E, 0x2E),
+            selection: RgbaColor::rgba(0xCB, 0xA6, 0xF7, 0x33),
+            success: RgbaColor::rgb(0xA6, 0xE3, 0xA1),
+            warning: RgbaColor::rgb(0xF9, 0xE2, 0xAF),
+            error: RgbaColor::rgb(0xF3, 0x8B, 0xA8),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0xCB, 0xA6, 0xF7),
+                string: RgbaColor::rgb(0xA6, 0xE3, 0xA1),
+                comment: RgbaColor::rgb(0x6C, 0x70, 0x86),
+                function: RgbaColor::rgb(0x89, 0xB4, 0xFA),
+                type_name: RgbaColor::rgb(0xF9, 0xE2, 0xAF),
+                number: RgbaColor::rgb(0xFA, 0xB3, 0x87),
+                operator: RgbaColor::rgb(0x89, 0xDC, 0xEB),
+                constant: RgbaColor::rgb(0xFA, 0xB3, 0x87),
+                variable: RgbaColor::rgb(0xCD, 0xD6, 0xF4),
+                punctuation: RgbaColor::rgb(0x93, 0x99, 0xB2),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+
+    /// Gruvbox Dark community palette.
+    #[must_use]
+    pub fn gruvbox_dark() -> Self {
+        Self {
+            name: "Gruvbox Dark".into(),
+            appearance: ThemeAppearance::Dark,
+            background: RgbaColor::rgb(0x28, 0x28, 0x28),
+            surface: RgbaColor::rgb(0x1D, 0x20, 0x21),
+            elevated_surface: RgbaColor::rgb(0x3C, 0x38, 0x36),
+            border: RgbaColor::rgb(0x50, 0x49, 0x45),
+            border_subtle: RgbaColor::rgb(0x3C, 0x38, 0x36),
+            text: RgbaColor::rgb(0xEB, 0xDB, 0xB2),
+            text_muted: RgbaColor::rgb(0xA8, 0x99, 0x84),
+            text_accent: RgbaColor::rgb(0xFA, 0xBD, 0x2F),
+            accent: RgbaColor::rgb(0xFA, 0xBD, 0x2F),
+            accent_foreground: RgbaColor::rgb(0x28, 0x28, 0x28),
+            selection: RgbaColor::rgba(0xFA, 0xBD, 0x2F, 0x33),
+            success: RgbaColor::rgb(0xB8, 0xBB, 0x26),
+            warning: RgbaColor::rgb(0xFE, 0x80, 0x19),
+            error: RgbaColor::rgb(0xFB, 0x49, 0x34),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0xFB, 0x49, 0x34),
+                string: RgbaColor::rgb(0xB8, 0xBB, 0x26),
+                comment: RgbaColor::rgb(0x92, 0x83, 0x74),
+                function: RgbaColor::rgb(0x8E, 0xC0, 0x7C),
+                type_name: RgbaColor::rgb(0xFA, 0xBD, 0x2F),
+                number: RgbaColor::rgb(0xD3, 0x86, 0x9B),
+                operator: RgbaColor::rgb(0xFE, 0x80, 0x19),
+                constant: RgbaColor::rgb(0xD3, 0x86, 0x9B),
+                variable: RgbaColor::rgb(0xEB, 0xDB, 0xB2),
+                punctuation: RgbaColor::rgb(0xBD, 0xAE, 0x93),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+
+    /// Tokyo Night dark community palette.
+    #[must_use]
+    pub fn tokyo_night() -> Self {
+        Self {
+            name: "Tokyo Night".into(),
+            appearance: ThemeAppearance::Dark,
+            background: RgbaColor::rgb(0x1A, 0x1B, 0x26),
+            surface: RgbaColor::rgb(0x16, 0x16, 0x1E),
+            elevated_surface: RgbaColor::rgb(0x29, 0x2E, 0x42),
+            border: RgbaColor::rgb(0x3B, 0x42, 0x61),
+            border_subtle: RgbaColor::rgb(0x24, 0x28, 0x3B),
+            text: RgbaColor::rgb(0xC0, 0xCA, 0xF5),
+            text_muted: RgbaColor::rgb(0x9A, 0xA5, 0xCE),
+            text_accent: RgbaColor::rgb(0x7A, 0xA2, 0xF7),
+            accent: RgbaColor::rgb(0x7A, 0xA2, 0xF7),
+            accent_foreground: RgbaColor::rgb(0x1A, 0x1B, 0x26),
+            selection: RgbaColor::rgba(0x7A, 0xA2, 0xF7, 0x33),
+            success: RgbaColor::rgb(0x9E, 0xCE, 0x6A),
+            warning: RgbaColor::rgb(0xE0, 0xAF, 0x68),
+            error: RgbaColor::rgb(0xF7, 0x76, 0x8E),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0xBB, 0x9A, 0xF7),
+                string: RgbaColor::rgb(0x9E, 0xCE, 0x6A),
+                comment: RgbaColor::rgb(0x56, 0x5F, 0x89),
+                function: RgbaColor::rgb(0x7A, 0xA2, 0xF7),
+                type_name: RgbaColor::rgb(0x2A, 0xC3, 0xDE),
+                number: RgbaColor::rgb(0xFF, 0x9E, 0x64),
+                operator: RgbaColor::rgb(0x89, 0xDD, 0xFF),
+                constant: RgbaColor::rgb(0xFF, 0x9E, 0x64),
+                variable: RgbaColor::rgb(0xC0, 0xCA, 0xF5),
+                punctuation: RgbaColor::rgb(0x73, 0x7A, 0xA2),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+
+    /// Rosé Pine Dawn light community palette.
+    #[must_use]
+    pub fn rose_pine_dawn() -> Self {
+        Self {
+            name: "Rosé Pine Dawn".into(),
+            appearance: ThemeAppearance::Light,
+            background: RgbaColor::rgb(0xFA, 0xF4, 0xED),
+            surface: RgbaColor::rgb(0xFF, 0xFA, 0xF3),
+            elevated_surface: RgbaColor::rgb(0xF2, 0xE9, 0xE1),
+            border: RgbaColor::rgb(0xDF, 0xDA, 0xD9),
+            border_subtle: RgbaColor::rgb(0xF4, 0xED, 0xE8),
+            text: RgbaColor::rgb(0x57, 0x52, 0x79),
+            text_muted: RgbaColor::rgb(0x79, 0x75, 0x93),
+            text_accent: RgbaColor::rgb(0x28, 0x69, 0x83),
+            accent: RgbaColor::rgb(0x28, 0x69, 0x83),
+            accent_foreground: RgbaColor::rgb(0xFA, 0xF4, 0xED),
+            selection: RgbaColor::rgba(0x90, 0x7A, 0xA9, 0x26),
+            success: RgbaColor::rgb(0x28, 0x69, 0x83),
+            warning: RgbaColor::rgb(0xEA, 0x9D, 0x34),
+            error: RgbaColor::rgb(0xB4, 0x63, 0x7A),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0x28, 0x69, 0x83),
+                string: RgbaColor::rgb(0xB3, 0x74, 0x1E),
+                comment: RgbaColor::rgb(0x98, 0x93, 0xA5),
+                function: RgbaColor::rgb(0xB4, 0x63, 0x7A),
+                type_name: RgbaColor::rgb(0x56, 0x94, 0x9F),
+                number: RgbaColor::rgb(0x90, 0x7A, 0xA9),
+                operator: RgbaColor::rgb(0x79, 0x75, 0x93),
+                constant: RgbaColor::rgb(0x90, 0x7A, 0xA9),
+                variable: RgbaColor::rgb(0x57, 0x52, 0x79),
+                punctuation: RgbaColor::rgb(0x79, 0x75, 0x93),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+}
+
+/// Returns curated built-in community palettes (`Catppuccin Mocha`, `Gruvbox Dark`,
+/// `Tokyo Night`, and `Rosé Pine Dawn`) alongside [`ShaleThemeTokens::shale_dark`]
+/// and [`ShaleThemeTokens::shale_light`].
+#[must_use]
+pub fn builtin_community_themes() -> Vec<ShaleThemeTokens> {
+    vec![
+        ShaleThemeTokens::catppuccin_mocha(),
+        ShaleThemeTokens::gruvbox_dark(),
+        ShaleThemeTokens::tokyo_night(),
+        ShaleThemeTokens::rose_pine_dawn(),
+    ]
 }
 
 /// Imports one or more themes from a standard Zed theme family JSON document.

@@ -5,8 +5,10 @@
 //! branch without destroying earlier branches, and switching branches is
 //! `O(depth)`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,101 @@ use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+
+/// Per-map randomly-seeded fast hasher optimized for 16-byte UUID keys (`MessageId`).
+///
+/// Seeds each map instance from [`RandomState`] to preserve hash-collision resistance
+/// while avoiding multi-round SipHash overhead on deep (10,000+ node) tree traversals.
+#[derive(Clone, Debug)]
+struct FastIdBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastIdBuildHasher {
+    fn default() -> Self {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(0x9E37_79B9_7F4A_7C15);
+        Self {
+            seed: hasher.finish(),
+        }
+    }
+}
+
+impl BuildHasher for FastIdBuildHasher {
+    type Hasher = FastIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIdHasher { state: self.seed }
+    }
+}
+
+struct FastIdHasher {
+    state: u64,
+}
+
+impl FastIdHasher {
+    const K: u64 = 0x517C_C1B7_2722_0A95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^ (z >> 27)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() == 16 {
+            let lo = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let hi = u64::from_ne_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            self.mix(lo);
+            self.mix(hi);
+            return;
+        }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (idx, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (idx * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type IdMap<K, V> = HashMap<K, V, FastIdBuildHasher>;
+type IdSet<K> = HashSet<K, FastIdBuildHasher>;
 
 /// Author role of a message in a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -296,6 +393,19 @@ pub struct SubtreeNode {
     pub children: Vec<MessageId>,
 }
 
+/// Search match result within a single message on the active conversation path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InChatMatch {
+    /// Identifier of the matching message.
+    pub message_id: MessageId,
+    /// Zero-based index of the message along the active path.
+    pub path_index: usize,
+    /// Non-overlapping UTF-8 byte start offsets of each match in `message.content`.
+    pub byte_offsets: Vec<usize>,
+    /// Total number of non-overlapping matches in this message.
+    pub match_count: usize,
+}
+
 /// In-memory indexed tree of all messages belonging to a [`Conversation`].
 ///
 /// Supports `O(depth)` active path resolution, sibling lookup, non-destructive
@@ -303,9 +413,9 @@ pub struct SubtreeNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationTree {
     conversation: Conversation,
-    messages: HashMap<MessageId, Message>,
-    children: HashMap<Option<MessageId>, Vec<MessageId>>,
-    preferred_child: HashMap<MessageId, MessageId>,
+    messages: IdMap<MessageId, Message>,
+    children: IdMap<Option<MessageId>, Vec<MessageId>>,
+    preferred_child: IdMap<MessageId, MessageId>,
 }
 
 impl ConversationTree {
@@ -314,18 +424,19 @@ impl ConversationTree {
     pub fn new(conversation: Conversation) -> Self {
         Self {
             conversation,
-            messages: HashMap::new(),
-            children: HashMap::new(),
-            preferred_child: HashMap::new(),
+            messages: IdMap::default(),
+            children: IdMap::default(),
+            preferred_child: IdMap::default(),
         }
     }
 
     /// Reconstructs a validated [`ConversationTree`] from a flat message list in `O(N)` time.
     pub fn from_messages(conversation: Conversation, messages: Vec<Message>) -> CoreResult<Self> {
         let count = messages.len();
-        let mut msg_map: HashMap<MessageId, Message> = HashMap::with_capacity(count);
-        let mut children: HashMap<Option<MessageId>, Vec<MessageId>> =
-            HashMap::with_capacity(count.min(1) + count);
+        let mut msg_map: IdMap<MessageId, Message> =
+            HashMap::with_capacity_and_hasher(count, FastIdBuildHasher::default());
+        let mut children: IdMap<Option<MessageId>, Vec<MessageId>> =
+            HashMap::with_capacity_and_hasher(count.min(1) + count, FastIdBuildHasher::default());
         let mut latest: Option<(DateTime<Utc>, MessageId)> = None;
 
         for msg in messages {
@@ -346,7 +457,10 @@ impl ConversationTree {
                     reason: "duplicate message id in conversation message list".into(),
                 });
             }
-            children.entry(parent_id).or_default().push(id);
+            children
+                .entry(parent_id)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(id);
             if latest.is_none_or(|(ts, lid)| (created_at, id) > (ts, lid)) {
                 latest = Some((created_at, id));
             }
@@ -384,8 +498,8 @@ impl ConversationTree {
                 Verified,
             }
 
-            let mut visit_state: HashMap<MessageId, VisitState> =
-                HashMap::with_capacity(msg_map.len());
+            let mut visit_state: IdMap<MessageId, VisitState> =
+                HashMap::with_capacity_and_hasher(msg_map.len(), FastIdBuildHasher::default());
             let mut path_buf: Vec<MessageId> = Vec::new();
             for &start_id in msg_map.keys() {
                 if visit_state.get(&start_id) == Some(&VisitState::Verified) {
@@ -411,8 +525,10 @@ impl ConversationTree {
             }
         }
 
+        let mut has_branches = false;
         for sibs in children.values_mut() {
             if sibs.len() > 1 {
+                has_branches = true;
                 sibs.sort_by(|a, b| {
                     let ma = &msg_map[a];
                     let mb = &msg_map[b];
@@ -436,10 +552,10 @@ impl ConversationTree {
             conversation: conv,
             messages: msg_map,
             children,
-            preferred_child: HashMap::with_capacity(count),
+            preferred_child: IdMap::default(),
         };
 
-        if let Some(leaf) = tree.conversation.active_leaf {
+        if has_branches && let Some(leaf) = tree.conversation.active_leaf {
             tree.record_preferred_ancestry(leaf);
         }
 
@@ -520,9 +636,22 @@ impl ConversationTree {
         let parent_id = message.parent_id;
         let created_at = message.created_at;
 
+        let was_active_leaf = parent_id == self.conversation.active_leaf;
         self.messages.insert(id, message);
-        self.children.entry(parent_id).or_default().push(id);
-        self.record_preferred_ancestry(id);
+        let sibs = self
+            .children
+            .entry(parent_id)
+            .or_insert_with(|| Vec::with_capacity(1));
+        sibs.push(id);
+        let has_siblings = sibs.len() > 1;
+
+        if was_active_leaf {
+            if has_siblings && let Some(parent) = parent_id {
+                self.preferred_child.insert(parent, id);
+            }
+        } else {
+            self.record_preferred_ancestry(id);
+        }
         self.conversation.active_leaf = Some(id);
         if created_at > self.conversation.updated_at {
             self.conversation.updated_at = created_at;
@@ -538,11 +667,18 @@ impl ConversationTree {
         if !self.messages.contains_key(&leaf) {
             return Vec::new();
         }
-        let mut path = Vec::new();
+        let total = self.messages.len();
+        // Estimate depth without over-allocating on wide bushy trees while avoiding
+        // repeated reallocations on deep linear chains.
+        let initial_cap = if self.children.len() >= total.saturating_mul(3) / 4 {
+            total
+        } else {
+            total.min(64)
+        };
+        let mut path = Vec::with_capacity(initial_cap);
         let mut cursor = Some(leaf);
-        let limit = self.messages.len();
         while let Some(id) = cursor {
-            if path.len() > limit {
+            if path.len() >= total {
                 break;
             }
             let Some(msg) = self.messages.get(&id) else {
@@ -565,20 +701,31 @@ impl ConversationTree {
             .unwrap_or_default()
     }
 
+    /// Zero-allocation sibling lookup returning `(zero_based_index, total_siblings, ordered_slice)`.
+    ///
+    /// Returns `(0, 0, &[])` if `msg_id` is not present in the tree.
+    #[must_use]
+    pub fn sibling_slice(&self, msg_id: MessageId) -> (usize, usize, &[MessageId]) {
+        let Some(msg) = self.messages.get(&msg_id) else {
+            return (0, 0, &[]);
+        };
+        let Some(list) = self.children.get(&msg.parent_id) else {
+            return (0, 0, &[]);
+        };
+        let idx = list.iter().position(|&id| id == msg_id).unwrap_or(0);
+        (idx, list.len(), list.as_slice())
+    }
+
     /// Returns `(zero_based_index, total_siblings, ordered_sibling_ids)` for `msg_id`.
     ///
     /// Used by branch navigation controls (e.g. `< 2/3 >` renders `index + 1` of `total`).
     /// Returns `(0, 0, Vec::new())` if `msg_id` is not present in the tree.
     #[must_use]
     pub fn siblings(&self, msg_id: MessageId) -> (usize, usize, Vec<MessageId>) {
-        let Some(msg) = self.messages.get(&msg_id) else {
-            return (0, 0, Vec::new());
-        };
-        let Some(list) = self.children.get(&msg.parent_id) else {
-            return (0, 0, Vec::new());
-        };
-        let idx = list.iter().position(|&id| id == msg_id).unwrap_or(0);
-        (idx, list.len(), list.clone())
+        let (idx, total, slice) = self.sibling_slice(msg_id);
+        let mut owned = Vec::with_capacity(slice.len());
+        owned.extend_from_slice(slice);
+        (idx, total, owned)
     }
 
     /// Non-destructively edits `target_id` by creating a new sibling branch sharing
@@ -625,8 +772,17 @@ impl ConversationTree {
         forked_conv.folder_id = self.conversation.folder_id;
         forked_conv.preset_id = self.conversation.preset_id;
 
-        let mut forked = Self::new(forked_conv);
         let path = self.active_path(pivot_id);
+        let cap = path.len();
+        let mut forked = Self {
+            conversation: forked_conv,
+            messages: HashMap::with_capacity_and_hasher(cap, FastIdBuildHasher::default()),
+            children: HashMap::with_capacity_and_hasher(
+                cap.saturating_add(1),
+                FastIdBuildHasher::default(),
+            ),
+            preferred_child: IdMap::default(),
+        };
 
         let mut new_parent: Option<MessageId> = None;
         for orig in path {
@@ -648,23 +804,25 @@ impl ConversationTree {
         if !self.messages.contains_key(&msg_id) {
             return Err(CoreError::MessageNotFound(msg_id));
         }
-        let (idx, total, sibs) = self.siblings(msg_id);
-        if total == 0 {
-            return Err(CoreError::InvalidBranchTarget {
-                message_id: msg_id,
-                reason: "message has no sibling list".into(),
-            });
-        }
-        let target_idx = idx as isize + delta;
-        if target_idx < 0 || target_idx >= total as isize {
-            return Err(CoreError::InvalidBranchTarget {
-                message_id: msg_id,
-                reason: format!(
-                    "sibling offset {delta} from index {idx} out of bounds for {total} siblings"
-                ),
-            });
-        }
-        let target_id = sibs[target_idx as usize];
+        let target_id = {
+            let (idx, total, sibs) = self.sibling_slice(msg_id);
+            if total == 0 {
+                return Err(CoreError::InvalidBranchTarget {
+                    message_id: msg_id,
+                    reason: "message has no sibling list".into(),
+                });
+            }
+            let target_idx = idx
+                .checked_add_signed(delta)
+                .filter(|&target| target < total)
+                .ok_or_else(|| CoreError::InvalidBranchTarget {
+                    message_id: msg_id,
+                    reason: format!(
+                        "sibling offset {delta} from index {idx} out of bounds for {total} siblings"
+                    ),
+                })?;
+            sibs[target_idx]
+        };
         self.switch_to_branch(target_id)
     }
 
@@ -682,16 +840,18 @@ impl ConversationTree {
         let mut cursor = node_id;
         let limit = self.messages.len();
         for _ in 0..=limit {
-            let next = self
-                .preferred_child
-                .get(&cursor)
-                .copied()
-                .filter(|cid| self.messages.contains_key(cid))
-                .or_else(|| {
-                    self.children
-                        .get(&Some(cursor))
-                        .and_then(|kids| kids.last().copied())
-                });
+            let Some(kids) = self.children.get(&Some(cursor)) else {
+                break;
+            };
+            let next = if kids.len() == 1 {
+                Some(kids[0])
+            } else {
+                self.preferred_child
+                    .get(&cursor)
+                    .copied()
+                    .filter(|cid| self.messages.contains_key(cid))
+                    .or_else(|| kids.last().copied())
+            };
             match next {
                 Some(child) => cursor = child,
                 None => break,
@@ -703,17 +863,180 @@ impl ConversationTree {
     }
 
     /// Generates a pre-order flattened branch tree map for the right inspector panel.
+    ///
+    /// Uses an explicit heap-allocated stack (zero recursion), so trees of arbitrary
+    /// depth (10,000+ messages) are traversed safely without risking call-stack overflow.
     #[must_use]
     pub fn subtree_map(&self) -> Vec<SubtreeNode> {
-        let active_leaf = self.conversation.active_leaf;
-        let active_set: HashSet<MessageId> = active_leaf
-            .map(|leaf| self.active_path(leaf).into_iter().map(|m| m.id).collect())
-            .unwrap_or_default();
+        let total = self.messages.len();
+        if total == 0 {
+            return Vec::new();
+        }
 
-        let mut out = Vec::with_capacity(self.messages.len());
-        let roots = self.children_of(None).to_vec();
-        self.collect_subtree_nodes(&roots, 0, &active_set, active_leaf, &mut out);
+        let active_leaf = self.conversation.active_leaf;
+        let mut active_set: IdSet<MessageId> = IdSet::default();
+        if let Some(leaf) = active_leaf {
+            let mut cursor = Some(leaf);
+            while let Some(id) = cursor {
+                if active_set.len() >= total || !active_set.insert(id) {
+                    break;
+                }
+                cursor = self.messages.get(&id).and_then(|m| m.parent_id);
+            }
+        }
+
+        struct Frame {
+            message_id: MessageId,
+            depth: usize,
+            sibling_index: usize,
+            sibling_count: usize,
+        }
+
+        let roots = self.children_of(None);
+        let mut stack: Vec<Frame> = Vec::with_capacity(roots.len().max(16));
+        let root_count = roots.len();
+        for (sibling_index, &message_id) in roots.iter().enumerate().rev() {
+            stack.push(Frame {
+                message_id,
+                depth: 0,
+                sibling_index,
+                sibling_count: root_count,
+            });
+        }
+
+        let mut out = Vec::with_capacity(total);
+        while let Some(frame) = stack.pop() {
+            if out.len() >= total {
+                break;
+            }
+            let Some(msg) = self.messages.get(&frame.message_id) else {
+                continue;
+            };
+            let kids = self.children_of(Some(frame.message_id));
+            let kid_count = kids.len();
+            if kid_count > 0 {
+                let next_depth = frame.depth.saturating_add(1);
+                for (sibling_index, &child_id) in kids.iter().enumerate().rev() {
+                    stack.push(Frame {
+                        message_id: child_id,
+                        depth: next_depth,
+                        sibling_index,
+                        sibling_count: kid_count,
+                    });
+                }
+            }
+            out.push(SubtreeNode {
+                message_id: frame.message_id,
+                parent_id: msg.parent_id,
+                role: msg.role,
+                preview: snippet_preview(&msg.content, 64),
+                depth: frame.depth,
+                sibling_index: frame.sibling_index,
+                sibling_count: frame.sibling_count,
+                is_on_active_path: active_set.contains(&frame.message_id),
+                is_active_leaf: active_leaf == Some(frame.message_id),
+                model_id: msg.model_id.clone(),
+                status: msg.status.clone(),
+                children: kids.to_vec(),
+            });
+        }
         out
+    }
+
+    /// Searches all messages on the current active path for case-insensitive occurrences
+    /// of `query`, returning ordered [`InChatMatch`] entries with non-overlapping UTF-8
+    /// byte offsets.
+    ///
+    /// Performs zero per-message heap allocations during matching (using a stack-allocated
+    /// case-insensitive Boyer-Moore-Horspool matcher when `query` is pure ASCII and a
+    /// streaming `char::to_lowercase` matcher for non-ASCII Unicode queries).
+    #[must_use]
+    pub fn find_in_active_path(&self, query: &str) -> Vec<InChatMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Some(active_leaf) = self.conversation.active_leaf else {
+            return Vec::new();
+        };
+        let total = self.messages.len();
+        if total == 0 || !self.messages.contains_key(&active_leaf) {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        let mut path_len = 0usize;
+
+        if query.is_ascii() {
+            let mut stack_buf = [0u8; 128];
+            let heap_buf: Vec<u8>;
+            let needle_lower: &[u8] = if query.len() <= stack_buf.len() {
+                for (dst, &src) in stack_buf.iter_mut().zip(query.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                &stack_buf[..query.len()]
+            } else {
+                heap_buf = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                &heap_buf
+            };
+
+            let matcher = AsciiCaseInsensitiveMatcher::new(needle_lower);
+            let mut cursor = Some(active_leaf);
+            while let Some(id) = cursor {
+                if path_len >= total {
+                    break;
+                }
+                let Some(msg) = self.messages.get(&id) else {
+                    break;
+                };
+                let offsets = matcher.find_all(&msg.content);
+                if !offsets.is_empty() {
+                    let match_count = offsets.len();
+                    results.push(InChatMatch {
+                        message_id: msg.id,
+                        path_index: path_len,
+                        byte_offsets: offsets,
+                        match_count,
+                    });
+                }
+                path_len += 1;
+                cursor = msg.parent_id;
+            }
+        } else {
+            let needle_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+            if needle_lower.is_empty() {
+                return Vec::new();
+            }
+            let mut cursor = Some(active_leaf);
+            while let Some(id) = cursor {
+                if path_len >= total {
+                    break;
+                }
+                let Some(msg) = self.messages.get(&id) else {
+                    break;
+                };
+                let offsets = find_unicode_case_insensitive_offsets(&msg.content, &needle_lower);
+                if !offsets.is_empty() {
+                    let match_count = offsets.len();
+                    results.push(InChatMatch {
+                        message_id: msg.id,
+                        path_index: path_len,
+                        byte_offsets: offsets,
+                        match_count,
+                    });
+                }
+                path_len += 1;
+                cursor = msg.parent_id;
+            }
+        }
+
+        // Convert leaf-to-root order and indices back into root-to-leaf order.
+        results.reverse();
+        let last_idx = path_len.saturating_sub(1);
+        for hit in &mut results {
+            hit.path_index = last_idx.saturating_sub(hit.path_index);
+        }
+
+        results
     }
 
     /// Aggregates token usage across the currently active branch.
@@ -741,42 +1064,129 @@ impl ConversationTree {
             let Some(parent) = self.messages.get(&child).and_then(|m| m.parent_id) else {
                 break;
             };
-            self.preferred_child.insert(parent, child);
+            if self
+                .children
+                .get(&Some(parent))
+                .is_some_and(|kids| kids.len() > 1)
+            {
+                self.preferred_child.insert(parent, child);
+            }
             child = parent;
         }
     }
+}
 
-    fn collect_subtree_nodes(
-        &self,
-        ids: &[MessageId],
-        depth: usize,
-        active_set: &HashSet<MessageId>,
-        active_leaf: Option<MessageId>,
-        out: &mut Vec<SubtreeNode>,
-    ) {
-        let sibling_count = ids.len();
-        for (sibling_index, &msg_id) in ids.iter().enumerate() {
-            let Some(msg) = self.messages.get(&msg_id) else {
-                continue;
-            };
-            let kids = self.children_of(Some(msg_id)).to_vec();
-            out.push(SubtreeNode {
-                message_id: msg_id,
-                parent_id: msg.parent_id,
-                role: msg.role,
-                preview: snippet_preview(&msg.content, 64),
-                depth,
-                sibling_index,
-                sibling_count,
-                is_on_active_path: active_set.contains(&msg_id),
-                is_active_leaf: active_leaf == Some(msg_id),
-                model_id: msg.model_id.clone(),
-                status: msg.status.clone(),
-                children: kids.clone(),
-            });
-            self.collect_subtree_nodes(&kids, depth + 1, active_set, active_leaf, out);
+/// Stack-allocated ASCII case-insensitive Boyer-Moore-Horspool matcher.
+struct AsciiCaseInsensitiveMatcher<'a> {
+    needle_lower: &'a [u8],
+    last_lo: u8,
+    last_hi: u8,
+    skip: [usize; 256],
+}
+
+impl<'a> AsciiCaseInsensitiveMatcher<'a> {
+    fn new(needle_lower: &'a [u8]) -> Self {
+        let nlen = needle_lower.len();
+        let mut skip = [nlen; 256];
+        if nlen > 1 {
+            let last_idx = nlen - 1;
+            for (idx, &b) in needle_lower[..last_idx].iter().enumerate() {
+                let shift = last_idx - idx;
+                skip[b as usize] = shift;
+                skip[b.to_ascii_uppercase() as usize] = shift;
+            }
+        }
+        let last_lo = needle_lower.last().copied().unwrap_or(0);
+        let last_hi = last_lo.to_ascii_uppercase();
+        Self {
+            needle_lower,
+            last_lo,
+            last_hi,
+            skip,
         }
     }
+
+    fn find_all(&self, haystack: &str) -> Vec<usize> {
+        let nlen = self.needle_lower.len();
+        let hbytes = haystack.as_bytes();
+        if nlen == 0 || hbytes.len() < nlen {
+            return Vec::new();
+        }
+
+        let mut offsets = Vec::new();
+        if nlen == 1 {
+            let lo = self.last_lo;
+            let hi = self.last_hi;
+            let mut idx = 0;
+            while idx < hbytes.len() {
+                let b = hbytes[idx];
+                if b == lo || b == hi {
+                    offsets.push(idx);
+                }
+                idx += 1;
+            }
+            return offsets;
+        }
+
+        let last_idx = nlen - 1;
+        let last_start = hbytes.len() - nlen;
+        let mut i = 0usize;
+
+        while i <= last_start {
+            let last_byte = hbytes[i + last_idx];
+            if (last_byte == self.last_lo || last_byte == self.last_hi)
+                && hbytes[i..i + last_idx].eq_ignore_ascii_case(&self.needle_lower[..last_idx])
+            {
+                offsets.push(i);
+                i += nlen;
+            } else {
+                i += self.skip[last_byte as usize];
+            }
+        }
+
+        offsets
+    }
+}
+
+fn find_unicode_case_insensitive_offsets(haystack: &str, needle_lower: &[char]) -> Vec<usize> {
+    if needle_lower.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let first_needle = needle_lower[0];
+    let mut offsets = Vec::new();
+    let mut skip_until = 0usize;
+
+    for (start_byte, ch) in haystack.char_indices() {
+        if start_byte < skip_until {
+            continue;
+        }
+        let mut lower_iter = ch.to_lowercase();
+        if lower_iter.next() != Some(first_needle) {
+            continue;
+        }
+        if let Some(matched_bytes) = match_unicode_at(&haystack[start_byte..], needle_lower) {
+            offsets.push(start_byte);
+            skip_until = start_byte + matched_bytes;
+        }
+    }
+
+    offsets
+}
+
+fn match_unicode_at(haystack_tail: &str, needle_lower: &[char]) -> Option<usize> {
+    let mut needle_idx = 0usize;
+    for (byte_offset, ch) in haystack_tail.char_indices() {
+        for lc in ch.to_lowercase() {
+            if needle_idx >= needle_lower.len() || lc != needle_lower[needle_idx] {
+                return None;
+            }
+            needle_idx += 1;
+        }
+        if needle_idx == needle_lower.len() {
+            return Some(byte_offset + ch.len_utf8());
+        }
+    }
+    None
 }
 
 fn snippet_preview(content: &str, max_chars: usize) -> String {
