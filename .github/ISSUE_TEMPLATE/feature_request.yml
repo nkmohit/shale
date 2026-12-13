@@ -1,0 +1,48 @@
+name: Feature Request
+description: Propose a new capability, provider, or UX improvement for Shale
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Shale aims to stay fast, lightweight, and local-first. Clear problem statements help us evaluate scope and performance impact.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Chat & Conversation Tree
+        - Multi-Model Arena
+        - Providers & Local Models
+        - MCP Tool Integration
+        - Themes & UI
+        - Performance & Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow or pain point does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work from the user's perspective?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false

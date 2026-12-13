@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Shale
+GenericName=AI Desktop Client
+Comment=GPU-native, local-first AI desktop client
+Exec=shale %U
+Icon=shale
+Terminal=false
+Categories=Development;Network;Utility;Chat;
+Keywords=AI;LLM;Chat;MCP;Assistant;Developer;
+StartupWMClass=shale
+StartupNotify=true
