@@ -25,8 +25,6 @@ axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
-gpui-kit = { workspace = true, features = ["test-support"] }
-image.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -34,7 +32,6 @@ serde_json.workspace = true
 shale-core.workspace = true
 shale-providers.workspace = true
 shale-store.workspace = true
-shale-ui.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true

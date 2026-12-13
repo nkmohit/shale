@@ -108,6 +108,9 @@ pub fn import_chatgpt_export_with_progress(
         })?;
         total.merge(report);
     }
+    if total.imported_messages > 0 {
+        store.optimize_fts()?;
+    }
     progress(&total);
     Ok(total)
 }

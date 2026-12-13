@@ -13,7 +13,10 @@ use crate::migrations;
 const CONNECTION_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;";
+PRAGMA busy_timeout = 5000;
+PRAGMA cache_size = -64000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;";
 
 /// Setting flag recording that built-in presets were seeded once.
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
