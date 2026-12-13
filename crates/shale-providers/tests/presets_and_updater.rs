@@ -54,7 +54,7 @@ fn sse_response(chunks: Vec<Bytes>) -> Response {
 #[test]
 fn builtin_presets_cover_groq_deepseek_together_and_mistral_with_valid_metadata() {
     let presets = builtin_provider_presets();
-    assert_eq!(presets.len(), 4);
+    assert!(presets.len() >= 4);
 
     let expected_urls = [
         ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
@@ -181,7 +181,11 @@ fn builtin_presets_cover_groq_deepseek_together_and_mistral_with_valid_metadata(
 fn preset_to_provider_config_excludes_secrets_and_builds_openai_provider() {
     for preset in builtin_provider_presets() {
         let cfg = preset.to_provider_config();
-        assert_eq!(cfg.kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(cfg.kind, preset.kind);
+        assert!(matches!(
+            cfg.kind,
+            ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::LmStudio
+        ));
         assert_eq!(cfg.display_name, preset.display_name);
         assert_eq!(cfg.base_url, preset.base_url);
         assert_eq!(cfg.keychain_account, preset.keychain_account);
@@ -198,7 +202,7 @@ fn preset_to_provider_config_excludes_secrets_and_builds_openai_provider() {
             Some(SecretKey::new(format!("sk-test-{}-key", preset.id))),
         )
         .expect("build_provider must succeed for every built-in preset");
-        assert_eq!(provider.kind(), ProviderKind::OpenAiCompatible);
+        assert_eq!(provider.kind(), preset.kind);
     }
 }
 
@@ -243,8 +247,9 @@ async fn all_presets_stream_cleanly_through_openai_compatible_sse_transport() {
     );
 
     let base = spawn_mock(app).await;
+    let presets = builtin_provider_presets();
 
-    for preset in builtin_provider_presets() {
+    for preset in &presets {
         let mut cfg = preset.to_provider_config();
         cfg.base_url = format!("{base}/v1");
 
@@ -295,7 +300,7 @@ async fn all_presets_stream_cleanly_through_openai_compatible_sse_transport() {
     }
 
     let recorded = seen_requests.lock().await;
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), presets.len());
     assert_eq!(
         recorded[0],
         (

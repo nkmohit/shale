@@ -10,6 +10,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod coalesce;
+pub mod config_import;
 mod convert;
 pub mod error;
 pub mod gemini;
@@ -32,6 +33,15 @@ pub use coalesce::{
     CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,
     StreamSummary, coalesce_stream,
 };
+pub use config_import::{
+    ExternalAppKind, ExternalConfigCandidate, ExternalConfigImport, ImportedMcpServer,
+    ImportedMcpTransport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, TargetPlatform,
+    ZedSettingsImport, current_target_platform, default_external_config_paths,
+    detect_and_import_external_config, external_config_paths_for_platform,
+    import_claude_desktop_mcp_json, import_continue_config_json, import_cursor_mcp_json,
+    import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key, is_secret_header_name,
+    looks_like_secret_value,
+};
 pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
@@ -43,7 +53,14 @@ pub use local_detect::{
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
 };
 pub use openai::OpenAiProvider;
-pub use presets::{ProviderPreset, builtin_provider_presets, find_provider_preset};
+pub use presets::{
+    DiscoveredLocalRuntime, LocalProbeKind, LocalRuntimeTarget, MAX_LOCAL_DISCOVERY_BODY_BYTES,
+    MAX_LOCAL_DISCOVERY_TIMEOUT, PresetCategory, ProviderPreset, azure_openai_base_url,
+    builtin_provider_presets, cloudflare_ai_gateway_base_url, default_local_runtime_targets,
+    discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
+    find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
+    validate_loopback_probe_url,
+};
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
