@@ -1,28 +1,25 @@
-//! Model Context Protocol (MCP) stdio and HTTP client for Shale.
+//! Model Context Protocol (MCP) stdio and Streamable HTTP client for Shale.
+//!
+//! * [`jsonrpc`] — explicit JSON-RPC 2.0 message classification and builders.
+//! * [`stdio`] / [`http`] — the two transports behind the [`Transport`] trait.
+//! * [`McpClient`] — handshake, paginated tool discovery, `tools/call`.
+//! * [`McpManager`] + [`approval`] — multi-server management and the explicit
+//!   approval gate: a tool call is executed only after the exact
+//!   [`shale_core::ToolCallId`] transitions `Pending → Approved`.
 
-use thiserror::Error;
+pub mod approval;
+pub mod client;
+pub mod error;
+pub mod http;
+pub mod jsonrpc;
+pub mod manager;
+pub mod output;
+pub mod stdio;
+pub mod transport;
 
-/// MCP client and transport errors.
-#[derive(Debug, Error)]
-pub enum McpError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
-
-    #[error("serialization error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("json-rpc error ({code}): {message}")]
-    Rpc { code: i64, message: String },
-
-    #[error("mcp protocol error: {0}")]
-    Protocol(String),
-
-    #[error("server not connected: {0}")]
-    NotConnected(String),
-}
-
-/// Result alias for `shale-mcp`.
-pub type McpResult<T> = Result<T, McpError>;
+pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES};
+pub use client::{ClientOptions, McpClient, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+pub use error::{McpError, McpResult};
+pub use manager::{DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT, McpManager};
+pub use output::{MAX_OUTPUT_BYTES, TRUNCATION_MARKER, format_tool_result, truncate_utf8};
+pub use transport::{MAX_MESSAGE_BYTES, Transport, TransportEvent};

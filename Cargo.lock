@@ -7286,11 +7286,15 @@ dependencies = [
 name = "shale-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
  "futures",
  "reqwest",
  "serde",
  "serde_json",
  "shale-core",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

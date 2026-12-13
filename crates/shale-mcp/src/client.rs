@@ -1,0 +1,399 @@
+//! MCP client: handshake, tool discovery and `tools/call` over any transport.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use shale_core::{McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput};
+use tokio::sync::{mpsc, watch};
+
+use crate::error::{McpError, McpResult};
+use crate::http::HttpTransport;
+use crate::output::{error_output, format_tool_result};
+use crate::stdio::StdioTransport;
+use crate::transport::{Transport, TransportEvent};
+
+/// Protocol revision requested during `initialize`.
+pub const PROTOCOL_VERSION: &str = "2025-03-26";
+/// Protocol revisions the client can speak.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+const MAX_LIST_PAGES: usize = 100;
+const MAX_TOOLS: usize = 5000;
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Timeouts applied to protocol requests made by the client itself.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientOptions {
+    pub initialize_timeout: Duration,
+    pub list_timeout: Duration,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            initialize_timeout: Duration::from_secs(10),
+            list_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClientState {
+    tools: Vec<McpToolSpec>,
+    closed: Option<String>,
+    protocol_version: Option<String>,
+    server_name: Option<String>,
+    supports_tools: bool,
+}
+
+/// A connected MCP server.
+pub struct McpClient {
+    server_id: String,
+    transport: Arc<dyn Transport>,
+    next_id: AtomicU64,
+    options: ClientOptions,
+    state: Mutex<ClientState>,
+    session_generation: AtomicU64,
+    reinit: tokio::sync::Mutex<()>,
+    changes: watch::Sender<u64>,
+}
+
+impl McpClient {
+    /// Connects to the server described by `config` and completes the handshake.
+    pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let transport: Arc<dyn Transport> = match &config.transport {
+            McpTransport::Stdio { command, args, env } => {
+                StdioTransport::spawn(command, args, env, events_tx)?
+            }
+            McpTransport::Http { url, headers } => {
+                Arc::new(HttpTransport::new(url, headers, events_tx)?)
+            }
+        };
+        Self::from_transport(config.id.clone(), transport, events_rx, options).await
+    }
+
+    /// Completes the handshake over an already-constructed transport.
+    pub async fn from_transport(
+        server_id: String,
+        transport: Arc<dyn Transport>,
+        events: mpsc::UnboundedReceiver<TransportEvent>,
+        options: ClientOptions,
+    ) -> McpResult<Arc<Self>> {
+        let (changes, _) = watch::channel(0);
+        let client = Arc::new(Self {
+            server_id,
+            transport,
+            next_id: AtomicU64::new(1),
+            options,
+            state: Mutex::new(ClientState::default()),
+            session_generation: AtomicU64::new(0),
+            reinit: tokio::sync::Mutex::new(()),
+            changes,
+        });
+        let setup = async {
+            client.handshake().await?;
+            if lock(&client.state).supports_tools {
+                client.refresh_tools().await?;
+            }
+            McpResult::Ok(())
+        };
+        if let Err(err) = setup.await {
+            let mut message = err.to_string();
+            let diagnostics = client.transport.diagnostics();
+            if let Some(last) = diagnostics.last() {
+                message = format!("{message} (server stderr: {last})");
+            }
+            client.transport.shutdown().await;
+            return Err(match err {
+                McpError::UnsupportedVersion(_) | McpError::Unauthorized => err,
+                McpError::Spawn { .. } | McpError::InvalidConfig(_) => err,
+                _ => McpError::Protocol(message),
+            });
+        }
+        tokio::spawn(event_loop(Arc::downgrade(&client), events));
+        Ok(client)
+    }
+
+    /// Identifier of the configured server.
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// Negotiated protocol version.
+    #[must_use]
+    pub fn protocol_version(&self) -> Option<String> {
+        lock(&self.state).protocol_version.clone()
+    }
+
+    /// Name the server reported in `serverInfo`.
+    #[must_use]
+    pub fn server_name(&self) -> Option<String> {
+        lock(&self.state).server_name.clone()
+    }
+
+    /// Snapshot of the discovered tools.
+    #[must_use]
+    pub fn tools(&self) -> Vec<McpToolSpec> {
+        lock(&self.state).tools.clone()
+    }
+
+    /// Whether the server currently exposes a tool with this exact name.
+    #[must_use]
+    pub fn has_tool(&self, name: &str) -> bool {
+        lock(&self.state).tools.iter().any(|t| t.name == name)
+    }
+
+    /// Reason the connection closed, if it did.
+    #[must_use]
+    pub fn closed_reason(&self) -> Option<String> {
+        lock(&self.state).closed.clone()
+    }
+
+    /// Recent transport diagnostics (stderr tail for stdio servers).
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.transport.diagnostics()
+    }
+
+    /// Receiver bumped whenever tools change or the connection closes.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn bump(&self) {
+        self.changes.send_modify(|v| *v += 1);
+    }
+
+    async fn handshake(&self) -> McpResult<()> {
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "shale", "version": env!("CARGO_PKG_VERSION")},
+        });
+        let result = self
+            .request_once(
+                "initialize",
+                Some(params),
+                self.options.initialize_timeout,
+                false,
+            )
+            .await?;
+        let version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
+            return Err(McpError::UnsupportedVersion(version));
+        }
+        self.transport.set_protocol_version(&version);
+        self.transport
+            .notify("notifications/initialized", None)
+            .await?;
+        let mut state = lock(&self.state);
+        state.protocol_version = Some(version);
+        state.server_name = result
+            .pointer("/serverInfo/name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        state.supports_tools = result
+            .pointer("/capabilities/tools")
+            .is_some_and(Value::is_object);
+        Ok(())
+    }
+
+    /// Sends one request without session recovery.
+    async fn request_once(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancellable: bool,
+    ) -> McpResult<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        match tokio::time::timeout(timeout, self.transport.request(id, method, params)).await {
+            Ok(result) => result,
+            Err(_) => {
+                if cancellable {
+                    let params = json!({"requestId": id, "reason": "timeout"});
+                    let _ = tokio::time::timeout(
+                        CANCEL_NOTIFY_TIMEOUT,
+                        self.transport
+                            .notify("notifications/cancelled", Some(params)),
+                    )
+                    .await;
+                }
+                Err(McpError::Timeout(timeout))
+            }
+        }
+    }
+
+    /// Sends a request, transparently re-initializing once if an HTTP
+    /// session expired.
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> McpResult<Value> {
+        let generation = self.session_generation.load(Ordering::Acquire);
+        match self
+            .request_once(method, params.clone(), timeout, true)
+            .await
+        {
+            Err(McpError::SessionExpired) => {
+                self.reinitialize(generation).await?;
+                self.request_once(method, params, timeout, true).await
+            }
+            other => other,
+        }
+    }
+
+    async fn reinitialize(&self, observed_generation: u64) -> McpResult<()> {
+        let _guard = self.reinit.lock().await;
+        if self.session_generation.load(Ordering::Acquire) != observed_generation {
+            return Ok(()); // another task already re-established the session
+        }
+        tracing::debug!(server = %self.server_id, "mcp session expired; re-initializing");
+        self.handshake().await?;
+        self.session_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Lists every tool, following pagination, and replaces the cached list.
+    pub async fn refresh_tools(&self) -> McpResult<Vec<McpToolSpec>> {
+        let mut tools: Vec<McpToolSpec> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let params = cursor.as_ref().map(|c| json!({"cursor": c}));
+            let result = self
+                .request(
+                    "tools/list",
+                    Some(params.unwrap_or_else(|| json!({}))),
+                    self.options.list_timeout,
+                )
+                .await?;
+            let page = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| McpError::Protocol("tools/list result has no `tools`".into()))?;
+            for raw in page {
+                let Some(name) = raw.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                tools.push(McpToolSpec {
+                    server_id: self.server_id.clone(),
+                    name: name.to_owned(),
+                    description: raw
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    input_schema: raw
+                        .get("inputSchema")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                });
+                if tools.len() >= MAX_TOOLS {
+                    break;
+                }
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() || tools.len() >= MAX_TOOLS {
+                break;
+            }
+        }
+        lock(&self.state).tools.clone_from(&tools);
+        self.bump();
+        Ok(tools)
+    }
+
+    /// Invokes `tools/call`.
+    ///
+    /// Restricted to `pub(crate)` so external callers cannot bypass the
+    /// approval gate in [`crate::McpManager`]. Failures never surface as `Err`:
+    /// they become error outputs so the model can react.
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> ToolCallOutput {
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        let params = json!({"name": name, "arguments": arguments});
+        match self.request("tools/call", Some(params), timeout).await {
+            Ok(result) => format_tool_result(&result),
+            Err(McpError::Rpc { message, .. }) => error_output(message),
+            Err(McpError::Timeout(after)) => error_output(format!(
+                "tool call failed: timed out after {}s",
+                after.as_secs_f32()
+            )),
+            Err(other) => error_output(format!("tool call failed: {other}")),
+        }
+    }
+
+    /// Shuts the transport down and marks the client closed.
+    pub async fn close(&self) {
+        self.transport.shutdown().await;
+        self.mark_closed("disconnected");
+    }
+
+    fn mark_closed(&self, reason: &str) {
+        {
+            let mut state = lock(&self.state);
+            if state.closed.is_none() {
+                state.closed = Some(reason.to_owned());
+            }
+        }
+        self.bump();
+    }
+}
+
+async fn event_loop(
+    client: std::sync::Weak<McpClient>,
+    mut events: mpsc::UnboundedReceiver<TransportEvent>,
+) {
+    while let Some(event) = events.recv().await {
+        let Some(client) = client.upgrade() else {
+            return;
+        };
+        match event {
+            TransportEvent::Notification { method, params } => match method.as_str() {
+                "notifications/tools/list_changed" => {
+                    if let Err(err) = client.refresh_tools().await {
+                        tracing::warn!(server = %client.server_id, error = %err, "tool refresh failed");
+                    }
+                }
+                "notifications/message" => {
+                    tracing::debug!(server = %client.server_id, ?params, "mcp server log");
+                }
+                _ => {}
+            },
+            TransportEvent::Closed(reason) => {
+                client.mark_closed(&reason);
+                return;
+            }
+        }
+    }
+}
