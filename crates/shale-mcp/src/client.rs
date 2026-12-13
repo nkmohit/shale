@@ -1,5 +1,6 @@
 //! MCP client: handshake, tool discovery and `tools/call` over any transport.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,7 +12,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
-use crate::output::{error_output, format_tool_result};
+use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
+use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::stdio::StdioTransport;
 use crate::transport::{Transport, TransportEvent};
 
@@ -22,8 +24,25 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 const MAX_LIST_PAGES: usize = 100;
-const MAX_TOOLS: usize = 5000;
+/// Maximum number of unique tools retained from a single MCP server.
+pub const MAX_TOOLS: usize = 500;
+/// Maximum byte length accepted for a single tool name.
+pub const MAX_TOOL_NAME_BYTES: usize = 256;
+/// Maximum byte length retained for a single tool description.
+pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
+/// Maximum serialized byte size accepted for a single tool's `inputSchema`.
+pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
+/// Maximum aggregate byte size of tool names, descriptions, and schemas retained per server.
+pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_BYTES
+        && !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -297,6 +316,9 @@ impl McpClient {
     /// Lists every tool, following pagination, and replaces the cached list.
     pub async fn refresh_tools(&self) -> McpResult<Vec<McpToolSpec>> {
         let mut tools: Vec<McpToolSpec> = Vec::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut total_metadata_bytes: usize = 0;
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
@@ -311,35 +333,100 @@ impl McpClient {
                 .get("tools")
                 .and_then(Value::as_array)
                 .ok_or_else(|| McpError::Protocol("tools/list result has no `tools`".into()))?;
+            let mut cap_reached = false;
             for raw in page {
                 let Some(name) = raw.get("name").and_then(Value::as_str) else {
                     continue;
                 };
+                if !is_valid_tool_name(name) {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        "skipping mcp tool with empty, oversized, or control-character name"
+                    );
+                    continue;
+                }
+                if seen_names.contains(name) {
+                    tracing::debug!(
+                        server = %self.server_id,
+                        tool = %name,
+                        "skipping duplicate mcp tool name"
+                    );
+                    continue;
+                }
+                let raw_desc = raw.get("description").and_then(Value::as_str).unwrap_or("");
+                let description = truncate_utf8(raw_desc, MAX_TOOL_DESCRIPTION_BYTES);
+                let input_schema = raw
+                    .get("inputSchema")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                if exceeds_json_depth(&input_schema, MAX_JSON_DEPTH) {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        tool = %name,
+                        "skipping mcp tool with excessively nested inputSchema"
+                    );
+                    continue;
+                }
+                let schema_bytes =
+                    serde_json::to_vec(&input_schema).map_or(usize::MAX, |bytes| bytes.len());
+                if schema_bytes > MAX_TOOL_SCHEMA_BYTES {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        tool = %name,
+                        bytes = schema_bytes,
+                        limit = MAX_TOOL_SCHEMA_BYTES,
+                        "skipping mcp tool with oversized inputSchema"
+                    );
+                    continue;
+                }
+                let entry_bytes = name
+                    .len()
+                    .saturating_add(description.len())
+                    .saturating_add(schema_bytes);
+                if total_metadata_bytes.saturating_add(entry_bytes) > MAX_TOTAL_TOOL_METADATA_BYTES
+                {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        limit = MAX_TOTAL_TOOL_METADATA_BYTES,
+                        "mcp tools/list reached aggregate metadata byte cap; truncating list"
+                    );
+                    cap_reached = true;
+                    break;
+                }
+                seen_names.insert(name.to_owned());
+                total_metadata_bytes = total_metadata_bytes.saturating_add(entry_bytes);
                 tools.push(McpToolSpec {
                     server_id: self.server_id.clone(),
                     name: name.to_owned(),
-                    description: raw
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    input_schema: raw
-                        .get("inputSchema")
-                        .filter(|v| v.is_object())
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    description,
+                    input_schema,
                 });
                 if tools.len() >= MAX_TOOLS {
+                    cap_reached = true;
                     break;
                 }
             }
-            cursor = result
+            if cap_reached {
+                break;
+            }
+            let next_cursor = result
                 .get("nextCursor")
                 .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
+                .filter(|c| !c.is_empty() && c.len() <= MAX_CURSOR_BYTES)
                 .map(str::to_owned);
-            if cursor.is_none() || tools.len() >= MAX_TOOLS {
-                break;
+            match next_cursor {
+                None => break,
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        tracing::warn!(
+                            server = %self.server_id,
+                            "mcp tools/list returned a repeated nextCursor; stopping pagination"
+                        );
+                        break;
+                    }
+                    cursor = Some(next);
+                }
             }
         }
         lock(&self.state).tools.clone_from(&tools);

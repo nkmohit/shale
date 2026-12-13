@@ -5,12 +5,14 @@
 //! more server messages followed by the response to the request.
 
 use std::fmt;
-use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
@@ -24,7 +26,13 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
+
+/// Maximum number of server-initiated JSON-RPC requests answered per HTTP
+/// response stream or batch to prevent reply amplification.
+pub const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -44,16 +52,78 @@ fn authority_has_at(raw: &str) -> bool {
     authority.contains('@')
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return is_loopback_ip(ip);
+    }
+    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+    norm == "localhost" || norm.ends_with(".localhost")
+}
+
+/// Returns `true` if `ip` belongs to a blocked metadata, link-local,
+/// unspecified, shared/CGNAT, multicast, reserved, or IPv6 transition range.
+#[must_use]
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+            let octets = v4.octets();
+            // 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / IMDS),
+            // 100.64.0.0/10 (RFC 6598 CGNAT / Alibaba Cloud IMDS),
+            // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + broadcast).
+            octets[0] == 0
+                || v4.is_link_local()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
+            // Explicitly allow IPv6 loopback (`::1`) before inspecting
+            // `to_ipv4()`, which maps `::1` to `0.0.0.1`.
+            if v6.is_loopback() {
+                return false;
+            }
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_ip(IpAddr::V4(v4));
             }
-            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_multicast()
+            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, including `::`).
+            if v6.to_ipv4().is_some() {
+                return true;
+            }
+            let segs = v6.segments();
+            // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
+            // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
+            // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
+            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
+            v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+                || (segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
         }
     }
 }
@@ -78,6 +148,108 @@ fn is_blocked_host(url: &Url) -> bool {
             | "instance-data"
             | "169.254.169.254"
     )
+}
+
+fn is_reserved_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "cookie"
+            | "content-type"
+            | "accept"
+            | SESSION_HEADER
+            | PROTOCOL_HEADER
+    )
+}
+
+/// Default system DNS resolver backed by `tokio::net::lookup_host`.
+struct SystemDnsResolver;
+
+impl Resolve for SystemDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Connect-time DNS resolver that validates every resolved IP address before
+/// handing the pinned `SocketAddr`s to `reqwest`, preventing DNS-based SSRF
+/// and DNS rebinding.
+pub struct ValidatingDnsResolver {
+    inner: Arc<dyn Resolve>,
+    loopback_only: bool,
+}
+
+impl ValidatingDnsResolver {
+    /// Creates a validating resolver backed by the OS DNS resolver.
+    #[must_use]
+    pub fn new(loopback_only: bool) -> Self {
+        Self {
+            inner: Arc::new(SystemDnsResolver),
+            loopback_only,
+        }
+    }
+
+    /// Wraps a custom [`Resolve`] implementation (useful for testing).
+    #[must_use]
+    pub fn with_resolver(inner: Arc<dyn Resolve>, loopback_only: bool) -> Self {
+        Self {
+            inner,
+            loopback_only,
+        }
+    }
+}
+
+impl Resolve for ValidatingDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let inner = Arc::clone(&self.inner);
+        let loopback_only = self.loopback_only;
+        Box::pin(async move {
+            let resolved = inner.resolve(name).await?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "DNS resolution returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("resolved IP `{ip}` is blocked by SSRF policy"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if loopback_only && !is_loopback_ip(ip) {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("plaintext http:// endpoint resolved to non-loopback IP `{ip}`"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
 }
 
 /// Incremental parser for `text/event-stream` bodies.
@@ -177,6 +349,12 @@ struct SessionState {
     protocol_version: Option<String>,
 }
 
+#[derive(Default)]
+struct ReplyBudget {
+    sent: usize,
+    aborted: bool,
+}
+
 /// JSON-RPC transport over MCP Streamable HTTP.
 pub struct HttpTransport {
     client: Client,
@@ -210,6 +388,26 @@ impl HttpTransport {
         headers: &std::collections::BTreeMap<String, String>,
         events: mpsc::UnboundedSender<TransportEvent>,
     ) -> McpResult<Self> {
+        Self::build(raw_url, headers, events, Arc::new(SystemDnsResolver))
+    }
+
+    /// Validates the endpoint and headers and builds the HTTP client with a
+    /// custom inner DNS resolver wrapped in [`ValidatingDnsResolver`].
+    pub fn new_with_resolver(
+        raw_url: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+        events: mpsc::UnboundedSender<TransportEvent>,
+        resolver: Arc<dyn Resolve>,
+    ) -> McpResult<Self> {
+        Self::build(raw_url, headers, events, resolver)
+    }
+
+    fn build(
+        raw_url: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+        events: mpsc::UnboundedSender<TransportEvent>,
+        resolver: Arc<dyn Resolve>,
+    ) -> McpResult<Self> {
         if has_control_chars(raw_url) {
             return Err(McpError::InvalidConfig(
                 "server URL must not contain control characters".into(),
@@ -228,13 +426,19 @@ impl HttpTransport {
                 "server URL must not embed credentials; use an Authorization header".into(),
             ));
         }
-        if url.host_str().is_none() {
+        if url.host().is_none() {
             return Err(McpError::InvalidConfig("server URL has no host".into()));
         }
         if is_blocked_host(&url) {
             return Err(McpError::InvalidConfig(
                 "server URL points to a blocked link-local, unspecified, or metadata address"
                     .into(),
+            ));
+        }
+        let is_loopback = is_loopback_host(&url);
+        if url.scheme() == "http" && !is_loopback {
+            return Err(McpError::InvalidConfig(
+                "plain http:// is only allowed for loopback endpoints; use https://".into(),
             ));
         }
         let mut base_headers = HeaderMap::new();
@@ -251,17 +455,30 @@ impl HttpTransport {
             }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| McpError::InvalidConfig(format!("invalid header name `{name}`")))?;
+            if is_reserved_header(&name) {
+                return Err(McpError::InvalidConfig(format!(
+                    "header `{name}` is reserved and cannot be overridden"
+                )));
+            }
             let mut value = HeaderValue::from_str(value).map_err(|_| {
                 McpError::InvalidConfig(format!("invalid value for header `{name}`"))
             })?;
             value.set_sensitive(true);
             base_headers.insert(name, value);
         }
-        let client = Client::builder()
+        let loopback_only = url.scheme() == "http";
+        let mut builder = Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .dns_resolver(Arc::new(ValidatingDnsResolver::with_resolver(
+                resolver,
+                loopback_only,
+            )))
+            .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
         Ok(Self {
             client,
             url,
@@ -318,20 +535,43 @@ impl HttpTransport {
         builder.headers(headers)
     }
 
-    fn post_builder(&self, body: String, with_session: bool) -> RequestBuilder {
-        let builder = self
-            .client
-            .post(self.url.clone())
+    fn post_builder(
+        &self,
+        body: String,
+        with_session: bool,
+        timeout: Option<Duration>,
+    ) -> RequestBuilder {
+        let mut builder = self.client.post(self.url.clone());
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        self.decorate(builder, with_session)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
-            .body(body);
-        self.decorate(builder, with_session)
+            .body(body)
     }
 
     /// Sends a POST and maps non-success statuses to errors.
-    async fn post(&self, body: String, with_session: bool) -> McpResult<Response> {
+    async fn post(
+        &self,
+        body: String,
+        with_session: bool,
+        timeout: Option<Duration>,
+    ) -> McpResult<Response> {
         let had_session = with_session && lock(&self.state).session_id.is_some();
-        let response = self.post_builder(body, with_session).send().await?;
+        let response = self
+            .post_builder(body, with_session, timeout)
+            .send()
+            .await
+            .map_err(|err| {
+                if let Some(limit) = timeout
+                    && err.is_timeout()
+                {
+                    McpError::Timeout(limit)
+                } else {
+                    McpError::from(err)
+                }
+            })?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -349,18 +589,42 @@ impl HttpTransport {
         }
     }
 
-    async fn reply_to_server_request(&self, id: &RequestId, method: &str) {
+    /// Answers a server-initiated JSON-RPC request with a bounded timeout.
+    /// Returns `false` if the reply timed out so callers can stop compounding stalls.
+    async fn reply_to_server_request(&self, id: &RequestId, method: &str) -> bool {
         let reply = jsonrpc::reply_to_server_request(id, method);
         let Ok(body) = serde_json::to_string(&reply) else {
-            return;
+            return true;
         };
-        if let Err(err) = self.post(body, true).await {
-            tracing::debug!(error = %err, "failed to answer server request over http");
+        match tokio::time::timeout(
+            SERVER_REPLY_TIMEOUT,
+            self.post(body, true, Some(SERVER_REPLY_TIMEOUT)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => true,
+            Ok(Err(McpError::Timeout(_))) | Err(_) => {
+                tracing::warn!(
+                    method = %method,
+                    timeout = ?SERVER_REPLY_TIMEOUT,
+                    "timed out answering server-initiated request over http"
+                );
+                false
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to answer server request over http");
+                true
+            }
         }
     }
 
     /// Handles one decoded message. Returns the outcome if it answers `id`.
-    async fn handle_incoming(&self, message: Incoming, id: u64) -> Option<McpResult<Value>> {
+    async fn handle_incoming(
+        &self,
+        message: Incoming,
+        id: u64,
+        budget: &mut ReplyBudget,
+    ) -> Option<McpResult<Value>> {
         match message {
             Incoming::Response {
                 id: resp_id,
@@ -381,7 +645,20 @@ impl HttpTransport {
                 method,
                 ..
             } => {
-                self.reply_to_server_request(&server_id, &method).await;
+                if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
+                    if !budget.aborted {
+                        tracing::warn!(
+                            limit = MAX_SERVER_REQUESTS_PER_RESPONSE,
+                            "ignoring excess server-initiated requests in http response"
+                        );
+                        budget.aborted = true;
+                    }
+                    return None;
+                }
+                budget.sent += 1;
+                if !self.reply_to_server_request(&server_id, &method).await {
+                    budget.aborted = true;
+                }
                 None
             }
             Incoming::Notification { method, params } => {
@@ -393,7 +670,12 @@ impl HttpTransport {
         }
     }
 
-    async fn handle_payload(&self, payload: &[u8], id: u64) -> Option<McpResult<Value>> {
+    async fn handle_payload(
+        &self,
+        payload: &[u8],
+        id: u64,
+        budget: &mut ReplyBudget,
+    ) -> Option<McpResult<Value>> {
         let messages = match jsonrpc::parse_payload(payload) {
             Ok(messages) => messages,
             Err(err) => {
@@ -403,7 +685,7 @@ impl HttpTransport {
         };
         let mut found = None;
         for message in messages {
-            if let Some(outcome) = self.handle_incoming(message, id).await {
+            if let Some(outcome) = self.handle_incoming(message, id, budget).await {
                 found = Some(outcome);
             }
         }
@@ -426,26 +708,30 @@ impl HttpTransport {
             }
             body.extend_from_slice(&chunk);
         }
-        self.handle_payload(&body, id).await.unwrap_or_else(|| {
-            Err(McpError::Protocol(
-                "response did not contain a reply".into(),
-            ))
-        })
+        let mut budget = ReplyBudget::default();
+        self.handle_payload(&body, id, &mut budget)
+            .await
+            .unwrap_or_else(|| {
+                Err(McpError::Protocol(
+                    "response did not contain a reply".into(),
+                ))
+            })
     }
 
     async fn read_sse_response(&self, response: Response, id: u64) -> McpResult<Value> {
         let mut parser = SseParser::new(MAX_MESSAGE_BYTES);
         let mut stream = response.bytes_stream();
+        let mut budget = ReplyBudget::default();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             for event in parser.push(&chunk)? {
-                if let Some(outcome) = self.handle_payload(&event, id).await {
+                if let Some(outcome) = self.handle_payload(&event, id, &mut budget).await {
                     return outcome;
                 }
             }
         }
         if let Some(event) = parser.finish()?
-            && let Some(outcome) = self.handle_payload(&event, id).await
+            && let Some(outcome) = self.handle_payload(&event, id, &mut budget).await
         {
             return outcome;
         }
@@ -477,7 +763,7 @@ impl Transport for HttpTransport {
             *lock(&self.state) = SessionState::default();
         }
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
-        let response = self.post(body, !is_initialize).await?;
+        let response = self.post(body, !is_initialize, None).await?;
         if is_initialize
             && let Some(session) = response
                 .headers()
@@ -511,7 +797,10 @@ impl Transport for HttpTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
-        self.post(body, true).await.map(|_| ())
+        tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
+            .await
+            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
+            .map(|_| ())
     }
 
     fn set_protocol_version(&self, version: &str) {

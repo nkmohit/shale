@@ -140,6 +140,11 @@ pub fn classify(value: Value) -> McpResult<Incoming> {
     }
 
     if let Some(method) = obj.remove("method") {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return Err(protocol(
+                "json-rpc message must not combine `method` with `result` or `error`",
+            ));
+        }
         let Value::String(method) = method else {
             return Err(protocol("`method` must be a string"));
         };
@@ -173,11 +178,14 @@ pub fn classify(value: Value) -> McpResult<Incoming> {
         let Value::Object(error) = error else {
             return Err(protocol("`error` must be an object"));
         };
-        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let code = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| protocol("`error.code` must be an integer"))?;
         let message = error
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("unknown error")
+            .ok_or_else(|| protocol("`error.message` must be a string"))?
             .to_owned();
         let data = error.get("data").cloned();
         Ok(Incoming::Response {
