@@ -1,6 +1,6 @@
 # Shale Architecture
 
-Shale is a GPU-native, local-first AI desktop client written in Rust on [`gpui-kit`](https://github.com/longbridge/gpui-kit) (backed by `gpui = "=0.3.0"`). Its architecture enforces a strict boundary between pure domain state, GPU rendering, and asynchronous I/O so the UI thread never blocks on network streams, SQLite queries, OS keychain calls, or MCP child processes.
+Shale is a GPU-native, local-first AI desktop client written in Rust on [`gpui-kit`](https://github.com/longbridge/gpui-kit) (backed by `gpui = "=0.3.0"`). Its architecture enforces a strict boundary between pure domain state, GPU rendering, and asynchronous I/O so the UI thread never blocks on network streams, SQLite queries, OS keychain calls, local RAG indexing, or MCP child processes.
 
 ---
 
@@ -10,12 +10,12 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 
 | Crate | Responsibility | Allowed I/O & Dependencies | Isolation Invariant |
 | --- | --- | --- | --- |
-| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens`, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
-| `shale-store` | Single-file SQLite WAL + FTS5 database, schema migrations, full-text search, cost aggregation, Markdown/JSON export, streaming ChatGPT `conversations.json` importer, `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
-| `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; byte-safe SSE & `<think>` parser; 8 ms frame coalescer; local server auto-detection | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
+| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 6 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
+| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1 + V2), Local Folder Knowledge Base (`knowledge.rs`: incremental indexing, 256-dim `i8` on-device embeddings, hybrid BM25 + RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, streaming ChatGPT `conversations.json` importer, `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
+| `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; curated `ProviderPreset` catalog (Groq, DeepSeek, Together AI, Mistral); byte-safe SSE & `<think>` parser; 8 ms frame coalescer; local server auto-detection; opt-in `UpdateChecker` with pure-Rust FIPS 180-4 SHA-256 verification | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
 | `shale-mcp` | Model Context Protocol (JSON-RPC 2.0) client over stdio and Streamable HTTP, server lifecycle manager, explicit deny-by-default tool approval gate | Local child processes (`tokio::process`), HTTP/HTTPS (`reqwest`) | Never executes `tools/call` without an explicit `Pending` → `Approved` transition; clears child env |
 | `shale-ui` | GPUI views: title bar, virtualized sidebar, `MessageScroller` chat timeline, Markdown/code renderer, composer, 4-column Arena, Quick Ask overlay, Command Palette, Inspector & branch map, Settings | `gpui-kit` + `shale-core` only | Zero network, SQLite, or disk I/O; communicates exclusively via `AppCommand` / `CoreEvent` |
-| `shale-app` | Desktop application binary wiring the GPUI event loop to the Tokio runtime, background engine, store, providers, and MCP manager | Integrates all library crates | Bridges GPUI main thread and Tokio tasks via non-blocking channels |
+| `shale-app` | Desktop application binary wiring the GPUI event loop to the Tokio runtime, background engine, CLI flag parser (`cli.rs`), store, providers, and MCP manager | Integrates all library crates | Bridges GPUI main thread and Tokio tasks via non-blocking channels |
 | `shale-bench` | Deterministic seed generator (1k–100k messages), mock OpenAI-compatible SSE server (`axum`), CI performance gate runner, and cross-app process-tree RSS/startup comparison harness | Local SQLite, loopback HTTP (`127.0.0.1`), OS process metrics | Reproducible offline benchmarks with zero external network dependency |
 
 ### Dependency Rules
@@ -27,6 +27,20 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 
 ---
 
+## CLI Interface (`shale-app/src/cli.rs`)
+
+The `shale` desktop binary includes a zero-dependency command-line parser (`shale_app::cli::parse_args`) supporting scripting, isolated profiles, and standalone launcher workflows:
+
+| Flag | Syntax | Behavior |
+| --- | --- | --- |
+| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
+| Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
+| Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
+| Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
+
+---
+
 ## System Data Flow
 
 ```mermaid
@@ -35,8 +49,8 @@ flowchart LR
     CMD["AppCommand Channel"]
     EVT["CoreEvent Channel"]
     ENG["shale-app Engine (Tokio Runtime)"]
-    PROV["shale-providers (SSE Streaming + 8ms Coalescer)"]
-    STORE["shale-store (SQLite WAL + FTS5)"]
+    PROV["shale-providers (SSE + Presets + UpdateChecker)"]
+    STORE["shale-store (SQLite WAL + FTS5 + Local RAG)"]
     KEY["SecretStore (OS Keychain)"]
     MCP["shale-mcp (Approval Gate + Stdio / HTTP)"]
 
@@ -46,7 +60,7 @@ flowchart LR
     EVT -->|"StreamDelta, ArenaDelta, ToolApprovalRequested, SearchResults"| UI
 
     ENG <-->|"ChatRequest / StreamPart"| PROV
-    ENG <-->|"CRUD, FTS5, CostSummary"| STORE
+    ENG <-->|"CRUD, FTS5, Knowledge RAG, CostSummary"| STORE
     ENG <-->|"spawn_blocking get / set / delete"| KEY
     ENG <-->|"Pending → Approved → tools/call"| MCP
 ```
@@ -65,7 +79,7 @@ Shale targets a strict **8.3 ms frame budget (120 Hz)** during both active multi
 
 ### 1. Zero I/O on the GPUI UI Thread
 
-The GPUI main thread performs only state updates, layout, and GPU command encoding. SQLite queries, synchronous OS keychain APIs (wrapped in `tokio::task::spawn_blocking`), HTTP streaming, local server probing (`300 ms` timeout on `127.0.0.1`), and MCP subprocess I/O all execute off-thread on the Tokio runtime.
+The GPUI main thread performs only state updates, layout, and GPU command encoding. SQLite queries, local knowledge indexing, synchronous OS keychain APIs (wrapped in `tokio::task::spawn_blocking`), HTTP streaming, local server probing (`300 ms` timeout on `127.0.0.1`), and MCP subprocess I/O all execute off-thread on the Tokio runtime.
 
 ### 2. `MessageScroller` SumTree Virtualization
 
@@ -80,7 +94,7 @@ Chat transcripts render through `gpui-kit`'s `MessageScroller`, which sits direc
 
 Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 tok/s` each (`320 tok/s` aggregate)—can emit hundreds of tiny token frames per second. Updating GPUI entities on every network packet wastes layout cycles between display refreshes.
 
-`shale-providers` passes incoming `StreamPart::Text` and `StreamPart::Reasoning` chunks through an **8 ms frame-coalescing batcher** aligned to 120 Hz vsync:
+`shale-providers` passes incoming `StreamPart::Text` and `StreamPart::Reasoning` chunks through an **8 ms frame-coalescing batcher** (`DEFAULT_COALESCE_WINDOW`) aligned to 120 Hz vsync:
 
 - Text and reasoning deltas arriving within an 8 ms window are concatenated into a single `CoreEvent::StreamDelta` (or `CoreEvent::ArenaDelta`).
 - Control boundaries (`StreamPart::ToolCall`, `StreamPart::Usage`, `StreamPart::Finish`, or any error) flush immediately with zero added latency.
@@ -98,27 +112,34 @@ Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTr
 
 ## Security & Local-First Storage Architecture
 
-### Single SQLite WAL + FTS5 Database
+### Single SQLite WAL + FTS5 Database (Schema V1 & V2)
 
-All user data—conversations, full branch histories, folders, presets, provider metadata, MCP server definitions, Arena sessions, and settings—is persisted in a single local SQLite file (bundled `rusqlite`):
+All user data—conversations, full branch histories, folders, presets, provider metadata, MCP server definitions, Arena sessions, settings, and local knowledge indexes—is persisted in a single local SQLite file (bundled `rusqlite`):
 
-- Every connection executes:
+- Every connection executes (`crates/shale-store/src/db.rs`):
   ```sql
   PRAGMA foreign_keys = ON;
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 5000;
+  PRAGMA cache_size = -64000;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA mmap_size = 268435456;
   ```
-- Versioned migrations are tracked in `schema_migrations`.
-- Full-text search uses an FTS5 virtual table (`messages_fts` with `tokenize='porter unicode61'`) kept consistent automatically via `INSERT`, `UPDATE`, and `DELETE` triggers.
+- Forward-only, transactional migrations are tracked in `schema_migrations` (`crates/shale-store/src/migrations.rs`):
+  - **V1 (`initial_schema`)**: Core tables (`folders`, `presets`, `conversations`, `messages`, `provider_configs`, `mcp_servers`, `arena_sessions`, `app_settings`) plus FTS5 virtual table `messages_fts` (`tokenize = 'porter unicode61'`) kept consistent via `INSERT`, `UPDATE`, and `DELETE` triggers. Base64 attachment payloads (`Attachment.data_base64`) are excluded from `messages_fts` and sidebar `ConversationSummary` queries to keep indexes compact and startup memory low.
+  - **V2 (`local_knowledge_base`)**: Local folder RAG tables:
+    - `knowledge_folders` — Registered canonical directory roots, `enabled` flag, cached `doc_count` / `chunk_count`, and `last_indexed_at`.
+    - `knowledge_documents` — Per-file metadata with deterministic 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` (`UNIQUE(folder_id, relative_path)`).
+    - `knowledge_chunks` — Overlapping line-accurate chunks (`start_line`, `end_line`, `content`) paired with compact 256-byte quantized `i8` embedding `vector_blob`s.
+    - `knowledge_chunks_fts` — External-content FTS5 virtual table (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) indexing both `content` and `relative_path`, synchronized automatically by `INSERT`, `UPDATE`, and `DELETE` triggers. See [Local Knowledge Base Guide](KNOWLEDGE.md) for the full indexing and hybrid RRF retrieval design.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
-- Base64 attachment payloads (`Attachment.data_base64`) are excluded from `messages_fts` and from sidebar `ConversationSummary` queries to keep search indexes compact and startup memory low.
 
 ### OS Keychain Secret Isolation
 
 Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
-- **Storage**: `shale_core::SecretStore` is implemented by `KeyringSecretStore` (service name `"shale"`, backed by macOS Keychain, Windows Credential Manager, or Linux Secret Service) and `MemorySecretStore` (for tests and headless CI).
+- **Storage**: `shale_core::SecretStore` is implemented by `KeyringSecretStore` (service name `"shale"`, `keyring` v3 backed by **macOS Keychain**, **Windows Credential Manager**, and **Linux kernel keyutils**) and `MemorySecretStore` (for tests and headless CI).
 - **In-memory protection**: `SecretKey` prints `"[REDACTED]"` for both `Debug` and `Display`, intentionally omits `Serialize` and `Deserialize`, and overwrites its full backing allocation using `std::ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)` in `Drop`.
 - **MCP secret stripping**: Before persisting `McpServerConfig` to SQLite, `shale-store` strips every value in `McpTransport::Stdio.env` and `McpTransport::Http.headers` and stores them in `SecretStore` under `mcp:<id>:env:<KEY>` and `mcp:<id>:header:<KEY>`.
 - **Transport hygiene**: Auth headers are marked sensitive (`HeaderValue::set_sensitive(true)`), cross-origin redirects are disabled (`reqwest::redirect::Policy::none()`), Google Gemini authenticates exclusively via `x-goog-api-key` (never `?key=`), and `reqwest::Error` URLs are stripped before entering `ProviderError` or `CoreEvent::StreamError`.
@@ -127,6 +148,19 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 - Every model-requested tool call enters `ToolApprovalState::Pending` and is blocked until the user explicitly approves it (`AppCommand::ApproveToolCall`). Server-supplied annotations (such as `readOnlyHint`) are treated as untrusted and never bypass approval.
 - Stdio MCP servers are spawned directly via `tokio::process::Command::new(cmd).args(args)` with **no shell interpolation**, `.kill_on_drop(true)`, and `.env_clear()` followed by only minimal safe host variables plus the server's configured `env` map—preventing Shale's LLM API keys from leaking into third-party MCP subprocesses. See [MCP Guide](MCP.md) for full details.
+
+### Opt-In Release Update Checker
+
+`crates/shale-providers/src/updater.rs` provides `UpdateChecker` for privacy-first release verification:
+
+- **Strictly manual / opt-in**: Shale never runs automatic background update polling or phone-home telemetry. `UpdateChecker::check_latest_release(current_version)` runs only when explicitly invoked by the user.
+- **SemVer 2.0.0 ordering (`SemVer`)**: Parses tags with optional `v`/`V` prefix, pre-release identifiers, and ignored `+build` metadata (`SemVer::parse_tag`). Stable releases always sort higher than pre-releases of the same core version, and GitHub draft releases are skipped (`UpdateStatus::UpToDate`).
+- **Platform asset & checksum matching**: Queries `DEFAULT_GITHUB_RELEASE_URL` (`https://api.github.com/repos/nkmohit/shale/releases/latest`), selects the release archive matching the host target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc` while ignoring sidecar `.sha256`/`.sig`/`.minisig`/`.asc` files), and fetches `SHA256SUMS.txt` when present.
+- **Pure-Rust FIPS 180-4 SHA-256 verification**: Implements streaming `Sha256`, `sha256`, `sha256_hex`, `verify_bytes_sha256`, and `verify_file_sha256` (64 KiB streaming buffer) with zero external crypto dependencies. Digest comparisons run in constant time (`ct_eq`), and `parse_sha256_sums` rejects path traversal (`..`, `/`, `\`), control characters, and malformed digests.
+- **Hardened HTTP & SSRF policy**:
+  - Remote release endpoints, HTML links, asset downloads, and checksum URLs must use `https://` (`http://` is rejected for remote hosts; loopback `127.0.0.1` / `[::1]` / `localhost` is allowed only for local mock servers and tests).
+  - Embedded URL credentials (`user@host`), control characters, RFC 1918 private IPs, link-local / unspecified / multicast / broadcast ranges, `.local` / `.lan` / single-label domains, and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `metadata.goog`, `metadata.aws.internal`, `instance-data`) are rejected with `UpdateError::InvalidUrl`.
+  - Redirects are disabled (`reqwest::redirect::Policy::none()`), requests enforce a strict `10 s` timeout (`UPDATE_CHECK_TIMEOUT`), and response bodies are hard-capped at `2 MiB` (`MAX_UPDATE_RESPONSE_BYTES`).
 
 ---
 
