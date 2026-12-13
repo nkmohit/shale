@@ -1,0 +1,1269 @@
+//! Repository layer: CRUD for every persisted entity plus cost analytics.
+
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use shale_core::{
+    ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
+    ConversationSummary, ConversationTree, CostSummary, Folder, FolderId, McpServerConfig,
+    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId, ProviderConfig,
+    ProviderId, ProviderKind, ResponseLatency, SecretKey, TokenUsage, ToolCallRecord,
+    estimate_cost_for_model,
+};
+
+use crate::db::Store;
+use crate::error::{StoreError, StoreResult};
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn to_micros(dt: DateTime<Utc>) -> i64 {
+    dt.timestamp_micros()
+}
+
+pub(crate) fn from_micros(ctx: &'static str, micros: i64) -> StoreResult<DateTime<Utc>> {
+    DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| StoreError::corrupt(ctx, format!("timestamp out of range: {micros}")))
+}
+
+/// Serializes a unit-variant enum to its bare string form (e.g. `"assistant"`).
+pub(crate) fn enum_to_string<T: Serialize>(value: &T) -> StoreResult<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(StoreError::corrupt(
+            "enum encoding",
+            format!("expected string variant, got {other}"),
+        )),
+    }
+}
+
+pub(crate) fn enum_from_string<T: DeserializeOwned>(
+    ctx: &'static str,
+    value: &str,
+) -> StoreResult<T> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|e| StoreError::corrupt(ctx, e))
+}
+
+fn parse_id<T: FromStr<Err = uuid::Error>>(ctx: &'static str, s: &str) -> StoreResult<T> {
+    s.parse::<T>()
+        .map_err(|e| StoreError::corrupt(ctx, format!("invalid id {s:?}: {e}")))
+}
+
+fn parse_opt_id<T: FromStr<Err = uuid::Error>>(
+    ctx: &'static str,
+    s: Option<String>,
+) -> StoreResult<Option<T>> {
+    s.map(|s| parse_id::<T>(ctx, &s)).transpose()
+}
+
+fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
+    serde_json::from_str(s).map_err(|e| StoreError::corrupt(ctx, e))
+}
+
+fn parse_opt_json<T: DeserializeOwned>(
+    ctx: &'static str,
+    s: Option<String>,
+) -> StoreResult<Option<T>> {
+    s.map(|s| parse_json(ctx, &s)).transpose()
+}
+
+fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<String>> {
+    v.as_ref()
+        .map(|v| serde_json::to_string(v).map_err(StoreError::from))
+        .transpose()
+}
+
+// ---------------------------------------------------------------------------
+// Row mapping
+// ---------------------------------------------------------------------------
+
+const CONVERSATION_COLUMNS: &str =
+    "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+
+struct ConversationRow {
+    id: String,
+    title: String,
+    folder_id: Option<String>,
+    pinned: bool,
+    preset_id: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    active_leaf: Option<String>,
+}
+
+impl ConversationRow {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            folder_id: r.get(2)?,
+            pinned: r.get(3)?,
+            preset_id: r.get(4)?,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+            active_leaf: r.get(7)?,
+        })
+    }
+
+    fn into_conversation(self) -> StoreResult<Conversation> {
+        Ok(Conversation {
+            id: parse_id("conversation id", &self.id)?,
+            title: self.title,
+            folder_id: parse_opt_id("conversation folder", self.folder_id)?,
+            pinned: self.pinned,
+            preset_id: parse_opt_id("conversation preset", self.preset_id)?,
+            created_at: from_micros("conversation created_at", self.created_at)?,
+            updated_at: from_micros("conversation updated_at", self.updated_at)?,
+            active_leaf: parse_opt_id("conversation active_leaf", self.active_leaf)?,
+        })
+    }
+}
+
+const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at";
+
+struct MessageRow {
+    id: String,
+    conversation_id: String,
+    parent_id: Option<String>,
+    role: String,
+    content: String,
+    reasoning: Option<String>,
+    model_id: Option<String>,
+    provider_id: Option<String>,
+    attachments_json: String,
+    tool_calls_json: String,
+    usage_json: Option<String>,
+    latency_json: Option<String>,
+    status_json: String,
+    created_at: i64,
+}
+
+impl MessageRow {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            parent_id: r.get(2)?,
+            role: r.get(3)?,
+            content: r.get(4)?,
+            reasoning: r.get(5)?,
+            model_id: r.get(6)?,
+            provider_id: r.get(7)?,
+            attachments_json: r.get(8)?,
+            tool_calls_json: r.get(9)?,
+            usage_json: r.get(10)?,
+            latency_json: r.get(11)?,
+            status_json: r.get(12)?,
+            created_at: r.get(13)?,
+        })
+    }
+
+    fn into_message(self) -> StoreResult<Message> {
+        Ok(Message {
+            id: parse_id("message id", &self.id)?,
+            conversation_id: parse_id("message conversation", &self.conversation_id)?,
+            parent_id: parse_opt_id("message parent", self.parent_id)?,
+            role: enum_from_string("message role", &self.role)?,
+            content: self.content,
+            reasoning: self.reasoning,
+            model_id: self.model_id,
+            provider_id: self
+                .provider_id
+                .map(|p| enum_from_string::<ProviderKind>("message provider", &p))
+                .transpose()?,
+            attachments: parse_json("message attachments", &self.attachments_json)?,
+            tool_calls: parse_json("message tool calls", &self.tool_calls_json)?,
+            usage: parse_opt_json("message usage", self.usage_json)?,
+            latency: parse_opt_json("message latency", self.latency_json)?,
+            created_at: from_micros("message created_at", self.created_at)?,
+            status: parse_json("message status", &self.status_json)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transaction-level primitives (shared with the importer)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> StoreResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM conversations WHERE id = ?1",
+            params![id.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        c.id.to_string(),
+        c.title,
+        c.folder_id.map(|f| f.to_string()),
+        c.pinned,
+        c.preset_id.map(|p| p.to_string()),
+        to_micros(c.created_at),
+        to_micros(c.updated_at),
+        c.active_leaf.map(|m| m.to_string()),
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
+             provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )?
+    .execute(params![
+        m.id.to_string(),
+        m.conversation_id.to_string(),
+        m.parent_id.map(|p| p.to_string()),
+        enum_to_string(&m.role)?,
+        m.content,
+        m.reasoning,
+        m.model_id,
+        m.provider_id.as_ref().map(enum_to_string).transpose()?,
+        serde_json::to_string(&m.attachments)?,
+        serde_json::to_string(&m.tool_calls)?,
+        opt_to_json(&m.usage)?,
+        opt_to_json(&m.latency)?,
+        serde_json::to_string(&m.status)?,
+        to_micros(m.created_at),
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn upsert_preset_tx(
+    conn: &Connection,
+    preset: &AssistantPreset,
+    sort_order: i64,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO presets (id, name, hotkey_slot, sort_order, data_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name, hotkey_slot = excluded.hotkey_slot, data_json = excluded.data_json",
+        params![
+            preset.id.to_string(),
+            preset.name,
+            preset.hotkey_slot,
+            sort_order,
+            serde_json::to_string(preset)?
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn upsert_provider_config_tx(
+    conn: &Connection,
+    cfg: &ProviderConfig,
+    sort_order: i64,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO provider_configs (id, kind, display_name, base_url, enabled, keychain_account, sort_order)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+             kind = excluded.kind, display_name = excluded.display_name, base_url = excluded.base_url,
+             enabled = excluded.enabled, keychain_account = excluded.keychain_account",
+        params![
+            cfg.id.to_string(),
+            enum_to_string(&cfg.kind)?,
+            cfg.display_name,
+            cfg.base_url,
+            cfg.enabled,
+            cfg.keychain_account,
+            sort_order
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_setting_tx(conn: &Connection, key: &str, value: &str) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
+    let sql = format!("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table}");
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+fn bump_updated_at(conn: &Connection, id: ConversationId, at: DateTime<Utc>) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1")?
+        .execute(params![id.to_string(), to_micros(at)])?;
+    Ok(())
+}
+
+fn expect_one(changed: usize, entity: &'static str, id: impl ToString) -> StoreResult<()> {
+    if changed == 0 {
+        Err(StoreError::not_found(entity, id))
+    } else {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP secret handling
+// ---------------------------------------------------------------------------
+
+/// Keychain account holding the value of MCP server `server_id`'s env var `key`.
+#[must_use]
+pub fn mcp_env_account(server_id: &str, key: &str) -> String {
+    format!("mcp:{server_id}:env:{key}")
+}
+
+/// Keychain account holding the value of MCP server `server_id`'s HTTP header `key`.
+#[must_use]
+pub fn mcp_header_account(server_id: &str, key: &str) -> String {
+    format!("mcp:{server_id}:header:{key}")
+}
+
+/// Splits a transport into a secret-free copy (values blanked) and the
+/// `(account, value)` pairs to place in the secret store.
+fn strip_transport(
+    server_id: &str,
+    transport: &McpTransport,
+) -> (McpTransport, Vec<(String, String)>) {
+    match transport {
+        McpTransport::Stdio { command, args, env } => {
+            let mut secrets = Vec::with_capacity(env.len());
+            let mut blanked = BTreeMap::new();
+            for (k, v) in env {
+                secrets.push((mcp_env_account(server_id, k), v.clone()));
+                blanked.insert(k.clone(), String::new());
+            }
+            (
+                McpTransport::Stdio {
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: blanked,
+                },
+                secrets,
+            )
+        }
+        McpTransport::Http { url, headers } => {
+            let mut secrets = Vec::with_capacity(headers.len());
+            let mut blanked = BTreeMap::new();
+            for (k, v) in headers {
+                secrets.push((mcp_header_account(server_id, k), v.clone()));
+                blanked.insert(k.clone(), String::new());
+            }
+            (
+                McpTransport::Http {
+                    url: url.clone(),
+                    headers: blanked,
+                },
+                secrets,
+            )
+        }
+    }
+}
+
+fn transport_accounts(server_id: &str, transport: &McpTransport) -> Vec<String> {
+    strip_transport(server_id, transport)
+        .1
+        .into_iter()
+        .map(|(account, _)| account)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Store API
+// ---------------------------------------------------------------------------
+
+/// Conversations.
+impl Store {
+    /// Inserts a new conversation header.
+    pub fn create_conversation(&self, conversation: &Conversation) -> StoreResult<()> {
+        self.with_conn(|conn| insert_conversation_tx(conn, conversation))
+    }
+
+    /// Returns `true` if the conversation exists.
+    pub fn conversation_exists(&self, id: ConversationId) -> StoreResult<bool> {
+        self.with_conn(|conn| conversation_exists_tx(conn, id))
+    }
+
+    /// Loads a conversation header without its messages.
+    pub fn get_conversation(&self, id: ConversationId) -> StoreResult<Conversation> {
+        self.with_conn(|conn| load_conversation(conn, id))
+    }
+
+    /// Loads the whole conversation (every branch) in one indexed query.
+    pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
+        self.with_conn(|conn| {
+            let conversation = load_conversation(conn, id)?;
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![id.to_string()], MessageRow::read)?;
+            let mut messages = Vec::new();
+            for row in rows {
+                messages.push(row?.into_message()?);
+            }
+            Ok(ConversationTree::from_messages(conversation, messages)?)
+        })
+    }
+
+    /// Persists a complete tree (header and every message) atomically.
+    ///
+    /// Useful for forks produced by [`ConversationTree::fork_from`].
+    pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
+        let mut messages: Vec<&Message> = tree.all_messages().collect();
+        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        self.with_tx(|tx| {
+            insert_conversation_tx(tx, tree.conversation())?;
+            for m in messages {
+                insert_message_tx(tx, m)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Lists conversations: pinned first, then most recently updated.
+    pub fn list_conversations(&self) -> StoreResult<Vec<ConversationSummary>> {
+        self.list_conversations_where(None)
+    }
+
+    /// Lists conversations in `folder` (`None` = unfiled), same ordering.
+    pub fn list_conversations_in_folder(
+        &self,
+        folder: Option<FolderId>,
+    ) -> StoreResult<Vec<ConversationSummary>> {
+        self.list_conversations_where(Some(folder))
+    }
+
+    fn list_conversations_where(
+        &self,
+        folder: Option<Option<FolderId>>,
+    ) -> StoreResult<Vec<ConversationSummary>> {
+        self.with_conn(|conn| {
+            let filter = match folder {
+                None => "",
+                Some(None) => "WHERE c.folder_id IS NULL",
+                Some(Some(_)) => "WHERE c.folder_id = ?1",
+            };
+            let sql = format!(
+                "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id, c.created_at, c.updated_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
+                    (SELECT substr(m.content, 1, 160) FROM messages m
+                       WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.seq DESC LIMIT 1)
+                 FROM conversations c {filter}
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let map = |r: &Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            };
+            let rows = match folder {
+                Some(Some(f)) => stmt
+                    .query_map(params![f.to_string()], map)?
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => stmt.query_map([], map)?.collect::<Result<Vec<_>, _>>()?,
+            };
+            rows.into_iter()
+                .map(|(id, title, folder_id, pinned, preset_id, created, updated, count, preview)| {
+                    Ok(ConversationSummary {
+                        id: parse_id("conversation id", &id)?,
+                        title,
+                        folder_id: parse_opt_id("conversation folder", folder_id)?,
+                        pinned,
+                        preset_id: parse_opt_id("conversation preset", preset_id)?,
+                        created_at: from_micros("conversation created_at", created)?,
+                        updated_at: from_micros("conversation updated_at", updated)?,
+                        message_count: usize::try_from(count).unwrap_or(0),
+                        preview,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Renames a conversation.
+    pub fn rename_conversation(&self, id: ConversationId, title: &str) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET title = ?2 WHERE id = ?1",
+                params![id.to_string(), title],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Pins or unpins a conversation.
+    pub fn set_conversation_pinned(&self, id: ConversationId, pinned: bool) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET pinned = ?2 WHERE id = ?1",
+                params![id.to_string(), pinned],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Moves a conversation into `folder` (`None` removes it from any folder).
+    pub fn move_conversation_to_folder(
+        &self,
+        id: ConversationId,
+        folder: Option<FolderId>,
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET folder_id = ?2 WHERE id = ?1",
+                params![id.to_string(), folder.map(|f| f.to_string())],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Sets the preset associated with a conversation.
+    pub fn set_conversation_preset(
+        &self,
+        id: ConversationId,
+        preset: Option<PresetId>,
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET preset_id = ?2 WHERE id = ?1",
+                params![id.to_string(), preset.map(|p| p.to_string())],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Updates which leaf message is the active branch tip.
+    pub fn set_active_leaf(&self, id: ConversationId, leaf: Option<MessageId>) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
+                params![id.to_string(), leaf.map(|m| m.to_string())],
+            )?;
+            expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Deletes a conversation; messages and their FTS rows cascade away.
+    /// Returns `false` if it did not exist.
+    pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                params![id.to_string()],
+            )? > 0)
+        })
+    }
+}
+
+fn load_conversation(conn: &Connection, id: ConversationId) -> StoreResult<Conversation> {
+    let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
+    conn.query_row(&sql, params![id.to_string()], ConversationRow::read)
+        .optional()?
+        .ok_or_else(|| StoreError::not_found("conversation", id))?
+        .into_conversation()
+}
+
+/// Messages.
+impl Store {
+    /// Inserts one message and bumps the conversation's `updated_at`.
+    pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            insert_message_tx(tx, message)?;
+            bump_updated_at(tx, message.conversation_id, message.created_at)
+        })
+    }
+
+    /// Inserts many messages atomically (parents may appear after children).
+    pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
+            for m in messages {
+                insert_message_tx(tx, m)?;
+                latest
+                    .entry(m.conversation_id)
+                    .and_modify(|t| *t = (*t).max(m.created_at))
+                    .or_insert(m.created_at);
+            }
+            for (id, at) in latest {
+                bump_updated_at(tx, id, at)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Loads a single message.
+    pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
+        self.with_conn(|conn| {
+            let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
+            conn.query_row(&sql, params![id.to_string()], MessageRow::read)
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", id))?
+                .into_message()
+        })
+    }
+
+    /// Overwrites every mutable field (content, reasoning, model, provider,
+    /// attachments, tool calls, usage, latency, status) of an existing message.
+    /// Identity, parent, role, conversation, and `created_at` never change.
+    pub fn update_message(&self, m: &Message) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn
+                .prepare_cached(
+                    "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
+                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
+                         latency_json = ?9, status_json = ?10
+                     WHERE id = ?1",
+                )?
+                .execute(params![
+                    m.id.to_string(),
+                    m.content,
+                    m.reasoning,
+                    m.model_id,
+                    m.provider_id.as_ref().map(enum_to_string).transpose()?,
+                    serde_json::to_string(&m.attachments)?,
+                    serde_json::to_string(&m.tool_calls)?,
+                    opt_to_json(&m.usage)?,
+                    opt_to_json(&m.latency)?,
+                    serde_json::to_string(&m.status)?,
+                ])?;
+            expect_one(n, "message", m.id)
+        })
+    }
+
+    /// Replaces a message's text (and reasoning), re-syncing the FTS index.
+    pub fn update_message_content(
+        &self,
+        id: MessageId,
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn
+                .prepare_cached("UPDATE messages SET content = ?2, reasoning = ?3 WHERE id = ?1")?
+                .execute(params![id.to_string(), content, reasoning])?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Updates a message's lifecycle status.
+    pub fn update_message_status(&self, id: MessageId, status: &MessageStatus) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET status_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(status)?],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Records (or clears) token usage for a message.
+    pub fn update_message_usage(
+        &self,
+        id: MessageId,
+        usage: Option<&TokenUsage>,
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET usage_json = ?2 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    usage.map(serde_json::to_string).transpose()?
+                ],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Records (or clears) latency metrics for a message.
+    pub fn update_message_latency(
+        &self,
+        id: MessageId,
+        latency: Option<&ResponseLatency>,
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET latency_json = ?2 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    latency.map(serde_json::to_string).transpose()?
+                ],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Replaces a message's tool call records.
+    pub fn update_message_tool_calls(
+        &self,
+        id: MessageId,
+        tool_calls: &[ToolCallRecord],
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(tool_calls)?],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Marks every `pending`/`streaming` message as `cancelled`.
+    ///
+    /// Call once at startup: such rows can only exist if the previous process
+    /// died mid-stream. Returns the number of repaired messages.
+    pub fn recover_interrupted_messages(&self) -> StoreResult<usize> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE messages SET status_json = ?1
+                 WHERE json_extract(status_json, '$.status') IN ('pending', 'streaming')",
+                params![serde_json::to_string(&MessageStatus::Cancelled)?],
+            )?)
+        })
+    }
+
+    /// Total number of stored messages across every conversation.
+    pub fn count_messages(&self) -> StoreResult<u64> {
+        self.with_conn(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+    }
+}
+
+/// Folders.
+impl Store {
+    /// Inserts a folder.
+    pub fn create_folder(&self, folder: &Folder) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO folders (id, name, sort_order) VALUES (?1, ?2, ?3)",
+                params![folder.id.to_string(), folder.name, folder.sort_order],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Lists folders by `sort_order`, then name.
+    pub fn list_folders(&self) -> StoreResult<Vec<Folder>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, sort_order FROM folders ORDER BY sort_order, name, id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(id, name, sort_order)| {
+                    Ok(Folder {
+                        id: parse_id("folder id", &id)?,
+                        name,
+                        sort_order,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Renames a folder.
+    pub fn rename_folder(&self, id: FolderId, name: &str) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE folders SET name = ?2 WHERE id = ?1",
+                params![id.to_string(), name],
+            )?;
+            expect_one(n, "folder", id)
+        })
+    }
+
+    /// Changes a folder's sidebar position.
+    pub fn set_folder_order(&self, id: FolderId, sort_order: i32) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE folders SET sort_order = ?2 WHERE id = ?1",
+                params![id.to_string(), sort_order],
+            )?;
+            expect_one(n, "folder", id)
+        })
+    }
+
+    /// Deletes a folder; its conversations become unfiled. Returns `false` if absent.
+    pub fn delete_folder(&self, id: FolderId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM folders WHERE id = ?1", params![id.to_string()])? > 0)
+        })
+    }
+}
+
+/// Presets.
+impl Store {
+    /// Lists presets in display order.
+    pub fn list_presets(&self) -> StoreResult<Vec<AssistantPreset>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT data_json FROM presets ORDER BY sort_order, name, id")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.iter().map(|j| parse_json("preset", j)).collect()
+        })
+    }
+
+    /// Loads one preset.
+    pub fn get_preset(&self, id: PresetId) -> StoreResult<AssistantPreset> {
+        self.with_conn(|conn| {
+            let json: String = conn
+                .query_row(
+                    "SELECT data_json FROM presets WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("preset", id))?;
+            parse_json("preset", &json)
+        })
+    }
+
+    /// Inserts or updates a preset (new presets are appended to the end).
+    pub fn upsert_preset(&self, preset: &AssistantPreset) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let order = next_sort(tx, "presets")?;
+            upsert_preset_tx(tx, preset, order)
+        })
+    }
+
+    /// Deletes a preset. Returns `false` if absent.
+    pub fn delete_preset(&self, id: PresetId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM presets WHERE id = ?1", params![id.to_string()])? > 0)
+        })
+    }
+}
+
+/// Provider configurations. These hold endpoints and the *name* of the
+/// keychain account; API keys themselves live only in the secret store.
+impl Store {
+    /// Lists provider configurations in display order.
+    pub fn list_provider_configs(&self) -> StoreResult<Vec<ProviderConfig>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, display_name, base_url, enabled, keychain_account
+                 FROM provider_configs ORDER BY sort_order, display_name, id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(
+                    |(id, kind, display_name, base_url, enabled, keychain_account)| {
+                        Ok(ProviderConfig {
+                            id: parse_id::<ProviderId>("provider id", &id)?,
+                            kind: enum_from_string("provider kind", &kind)?,
+                            display_name,
+                            base_url,
+                            enabled,
+                            keychain_account,
+                        })
+                    },
+                )
+                .collect()
+        })
+    }
+
+    /// Inserts or updates a provider configuration.
+    pub fn upsert_provider_config(&self, cfg: &ProviderConfig) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let order = next_sort(tx, "provider_configs")?;
+            upsert_provider_config_tx(tx, cfg, order)
+        })
+    }
+
+    /// Deletes a provider configuration (the keychain entry is untouched).
+    pub fn delete_provider_config(&self, id: ProviderId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM provider_configs WHERE id = ?1",
+                params![id.to_string()],
+            )? > 0)
+        })
+    }
+}
+
+/// MCP server configurations. Secret env/header values are stripped before
+/// anything touches SQLite and are kept in the [`shale_core::SecretStore`]
+/// under `mcp:<id>:env:<KEY>` / `mcp:<id>:header:<KEY>`.
+///
+/// Only env and header *values* are treated as secret. Do not put credentials
+/// in `command`, `args`, or the URL.
+impl Store {
+    /// Lists MCP servers with secret values rehydrated from the secret store.
+    pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
+        let rows = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, transport_json, enabled FROM mcp_servers ORDER BY sort_order, name, id",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })?;
+        rows.into_iter()
+            .map(|(id, name, json, enabled)| self.rehydrate_mcp(id, name, &json, enabled))
+            .collect()
+    }
+
+    /// Loads one MCP server with secrets rehydrated.
+    pub fn get_mcp_server(&self, id: &str) -> StoreResult<McpServerConfig> {
+        let row = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, name, transport_json, enabled FROM mcp_servers WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })?;
+        let (id, name, json, enabled) =
+            row.ok_or_else(|| StoreError::not_found("mcp server", id))?;
+        self.rehydrate_mcp(id, name, &json, enabled)
+    }
+
+    fn rehydrate_mcp(
+        &self,
+        id: String,
+        name: String,
+        json: &str,
+        enabled: bool,
+    ) -> StoreResult<McpServerConfig> {
+        let mut transport: McpTransport = parse_json("mcp transport", json)?;
+        let secrets = self.secrets();
+        let fetch = |account: String| -> StoreResult<String> {
+            Ok(secrets
+                .get(&account)?
+                .map(|s| s.expose().to_owned())
+                .unwrap_or_default())
+        };
+        match &mut transport {
+            McpTransport::Stdio { env, .. } => {
+                for (k, v) in env.iter_mut() {
+                    *v = fetch(mcp_env_account(&id, k))?;
+                }
+            }
+            McpTransport::Http { headers, .. } => {
+                for (k, v) in headers.iter_mut() {
+                    *v = fetch(mcp_header_account(&id, k))?;
+                }
+            }
+        }
+        Ok(McpServerConfig {
+            id,
+            name,
+            transport,
+            enabled,
+        })
+    }
+
+    /// Inserts or updates an MCP server. Secret values go to the secret store;
+    /// SQLite receives only the secret-free transport.
+    pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
+        let previous: Option<String> = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT transport_json FROM mcp_servers WHERE id = ?1",
+                    params![server.id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        let previous_accounts = match previous {
+            Some(json) => {
+                let t: McpTransport = parse_json("mcp transport", &json)?;
+                transport_accounts(&server.id, &t)
+            }
+            None => Vec::new(),
+        };
+
+        let (stripped, secrets) = strip_transport(&server.id, &server.transport);
+        let mut kept = Vec::with_capacity(secrets.len());
+        for (account, value) in secrets {
+            if value.is_empty() {
+                self.secrets().delete(&account)?;
+            } else {
+                self.secrets().set(&account, &SecretKey::new(value))?;
+            }
+            kept.push(account);
+        }
+
+        let transport_json = serde_json::to_string(&stripped)?;
+        self.with_tx(|tx| {
+            let order = next_sort(tx, "mcp_servers")?;
+            tx.execute(
+                "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                     name = excluded.name, transport_json = excluded.transport_json,
+                     enabled = excluded.enabled",
+                params![
+                    server.id,
+                    server.name,
+                    transport_json,
+                    server.enabled,
+                    order
+                ],
+            )?;
+            Ok(())
+        })?;
+
+        for account in previous_accounts.into_iter().filter(|a| !kept.contains(a)) {
+            self.secrets().delete(&account)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes an MCP server and its secrets. Returns `false` if absent.
+    pub fn delete_mcp_server(&self, id: &str) -> StoreResult<bool> {
+        let previous: Option<String> = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT transport_json FROM mcp_servers WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        let Some(json) = previous else {
+            return Ok(false);
+        };
+        let transport: McpTransport = parse_json("mcp transport", &json)?;
+        for account in transport_accounts(id, &transport) {
+            self.secrets().delete(&account)?;
+        }
+        self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])? > 0)
+        })
+    }
+}
+
+/// Arena sessions.
+impl Store {
+    /// Inserts or replaces an arena session.
+    pub fn save_arena_session(&self, session: &ArenaSession) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO arena_sessions (id, prompt, columns_json, winner, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                     prompt = excluded.prompt, columns_json = excluded.columns_json,
+                     winner = excluded.winner",
+                params![
+                    session.id.to_string(),
+                    session.prompt,
+                    serde_json::to_string(&session.columns)?,
+                    session.winner.map(|w| w as i64),
+                    to_micros(session.created_at),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Loads one arena session.
+    pub fn load_arena_session(&self, id: ArenaSessionId) -> StoreResult<ArenaSession> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions WHERE id = ?1",
+                    params![id.to_string()],
+                    arena_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("arena session", id))?;
+            arena_from_row(row)
+        })
+    }
+
+    /// Lists arena sessions, newest first, up to `limit`.
+    pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
+                 ORDER BY created_at DESC, id LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], arena_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(arena_from_row).collect()
+        })
+    }
+
+    /// Deletes an arena session. Returns `false` if absent.
+    pub fn delete_arena_session(&self, id: ArenaSessionId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM arena_sessions WHERE id = ?1",
+                params![id.to_string()],
+            )? > 0)
+        })
+    }
+}
+
+type ArenaRow = (String, String, String, Option<i64>, i64);
+
+fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+fn arena_from_row((id, prompt, columns, winner, created): ArenaRow) -> StoreResult<ArenaSession> {
+    Ok(ArenaSession {
+        id: parse_id("arena id", &id)?,
+        prompt,
+        columns: parse_json("arena columns", &columns)?,
+        winner: winner.and_then(|w| usize::try_from(w).ok()),
+        created_at: from_micros("arena created_at", created)?,
+    })
+}
+
+/// Application settings (small key/value pairs; never put secrets here).
+impl Store {
+    /// Reads a setting.
+    pub fn get_setting(&self, key: &str) -> StoreResult<Option<String>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Writes a setting.
+    pub fn set_setting(&self, key: &str, value: &str) -> StoreResult<()> {
+        self.with_conn(|conn| set_setting_tx(conn, key, value))
+    }
+
+    /// Removes a setting. Returns `false` if absent.
+    pub fn delete_setting(&self, key: &str) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])? > 0)
+        })
+    }
+
+    /// Reads and deserializes a JSON setting.
+    pub fn get_setting_json<T: DeserializeOwned>(&self, key: &str) -> StoreResult<Option<T>> {
+        self.get_setting(key)?
+            .map(|s| parse_json("setting", &s))
+            .transpose()
+    }
+
+    /// Serializes and writes a JSON setting.
+    pub fn set_setting_json<T: Serialize>(&self, key: &str, value: &T) -> StoreResult<()> {
+        self.set_setting(key, &serde_json::to_string(value)?)
+    }
+}
+
+/// Analytics.
+impl Store {
+    /// Aggregates request counts, token usage, and USD cost per provider/model
+    /// from the usage recorded on stored messages.
+    ///
+    /// Cost is priced per message with
+    /// [`shale_core::estimate_cost_for_model`]; models without known pricing
+    /// contribute tokens but `0.0` USD.
+    pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT provider_id, model_id, usage_json FROM messages
+                 WHERE usage_json IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut acc: HashMap<(ProviderKind, String), (u64, TokenUsage, f64)> = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let model: String = row.get(1)?;
+                let usage_json: String = row.get(2)?;
+                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
+                else {
+                    continue;
+                };
+                let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
+                    continue;
+                };
+                let cost = estimate_cost_for_model(kind, &model, &usage).unwrap_or(0.0);
+                let entry = acc.entry((kind, model)).or_default();
+                entry.0 += 1;
+                entry.1 += usage;
+                entry.2 += cost;
+            }
+            let breakdowns = acc
+                .into_iter()
+                .map(
+                    |((provider_kind, model_id), (request_count, usage, cost_usd))| {
+                        ModelCostBreakdown {
+                            provider_kind,
+                            model_id,
+                            request_count,
+                            usage,
+                            cost_usd,
+                        }
+                    },
+                )
+                .collect();
+            Ok(CostSummary::from_breakdowns(breakdowns))
+        })
+    }
+}

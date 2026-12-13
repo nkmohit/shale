@@ -1,25 +1,30 @@
-//! Local SQLite + FTS5 persistence and secret storage for Shale.
+//! Local SQLite + FTS5 persistence, OS keychain secret storage, and
+//! import/export for Shale.
+//!
+//! The crate exposes a single [`Store`] handle backed by one SQLite file
+//! (WAL mode). Conversations, messages, presets, provider and MCP server
+//! configuration, arena sessions, and application settings all live in that
+//! file. API keys and MCP secret values never do: they are routed through a
+//! [`shale_core::SecretStore`] (see [`secrets`]).
+//!
+//! All operations are synchronous. Callers on async executors or UI threads
+//! must run them on a blocking worker.
 
-use thiserror::Error;
+pub mod db;
+pub mod error;
+pub mod export;
+pub mod import_chatgpt;
+pub mod migrations;
+pub mod repo;
+pub mod search;
+pub mod secrets;
 
-/// Storage layer errors.
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("core domain error: {0}")]
-    Core(#[from] shale_core::CoreError),
+pub use db::Store;
+pub use error::{StoreError, StoreResult};
+pub use export::{export_conversation_json, export_conversation_markdown};
+pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
+pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
+pub use secrets::{MemorySecretStore, default_secret_store};
 
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("serialization error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("secret store error: {0}")]
-    SecretStore(String),
-}
-
-/// Result alias for `shale-store`.
-pub type StoreResult<T> = Result<T, StoreError>;
+#[cfg(feature = "system-keyring")]
+pub use secrets::KeyringSecretStore;

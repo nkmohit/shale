@@ -1,0 +1,67 @@
+//! Typed errors for the storage layer.
+
+use thiserror::Error;
+
+/// Storage layer errors.
+///
+/// Error messages never contain secret values: secret-store failures carry only
+/// the backend's own description of the failure.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("core domain error: {0}")]
+    Core(#[from] shale_core::CoreError),
+
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("secret store error: {0}")]
+    SecretStore(String),
+
+    /// A requested row does not exist.
+    #[error("{entity} not found: {id}")]
+    NotFound { entity: &'static str, id: String },
+
+    /// Persisted data could not be decoded into a domain type.
+    #[error("corrupt data in {context}: {reason}")]
+    Corrupt {
+        context: &'static str,
+        reason: String,
+    },
+
+    /// The database was written by a newer version of Shale.
+    #[error("database schema version {found} is newer than supported version {supported}")]
+    SchemaTooNew { found: i64, supported: i64 },
+
+    /// An import source could not be read or parsed.
+    #[error("import error: {0}")]
+    Import(String),
+
+    /// The internal connection lock was poisoned by a panicking thread.
+    #[error("database connection lock poisoned")]
+    LockPoisoned,
+}
+
+/// Result alias for `shale-store`.
+pub type StoreResult<T> = Result<T, StoreError>;
+
+impl StoreError {
+    pub(crate) fn corrupt(context: &'static str, reason: impl ToString) -> Self {
+        Self::Corrupt {
+            context,
+            reason: reason.to_string(),
+        }
+    }
+
+    pub(crate) fn not_found(entity: &'static str, id: impl ToString) -> Self {
+        Self::NotFound {
+            entity,
+            id: id.to_string(),
+        }
+    }
+}
