@@ -9,10 +9,99 @@ use serde_json::Value;
 
 use crate::ids::ToolCallId;
 
+/// Placeholder substituted for redacted credential values in logs and URLs.
+pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Separator between `server_id` and `tool_name` in canonical scoped tool keys.
+pub const SCOPED_TOOL_KEY_SEPARATOR: &str = "::";
+
+/// Builds the canonical `"{server_id}::{tool_name}"` key used to scope tool
+/// permissions to a specific MCP server.
+#[must_use]
+pub fn scoped_tool_key(server_id: &str, tool_name: &str) -> String {
+    format!("{server_id}{SCOPED_TOOL_KEY_SEPARATOR}{tool_name}")
+}
+
+/// Parses a canonical `"{server_id}::{tool_name}"` key into `(server_id, tool_name)`.
+///
+/// Rejects bare tool names (without `::`), empty segments, and ambiguous keys
+/// containing more than one `::` separator.
+#[must_use]
+pub fn parse_scoped_tool_key(key: &str) -> Option<(&str, &str)> {
+    let (server_id, tool_name) = key.split_once(SCOPED_TOOL_KEY_SEPARATOR)?;
+    if server_id.is_empty() || tool_name.is_empty() || tool_name.contains(SCOPED_TOOL_KEY_SEPARATOR)
+    {
+        return None;
+    }
+    Some((server_id, tool_name))
+}
+
+/// Redacts embedded credentials (`userinfo@`), query strings (`?...`), and
+/// fragments (`#...`) from an MCP endpoint URL while preserving scheme, host,
+/// port, and path for display and diagnostics.
+///
+/// This function never panics on malformed or non-ASCII inputs and is
+/// idempotent (`redact_url(&redact_url(u)) == redact_url(u)`).
+#[must_use]
+pub fn redact_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Per RFC 3986, `#` begins the fragment and consumes everything after it,
+    // including any `?` characters.
+    let (before_fragment, has_fragment) = match trimmed.split_once('#') {
+        Some((before, _)) => (before, true),
+        None => (trimmed, false),
+    };
+
+    let (before_query, has_query) = match before_fragment.split_once('?') {
+        Some((before, _)) => (before, true),
+        None => (before_fragment, false),
+    };
+
+    let (prefix, rest) = if let Some(pos) = before_query.find("://")
+        && !before_query[..pos].contains('/')
+    {
+        (&before_query[..pos + 3], &before_query[pos + 3..])
+    } else if let Some(stripped) = before_query.strip_prefix("//") {
+        ("//", stripped)
+    } else {
+        ("", before_query)
+    };
+
+    let path_start = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..path_start];
+    let path = &rest[path_start..];
+
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    out.push_str(prefix);
+    if let Some(at_pos) = authority.rfind('@') {
+        out.push_str(REDACTED_PLACEHOLDER);
+        out.push('@');
+        out.push_str(&authority[at_pos + 1..]);
+    } else {
+        out.push_str(authority);
+    }
+    out.push_str(path);
+
+    if has_query {
+        out.push('?');
+        out.push_str(REDACTED_PLACEHOLDER);
+    }
+    if has_fragment {
+        out.push('#');
+        out.push_str(REDACTED_PLACEHOLDER);
+    }
+    out
+}
+
 /// Transport configuration for connecting to an MCP server.
 ///
-/// Environment variables and HTTP headers are redacted in [`Debug`] output so
-/// tokens or credentials are never emitted to logs.
+/// Environment variables, HTTP headers, and URL credentials/query/fragment
+/// parameters are redacted in [`Debug`] output so tokens or credentials are
+/// never emitted to logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpTransport {
@@ -32,12 +121,37 @@ pub enum McpTransport {
     },
 }
 
+impl McpTransport {
+    /// Returns a UI- and event-safe copy with all environment variable values,
+    /// HTTP header values, and URL credentials/query/fragment tokens stripped.
+    ///
+    /// Map keys are preserved with empty string values so UI views can still
+    /// indicate which environment variables or headers are configured without
+    /// ever holding plaintext secrets.
+    #[must_use]
+    pub fn redacted_for_ui(&self) -> Self {
+        match self {
+            Self::Stdio { command, args, env } => Self::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: env.keys().map(|k| (k.clone(), String::new())).collect(),
+            },
+            Self::Http { url, headers } => Self::Http {
+                url: redact_url(url),
+                headers: headers.keys().map(|k| (k.clone(), String::new())).collect(),
+            },
+        }
+    }
+}
+
 impl fmt::Debug for McpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stdio { command, args, env } => {
-                let redacted_env: BTreeMap<&str, &str> =
-                    env.keys().map(|k| (k.as_str(), "[REDACTED]")).collect();
+                let redacted_env: BTreeMap<&str, &str> = env
+                    .keys()
+                    .map(|k| (k.as_str(), REDACTED_PLACEHOLDER))
+                    .collect();
                 f.debug_struct("Stdio")
                     .field("command", command)
                     .field("args", args)
@@ -45,10 +159,13 @@ impl fmt::Debug for McpTransport {
                     .finish()
             }
             Self::Http { url, headers } => {
-                let redacted_headers: BTreeMap<&str, &str> =
-                    headers.keys().map(|k| (k.as_str(), "[REDACTED]")).collect();
+                let redacted_url = redact_url(url);
+                let redacted_headers: BTreeMap<&str, &str> = headers
+                    .keys()
+                    .map(|k| (k.as_str(), REDACTED_PLACEHOLDER))
+                    .collect();
                 f.debug_struct("Http")
-                    .field("url", url)
+                    .field("url", &redacted_url)
                     .field("headers", &redacted_headers)
                     .finish()
             }
@@ -63,6 +180,21 @@ pub struct McpServerConfig {
     pub name: String,
     pub transport: McpTransport,
     pub enabled: bool,
+}
+
+impl McpServerConfig {
+    /// Returns a copy safe to emit over [`crate::CoreEvent::McpServersUpdated`]
+    /// and retain in UI state: all stdio env values, HTTP header values, and
+    /// URL credentials/query/fragment tokens are removed.
+    #[must_use]
+    pub fn redacted_for_ui(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            transport: self.transport.redacted_for_ui(),
+            enabled: self.enabled,
+        }
+    }
 }
 
 /// Live connection state of an MCP server.
@@ -82,6 +214,14 @@ pub struct McpToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+}
+
+impl McpToolSpec {
+    /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
+    #[must_use]
+    pub fn scoped_key(&self) -> String {
+        scoped_tool_key(&self.server_id, &self.name)
+    }
 }
 
 /// User approval state for an MCP tool call.
@@ -138,11 +278,185 @@ impl ToolCallRecord {
         }
     }
 
+    /// Returns the canonical `"{server_id}::{tool_name}"` permission key for this call.
+    #[must_use]
+    pub fn scoped_tool_key(&self) -> String {
+        scoped_tool_key(&self.server_id, &self.tool_name)
+    }
+
     /// Wall-clock duration in milliseconds if the call has finished.
     #[must_use]
     pub fn duration_ms(&self) -> Option<u64> {
         let finished = self.finished_at?;
         let ms = (finished - self.started_at).num_milliseconds();
         Some(ms.max(0) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_url("https://mcp.example.com/v1"),
+            "https://mcp.example.com/v1"
+        );
+        assert_eq!(
+            redact_url("https://mcp.example.com/v1?api_key=secret123&mode=fast"),
+            "https://mcp.example.com/v1?[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("https://mcp.example.com/v1#access_token=frag456"),
+            "https://mcp.example.com/v1#[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("https://alice:s3cr3t@mcp.example.com:8443/v1?token=abc#frag=def"),
+            "https://[REDACTED]@mcp.example.com:8443/v1?[REDACTED]#[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("https://ghp_only_token@mcp.example.com/v1"),
+            "https://[REDACTED]@mcp.example.com/v1"
+        );
+        assert_eq!(
+            redact_url("https://user:p@ss:word@mcp.example.com/v1"),
+            "https://[REDACTED]@mcp.example.com/v1"
+        );
+        assert_eq!(
+            redact_url("http://user:pass@[::1]:8080/mcp?k=v"),
+            "http://[REDACTED]@[::1]:8080/mcp?[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("https://mcp.example.com/users/@alice/tools"),
+            "https://mcp.example.com/users/@alice/tools"
+        );
+        assert_eq!(
+            redact_url("https://mcp.example.com/v1#frag?fake_query=secret"),
+            "https://mcp.example.com/v1#[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("user:pass@mcp.example.com/v1?tok=secret"),
+            "[REDACTED]@mcp.example.com/v1?[REDACTED]"
+        );
+        assert_eq!(redact_url(""), "");
+    }
+
+    #[test]
+    fn redact_url_is_idempotent_and_handles_unicode() {
+        let raw = "https://üser:päss🦀@mcp.example.com/café?tok=🔑#fräg=🔒";
+        let once = redact_url(raw);
+        assert!(!once.contains("üser"));
+        assert!(!once.contains("päss🦀"));
+        assert!(!once.contains("🔑"));
+        assert!(!once.contains("🔒"));
+        assert_eq!(
+            once,
+            "https://[REDACTED]@mcp.example.com/café?[REDACTED]#[REDACTED]"
+        );
+        assert_eq!(redact_url(&once), once);
+    }
+
+    #[test]
+    fn mcp_transport_debug_redacts_url_credentials_query_and_fragment() {
+        let cfg = McpServerConfig {
+            id: "remote".into(),
+            name: "Remote".into(),
+            transport: McpTransport::Http {
+                url: "https://user:basic_secret@mcp.example.com/v1?api_key=query_secret#frag=frag_secret".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer hdr_secret".into())]),
+            },
+            enabled: true,
+        };
+        let dbg = format!("{cfg:?}");
+        for secret in ["basic_secret", "query_secret", "frag_secret", "hdr_secret"] {
+            assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+        }
+        assert!(dbg.contains("mcp.example.com/v1"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacted_for_ui_strips_secrets_preserves_keys_and_keeps_serde_compat() {
+        let stdio = McpServerConfig {
+            id: "fs".into(),
+            name: "Filesystem".into(),
+            transport: McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "mcp-fs".into()],
+                env: BTreeMap::from([
+                    ("GITHUB_TOKEN".into(), "ghp_secret_123".into()),
+                    ("CUSTOM_SECRET".into(), "my_secret_456".into()),
+                ]),
+            },
+            enabled: true,
+        };
+        let stdio_ui = stdio.redacted_for_ui();
+        assert_eq!(stdio_ui.redacted_for_ui(), stdio_ui);
+        let stdio_json = serde_json::to_string(&stdio_ui);
+        assert!(stdio_json.is_ok());
+        if let Ok(json) = stdio_json {
+            assert!(!json.contains("ghp_secret_123"));
+            assert!(!json.contains("my_secret_456"));
+            let stdio_roundtrip: Result<McpServerConfig, _> = serde_json::from_str(&json);
+            assert_eq!(stdio_roundtrip.ok(), Some(stdio_ui.clone()));
+        }
+        assert!(matches!(
+            &stdio_ui.transport,
+            McpTransport::Stdio { env, .. }
+                if env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                    && env.get("CUSTOM_SECRET").map(String::as_str) == Some("")
+        ));
+
+        let http = McpServerConfig {
+            id: "remote".into(),
+            name: "Remote".into(),
+            transport: McpTransport::Http {
+                url: "https://user:pass_secret@mcp.example.com/v1?api_key=q_secret#tok=f_secret"
+                    .into(),
+                headers: BTreeMap::from([
+                    ("Authorization".into(), "Bearer auth_secret".into()),
+                    ("X-Api-Key".into(), "x_api_secret".into()),
+                ]),
+            },
+            enabled: true,
+        };
+        let http_ui = http.redacted_for_ui();
+        assert_eq!(http_ui.redacted_for_ui(), http_ui);
+        let http_json = serde_json::to_string(&http_ui);
+        assert!(http_json.is_ok());
+        if let Ok(json) = http_json {
+            for secret in [
+                "pass_secret",
+                "q_secret",
+                "f_secret",
+                "auth_secret",
+                "x_api_secret",
+            ] {
+                assert!(!json.contains(secret), "JSON leaked {secret}: {json}");
+            }
+            let http_roundtrip: Result<McpServerConfig, _> = serde_json::from_str(&json);
+            assert_eq!(http_roundtrip.ok(), Some(http_ui.clone()));
+        }
+        assert!(matches!(
+            &http_ui.transport,
+            McpTransport::Http { url, headers }
+                if url == "https://[REDACTED]@mcp.example.com/v1?[REDACTED]#[REDACTED]"
+                    && headers.get("Authorization").map(String::as_str) == Some("")
+                    && headers.get("X-Api-Key").map(String::as_str) == Some("")
+        ));
+    }
+
+    #[test]
+    fn scoped_tool_key_rejects_bare_empty_and_ambiguous_keys() {
+        assert_eq!(scoped_tool_key("fs", "read_file"), "fs::read_file");
+        assert_eq!(
+            parse_scoped_tool_key("fs::read_file"),
+            Some(("fs", "read_file"))
+        );
+        assert_eq!(parse_scoped_tool_key("read_file"), None);
+        assert_eq!(parse_scoped_tool_key("::read_file"), None);
+        assert_eq!(parse_scoped_tool_key("fs::"), None);
+        assert_eq!(parse_scoped_tool_key("a::b::read_file"), None);
     }
 }
