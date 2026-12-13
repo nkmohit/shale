@@ -105,35 +105,45 @@ impl Store {
         }
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
+        let highlight_terms = extract_highlight_terms(query);
+
         let hits = self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT m.id, m.conversation_id, c.title,
-                        snippet(messages_fts, 0, ?3, ?4, '…', ?5),
-                        m.role, m.created_at
-                 FROM messages_fts
-                 JOIN messages m ON m.seq = messages_fts.rowid
+                "WITH top_hits AS MATERIALIZED (
+                     SELECT rowid AS fts_rowid, rank AS fts_rank
+                     FROM messages_fts
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY rank
+                     LIMIT ?2
+                 )
+                 SELECT m.id, m.conversation_id, c.title,
+                        m.content, m.role, m.created_at
+                 FROM top_hits t
+                 JOIN messages m ON m.seq = t.fts_rowid
                  JOIN conversations c ON c.id = m.conversation_id
-                 WHERE messages_fts MATCH ?1
-                 ORDER BY messages_fts.rank
-                 LIMIT ?2",
+                 ORDER BY t.fts_rank ASC",
             )?;
             let rows = stmt
-                .query_map(
-                    params![expr, limit_sql, SNIPPET_OPEN, SNIPPET_CLOSE, SNIPPET_TOKENS],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, i64>(5)?,
-                        ))
-                    },
-                )?
+                .query_map(params![expr, limit_sql], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut hits = Vec::with_capacity(rows.len());
-            for (message_id, conversation_id, title, snippet, role, created) in rows {
+            for (message_id, conversation_id, title, content, role, created) in rows {
+                let snippet = build_highlighted_snippet(
+                    &content,
+                    &highlight_terms,
+                    SNIPPET_OPEN,
+                    SNIPPET_CLOSE,
+                    SNIPPET_TOKENS as usize,
+                );
                 hits.push(SearchHit {
                     conversation_id: conversation_id
                         .parse()
@@ -152,6 +162,94 @@ impl Store {
 
         Ok((hits, elapsed_ms(started)))
     }
+
+    /// Merges FTS5 b-tree segments for optimal full-text query latency after bulk writes.
+    pub fn optimize_fts(&self) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn extract_highlight_terms(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in query.split_whitespace() {
+        let trimmed = raw.trim_matches('"').trim_end_matches('*');
+        for part in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if !part.is_empty() {
+                out.push(part.to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+fn word_matches_terms(word_lower: &str, terms: &[String]) -> bool {
+    terms.iter().any(|t| {
+        word_lower == t
+            || word_lower.starts_with(t.as_str())
+            || (t.len() >= 4 && word_lower.len() >= 4 && t.starts_with(word_lower))
+    })
+}
+
+fn build_highlighted_snippet(
+    content: &str,
+    terms: &[String],
+    open_tag: &str,
+    close_tag: &str,
+    max_tokens: usize,
+) -> String {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let window = max_tokens.max(1);
+    let first_match = words
+        .iter()
+        .position(|w| {
+            let cleaned: String = w
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .flat_map(char::to_lowercase)
+                .collect();
+            !cleaned.is_empty() && word_matches_terms(&cleaned, terms)
+        })
+        .unwrap_or(0);
+
+    let half = window / 3;
+    let start = first_match.saturating_sub(half);
+    let end = (start + window).min(words.len());
+    let start = end.saturating_sub(window);
+
+    let mut out = String::with_capacity(window * 10);
+    if start > 0 {
+        out.push('…');
+    }
+    for (idx, word) in words[start..end].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let cleaned: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !cleaned.is_empty() && word_matches_terms(&cleaned, terms) {
+            out.push_str(open_tag);
+            out.push_str(word);
+            out.push_str(close_tag);
+        } else {
+            out.push_str(word);
+        }
+    }
+    if end < words.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

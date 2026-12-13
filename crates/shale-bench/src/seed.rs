@@ -1046,7 +1046,10 @@ pub fn open_configured_sqlite(path: &Path) -> Result<Connection> {
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;",
     )
     .context("failed to apply SQLite WAL and safety pragmas")?;
     Ok(conn)
@@ -1094,24 +1097,26 @@ pub fn init_sqlite_schema(conn: &Connection) -> Result<()> {
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             content,
-            conversation_id UNINDEXED,
-            message_id UNINDEXED,
+            content='messages',
+            content_rowid='rowid',
             tokenize='porter unicode61'
         );
 
         CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-            INSERT INTO messages_fts(content, conversation_id, message_id)
-            VALUES (new.content, new.conversation_id, new.id);
+            INSERT INTO messages_fts(rowid, content)
+            VALUES (new.rowid, new.content);
         END;
 
         CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-            DELETE FROM messages_fts WHERE message_id = old.id;
+            INSERT INTO messages_fts(messages_fts, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
         END;
 
         CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
-            DELETE FROM messages_fts WHERE message_id = old.id;
-            INSERT INTO messages_fts(content, conversation_id, message_id)
-            VALUES (new.content, new.conversation_id, new.id);
+            INSERT INTO messages_fts(messages_fts, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
+            INSERT INTO messages_fts(rowid, content)
+            VALUES (new.rowid, new.content);
         END;",
     )
     .context("failed to initialize Shale SQLite + FTS5 schema")
@@ -1197,6 +1202,12 @@ pub fn seed_sqlite_database(config: SeedConfig, db_path: &Path) -> Result<(usize
     }
     tx.commit().context("commit seeded SQLite database")?;
 
+    conn.execute(
+        "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+        [],
+    )
+    .context("optimize FTS5 index after bulk seed")?;
+
     Ok((total_convs, total_msgs))
 }
 
@@ -1254,7 +1265,8 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     (!clauses.is_empty()).then(|| clauses.join(" "))
 }
 
-/// Executes a ranked FTS5 `bm25()` + `snippet()` query (`LIMIT ?2`) and maps rows into [`SearchHit`].
+/// Executes a ranked FTS5 top-N query (`ORDER BY rank LIMIT ?2`) and builds highlighted
+/// excerpts for only the winning rows, mapping results into [`SearchHit`].
 pub fn execute_fts5_search(
     conn: &Connection,
     raw_query: &str,
@@ -1263,21 +1275,37 @@ pub fn execute_fts5_search(
     let Some(fts_expr) = sanitize_fts5_query(raw_query) else {
         return Ok(Vec::new());
     };
+    let highlight_terms: Vec<String> = raw_query
+        .split_whitespace()
+        .flat_map(|raw| {
+            let trimmed = raw.trim_matches('"').trim_end_matches('*');
+            trimmed
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|p| !p.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
     let mut stmt = conn.prepare_cached(
-        "SELECT
-            f.conversation_id,
+        "WITH top_hits AS MATERIALIZED (
+             SELECT rowid AS fts_rowid, rank AS fts_rank
+             FROM messages_fts
+             WHERE messages_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2
+         )
+         SELECT
+            m.conversation_id,
             c.title,
-            f.message_id,
-            snippet(messages_fts, 0, '[', ']', '…', 16) AS excerpt,
+            m.id,
+            m.content,
             m.role,
             m.created_at
-         FROM messages_fts f
-         JOIN messages m ON m.id = f.message_id
-         JOIN conversations c ON c.id = f.conversation_id
-         WHERE messages_fts MATCH ?1
-         ORDER BY bm25(messages_fts) ASC
-         LIMIT ?2",
+         FROM top_hits t
+         JOIN messages m ON m.rowid = t.fts_rowid
+         JOIN conversations c ON c.id = m.conversation_id
+         ORDER BY t.fts_rank ASC",
     )?;
 
     let mut rows = stmt.query(params![fts_expr, limit as i64])?;
@@ -1287,10 +1315,11 @@ pub fn execute_fts5_search(
         let conv_id_s: String = row.get(0)?;
         let conv_title: String = row.get(1)?;
         let msg_id_s: String = row.get(2)?;
-        let snippet: String = row.get(3)?;
+        let content: String = row.get(3)?;
         let role_s: String = row.get(4)?;
         let created_s: String = row.get(5)?;
 
+        let snippet = format_excerpt(&content, &highlight_terms, 16);
         let conversation_id = ConversationId::parse_str(&conv_id_s)
             .with_context(|| format!("invalid conversation UUID in FTS5 hit: {conv_id_s}"))?;
         let message_id = MessageId::parse_str(&msg_id_s)
@@ -1316,6 +1345,53 @@ pub fn execute_fts5_search(
     }
 
     Ok(hits)
+}
+
+fn format_excerpt(content: &str, terms: &[String], max_tokens: usize) -> String {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let window = max_tokens.max(1);
+    let matches_term = |w: &str| {
+        let cleaned: String = w
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        !cleaned.is_empty()
+            && terms.iter().any(|t| {
+                cleaned == *t
+                    || cleaned.starts_with(t.as_str())
+                    || (t.len() >= 4 && cleaned.len() >= 4 && t.starts_with(&cleaned))
+            })
+    };
+
+    let first_match = words.iter().position(|w| matches_term(w)).unwrap_or(0);
+    let start = first_match.saturating_sub(window / 3);
+    let end = (start + window).min(words.len());
+    let start = end.saturating_sub(window);
+
+    let mut out = String::with_capacity(window * 10);
+    if start > 0 {
+        out.push('…');
+    }
+    for (idx, word) in words[start..end].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if matches_term(word) {
+            out.push('[');
+            out.push_str(word);
+            out.push(']');
+        } else {
+            out.push_str(word);
+        }
+    }
+    if end < words.len() {
+        out.push('…');
+    }
+    out
 }
 
 /// Writes the portable Shale JSON corpus to `out_path` via buffered streaming I/O.
