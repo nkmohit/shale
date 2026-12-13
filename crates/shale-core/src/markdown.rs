@@ -621,3 +621,553 @@ fn parse_table_delimiter_columns(line: &str) -> Option<usize> {
     }
     if cols > 0 { Some(cols) } else { None }
 }
+
+// ---------------------------------------------------------------------------
+// Rich Block Detection (Display Math & Mermaid Diagrams)
+// ---------------------------------------------------------------------------
+
+/// A top-level rich Markdown block produced by [`split_rich_blocks`].
+///
+/// Promotes display LaTeX math (`$$...$$`, `\[...\]`) and `mermaid` fenced code blocks
+/// into dedicated variants while keeping all standard Markdown blocks intact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RichBlock {
+    /// Standard Markdown block (heading, paragraph, non-mermaid code fence, table, list, etc.).
+    Markdown(MarkdownBlock),
+    /// Display LaTeX math block delimited by `$$...$$` or `\[...\]`.
+    MathDisplay {
+        /// Inner LaTeX source with outer delimiters removed.
+        source: String,
+        /// `true` once the matching closing delimiter (`$$` or `\]`) has been seen.
+        closed: bool,
+        /// Inclusive UTF-8 start byte offset in the input string.
+        start: usize,
+        /// Exclusive UTF-8 end byte offset in the input string.
+        end: usize,
+    },
+    /// Mermaid diagram fenced block (`` ```mermaid `` or `~~~mermaid`).
+    Mermaid {
+        /// Inner Mermaid diagram source with opening/closing fence lines removed.
+        source: String,
+        /// `true` once a matching closing fence line has been seen.
+        closed: bool,
+        /// Inclusive UTF-8 start byte offset in the input string.
+        start: usize,
+        /// Exclusive UTF-8 end byte offset in the input string.
+        end: usize,
+    },
+}
+
+impl RichBlock {
+    /// Returns the half-open UTF-8 byte range `start..end` covered by this block.
+    #[must_use]
+    pub const fn byte_range(&self) -> Range<usize> {
+        match self {
+            Self::Markdown(block) => block.byte_range(),
+            Self::MathDisplay { start, end, .. } | Self::Mermaid { start, end, .. } => *start..*end,
+        }
+    }
+
+    /// Returns the source slice covered by this block, or `""` if out of bounds.
+    #[must_use]
+    pub fn as_str<'a>(&self, source: &'a str) -> &'a str {
+        source.get(self.byte_range()).unwrap_or("")
+    }
+
+    /// Returns `true` if the block's closing delimiter has been seen (or if it is not a
+    /// delimited streaming container).
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        match self {
+            Self::Markdown(MarkdownBlock {
+                kind: MarkdownBlockKind::CodeFence { closed, .. },
+                ..
+            }) => *closed,
+            Self::Markdown(_) => true,
+            Self::MathDisplay { closed, .. } | Self::Mermaid { closed, .. } => *closed,
+        }
+    }
+}
+
+/// Splits `input` into ordered top-level [`RichBlock`] spans in `O(N)` time, detecting
+/// display math (`$$...$$`, `\[...\]`) and `mermaid` fenced diagrams alongside standard
+/// Markdown blocks.
+///
+/// Unclosed display math and Mermaid fences remain classified as [`RichBlock::MathDisplay`]
+/// / [`RichBlock::Mermaid`] with `closed: false` so streaming renderers can show raw source
+/// safely until the closing delimiter arrives.
+#[must_use]
+pub fn split_rich_blocks(input: &str) -> Vec<RichBlock> {
+    let lines = scan_lines(input);
+    parse_rich_blocks(input, &lines)
+        .into_iter()
+        .map(|pb| pb.block)
+        .collect()
+}
+
+/// Rich-block counterpart to [`split_frozen_and_tail`].
+///
+/// Guarantees monotonic UTF-8 byte boundaries while keeping unclosed `$$...$$`, `\[...\]`,
+/// and `mermaid` fences in the active tail until closed and newline-terminated.
+#[must_use]
+pub fn split_rich_frozen_and_tail(input: &str) -> (usize, &str) {
+    if input.is_empty() {
+        return (0, input);
+    }
+    let lines = scan_lines(input);
+    let parsed = parse_rich_blocks(input, &lines);
+
+    if parsed.is_empty() {
+        let mut frozen = 0usize;
+        for line in &lines {
+            if line.has_newline && is_blank(line.content(input)) {
+                frozen = line.end;
+            } else {
+                break;
+            }
+        }
+        let tail = input.get(frozen..).unwrap_or("");
+        return (frozen, tail);
+    }
+
+    let mut frozen_end = parsed[0].block.byte_range().start;
+    for (idx, pb) in parsed.iter().enumerate() {
+        let finalized = match &pb.block {
+            RichBlock::MathDisplay { closed, .. } | RichBlock::Mermaid { closed, .. } => {
+                *closed && pb.last_line_has_newline
+            }
+            RichBlock::Markdown(block) => match block.kind {
+                MarkdownBlockKind::CodeFence { closed, .. } => closed && pb.last_line_has_newline,
+                MarkdownBlockKind::Heading { .. } | MarkdownBlockKind::ThematicBreak => {
+                    pb.last_line_has_newline
+                }
+                MarkdownBlockKind::Paragraph
+                | MarkdownBlockKind::Table { .. }
+                | MarkdownBlockKind::Blockquote
+                | MarkdownBlockKind::List { .. } => {
+                    pb.followed_by_newline_blank
+                        || parsed
+                            .get(idx + 1)
+                            .is_some_and(ParsedRichBlock::is_irrevocably_started)
+                }
+            },
+        };
+
+        if finalized {
+            frozen_end = pb.trailing_blank_end;
+        } else {
+            break;
+        }
+    }
+
+    let tail = input.get(frozen_end..).unwrap_or("");
+    (frozen_end, tail)
+}
+
+struct ParsedRichBlock {
+    block: RichBlock,
+    first_line_has_newline: bool,
+    second_line_has_newline: bool,
+    last_line_has_newline: bool,
+    followed_by_newline_blank: bool,
+    trailing_blank_end: usize,
+}
+
+impl ParsedRichBlock {
+    const fn is_irrevocably_started(&self) -> bool {
+        match &self.block {
+            RichBlock::Markdown(MarkdownBlock {
+                kind: MarkdownBlockKind::Table { .. },
+                ..
+            }) => self.second_line_has_newline,
+            _ => self.first_line_has_newline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayMathDelim {
+    DoubleDollar,
+    Bracket,
+}
+
+enum DisplayMathOpen<'a> {
+    SingleLineClosed {
+        inner: &'a str,
+    },
+    MultiLine {
+        delim: DisplayMathDelim,
+        first_line_inner: &'a str,
+    },
+}
+
+fn parse_display_math_open(line: &str) -> Option<DisplayMathOpen<'_>> {
+    let (spaces, rest) = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+
+    if let Some(after) = rest.strip_prefix("$$") {
+        let trimmed_right = after.trim_end_matches([' ', '\t']);
+        if let Some(inner) = strip_unescaped_suffix(trimmed_right, "$$") {
+            return Some(DisplayMathOpen::SingleLineClosed {
+                inner: inner.trim(),
+            });
+        }
+        // If there is another `$$` mid-line with trailing non-whitespace prose, treat as paragraph.
+        if contains_unescaped_token(trimmed_right, "$$") {
+            return None;
+        }
+        return Some(DisplayMathOpen::MultiLine {
+            delim: DisplayMathDelim::DoubleDollar,
+            first_line_inner: after.trim(),
+        });
+    }
+
+    if let Some(after) = rest.strip_prefix(r"\[") {
+        let trimmed_right = after.trim_end_matches([' ', '\t']);
+        if let Some(inner) = strip_unescaped_suffix(trimmed_right, r"\]") {
+            return Some(DisplayMathOpen::SingleLineClosed {
+                inner: inner.trim(),
+            });
+        }
+        if contains_unescaped_token(trimmed_right, r"\]") {
+            return None;
+        }
+        return Some(DisplayMathOpen::MultiLine {
+            delim: DisplayMathDelim::Bracket,
+            first_line_inner: after.trim(),
+        });
+    }
+
+    None
+}
+
+fn match_display_math_close(line: &str, delim: DisplayMathDelim) -> Option<&str> {
+    let trimmed_right = line.trim_end_matches([' ', '\t']);
+    let suffix = match delim {
+        DisplayMathDelim::DoubleDollar => "$$",
+        DisplayMathDelim::Bracket => r"\]",
+    };
+    strip_unescaped_suffix(trimmed_right, suffix)
+}
+
+fn strip_unescaped_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix = s.strip_suffix(suffix)?;
+    let trailing_backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_backslashes % 2 == 0 {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn contains_unescaped_token(s: &str, token: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = s.get(search_from..).and_then(|tail| tail.find(token)) {
+        let pos = search_from + rel;
+        let prefix = s.get(..pos).unwrap_or("");
+        let trailing_backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_backslashes % 2 == 0 {
+            return true;
+        }
+        search_from = pos + token.len();
+    }
+    false
+}
+
+fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = lines.len();
+
+    while i < n {
+        let line_text = lines[i].content(input);
+        if is_blank(line_text) {
+            i += 1;
+            continue;
+        }
+
+        let start_idx = i;
+        let block_start = lines[start_idx].start;
+        let first_line_has_newline = lines[start_idx].has_newline;
+
+        let (block, end_idx, second_line_has_newline) =
+            if let Some((fence_char, fence_len, language)) = parse_fence_open(line_text) {
+                let mut closed = false;
+                let mut j = i + 1;
+                while j < n {
+                    if is_fence_close(lines[j].content(input), fence_char, fence_len) {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                let last_idx = j - 1;
+                let block_end = lines[last_idx].end;
+                let second_nl = lines.get(start_idx + 1).is_some_and(|l| l.has_newline);
+
+                if language
+                    .as_deref()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+                {
+                    let body_start = lines[start_idx].end;
+                    let body_end = if closed {
+                        lines[last_idx].start
+                    } else {
+                        block_end
+                    };
+                    let source = if body_start <= body_end {
+                        input
+                            .get(body_start..body_end)
+                            .unwrap_or("")
+                            .trim_end_matches(['\r', '\n'])
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (
+                        RichBlock::Mermaid {
+                            source,
+                            closed,
+                            start: block_start,
+                            end: block_end,
+                        },
+                        last_idx,
+                        second_nl,
+                    )
+                } else {
+                    (
+                        RichBlock::Markdown(MarkdownBlock {
+                            kind: MarkdownBlockKind::CodeFence {
+                                language,
+                                fence_char,
+                                fence_len,
+                                closed,
+                            },
+                            start: block_start,
+                            end: block_end,
+                        }),
+                        last_idx,
+                        second_nl,
+                    )
+                }
+            } else if let Some(math_open) = parse_display_math_open(line_text) {
+                match math_open {
+                    DisplayMathOpen::SingleLineClosed { inner } => {
+                        let block_end = lines[i].end;
+                        (
+                            RichBlock::MathDisplay {
+                                source: inner.to_owned(),
+                                closed: true,
+                                start: block_start,
+                                end: block_end,
+                            },
+                            i,
+                            false,
+                        )
+                    }
+                    DisplayMathOpen::MultiLine {
+                        delim,
+                        first_line_inner,
+                    } => {
+                        let mut body_lines: Vec<&str> = Vec::new();
+                        if !first_line_inner.is_empty() {
+                            body_lines.push(first_line_inner);
+                        }
+                        let mut closed = false;
+                        let mut j = i + 1;
+                        while j < n {
+                            let cur = lines[j].content(input);
+                            if let Some(before_close) = match_display_math_close(cur, delim) {
+                                let trimmed = before_close.trim();
+                                if !trimmed.is_empty() {
+                                    body_lines.push(trimmed);
+                                }
+                                closed = true;
+                                j += 1;
+                                break;
+                            }
+                            body_lines.push(cur);
+                            j += 1;
+                        }
+                        let last_idx = j - 1;
+                        let block_end = lines[last_idx].end;
+                        let source = body_lines.join("\n").trim().to_owned();
+                        (
+                            RichBlock::MathDisplay {
+                                source,
+                                closed,
+                                start: block_start,
+                                end: block_end,
+                            },
+                            last_idx,
+                            lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                        )
+                    }
+                }
+            } else if let Some(level) = parse_atx_heading(line_text) {
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::Heading { level },
+                        start: block_start,
+                        end: lines[i].end,
+                    }),
+                    i,
+                    false,
+                )
+            } else if is_thematic_break(line_text) {
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::ThematicBreak,
+                        start: block_start,
+                        end: lines[i].end,
+                    }),
+                    i,
+                    false,
+                )
+            } else if is_blockquote(line_text) {
+                let mut j = i + 1;
+                while j < n && is_blockquote(lines[j].content(input)) {
+                    j += 1;
+                }
+                let last_idx = j - 1;
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::Blockquote,
+                        start: block_start,
+                        end: lines[last_idx].end,
+                    }),
+                    last_idx,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            } else if let Some(column_count) = starts_table(input, lines, i) {
+                let delim_has_newline = lines.get(i + 1).is_some_and(|l| l.has_newline);
+                let mut j = i + 2;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || !next_text.as_bytes().contains(&b'|')
+                        || parse_fence_open(next_text).is_some()
+                        || parse_display_math_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || parse_list_marker(next_text).is_some()
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                let row_count = j - (i + 2);
+                let last_idx = j - 1;
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::Table {
+                            column_count,
+                            row_count,
+                        },
+                        start: block_start,
+                        end: lines[last_idx].end,
+                    }),
+                    last_idx,
+                    delim_has_newline,
+                )
+            } else if let Some(ordered) = parse_list_marker(line_text) {
+                let mut j = i + 1;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || parse_fence_open(next_text).is_some()
+                        || parse_display_math_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || starts_table(input, lines, j).is_some()
+                    {
+                        break;
+                    }
+                    if let Some(next_ordered) = parse_list_marker(next_text) {
+                        if next_ordered != ordered {
+                            break;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if starts_with_list_indent(next_text) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let last_idx = j - 1;
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::List { ordered },
+                        start: block_start,
+                        end: lines[last_idx].end,
+                    }),
+                    last_idx,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            } else {
+                let mut j = i + 1;
+                while j < n {
+                    let next_text = lines[j].content(input);
+                    if is_blank(next_text)
+                        || parse_fence_open(next_text).is_some()
+                        || parse_display_math_open(next_text).is_some()
+                        || parse_atx_heading(next_text).is_some()
+                        || is_thematic_break(next_text)
+                        || is_blockquote(next_text)
+                        || parse_list_marker(next_text).is_some()
+                        || starts_table(input, lines, j).is_some()
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                let last_idx = j - 1;
+                (
+                    RichBlock::Markdown(MarkdownBlock {
+                        kind: MarkdownBlockKind::Paragraph,
+                        start: block_start,
+                        end: lines[last_idx].end,
+                    }),
+                    last_idx,
+                    lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
+                )
+            };
+
+        let block_end = lines[end_idx].end;
+        let last_line_has_newline = lines[end_idx].has_newline;
+
+        let mut blank_cursor = end_idx + 1;
+        let mut followed_by_newline_blank = false;
+        let mut trailing_blank_end = block_end;
+        while blank_cursor < n && is_blank(lines[blank_cursor].content(input)) {
+            if lines[blank_cursor].has_newline {
+                followed_by_newline_blank = true;
+                trailing_blank_end = lines[blank_cursor].end;
+                blank_cursor += 1;
+            } else {
+                break;
+            }
+        }
+
+        out.push(ParsedRichBlock {
+            block,
+            first_line_has_newline,
+            second_line_has_newline,
+            last_line_has_newline,
+            followed_by_newline_blank,
+            trailing_blank_end,
+        });
+
+        i = end_idx + 1;
+    }
+
+    out
+}
