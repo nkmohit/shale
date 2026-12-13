@@ -145,48 +145,28 @@ fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
 fn prepare_private_db_file(path: &Path) -> StoreResult<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    // Pre-create or open the database file with O_NOFOLLOW and 0o600 before
-    // SQLite opens it, eliminating both the world-readable creation window and
-    // symlink-following races. The handle is closed before Connection::open so
-    // it never interferes with SQLite's POSIX fcntl locks.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
+    // Atomically pre-create a brand-new database file with O_CREAT | O_EXCL |
+    // O_NOFOLLOW and 0o600 so there is never a world-readable creation window
+    // and symlinks are rejected in the kernel. When the file already exists we
+    // must not open() and close() it (or any WAL/SHM sidecar), because Unix
+    // close(2) drops all POSIX fcntl locks held by other SQLite connections in
+    // this process on the same inode.
+    match std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(o_nofollow_flag())
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to open non-regular file: {}", path.display()),
-        )));
-    }
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    drop(file);
-
-    // Tighten any pre-existing sidecar files before SQLite opens them.
-    for suffix in SQLITE_SIDECAR_SUFFIXES {
-        let sidecar = sidecar_path(path, suffix);
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(o_nofollow_flag())
-            .open(&sidecar)
-        {
-            Ok(f) => {
-                if !f.metadata()?.is_file() {
-                    return Err(StoreError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("refusing to open non-regular file: {}", sidecar.display()),
-                    )));
-                }
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StoreError::Io(e)),
+        .open(path)
+    {
+        Ok(file) => {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            drop(file);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(StoreError::Io(e)),
     }
-    Ok(())
+
+    tighten_db_and_sidecar_permissions(path)
 }
 
 #[cfg(unix)]
@@ -277,18 +257,42 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
     Ok(())
 }
 
-/// Pragmas applied to every connection on open.
-///
-/// `busy_timeout` is set first so concurrent connections waiting on WAL
-/// initialization or an active writer wait up to 5 seconds instead of failing
-/// immediately with `SQLITE_BUSY`.
-const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
+/// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
+const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;
 PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
+
+/// Applies connection pragmas safely under concurrent first-run opens.
+///
+/// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
+/// transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors (SQLite can return
+/// `SQLITE_BUSY` immediately without invoking the busy handler when multiple
+/// connections simultaneously attempt a `DELETE -> WAL` journal transition on
+/// a brand-new database file).
+fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+
+    const MAX_WAL_RETRIES: usize = 50;
+    for attempt in 0..MAX_WAL_RETRIES {
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Ok(()) => break,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && attempt + 1 < MAX_WAL_RETRIES =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    conn.execute_batch(POST_WAL_PRAGMAS)?;
+    Ok(())
+}
 
 /// Setting flag recording that built-in presets were seeded once.
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
@@ -370,7 +374,7 @@ impl Store {
         secrets: Arc<dyn SecretStore>,
         path: Option<PathBuf>,
     ) -> StoreResult<Self> {
-        conn.execute_batch(CONNECTION_PRAGMAS)?;
+        apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
         let store = Self {
             conn: Mutex::new(conn),
