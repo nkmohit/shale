@@ -1,6 +1,16 @@
-//! Lightweight zero-dependency command-line argument parser for the `shale` binary.
+//! Lightweight zero-dependency command-line argument parser and startup
+//! database path validation / recovery helpers for the `shale` binary.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use shale_core::{CoreEvent, NotificationLevel, SecretStore};
+use shale_store::secrets::{
+    SecretBackendStatus, is_corrupt_store_error, is_locked_store_error, quick_check_store,
+};
+use shale_store::{Store, StoreError};
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,7 +28,7 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Resolves the effective database path (`--db` override or OS local data directory).
+    /// Resolves the effective database path (`--db` override or OS user data directory).
     #[must_use]
     pub fn resolved_db_path(&self) -> PathBuf {
         self.db_path
@@ -36,12 +46,13 @@ pub enum CliAction {
     PrintVersion,
 }
 
-/// Returns the default OS database path (`<data_local_dir>/shale/shale.db`).
+/// Returns the default OS database path (`<data_dir>/shale/shale.db`), matching
+/// [`shale_store::db::default_db_path`] consistently across Linux, macOS, and
+/// Windows (`%APPDATA%\shale\shale.db`).
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
-    dirs::data_local_dir()
-        .map(|dir| dir.join("shale").join("shale.db"))
-        .or_else(shale_store::db::default_db_path)
+    shale_store::db::default_db_path()
+        .or_else(|| dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db")))
 }
 
 /// Formatted CLI usage help text.
@@ -68,6 +79,81 @@ pub fn version_text() -> String {
     format!("shale {APP_VERSION}")
 }
 
+/// Validates a raw `--db` argument string before turning it into a [`PathBuf`].
+///
+/// Rejects empty or whitespace-only values, embedded NUL bytes, flag-like tokens
+/// (`--quick-ask`, `-h`, etc.), trailing directory separators, and existing
+/// directories. The special SQLite in-memory marker `:memory:` is permitted.
+pub fn validate_db_path_arg(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("empty path provided to --db".to_owned());
+    }
+    if raw.trim().is_empty() {
+        return Err("whitespace-only path provided to --db".to_owned());
+    }
+    if raw.contains('\0') {
+        return Err("invalid path provided to --db: contains NUL byte".to_owned());
+    }
+    if raw == ":memory:" {
+        return Ok(PathBuf::from(raw));
+    }
+    if raw.starts_with('-') {
+        return Err(format!(
+            "invalid path `{raw}` provided to --db: looks like a CLI flag (prefix relative filenames with `./`)"
+        ));
+    }
+    if raw == "." || raw == ".." || raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(format!(
+            "invalid path `{raw}` provided to --db: expected a SQLite file path, not a directory"
+        ));
+    }
+
+    let path = PathBuf::from(raw);
+    validate_db_path(&path)?;
+    Ok(path)
+}
+
+/// Validates a resolved database [`Path`] prior to opening SQLite.
+pub fn validate_db_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str() == ":memory:" {
+        return Ok(());
+    }
+    if path.as_os_str().is_empty() {
+        return Err("database path cannot be empty".to_owned());
+    }
+    if let Some(as_str) = path.to_str() {
+        if as_str.trim().is_empty() {
+            return Err("database path cannot be whitespace-only".to_owned());
+        }
+        if as_str.contains('\0') {
+            return Err("database path contains an invalid NUL byte".to_owned());
+        }
+        if as_str == "." || as_str == ".." || as_str.ends_with('/') || as_str.ends_with('\\') {
+            return Err(format!(
+                "database path `{}` points to a directory; specify a SQLite file path",
+                path.display()
+            ));
+        }
+    }
+    if path.is_dir() {
+        return Err(format!(
+            "database path `{}` is an existing directory; specify a SQLite file path",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && parent.exists()
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "parent path `{}` for database `{}` is not a directory",
+            parent.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
 where
@@ -88,18 +174,13 @@ where
                 let value = iter
                     .next()
                     .ok_or_else(|| "missing path value after --db".to_owned())?;
-                let path = value.as_ref();
-                if path.is_empty() {
-                    return Err("empty path provided to --db".to_owned());
-                }
-                cfg.db_path = Some(PathBuf::from(path));
+                let validated = validate_db_path_arg(value.as_ref())?;
+                cfg.db_path = Some(validated);
             }
             other if other.starts_with("--db=") => {
                 let path = &other["--db=".len()..];
-                if path.is_empty() {
-                    return Err("empty path provided to --db=".to_owned());
-                }
-                cfg.db_path = Some(PathBuf::from(path));
+                let validated = validate_db_path_arg(path)?;
+                cfg.db_path = Some(validated);
             }
             unknown => {
                 return Err(format!(
@@ -110,6 +191,239 @@ where
     }
 
     Ok(CliAction::Run(cfg))
+}
+
+/// Details recorded when a corrupt SQLite database is quarantined during startup
+/// and replaced with a fresh database file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbRecoveryNotice {
+    /// Original database path that failed integrity verification.
+    pub original_path: PathBuf,
+    /// Timestamped quarantine backup path where the corrupt file was moved.
+    pub quarantine_path: PathBuf,
+    /// Diagnostic reason returned by SQLite / storage verification.
+    pub reason: String,
+}
+
+impl DbRecoveryNotice {
+    /// Formats a user-facing notification message describing the recovery backup.
+    #[must_use]
+    pub fn notification_message(&self) -> String {
+        format!(
+            "The database at {} was corrupt or unreadable ({}) and was quarantined to {}. A fresh local database has been initialized.",
+            self.original_path.display(),
+            self.reason,
+            self.quarantine_path.display()
+        )
+    }
+}
+
+/// Result of opening the application SQLite [`Store`] with startup validation
+/// and automatic corrupt-database quarantine recovery.
+pub struct OpenedStore {
+    pub store: Arc<Store>,
+    pub recovery_notice: Option<DbRecoveryNotice>,
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Moves a corrupt SQLite file (along with any `-wal` and `-shm` sidecars) to a
+/// timestamped `.corrupt.<UTC>` quarantine path so no data is silently deleted.
+pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
+    if std::fs::symlink_metadata(db_path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to quarantine a symlink database path",
+        ));
+    }
+
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let mut candidate = append_path_suffix(db_path, &format!(".corrupt.{stamp}"));
+    let mut counter: u32 = 1;
+    while candidate.exists() {
+        candidate = append_path_suffix(db_path, &format!(".corrupt.{stamp}.{counter}"));
+        counter = counter.saturating_add(1);
+    }
+
+    std::fs::rename(db_path, &candidate)?;
+
+    for sidecar in ["-wal", "-shm"] {
+        let src = append_path_suffix(db_path, sidecar);
+        if let Ok(meta) = std::fs::symlink_metadata(&src)
+            && !meta.file_type().is_symlink()
+        {
+            let dst = append_path_suffix(&candidate, sidecar);
+            if let Err(err) = std::fs::rename(&src, &dst) {
+                tracing::warn!(
+                    source = %src.display(),
+                    dest = %dst.display(),
+                    error = %err,
+                    "failed to move corrupt SQLite sidecar during quarantine; removing stale sidecar"
+                );
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+/// Opens the SQLite [`Store`] at `db_path` with startup validation and safe
+/// recovery:
+/// - Rejects invalid/directory paths cleanly with an actionable error.
+/// - Runs `PRAGMA quick_check(1)` on file-backed databases.
+/// - Quarantines corrupt/non-SQLite files (`SQLITE_CORRUPT`, `SQLITE_NOTADB`)
+///   along with `-wal`/`-shm` sidecars to a timestamped backup and opens a fresh
+///   database, returning a [`DbRecoveryNotice`] for UI notification.
+/// - Surfaces clear recovery instructions for locked, newer-schema, or
+///   permission-denied databases without destroying user data or panicking.
+pub fn open_store_with_recovery(
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+) -> anyhow::Result<OpenedStore> {
+    validate_db_path(db_path).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+
+    let is_memory = db_path.as_os_str() == ":memory:";
+
+    // Check the 16-byte SQLite file header on regular files before opening SQLite
+    // so that an obviously non-SQLite file is quarantined together with its
+    // untouched `-wal`/`-shm` sidecars before SQLite can unlink or modify them.
+    // Symlinks are intentionally skipped here so `Store::open` enforces symlink rejection.
+    let is_regular_file = !is_memory
+        && std::fs::symlink_metadata(db_path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+    if is_regular_file {
+        const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+        if let Ok(mut file) = std::fs::File::open(db_path) {
+            use std::io::Read as _;
+            let mut header = [0u8; 16];
+            if let Ok(bytes_read) = file.read(&mut header)
+                && bytes_read > 0
+                && (bytes_read < SQLITE_HEADER.len() || &header != SQLITE_HEADER)
+            {
+                drop(file);
+                let reason = "file is not a valid SQLite 3 database header".to_owned();
+                tracing::warn!(
+                    path = %db_path.display(),
+                    reason = %reason,
+                    "non-SQLite database file detected at startup; quarantining with sidecars"
+                );
+                let quarantine_path = quarantine_corrupt_db(db_path).map_err(|io_err| {
+                    anyhow::anyhow!(
+                        "database at `{}` is corrupt ({reason}) and could not be quarantined: {io_err}. Move or back up the file manually, or launch with `--db <other-path>`",
+                        db_path.display()
+                    )
+                })?;
+                let fresh = Store::open(db_path, secrets).map_err(|fresh_err| {
+                    anyhow::anyhow!(
+                        "quarantined corrupt database to `{}` but failed to initialize a fresh database at `{}`: {fresh_err}",
+                        quarantine_path.display(),
+                        db_path.display()
+                    )
+                })?;
+                return Ok(OpenedStore {
+                    store: Arc::new(fresh),
+                    recovery_notice: Some(DbRecoveryNotice {
+                        original_path: db_path.to_path_buf(),
+                        quarantine_path,
+                        reason,
+                    }),
+                });
+            }
+        }
+    }
+
+    let initial_attempt = (|| -> Result<Store, StoreError> {
+        let store = Store::open(db_path, Arc::clone(&secrets))?;
+        if !is_memory {
+            quick_check_store(&store)?;
+        }
+        Ok(store)
+    })();
+
+    match initial_attempt {
+        Ok(store) => Ok(OpenedStore {
+            store: Arc::new(store),
+            recovery_notice: None,
+        }),
+        Err(err) if is_regular_file && is_corrupt_store_error(&err) => {
+            let reason = err.to_string();
+            tracing::warn!(
+                path = %db_path.display(),
+                error = %reason,
+                "corrupt SQLite database detected at startup; quarantining and re-initializing"
+            );
+            let quarantine_path = quarantine_corrupt_db(db_path).map_err(|io_err| {
+                anyhow::anyhow!(
+                    "database at `{}` is corrupt ({reason}) and could not be quarantined: {io_err}. Move or back up the file manually, or launch with `--db <other-path>`",
+                    db_path.display()
+                )
+            })?;
+            let fresh = Store::open(db_path, secrets).map_err(|fresh_err| {
+                anyhow::anyhow!(
+                    "quarantined corrupt database to `{}` but failed to initialize a fresh database at `{}`: {fresh_err}",
+                    quarantine_path.display(),
+                    db_path.display()
+                )
+            })?;
+            Ok(OpenedStore {
+                store: Arc::new(fresh),
+                recovery_notice: Some(DbRecoveryNotice {
+                    original_path: db_path.to_path_buf(),
+                    quarantine_path,
+                    reason,
+                }),
+            })
+        }
+        Err(err) if is_locked_store_error(&err) => Err(anyhow::anyhow!(
+            "database at `{}` is currently locked by another process ({err}). Close other Shale instances or launch with `--db <other-path>`",
+            db_path.display()
+        )),
+        Err(StoreError::SchemaTooNew { found, supported }) => Err(anyhow::anyhow!(
+            "database at `{}` uses schema v{found}, which is newer than supported v{supported}. Upgrade Shale or launch with `--db <other-path>`",
+            db_path.display()
+        )),
+        Err(err) => Err(anyhow::anyhow!(
+            "cannot open database at `{}`: {err}. Verify file permissions and parent directory, or launch with `--db <writable-file>`",
+            db_path.display()
+        )),
+    }
+}
+
+/// Adjusts [`CoreEvent::Notification`] messages when Shale is running with a
+/// volatile in-memory secret store so saving an API key never falsely claims
+/// durable keychain persistence.
+#[must_use]
+pub fn adjust_event_for_secret_status(
+    event: CoreEvent,
+    status: Option<&SecretBackendStatus>,
+) -> CoreEvent {
+    let Some(backend) = status else {
+        return event;
+    };
+    if !backend.is_volatile() {
+        return event;
+    }
+
+    match event {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            message,
+        } if title == "API Key Saved" => CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title: "API Key Saved (Session Only)".to_owned(),
+            message: format!(
+                "{message} OS keychain is unavailable — this key is held in volatile memory only and will be lost on restart. Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage."
+            ),
+        },
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -127,24 +441,22 @@ mod tests {
         assert_eq!(parse_args(["--version"]), Ok(CliAction::PrintVersion));
         assert_eq!(parse_args(["-V"]), Ok(CliAction::PrintVersion));
 
-        let parsed = parse_args(["--db", "/tmp/test.db", "--quick-ask", "--demo-seed"]).unwrap();
         assert_eq!(
-            parsed,
-            CliAction::Run(CliConfig {
+            parse_args(["--db", "/tmp/test.db", "--quick-ask", "--demo-seed"]),
+            Ok(CliAction::Run(CliConfig {
                 db_path: Some(PathBuf::from("/tmp/test.db")),
                 quick_ask: true,
                 demo_seed: true,
-            })
+            }))
         );
 
-        let eq = parse_args(["--db=:memory:"]).unwrap();
         assert_eq!(
-            eq,
-            CliAction::Run(CliConfig {
+            parse_args(["--db=:memory:"]),
+            Ok(CliAction::Run(CliConfig {
                 db_path: Some(PathBuf::from(":memory:")),
                 quick_ask: false,
                 demo_seed: false,
-            })
+            }))
         );
     }
 
@@ -152,6 +464,20 @@ mod tests {
     fn rejects_invalid_arguments() {
         assert!(parse_args(["--db"]).is_err());
         assert!(parse_args(["--db="]).is_err());
+        assert!(parse_args(["--db", ""]).is_err());
+        assert!(parse_args(["--db", "   \t  "]).is_err());
+        assert!(parse_args(["--db=   "]).is_err());
+        assert!(parse_args(["--db", "--quick-ask"]).is_err());
+        assert!(parse_args(["--db", "-h"]).is_err());
+        assert!(parse_args(["--db=--demo-seed"]).is_err());
+        assert!(parse_args(["--db", "/tmp/some-dir/"]).is_err());
+        assert!(parse_args(["--db", "."]).is_err());
+        assert!(parse_args(["--db", ".."]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn default_db_path_matches_store_crate() {
+        assert_eq!(default_db_path(), shale_store::db::default_db_path());
     }
 }

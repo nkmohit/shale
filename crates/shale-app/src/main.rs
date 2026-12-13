@@ -3,24 +3,193 @@
 extern crate gpui_kit as gpui;
 
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
+use shale_app::cli::{adjust_event_for_secret_status, open_store_with_recovery};
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, ShaleEngine, help_text, parse_args, resolve_secret_store,
+    CliAction, CliConfig, EngineConfig, EngineHandle, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
 };
-use shale_core::AppCommand;
+use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
+use shale_store::secrets::{DeferredSecretStore, checkpoint_store_wal};
 use shale_ui::{
     CommandCallback, ShaleRootView, ShaleUiState, apply_shale_dark, register_keybindings,
 };
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tokio_util::sync::CancellationToken;
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Maximum grace period to wait for `run_engine_loop`, active streams, and MCP
+/// transports to drain before shutting down the Tokio runtime.
+const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum wait for Tokio blocking threads during final runtime shutdown.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ShutdownResources {
+    engine_handle: EngineHandle,
+    runtime: Runtime,
+    store: Arc<Store>,
+}
+
+/// Coordinates idempotent, deterministic shutdown across GPUI window-close,
+/// app-quit, and post-`run()` exit paths without abruptly aborting async
+/// teardown or skipping the SQLite WAL checkpoint.
+struct ShutdownCoordinator {
+    ui_stop: CancellationToken,
+    resources: Mutex<Option<ShutdownResources>>,
+    finished: (Mutex<bool>, Condvar),
+}
+
+impl ShutdownCoordinator {
+    fn new(engine_handle: EngineHandle, runtime: Runtime, store: Arc<Store>) -> Arc<Self> {
+        Arc::new(Self {
+            ui_stop: CancellationToken::new(),
+            resources: Mutex::new(Some(ShutdownResources {
+                engine_handle,
+                runtime,
+                store,
+            })),
+            finished: (Mutex::new(false), Condvar::new()),
+        })
+    }
+
+    fn ui_stop_token(&self) -> CancellationToken {
+        self.ui_stop.clone()
+    }
+
+    /// Signals UI tasks to stop and launches clean engine drain + WAL
+    /// checkpoint on a dedicated background thread (idempotent).
+    fn begin_shutdown(self: &Arc<Self>) {
+        self.ui_stop.cancel();
+        let taken = {
+            let mut guard = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(resources) = taken else {
+            return;
+        };
+
+        let pending = Arc::new(Mutex::new(Some(resources)));
+        let worker_pending = Arc::clone(&pending);
+        let coordinator = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("shale-shutdown".to_owned())
+            .spawn(move || {
+                if let Some(res) = worker_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    execute_clean_shutdown(res);
+                }
+                coordinator.mark_finished();
+            });
+
+        if let Err(err) = spawned {
+            tracing::warn!(
+                error = %err,
+                "failed to spawn shutdown worker thread; running teardown inline"
+            );
+            if let Some(res) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                execute_clean_shutdown(res);
+            }
+            self.mark_finished();
+        }
+    }
+
+    /// Blocks until the clean shutdown sequence has finished (bounded safety timeout).
+    fn wait_finished(&self) {
+        let max_wait = ENGINE_DRAIN_TIMEOUT + RUNTIME_SHUTDOWN_TIMEOUT + Duration::from_secs(1);
+        let (lock, cvar) = &self.finished;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + max_wait;
+        while !*done {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!("timed out waiting for shutdown worker to report completion");
+                break;
+            }
+            let (next_done, _) = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            done = next_done;
+        }
+    }
+
+    /// Starts shutdown (if not already started) and waits for completion.
+    fn shutdown_and_wait(self: &Arc<Self>) {
+        self.begin_shutdown();
+        self.wait_finished();
+    }
+
+    fn mark_finished(&self) {
+        let (lock, cvar) = &self.finished;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+fn execute_clean_shutdown(resources: ShutdownResources) {
+    let ShutdownResources {
+        engine_handle,
+        runtime,
+        store,
+    } = resources;
+
+    // 1. Signal engine cancellation without prematurely killing the Tokio runtime.
+    engine_handle.shutdown();
+
+    // 2. Allow `run_engine_loop`, active stream cancellation writes, and MCP
+    //    child teardown (`state.mcp.shutdown().await`) to complete cleanly.
+    let drained = runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + ENGINE_DRAIN_TIMEOUT;
+        loop {
+            if Arc::strong_count(&store) <= 1 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    if !drained {
+        tracing::warn!(
+            remaining_store_refs = Arc::strong_count(&store),
+            "engine tasks did not fully drain within shutdown grace window"
+        );
+    }
+
+    // 3. Shut down the Tokio runtime cleanly once async teardown has drained.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
+    // 4. Flush and truncate SQLite WAL frames into the main DB file before exit.
+    match checkpoint_store_wal(&store) {
+        Ok(report) => {
+            tracing::debug!(
+                busy = report.busy,
+                log_frames = report.log_frames,
+                checkpointed_frames = report.checkpointed_frames,
+                "completed SQLite WAL checkpoint on shutdown"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "SQLite WAL checkpoint on shutdown failed");
+        }
+    }
+
+    drop(store);
+}
 
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
@@ -59,9 +228,15 @@ fn main() -> ExitCode {
 }
 
 fn run_app(config: CliConfig) -> anyhow::Result<()> {
-    let (secrets, _keychain_available) = resolve_secret_store();
+    // Launch OS keychain availability probe off the UI/startup thread so a
+    // locked keychain prompt or slow Secret Service daemon never stalls startup.
+    let deferred_secrets = DeferredSecretStore::spawn_probe();
+    let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+
     let db_path = config.resolved_db_path();
-    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets))?);
+    let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+    let store = opened.store;
+    let recovery_notice = opened.recovery_notice;
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -70,11 +245,18 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         }
     }
 
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("shale-engine")
+        .enable_all()
+        .build()?;
+
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
         ..EngineConfig::default()
     };
-    let (engine_handle, mut event_rx) = ShaleEngine::spawn_dedicated(store, secrets, engine_cfg)?;
+    let (engine_handle, mut event_rx) =
+        ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
 
     let cmd_tx = engine_handle.command_sender();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
@@ -85,6 +267,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
+    let shutdown = ShutdownCoordinator::new(engine_handle, runtime, store);
+    let app_shutdown = Arc::clone(&shutdown);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -93,10 +277,42 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             register_keybindings(cx);
             apply_shale_dark(cx);
 
+            // Trigger clean engine shutdown and app exit immediately when the
+            // last window closes (even when idle with no incoming CoreEvents).
+            let close_shutdown = Arc::clone(&app_shutdown);
+            cx.on_window_closed(move |cx, _window_id| {
+                if cx.windows().is_empty() {
+                    close_shutdown.begin_shutdown();
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            // Trigger and await clean engine drain + WAL checkpoint on app quit.
+            let quit_shutdown = Arc::clone(&app_shutdown);
+            cx.on_app_quit(move |cx| {
+                quit_shutdown.begin_shutdown();
+                let waiter = Arc::clone(&quit_shutdown);
+                cx.background_executor().spawn(async move {
+                    waiter.wait_finished();
+                })
+            })
+            .detach();
+
             let mut initial_state = ShaleUiState::default();
             let initial_rss = rss_atomic.load(Ordering::Relaxed);
-            if initial_rss > 0 {
-                initial_state.perf.rss_mb = (initial_rss as f64 / (1024.0 * 1024.0)) as f32;
+            initial_state.perf.rss_mb = if initial_rss > 0 {
+                (initial_rss as f64 / (1024.0 * 1024.0)) as f32
+            } else {
+                0.0
+            };
+
+            if let Some(notice) = recovery_notice {
+                initial_state.push_notification(
+                    NotificationLevel::Warning,
+                    "Database Recovered",
+                    notice.notification_message(),
+                );
             }
 
             let options = if quick_ask {
@@ -128,24 +344,65 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 })
             });
 
-            // Bridge CoreEvents and 1-second live RSS updates into ShaleRootView
-            // without ever blocking the GPUI UI thread.
+            // Bridge CoreEvents, off-thread keychain probe status, and 1-second
+            // live RSS updates into ShaleRootView without blocking the UI thread.
+            let bridge_shutdown = Arc::clone(&app_shutdown);
             cx.spawn(async move |cx| {
                 let (window_handle, view) = match open_task.await {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::error!(error = %err, "failed to open Shale window");
-                        engine_handle.shutdown();
+                        bridge_shutdown.begin_shutdown();
+                        cx.update(|cx| cx.quit());
                         return;
                     }
                 };
 
+                // Monitor background OS keychain probe and surface an explicit
+                // warning notification if we fell back to volatile memory.
+                let probe_view = view.clone();
+                let probe_secrets = Arc::clone(&deferred_secrets);
+                cx.spawn(async move |cx| {
+                    let status = cx
+                        .background_executor()
+                        .spawn(async move { probe_secrets.wait_status() })
+                        .await;
+                    if let Some(warning) = status.warning_message() {
+                        tracing::warn!(
+                            backend = status.label(),
+                            "running with volatile in-memory secret store"
+                        );
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            probe_view.update(cx, |v, cx| {
+                                v.apply_core_event(
+                                    CoreEvent::Notification {
+                                        level: NotificationLevel::Warning,
+                                        title: "OS Keychain Unavailable".to_owned(),
+                                        message: warning,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                })
+                .detach();
+
                 // Periodic 1s live RSS telemetry updater (reads atomic updated off-thread).
                 let rss_view = view.clone();
                 let rss_source = Arc::clone(&rss_atomic);
+                let rss_stop = bridge_shutdown.ui_stop_token();
                 cx.spawn(async move |cx| {
                     loop {
-                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let stopped = tokio::select! {
+                            biased;
+                            () = rss_stop.cancelled() => true,
+                            () = cx.background_executor().timer(Duration::from_secs(1)) => false,
+                        };
+                        if stopped {
+                            break;
+                        }
                         let bytes = rss_source.load(Ordering::Relaxed);
                         if bytes == 0 {
                             continue;
@@ -166,8 +423,19 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 })
                 .detach();
 
-                // Stream CoreEvents from the background engine into ShaleRootView.
-                while let Some(first_event) = event_rx.recv().await {
+                // Stream CoreEvents from the background engine into ShaleRootView,
+                // waking immediately when the window closes or app quits while idle.
+                let bridge_stop = bridge_shutdown.ui_stop_token();
+                loop {
+                    let first_event = tokio::select! {
+                        biased;
+                        () = bridge_stop.cancelled() => break,
+                        maybe_event = event_rx.recv() => match maybe_event {
+                            Some(ev) => ev,
+                            None => break,
+                        },
+                    };
+
                     let mut batch = Vec::with_capacity(8);
                     batch.push(first_event);
                     while batch.len() < MAX_EVENTS_PER_TICK {
@@ -177,9 +445,11 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                         }
                     }
 
+                    let secret_status = deferred_secrets.try_status();
                     let updated = window_handle.update(cx, |_, window, cx| {
                         view.update(cx, |v, cx| {
                             for ev in batch {
+                                let ev = adjust_event_for_secret_status(ev, secret_status.as_ref());
                                 v.apply_core_event(ev, window, cx);
                             }
                         });
@@ -189,10 +459,59 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     }
                 }
 
-                engine_handle.shutdown();
+                bridge_shutdown.begin_shutdown();
             })
             .detach();
         });
 
+    // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
+    // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
+    shutdown.shutdown_and_wait();
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shale_store::MemorySecretStore;
+
+    #[test]
+    fn shutdown_coordinator_is_idempotent_and_checkpoints_wal() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("shutdown_coord.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+        let store = opened.store;
+
+        // Write a conversation so WAL frames are generated before shutdown.
+        let conv = shale_core::Conversation::new("Shutdown Test");
+        store.create_conversation(&conv)?;
+
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let engine_cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+
+        let coord = ShutdownCoordinator::new(handle, runtime, store);
+        let ui_stop = coord.ui_stop_token();
+        assert!(!ui_stop.is_cancelled());
+
+        // Calling shutdown multiple times must be safe and idempotent.
+        coord.shutdown_and_wait();
+        coord.shutdown_and_wait();
+        assert!(ui_stop.is_cancelled());
+
+        // Reopen database and confirm conversation survived clean WAL checkpoint.
+        let reopened_store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+        assert!(reopened_store.conversation_exists(conv.id)?);
+        Ok(())
+    }
 }
