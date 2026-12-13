@@ -247,7 +247,10 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 push_turn(&mut turns, "user", blocks);
             }
             Role::Assistant => {
-                if !assistant_has_payload(msg) {
+                // Anthropic requires the first message to have role "user"; drop
+                // any leading assistant turns (and their paired tool_results)
+                // that appear before the first user turn.
+                if turns.is_empty() || !assistant_has_payload(msg) {
                     continue;
                 }
                 let mut blocks = Vec::new();
@@ -261,7 +264,7 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         break;
                     }
                 }
-                if !msg.content.is_empty() {
+                if !msg.content.trim().is_empty() {
                     blocks.push(json!({ "type": "text", "text": msg.content }));
                 }
                 for tc in &msg.tool_calls {
@@ -272,6 +275,9 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         "name": wire_name,
                         "input": args_object(&tc.arguments),
                     }));
+                }
+                if blocks.is_empty() {
+                    continue;
                 }
                 push_turn(&mut turns, "assistant", blocks);
 
@@ -293,6 +299,13 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 }
             }
         }
+    }
+
+    if turns.is_empty() {
+        turns.push(Turn {
+            role: "user",
+            blocks: vec![json!({ "type": "text", "text": EMPTY_USER_MESSAGE_PLACEHOLDER })],
+        });
     }
 
     Ok(turns
@@ -317,6 +330,10 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         .collect())
 }
 
+/// Non-empty marker emitted when a user message has no text or inlineable attachments,
+/// since Anthropic rejects empty text blocks (`text: ""`) with HTTP 400.
+const EMPTY_USER_MESSAGE_PLACEHOLDER: &str = "[empty message]";
+
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
@@ -340,8 +357,10 @@ fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
             text.push_str(&inlined);
         }
     }
-    if !text.is_empty() || blocks.is_empty() {
+    if !text.trim().is_empty() {
         blocks.push(json!({ "type": "text", "text": text }));
+    } else if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": EMPTY_USER_MESSAGE_PLACEHOLDER }));
     }
     Ok(blocks)
 }
