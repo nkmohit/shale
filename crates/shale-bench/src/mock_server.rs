@@ -1,18 +1,20 @@
-//! OpenAI-compatible `axum` mock SSE streaming server and 8 ms frame-coalesced
-//! parallel Arena stream consumer.
+//! OpenAI-compatible `axum` mock SSE streaming server and real `shale-providers`
+//! 8 ms frame-coalesced parallel Arena stream consumer.
 //!
 //! Endpoints:
 //! - `GET /health`
 //! - `GET /v1/models` (and `/models`) — returns 4 distinct Arena mock models
 //! - `POST /v1/chat/completions` (and `/chat/completions`) — streams deterministic
-//!   Markdown + Rust code + benchmark table chunks at a fixed token rate (`--tps`)
-//!   with configurable time-to-first-token (`--ttft-ms`), final empty-choices
+//!   Markdown + Rust code + benchmark table chunks with seeded burst/jitter pacing
+//!   around `--tps` (so 8 ms coalescing merges real multi-token bursts), configurable
+//!   TTFT (`--ttft-ms`), optional `reasoning_content` & incremental `tool_calls` deltas,
+//!   fault injection (`HTTP 429`, `HTTP 500`, mid-stream truncation), final empty-choices
 //!   `usage` chunk, and `data: [DONE]`.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -26,11 +28,20 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shale_core::{ResponseLatency, TokenUsage};
+use shale_core::markdown::{split_frozen_and_tail, split_markdown_blocks};
+use shale_core::{
+    ConversationId, Message, ModelParams, ProviderConfig, ProviderId, ProviderKind,
+    ResponseLatency, TokenUsage,
+};
+use shale_providers::{
+    ChatRequest, CoalesceConfig, CoalescedEvent, LlmProvider, OpenAiProvider, PartStream,
+    StreamPart, coalesce_stream,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use crate::seed::DEFAULT_SEED;
+use crate::seed::{DEFAULT_SEED, DeterministicRng};
 use crate::stats::SummaryStats;
 
 /// Four distinct mock model descriptors returned by `GET /v1/models` for 4-way Arena benchmarks.
@@ -61,18 +72,76 @@ pub const MOCK_ARENA_MODELS: &[(&str, &str, u32, u32)] = &[
     ),
 ];
 
+/// Default maximum tokens grouped into a realistic burst during mock SSE emission.
+pub const DEFAULT_BURST_SIZE: usize = 3;
+
+/// Default deterministic inter-burst jitter ratio (`0.0` = none, `0.35` = ±35% burst interval jitter).
+pub const DEFAULT_JITTER_RATIO: f64 = 0.35;
+
+/// Optional deterministic fault-injection mode for resilience and retry testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MockFaultInjection {
+    /// Normal healthy stream completion.
+    #[default]
+    None,
+    /// Respond to `/v1/chat/completions` with `HTTP 429 Too Many Requests` (`Retry-After: 0`).
+    Http429,
+    /// Respond to `/v1/chat/completions` with `HTTP 500 Internal Server Error`.
+    Http500,
+    /// Abruptly drop the SSE body after emitting `after_tokens` content tokens (no `finish_reason`, no `[DONE]`).
+    TruncateAfter { after_tokens: usize },
+}
+
+impl MockFaultInjection {
+    /// Parses CLI fault strings (`none`, `http-429`, `http-500`, `truncate-after=N`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "none" | "" => Ok(Self::None),
+            "429" | "http-429" | "http_429" => Ok(Self::Http429),
+            "500" | "http-500" | "http_500" => Ok(Self::Http500),
+            other => {
+                if let Some(n_str) = other
+                    .strip_prefix("truncate-after=")
+                    .or_else(|| other.strip_prefix("truncate_after="))
+                {
+                    let after_tokens = n_str.parse::<usize>().with_context(|| {
+                        format!("invalid token count '{n_str}' in --fault '{raw}'")
+                    })?;
+                    Ok(Self::TruncateAfter { after_tokens })
+                } else {
+                    bail!(
+                        "unknown --fault value '{raw}' (expected none, http-429, http-500, or truncate-after=N)"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Configuration for the OpenAI-compatible mock SSE server.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MockServerConfig {
     pub bind_addr: SocketAddr,
-    /// Fixed output token emission rate per stream (default `80.0` tok/s).
+    /// Target average output token emission rate per stream (default `80.0` tok/s).
     pub tokens_per_sec: f64,
     /// Simulated time-to-first-token delay in milliseconds (default `120` ms for CLI, configurable for CI).
     pub ttft_ms: u64,
     /// Default number of streamed token chunks per response when not capped lower by request `max_tokens`.
     pub tokens_per_response: usize,
-    /// Deterministic seed controlling token variation across models.
+    /// Deterministic seed controlling token variation and burst/jitter pacing across models.
     pub seed: u64,
+    /// Maximum tokens emitted per tightly-spaced burst (`1` = strictly uniform pacing; default `3`).
+    pub burst_size: usize,
+    /// Deterministic inter-burst timing jitter ratio in `[0.0, 0.85]` (default `0.35`).
+    pub jitter_ratio: f64,
+    /// Emit `delta.reasoning_content` chunks prior to visible answer content.
+    pub emit_reasoning: bool,
+    /// Emit incremental `delta.tool_calls` fragments and terminate with `finish_reason: "tool_calls"`.
+    pub emit_tool_calls: bool,
+    /// Optional HTTP or mid-stream fault injection for stress/resilience benchmarks.
+    pub fault_injection: MockFaultInjection,
 }
 
 impl Default for MockServerConfig {
@@ -83,6 +152,11 @@ impl Default for MockServerConfig {
             ttft_ms: 120,
             tokens_per_response: 200,
             seed: DEFAULT_SEED,
+            burst_size: DEFAULT_BURST_SIZE,
+            jitter_ratio: DEFAULT_JITTER_RATIO,
+            emit_reasoning: false,
+            emit_tool_calls: false,
+            fault_injection: MockFaultInjection::None,
         }
     }
 }
@@ -97,6 +171,11 @@ impl MockServerConfig {
             ttft_ms,
             tokens_per_response: tokens_per_response.max(1),
             seed: DEFAULT_SEED,
+            burst_size: DEFAULT_BURST_SIZE,
+            jitter_ratio: DEFAULT_JITTER_RATIO,
+            emit_reasoning: false,
+            emit_tool_calls: false,
+            fault_injection: MockFaultInjection::None,
         }
     }
 }
@@ -196,9 +275,22 @@ pub async fn run_standalone_mock_server(config: MockServerConfig) -> Result<()> 
     println!("  Models endpoint:   {base}/models");
     println!("  Chat completions:  {base}/chat/completions");
     println!(
-        "  Stream profile:    {:.1} tok/s | TTFT {} ms | {} tokens/reply",
-        config.tokens_per_sec, config.ttft_ms, config.tokens_per_response
+        "  Stream profile:    {:.1} tok/s | TTFT {} ms | {} tokens/reply | burst={} | jitter={:.2}",
+        config.tokens_per_sec,
+        config.ttft_ms,
+        config.tokens_per_response,
+        config.burst_size,
+        config.jitter_ratio
     );
+    if config.emit_reasoning
+        || config.emit_tool_calls
+        || config.fault_injection != MockFaultInjection::None
+    {
+        println!(
+            "  Fidelity options:  reasoning={} | tool_calls={} | fault={:?}",
+            config.emit_reasoning, config.emit_tool_calls, config.fault_injection
+        );
+    }
     println!();
     println!("Example request:");
     println!("  curl -N {base}/chat/completions -H 'Content-Type: application/json' \\");
@@ -219,6 +311,11 @@ async fn handle_health(State(state): State<Arc<ServerState>>) -> Json<Value> {
         "service": "shale-bench-mock-sse",
         "tps": state.config.tokens_per_sec,
         "ttft_ms": state.config.ttft_ms,
+        "burst_size": state.config.burst_size,
+        "jitter_ratio": state.config.jitter_ratio,
+        "emit_reasoning": state.config.emit_reasoning,
+        "emit_tool_calls": state.config.emit_tool_calls,
+        "fault_injection": state.config.fault_injection,
         "requests_served": state.requests_served.load(Ordering::Relaxed),
     }))
 }
@@ -259,11 +356,122 @@ struct MockChatRequest {
     max_completion_tokens: Option<usize>,
 }
 
+/// Computes deterministic per-token emission offsets relative to TTFT (`t = 0`).
+///
+/// When `burst_size >= 2`, tokens are grouped into deterministic seeded bursts of
+/// `2..=burst_size` chunks spaced `0.5–1.2 ms` apart (matching real LLM decode/framing
+/// bursts so an 8 ms coalescer merges multi-token windows even at 80 tok/s), while
+/// anchoring inter-burst starts to `idx / tps` (plus bounded jitter) to preserve the
+/// exact long-term average token rate.
+#[must_use]
+pub fn compute_token_emit_offsets(
+    token_count: usize,
+    tokens_per_sec: f64,
+    burst_size: usize,
+    jitter_ratio: f64,
+    seed: u64,
+    model: &str,
+) -> Vec<Duration> {
+    if token_count == 0 {
+        return Vec::new();
+    }
+
+    let tps = tokens_per_sec.max(1.0);
+    let jitter = jitter_ratio.clamp(0.0, 0.85);
+    let mut offsets = Vec::with_capacity(token_count);
+
+    if burst_size <= 1 && jitter <= f64::EPSILON {
+        for idx in 0..token_count {
+            offsets.push(Duration::from_secs_f64((idx as f64) / tps));
+        }
+        return offsets;
+    }
+
+    let model_hash = model.bytes().fold(seed ^ 0xB057_4E17, |acc, b| {
+        acc.wrapping_mul(0x100_0000_01B3).wrapping_add(u64::from(b))
+    });
+    let mut rng = DeterministicRng::new(model_hash);
+
+    let max_burst = burst_size.max(1);
+    let mut idx = 0usize;
+    let mut prev_secs = 0.0_f64;
+
+    while idx < token_count {
+        let remaining = token_count - idx;
+        let burst_len = if max_burst >= 2 && remaining >= 2 {
+            let span = (max_burst - 1) as u64;
+            let chosen = 2 + (rng.next_u64() % span) as usize;
+            chosen.min(remaining)
+        } else {
+            1
+        };
+
+        let burst_start_secs = if idx == 0 {
+            0.0
+        } else {
+            let ideal_secs = (idx as f64) / tps;
+            let burst_period = (burst_len as f64) / tps;
+            let unit_noise = ((rng.next_u64() % 2_001) as f64 / 1_000.0) - 1.0;
+            let jittered = ideal_secs + unit_noise * jitter * burst_period * 0.45;
+            jittered.max(prev_secs + 0.000_5)
+        };
+
+        offsets.push(Duration::from_secs_f64(burst_start_secs));
+        prev_secs = burst_start_secs;
+
+        for _ in 1..burst_len {
+            // Sub-millisecond to 1.2 ms intra-burst spacing ensures bursts land inside
+            // an 8 ms coalescing frame even on loaded CI runners.
+            let intra_ms = 0.45 + ((rng.next_u64() % 750) as f64 / 1_000.0);
+            prev_secs += intra_ms / 1_000.0;
+            offsets.push(Duration::from_secs_f64(prev_secs));
+        }
+
+        idx += burst_len;
+    }
+
+    offsets
+}
+
 async fn handle_chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<MockChatRequest>,
 ) -> Response {
     let req_num = state.requests_served.fetch_add(1, Ordering::Relaxed) + 1;
+
+    match state.config.fault_injection {
+        MockFaultInjection::Http429 => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "message": "mock rate limit exceeded",
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded"
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("0"));
+            return resp;
+        }
+        MockFaultInjection::Http500 => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": "mock upstream server error",
+                        "type": "server_error",
+                        "code": "internal_error"
+                    }
+                })),
+            )
+                .into_response();
+        }
+        MockFaultInjection::None | MockFaultInjection::TruncateAfter { .. } => {}
+    }
+
     let model = req
         .model
         .filter(|m| !m.trim().is_empty())
@@ -277,6 +485,12 @@ async fn handle_chat_completions(
 
     let prompt_tokens = estimate_prompt_tokens(&req.messages);
     let tokens = expected_response_tokens(&model, token_count, state.config.seed);
+    let reasoning_chunks = if state.config.emit_reasoning {
+        expected_reasoning_chunks(&model)
+    } else {
+        Vec::new()
+    };
+    let reasoning_tokens = reasoning_chunks.len() as u64;
     let completion_id = format!("chatcmpl-shale-{req_num:06}");
     let created_unix = 1_768_467_600_u64;
     let is_stream = req.stream.unwrap_or(true);
@@ -287,6 +501,18 @@ async fn handle_chat_completions(
         }
         let full_text: String = tokens.concat();
         let out_len = tokens.len() as u64;
+        let mut msg_obj = json!({
+            "role": "assistant",
+            "content": full_text,
+        });
+        if !reasoning_chunks.is_empty()
+            && let Some(obj) = msg_obj.as_object_mut()
+        {
+            obj.insert(
+                "reasoning_content".to_owned(),
+                Value::String(reasoning_chunks.concat()),
+            );
+        }
         return Json(json!({
             "id": completion_id,
             "object": "chat.completion",
@@ -294,25 +520,34 @@ async fn handle_chat_completions(
             "model": model,
             "choices": [{
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": full_text,
-                },
-                "finish_reason": "stop"
+                "message": msg_obj,
+                "finish_reason": if state.config.emit_tool_calls { "tool_calls" } else { "stop" }
             }],
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": out_len,
                 "total_tokens": prompt_tokens + out_len,
                 "prompt_tokens_details": { "cached_tokens": 0 },
-                "completion_tokens_details": { "reasoning_tokens": 0 }
+                "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
             }
         }))
         .into_response();
     }
 
     let ttft_ms = state.config.ttft_ms;
-    let tps = state.config.tokens_per_sec.max(1.0);
+    let truncate_after = match state.config.fault_injection {
+        MockFaultInjection::TruncateAfter { after_tokens } => Some(after_tokens),
+        _ => None,
+    };
+    let emit_tool_calls = state.config.emit_tool_calls;
+    let offsets = compute_token_emit_offsets(
+        tokens.len(),
+        state.config.tokens_per_sec,
+        state.config.burst_size,
+        state.config.jitter_ratio,
+        state.config.seed,
+        &model,
+    );
 
     let sse_stream = futures::stream::unfold(
         SseStreamState::Init {
@@ -320,9 +555,13 @@ async fn handle_chat_completions(
             created_unix,
             model,
             tokens,
+            offsets,
+            reasoning_chunks,
             prompt_tokens,
+            reasoning_tokens,
             ttft_ms,
-            tps,
+            emit_tool_calls,
+            truncate_after,
         },
         |step| async move {
             match step {
@@ -331,15 +570,18 @@ async fn handle_chat_completions(
                     created_unix,
                     model,
                     tokens,
+                    offsets,
+                    reasoning_chunks,
                     prompt_tokens,
+                    reasoning_tokens,
                     ttft_ms,
-                    tps,
+                    emit_tool_calls,
+                    truncate_after,
                 } => {
                     if ttft_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(ttft_ms)).await;
                     }
                     let origin = tokio::time::Instant::now();
-                    // Emit role announcement chunk + first token together at `t = ttft_ms`.
                     let mut payload = format_sse_data(&json!({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -352,6 +594,28 @@ async fn handle_chat_completions(
                         }],
                         "usage": Value::Null
                     }));
+
+                    for r_chunk in &reasoning_chunks {
+                        payload.push_str(&format_sse_data(&json!({
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_unix,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "reasoning_content": r_chunk },
+                                "finish_reason": Value::Null
+                            }],
+                            "usage": Value::Null
+                        })));
+                    }
+
+                    if truncate_after == Some(0) {
+                        return Some((
+                            Ok::<Bytes, Infallible>(Bytes::from(payload)),
+                            SseStreamState::Done,
+                        ));
+                    }
 
                     let mut next_idx = 0usize;
                     if let Some(first_tok) = tokens.first() {
@@ -370,16 +634,30 @@ async fn handle_chat_completions(
                         next_idx = 1;
                     }
 
-                    let next_state = if next_idx < tokens.len() {
+                    let next_state = if truncate_after.is_some_and(|cap| next_idx >= cap) {
+                        SseStreamState::Done
+                    } else if next_idx < tokens.len() {
                         SseStreamState::Streaming {
                             completion_id,
                             created_unix,
                             model,
                             tokens,
+                            offsets,
                             prompt_tokens,
+                            reasoning_tokens,
                             origin,
-                            tps,
                             idx: next_idx,
+                            emit_tool_calls,
+                            truncate_after,
+                        }
+                    } else if emit_tool_calls {
+                        SseStreamState::ToolCalls {
+                            completion_id,
+                            created_unix,
+                            model,
+                            prompt_tokens,
+                            completion_tokens: tokens.len() as u64,
+                            reasoning_tokens,
                         }
                     } else {
                         SseStreamState::Trailer {
@@ -388,6 +666,8 @@ async fn handle_chat_completions(
                             model,
                             prompt_tokens,
                             completion_tokens: tokens.len() as u64,
+                            reasoning_tokens,
+                            finish_reason: "stop",
                         }
                     };
 
@@ -398,13 +678,16 @@ async fn handle_chat_completions(
                     created_unix,
                     model,
                     tokens,
+                    offsets,
                     prompt_tokens,
+                    reasoning_tokens,
                     origin,
-                    tps,
                     idx,
+                    emit_tool_calls,
+                    truncate_after,
                 } => {
-                    // Absolute deadline pacing eliminates cumulative sleep drift across 200+ chunks.
-                    let deadline = origin + Duration::from_secs_f64((idx as f64) / tps);
+                    let offset = offsets.get(idx).copied().unwrap_or(Duration::ZERO);
+                    let deadline = origin + offset;
                     tokio::time::sleep_until(deadline).await;
 
                     let tok = &tokens[idx];
@@ -421,16 +704,31 @@ async fn handle_chat_completions(
                         "usage": Value::Null
                     }));
 
-                    let next_state = if idx + 1 < tokens.len() {
+                    let next_idx = idx + 1;
+                    let next_state = if truncate_after.is_some_and(|cap| next_idx >= cap) {
+                        SseStreamState::Done
+                    } else if next_idx < tokens.len() {
                         SseStreamState::Streaming {
                             completion_id,
                             created_unix,
                             model,
                             tokens,
+                            offsets,
                             prompt_tokens,
+                            reasoning_tokens,
                             origin,
-                            tps,
-                            idx: idx + 1,
+                            idx: next_idx,
+                            emit_tool_calls,
+                            truncate_after,
+                        }
+                    } else if emit_tool_calls {
+                        SseStreamState::ToolCalls {
+                            completion_id,
+                            created_unix,
+                            model,
+                            prompt_tokens,
+                            completion_tokens: tokens.len() as u64,
+                            reasoning_tokens,
                         }
                     } else {
                         SseStreamState::Trailer {
@@ -439,10 +737,78 @@ async fn handle_chat_completions(
                             model,
                             prompt_tokens,
                             completion_tokens: tokens.len() as u64,
+                            reasoning_tokens,
+                            finish_reason: "stop",
                         }
                     };
 
                     Some((Ok::<Bytes, Infallible>(Bytes::from(payload)), next_state))
+                }
+                SseStreamState::ToolCalls {
+                    completion_id,
+                    created_unix,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                } => {
+                    let arg_frag_1 = format!("{{\"model\":\"{model}\",");
+                    let arg_frag_2 = "\"stage\":\"arena\"}";
+                    let mut payload = String::with_capacity(512);
+                    payload.push_str(&format_sse_data(&json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_unix,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": format!("call_bench_{completion_id}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bench__inspect",
+                                        "arguments": arg_frag_1
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }],
+                        "usage": Value::Null
+                    })));
+                    payload.push_str(&format_sse_data(&json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_unix,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": {
+                                        "arguments": arg_frag_2
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }],
+                        "usage": Value::Null
+                    })));
+
+                    Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(payload)),
+                        SseStreamState::Trailer {
+                            completion_id,
+                            created_unix,
+                            model,
+                            prompt_tokens,
+                            completion_tokens,
+                            reasoning_tokens,
+                            finish_reason: "tool_calls",
+                        },
+                    ))
                 }
                 SseStreamState::Trailer {
                     completion_id,
@@ -450,9 +816,10 @@ async fn handle_chat_completions(
                     model,
                     prompt_tokens,
                     completion_tokens,
+                    reasoning_tokens,
+                    finish_reason,
                 } => {
                     let mut trailer = String::with_capacity(512);
-                    // 1. `finish_reason: "stop"` chunk
                     trailer.push_str(&format_sse_data(&json!({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -461,11 +828,10 @@ async fn handle_chat_completions(
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop"
+                            "finish_reason": finish_reason
                         }],
                         "usage": Value::Null
                     })));
-                    // 2. Final empty-choices usage chunk matching OpenAI `stream_options.include_usage`
                     trailer.push_str(&format_sse_data(&json!({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -477,10 +843,9 @@ async fn handle_chat_completions(
                             "completion_tokens": completion_tokens,
                             "total_tokens": prompt_tokens + completion_tokens,
                             "prompt_tokens_details": { "cached_tokens": 0 },
-                            "completion_tokens_details": { "reasoning_tokens": 0 }
+                            "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
                         }
                     })));
-                    // 3. Terminal `[DONE]` sentinel
                     trailer.push_str("data: [DONE]\n\n");
 
                     Some((
@@ -517,19 +882,34 @@ enum SseStreamState {
         created_unix: u64,
         model: String,
         tokens: Vec<String>,
+        offsets: Vec<Duration>,
+        reasoning_chunks: Vec<String>,
         prompt_tokens: u64,
+        reasoning_tokens: u64,
         ttft_ms: u64,
-        tps: f64,
+        emit_tool_calls: bool,
+        truncate_after: Option<usize>,
     },
     Streaming {
         completion_id: String,
         created_unix: u64,
         model: String,
         tokens: Vec<String>,
+        offsets: Vec<Duration>,
         prompt_tokens: u64,
+        reasoning_tokens: u64,
         origin: tokio::time::Instant,
-        tps: f64,
         idx: usize,
+        emit_tool_calls: bool,
+        truncate_after: Option<usize>,
+    },
+    ToolCalls {
+        completion_id: String,
+        created_unix: u64,
+        model: String,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        reasoning_tokens: u64,
     },
     Trailer {
         completion_id: String,
@@ -537,6 +917,8 @@ enum SseStreamState {
         model: String,
         prompt_tokens: u64,
         completion_tokens: u64,
+        reasoning_tokens: u64,
+        finish_reason: &'static str,
     },
     Done,
 }
@@ -553,6 +935,15 @@ fn estimate_prompt_tokens(messages: &[Value]) -> u64 {
         .map(str::len)
         .sum();
     ((total_chars / 4).max(16)) as u64
+}
+
+fn expected_reasoning_chunks(model: &str) -> Vec<String> {
+    vec![
+        format!("Evaluating Arena stream pacing for `{model}`: "),
+        "checking 8 ms frame coalescer batching ".to_owned(),
+        "and incremental Markdown block freezing ".to_owned(),
+        "before emitting final structured summary.".to_owned(),
+    ]
 }
 
 /// Deterministically generates `token_count` realistic Markdown + Rust code + benchmark table
@@ -667,7 +1058,7 @@ pub fn expected_response_tokens(model: &str, token_count: usize, seed: u64) -> V
 }
 
 // ============================================================================
-// Byte-Safe Incremental SSE Parser & 8 ms Frame-Coalesced Arena Consumer
+// Byte-Safe Incremental SSE Parser & Real `shale-providers` Arena Consumer
 // ============================================================================
 
 /// Byte-level incremental Server-Sent Events parser.
@@ -752,14 +1143,17 @@ impl IncrementalSseParser {
     }
 }
 
-/// Telemetry collected for a single streamed Arena column.
+/// Telemetry collected for a single streamed Arena column through `shale-providers` + `shale-core::markdown`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaColumnStreamResult {
     pub column_index: usize,
     pub model_id: String,
     pub content: String,
+    pub reasoning_content: Option<String>,
     pub token_chunks_received: usize,
     pub coalesced_flushes: usize,
+    pub markdown_blocks_parsed: usize,
+    pub tool_calls_received: usize,
     pub saw_done_sentinel: bool,
     pub usage: Option<TokenUsage>,
     pub latency: ResponseLatency,
@@ -778,10 +1172,12 @@ pub struct ArenaThroughputReport {
     pub aggregate_tokens_per_sec: f64,
     pub flush_cpu_stats_ms: SummaryStats,
     pub total_flushes: usize,
+    pub total_markdown_blocks_parsed: usize,
 }
 
 /// Streams `models.len()` (default 4) concurrent OpenAI SSE completions from `base_url_v1`
-/// through a byte-safe SSE parser and an `8 ms` frame-coalesced accumulator.
+/// through `shale-providers`' real [`OpenAiProvider`], [`coalesce_stream`] (8 ms window),
+/// and incremental Markdown block splitting ([`split_frozen_and_tail`] + [`split_markdown_blocks`]).
 pub async fn consume_arena_streams(
     base_url_v1: &str,
     models: &[&str],
@@ -793,24 +1189,28 @@ pub async fn consume_arena_streams(
         bail!("consume_arena_streams requires at least one model");
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .context("failed to build reqwest streaming client")?;
+    let provider_cfg = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "Shale Bench Mock".to_owned(),
+        base_url: base_url_v1.trim_end_matches('/').to_owned(),
+        enabled: true,
+        keychain_account: String::new(),
+    };
+    let provider = Arc::new(
+        OpenAiProvider::new(&provider_cfg, None)
+            .context("failed to build OpenAiProvider for Arena streaming benchmark")?,
+    );
 
-    let endpoint = format!("{}/chat/completions", base_url_v1.trim_end_matches('/'));
     let suite_start = Instant::now();
 
     let mut tasks = Vec::with_capacity(models.len());
     for (col_idx, &model_name) in models.iter().enumerate() {
-        let client_clone = client.clone();
-        let url = endpoint.clone();
+        let provider_clone = Arc::clone(&provider);
         let model_owned = model_name.to_owned();
         tasks.push(tokio::spawn(async move {
             consume_single_column(
-                client_clone,
-                url,
+                provider_clone,
                 col_idx,
                 model_owned,
                 expected_tokens_per_col,
@@ -845,8 +1245,10 @@ pub async fn consume_arena_streams(
 
     let mut all_flush_samples = Vec::new();
     let mut total_flushes = 0usize;
+    let mut total_markdown_blocks_parsed = 0usize;
     for col in &columns {
         total_flushes += col.coalesced_flushes;
+        total_markdown_blocks_parsed += col.markdown_blocks_parsed;
         all_flush_samples.extend_from_slice(&col.flush_cpu_samples_ms);
     }
 
@@ -869,146 +1271,113 @@ pub async fn consume_arena_streams(
         aggregate_tokens_per_sec,
         flush_cpu_stats_ms: SummaryStats::from_samples(&all_flush_samples),
         total_flushes,
+        total_markdown_blocks_parsed,
     })
 }
 
 async fn consume_single_column(
-    client: reqwest::Client,
-    url: String,
+    provider: Arc<OpenAiProvider>,
     column_index: usize,
     model_id: String,
     max_tokens: usize,
     coalesce_window: Duration,
 ) -> Result<ArenaColumnStreamResult> {
     let req_start = Instant::now();
-    let body = json!({
-        "model": model_id,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "max_tokens": max_tokens,
-        "messages": [
-            {
-                "role": "user",
-                "content": format!("Run Arena streaming benchmark for column {column_index}")
-            }
-        ]
-    });
+    let conv_id = ConversationId::new();
+    let user_msg = Message::user(
+        conv_id,
+        None,
+        format!("Run Arena streaming benchmark for column {column_index}"),
+    );
+    let params = ModelParams {
+        max_tokens: Some(u32::try_from(max_tokens).unwrap_or(u32::MAX)),
+        ..ModelParams::default()
+    };
+    let request = ChatRequest::new(model_id.clone(), vec![user_msg], params);
+    let cancel = CancellationToken::new();
 
-    let resp = client
-        .post(&url)
-        .header(header::ACCEPT, "text/event-stream")
-        .json(&body)
-        .send()
+    let raw_stream = provider
+        .stream_chat(request, cancel)
         .await
-        .with_context(|| format!("Arena column {column_index} HTTP request failed"))?;
+        .with_context(|| format!("Arena column {column_index} provider stream_chat failed"))?;
 
-    if !resp.status().is_success() {
-        bail!(
-            "Arena column {column_index} received non-success HTTP status {}",
-            resp.status()
-        );
-    }
+    let raw_text_chunks = Arc::new(AtomicUsize::new(0));
+    let raw_text_chunks_counter = Arc::clone(&raw_text_chunks);
+    let counted_stream: PartStream = Box::pin(raw_stream.inspect(move |item| {
+        if let Ok(StreamPart::Text(text)) = item
+            && !text.is_empty()
+        {
+            raw_text_chunks_counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
 
-    let mut byte_stream = resp.bytes_stream();
-    let mut parser = IncrementalSseParser::new();
+    let coalesce_cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, &model_id)
+        .with_window(coalesce_window)
+        .with_started_at(req_start);
+    let mut coalesced = coalesce_stream(counted_stream, coalesce_cfg);
 
     let mut committed_content = String::with_capacity(max_tokens * 12);
-    let mut pending_batch = String::with_capacity(256);
-    let mut next_flush_deadline: Option<tokio::time::Instant> = None;
-
-    let mut ttft_ms: Option<u64> = None;
-    let mut token_chunks_received = 0usize;
+    let mut committed_reasoning = String::new();
+    let mut frozen_byte_offset = 0usize;
+    let mut markdown_blocks_parsed = 0usize;
     let mut coalesced_flushes = 0usize;
+    let mut tool_calls_received = 0usize;
     let mut flush_cpu_samples_ms = Vec::new();
     let mut usage: Option<TokenUsage> = None;
+    let mut summary_latency: Option<ResponseLatency> = None;
     let mut saw_done_sentinel = false;
-    let mut line_count_acc = 0usize;
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = async {
-                if let Some(deadline) = next_flush_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if next_flush_deadline.is_some() => {
-                if !pending_batch.is_empty() {
-                    let cpu_ms = flush_coalesced_batch(
-                        &mut committed_content,
-                        &mut pending_batch,
-                        &mut line_count_acc,
-                    );
-                    coalesced_flushes += 1;
-                    flush_cpu_samples_ms.push(cpu_ms);
-                }
-                next_flush_deadline = None;
+    while let Some(event_res) = coalesced.next().await {
+        let event = event_res.with_context(|| {
+            format!("Arena column {column_index} encountered provider stream error")
+        })?;
+        match event {
+            CoalescedEvent::Delta(delta) => {
+                let cpu_ms = apply_coalesced_markdown_flush(
+                    &mut committed_content,
+                    &mut committed_reasoning,
+                    &delta.text,
+                    delta.reasoning.as_deref(),
+                    &mut frozen_byte_offset,
+                    &mut markdown_blocks_parsed,
+                );
+                coalesced_flushes += 1;
+                flush_cpu_samples_ms.push(cpu_ms);
             }
-            maybe_chunk = byte_stream.next() => {
-                let Some(chunk_res) = maybe_chunk else {
-                    for payload in parser.finish_eof()? {
-                        process_sse_payload(
-                            &payload,
-                            req_start,
-                            coalesce_window,
-                            &mut ttft_ms,
-                            &mut token_chunks_received,
-                            &mut pending_batch,
-                            &mut next_flush_deadline,
-                            &mut usage,
-                            &mut saw_done_sentinel,
-                        )?;
-                    }
-                    break;
-                };
-
-                let bytes = chunk_res.context("error reading SSE response chunk")?;
-                for payload in parser.push_bytes(&bytes)? {
-                    process_sse_payload(
-                        &payload,
-                        req_start,
-                        coalesce_window,
-                        &mut ttft_ms,
-                        &mut token_chunks_received,
-                        &mut pending_batch,
-                        &mut next_flush_deadline,
-                        &mut usage,
-                        &mut saw_done_sentinel,
-                    )?;
+            CoalescedEvent::ToolCall { .. } => {
+                tool_calls_received += 1;
+            }
+            CoalescedEvent::Usage(u) => {
+                usage = Some(u);
+            }
+            CoalescedEvent::Finished(summary) => {
+                saw_done_sentinel = true;
+                if summary.usage.is_some() {
+                    usage = summary.usage;
                 }
-
-                if saw_done_sentinel {
-                    break;
-                }
+                summary_latency = Some(summary.latency);
             }
         }
     }
 
-    if !pending_batch.is_empty() {
-        let cpu_ms = flush_coalesced_batch(
-            &mut committed_content,
-            &mut pending_batch,
-            &mut line_count_acc,
-        );
-        coalesced_flushes += 1;
-        flush_cpu_samples_ms.push(cpu_ms);
-    }
-    std::hint::black_box(line_count_acc);
-
-    let total_ms = req_start.elapsed().as_millis() as u64;
-    let recorded_ttft = ttft_ms.unwrap_or(total_ms);
-    let output_tokens = usage
-        .map(|u| u.output_tokens)
-        .unwrap_or(token_chunks_received as u64);
-    let latency = ResponseLatency::from_metrics(recorded_ttft, total_ms, output_tokens);
+    let token_chunks_received = raw_text_chunks.load(Ordering::Relaxed);
+    let latency = summary_latency.unwrap_or_else(|| {
+        let total_ms = req_start.elapsed().as_millis() as u64;
+        let out_tokens = usage
+            .map(|u| u.output_tokens)
+            .unwrap_or(token_chunks_received as u64);
+        ResponseLatency::from_metrics(total_ms, total_ms, out_tokens)
+    });
 
     Ok(ArenaColumnStreamResult {
         column_index,
         model_id,
         content: committed_content,
+        reasoning_content: (!committed_reasoning.is_empty()).then_some(committed_reasoning),
         token_chunks_received,
         coalesced_flushes,
+        markdown_blocks_parsed,
+        tool_calls_received,
         saw_done_sentinel,
         usage,
         latency,
@@ -1016,89 +1385,36 @@ async fn consume_single_column(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_sse_payload(
-    payload: &str,
-    req_start: Instant,
-    coalesce_window: Duration,
-    ttft_ms: &mut Option<u64>,
-    token_chunks_received: &mut usize,
-    pending_batch: &mut String,
-    next_flush_deadline: &mut Option<tokio::time::Instant>,
-    usage: &mut Option<TokenUsage>,
-    saw_done_sentinel: &mut bool,
-) -> Result<()> {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed == "[DONE]" {
-        *saw_done_sentinel = true;
-        return Ok(());
-    }
-
-    let parsed: Value =
-        serde_json::from_str(trimmed).context("invalid JSON in SSE data payload")?;
-
-    if let Some(u) = parsed.get("usage").filter(|v| !v.is_null()) {
-        let input_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let output_tokens = u
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let cached_tokens = u
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let reasoning_tokens = u
-            .get("completion_tokens_details")
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        *usage = Some(TokenUsage {
-            input_tokens,
-            output_tokens,
-            reasoning_tokens,
-            cached_tokens,
-        });
-    }
-
-    if let Some(choices) = parsed.get("choices").and_then(Value::as_array)
-        && let Some(first) = choices.first()
-        && let Some(content_delta) = first
-            .get("delta")
-            .and_then(|d| d.get("content"))
-            .and_then(Value::as_str)
-        && !content_delta.is_empty()
-    {
-        if ttft_ms.is_none() {
-            *ttft_ms = Some(req_start.elapsed().as_millis() as u64);
-        }
-        *token_chunks_received += 1;
-        pending_batch.push_str(content_delta);
-        if next_flush_deadline.is_none() {
-            *next_flush_deadline = Some(tokio::time::Instant::now() + coalesce_window);
-        }
-    }
-
-    Ok(())
-}
-
-/// Applies one coalesced 8 ms delta batch to the column buffer and computes
-/// incremental Markdown block/line state, returning CPU elapsed time in milliseconds.
-fn flush_coalesced_batch(
+/// Applies one coalesced `shale-providers` delta batch to the column buffer and runs
+/// `shale_core::markdown`'s incremental frozen-prefix + active-tail Markdown block splitter,
+/// returning CPU elapsed time in milliseconds.
+fn apply_coalesced_markdown_flush(
     committed_content: &mut String,
-    pending_batch: &mut String,
-    line_count_acc: &mut usize,
+    committed_reasoning: &mut String,
+    text_delta: &str,
+    reasoning_delta: Option<&str>,
+    frozen_byte_offset: &mut usize,
+    markdown_blocks_parsed: &mut usize,
 ) -> f64 {
     let t0 = Instant::now();
-    committed_content.push_str(pending_batch);
-    // Simulate lightweight per-frame UI state accounting (newline & code-fence scan on batch).
-    let batch_newlines = pending_batch.bytes().filter(|&b| b == b'\n').count();
-    *line_count_acc = line_count_acc.wrapping_add(batch_newlines + 1);
-    pending_batch.clear();
+    if let Some(reasoning) = reasoning_delta {
+        committed_reasoning.push_str(reasoning);
+    }
+    if !text_delta.is_empty() {
+        committed_content.push_str(text_delta);
+        let active_slice = committed_content.get(*frozen_byte_offset..).unwrap_or("");
+        let (rel_frozen, active_tail) = split_frozen_and_tail(active_slice);
+        if rel_frozen > 0 {
+            let newly_frozen = active_slice.get(..rel_frozen).unwrap_or("");
+            let frozen_blocks = split_markdown_blocks(newly_frozen);
+            *markdown_blocks_parsed += frozen_blocks.len();
+            *frozen_byte_offset += rel_frozen;
+            std::hint::black_box(&frozen_blocks);
+        }
+        let tail_blocks = split_markdown_blocks(active_tail);
+        *markdown_blocks_parsed += tail_blocks.len();
+        std::hint::black_box(&tail_blocks);
+    }
     std::hint::black_box(committed_content.len());
     t0.elapsed().as_secs_f64() * 1_000.0
 }
@@ -1130,5 +1446,54 @@ mod tests {
                 "[DONE]".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn burst_jitter_schedule_is_deterministic_monotonic_and_groups_intra_burst_tokens() {
+        let a = compute_token_emit_offsets(200, 80.0, 3, 0.35, DEFAULT_SEED, "shale-mock-alpha");
+        let b = compute_token_emit_offsets(200, 80.0, 3, 0.35, DEFAULT_SEED, "shale-mock-alpha");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 200);
+        assert_eq!(a[0], Duration::ZERO);
+
+        let mut intra_burst_pairs = 0usize;
+        for w in a.windows(2) {
+            assert!(w[1] >= w[0], "schedule must be monotonic");
+            if w[1].saturating_sub(w[0]) < Duration::from_millis(4) {
+                intra_burst_pairs += 1;
+            }
+        }
+        assert!(
+            intra_burst_pairs >= 80,
+            "expected multi-token bursts (< 4ms intra-burst gap) for 8ms coalescing, got {intra_burst_pairs}"
+        );
+
+        // Average rate across 200 tokens at 80 tok/s should stay near 2.5 seconds.
+        let total_secs = a.last().copied().unwrap_or(Duration::ZERO).as_secs_f64();
+        assert!(
+            (2.0..=3.0).contains(&total_secs),
+            "expected ~2.5s total duration at 80 tok/s, got {total_secs:.3}s"
+        );
+    }
+
+    #[test]
+    fn parses_mock_fault_injection_flags() {
+        assert_eq!(
+            MockFaultInjection::parse("none").expect("none"),
+            MockFaultInjection::None
+        );
+        assert_eq!(
+            MockFaultInjection::parse("http-429").expect("429"),
+            MockFaultInjection::Http429
+        );
+        assert_eq!(
+            MockFaultInjection::parse("http-500").expect("500"),
+            MockFaultInjection::Http500
+        );
+        assert_eq!(
+            MockFaultInjection::parse("truncate-after=12").expect("truncate"),
+            MockFaultInjection::TruncateAfter { after_tokens: 12 }
+        );
+        assert!(MockFaultInjection::parse("bogus").is_err());
     }
 }

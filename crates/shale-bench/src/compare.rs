@@ -2,15 +2,21 @@
 //!
 //! Implements `shale-bench compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv`:
 //! - Discloses full host hardware, OS/kernel, CPU, RAM, GPU/display, and exact binary metadata
-//! - Executes `N` cold launches per app with isolated profile directories (or `--warm-profile`)
-//! - Walks the entire child-process tree (`/proc/<pid>/stat` PPID graph on Linux summing both
-//!   `VmRSS` and `smaps_rollup` `Pss`; `ps -eo pid=,ppid=,rss=` on macOS) across main, renderer,
-//!   GPU, and utility processes
+//! - Executes `N` cold launches per app with cross-platform isolated temporary profile directories
+//!   (`HOME`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `--db` for Shale, `--user-data-dir`
+//!   for Electron apps) or `--warm-profile`
+//! - Measures first-frame readiness honestly via `SHALE_BENCH_READY_FILE` or throttled native window
+//!   mapping checks (X11 `_NET_WM_PID`, macOS System Events, Windows `MainWindowHandle`), marking
+//!   unverified timeouts explicitly as `None` / `signal=unverified-timeout` rather than fabricating a
+//!   fallback timer
+//! - Walks the entire child-process tree (Linux `/proc`, macOS `ps`, Windows CIM `Win32_Process`)
+//!   across main, renderer, GPU, and utility processes
 //! - Computes `p50` (median), `p95`, `min`, and `max`, and writes the exact 13-column CSV schema.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -21,7 +27,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::hardware::{HardwareInfo, sample_process_tree_memory, terminate_process_tree};
+use crate::hardware::{
+    HardwareInfo, collect_process_tree_pids, sample_process_tree_memory, terminate_process_tree,
+};
 use crate::stats::{SummaryStats, csv_escape};
 
 /// Exact 13-column CSV header mandated for cross-application desktop comparisons.
@@ -109,7 +117,9 @@ pub struct CompareRunRow {
     pub app: String,
     pub version: String,
     pub run_index: usize,
-    pub startup_ms: f64,
+    /// Verified first-frame startup latency in ms (`None` if no verified readiness signal arrived
+    /// before `startup_timeout_ms`, never fabricated from a process-alive fallback).
+    pub startup_ms: Option<f64>,
     pub tree_rss_kb: u64,
     pub tree_pss_kb: Option<u64>,
     pub process_count: usize,
@@ -120,7 +130,9 @@ pub struct CompareRunRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppComparisonSummary {
     pub info: ResolvedAppInfo,
-    pub startup_ms: SummaryStats,
+    pub runs: usize,
+    pub verified_startup_runs: usize,
+    pub startup_ms: Option<SummaryStats>,
     pub tree_rss_kb: SummaryStats,
     pub tree_pss_kb: Option<SummaryStats>,
     pub process_count: SummaryStats,
@@ -134,6 +146,87 @@ pub struct CompareReport {
     pub summaries: Vec<AppComparisonSummary>,
     pub rows: Vec<CompareRunRow>,
     pub skipped_apps: Vec<(String, String)>,
+}
+
+/// Isolated launch arguments and environment overrides constructed for a single comparison run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedLaunchSpec {
+    pub args: Vec<String>,
+    pub envs: Vec<(String, PathBuf)>,
+    pub ready_file: PathBuf,
+    pub home_dir: PathBuf,
+    pub cfg_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub user_data_dir: PathBuf,
+}
+
+/// Builds cross-platform isolated directories, environment variables, and app-specific profile flags
+/// (`--db` for Shale, `--user-data-dir` for Electron apps) for a comparison run.
+#[must_use]
+pub fn build_isolated_launch_spec(
+    app: &ResolvedAppInfo,
+    profile_root: &Path,
+    run_index: usize,
+) -> IsolatedLaunchSpec {
+    let home_dir = profile_root.join("home");
+    let cfg_dir = profile_root.join("config");
+    let data_dir = profile_root.join("data");
+    let cache_dir = profile_root.join("cache");
+    let user_data_dir = profile_root.join("electron-user-data");
+    let ready_file = profile_root.join(format!("ready_run_{run_index}.flag"));
+
+    let mut args = Vec::with_capacity(app.extra_args.len() + 2);
+    let lower_name = app.name.to_ascii_lowercase();
+
+    if lower_name == "shale" {
+        let has_db_arg = app
+            .extra_args
+            .iter()
+            .any(|a| a == "--db" || a.starts_with("--db="));
+        if !has_db_arg {
+            args.push("--db".to_owned());
+            args.push(data_dir.join("shale.db").to_string_lossy().into_owned());
+        }
+    } else if is_electron_target(&lower_name) {
+        let has_user_data_dir = app
+            .extra_args
+            .iter()
+            .any(|a| a == "--user-data-dir" || a.starts_with("--user-data-dir="));
+        if !has_user_data_dir {
+            args.push(format!("--user-data-dir={}", user_data_dir.display()));
+        }
+    }
+    args.extend(app.extra_args.iter().cloned());
+
+    let envs = vec![
+        ("HOME".to_owned(), home_dir.clone()),
+        ("XDG_CONFIG_HOME".to_owned(), cfg_dir.clone()),
+        ("XDG_DATA_HOME".to_owned(), data_dir.clone()),
+        ("XDG_CACHE_HOME".to_owned(), cache_dir.clone()),
+        ("APPDATA".to_owned(), cfg_dir.clone()),
+        ("LOCALAPPDATA".to_owned(), data_dir.clone()),
+        ("USERPROFILE".to_owned(), home_dir.clone()),
+        ("SHALE_BENCH_READY_FILE".to_owned(), ready_file.clone()),
+    ];
+
+    IsolatedLaunchSpec {
+        args,
+        envs,
+        ready_file,
+        home_dir,
+        cfg_dir,
+        data_dir,
+        cache_dir,
+        user_data_dir,
+    }
+}
+
+fn is_electron_target(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "cherry-studio" | "cherrystudio" | "chatbox" | "electron" | "chatgpt" | "claude"
+    )
 }
 
 /// Executes the multi-run cross-application comparison protocol.
@@ -184,10 +277,11 @@ pub fn run_comparison(config: &CompareConfig) -> Result<CompareReport> {
                 None
             };
 
+            let fallback_temp = std::env::temp_dir();
             let profile_root = match (&shared_warm_dir, &cold_dir) {
                 (Some(w), _) => w.path(),
                 (_, Some(c)) => c.path(),
-                _ => Path::new("/tmp"),
+                _ => fallback_temp.as_path(),
             };
 
             let row = execute_single_app_run(
@@ -200,7 +294,9 @@ pub fn run_comparison(config: &CompareConfig) -> Result<CompareReport> {
                 config.startup_timeout_ms,
             )?;
 
-            startup_samples.push(row.startup_ms);
+            if let Some(ms) = row.startup_ms {
+                startup_samples.push(ms);
+            }
             rss_samples.push(row.tree_rss_kb as f64);
             if let Some(pss) = row.tree_pss_kb {
                 pss_samples.push(pss as f64);
@@ -209,12 +305,16 @@ pub fn run_comparison(config: &CompareConfig) -> Result<CompareReport> {
             rows.push(row);
         }
 
+        let startup_stats =
+            (!startup_samples.is_empty()).then(|| SummaryStats::from_samples(&startup_samples));
         let tree_pss_stats =
             (!pss_samples.is_empty()).then(|| SummaryStats::from_samples(&pss_samples));
 
         summaries.push(AppComparisonSummary {
             info: app_info,
-            startup_ms: SummaryStats::from_samples(&startup_samples),
+            runs: config.runs,
+            verified_startup_runs: startup_samples.len(),
+            startup_ms: startup_stats,
             tree_rss_kb: SummaryStats::from_samples(&rss_samples),
             tree_pss_kb: tree_pss_stats,
             process_count: SummaryStats::from_samples(&proc_samples),
@@ -230,6 +330,13 @@ pub fn run_comparison(config: &CompareConfig) -> Result<CompareReport> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowProbeOutcome {
+    Mapped(&'static str),
+    NotMapped,
+    Unavailable,
+}
+
 fn execute_single_app_run(
     hardware: &HardwareInfo,
     app: &ResolvedAppInfo,
@@ -239,25 +346,24 @@ fn execute_single_app_run(
     settle_ms: u64,
     startup_timeout_ms: u64,
 ) -> Result<CompareRunRow> {
-    let cfg_dir = profile_root.join("config");
-    let data_dir = profile_root.join("data");
-    let cache_dir = profile_root.join("cache");
-    let _ = fs::create_dir_all(&cfg_dir);
-    let _ = fs::create_dir_all(&data_dir);
-    let _ = fs::create_dir_all(&cache_dir);
-
-    let ready_file = profile_root.join(format!("ready_run_{run_index}.flag"));
-    let _ = fs::remove_file(&ready_file);
+    let launch = build_isolated_launch_spec(app, profile_root, run_index);
+    let _ = fs::create_dir_all(&launch.home_dir);
+    let _ = fs::create_dir_all(launch.home_dir.join("Library").join("Application Support"));
+    let _ = fs::create_dir_all(launch.home_dir.join("Library").join("Caches"));
+    let _ = fs::create_dir_all(&launch.cfg_dir);
+    let _ = fs::create_dir_all(&launch.data_dir);
+    let _ = fs::create_dir_all(&launch.cache_dir);
+    let _ = fs::create_dir_all(&launch.user_data_dir);
+    let _ = fs::remove_file(&launch.ready_file);
 
     let mut cmd = Command::new(&app.binary_path);
-    cmd.args(&app.extra_args)
+    cmd.args(&launch.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("XDG_CONFIG_HOME", &cfg_dir)
-        .env("XDG_DATA_HOME", &data_dir)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env("SHALE_BENCH_READY_FILE", &ready_file);
+        .stderr(Stdio::null());
+    for (key, value) in &launch.envs {
+        cmd.env(key, value);
+    }
 
     let timestamp_utc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t0 = Instant::now();
@@ -271,12 +377,21 @@ fn execute_single_app_run(
     let root_pid = child.id();
 
     let timeout = Duration::from_millis(startup_timeout_ms.max(20));
-    let fallback_live_threshold = Duration::from_millis(settle_ms.clamp(6, 50));
+    let ready_only = ready_file_expected(&app.extra_args);
+    let window_probe_interval = if cfg!(target_os = "windows") {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(25)
+    };
+    let mut next_window_probe = t0 + window_probe_interval;
+    let mut window_probe_enabled = !ready_only && native_window_probe_possible();
+
     let mut startup_ms: Option<f64> = None;
-    let mut readiness_signal = "process-tree-live";
+    let mut readiness_signal = "unverified-timeout";
 
     while t0.elapsed() < timeout {
-        if ready_file.exists() {
+        // Fast syscall-only check: zero subprocess spawning while polling SHALE_BENCH_READY_FILE.
+        if launch.ready_file.exists() {
             startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
             readiness_signal = "ready-file-signal";
             break;
@@ -294,24 +409,25 @@ fn execute_single_app_run(
             );
         }
 
-        let snap = sample_process_tree_memory(root_pid);
-        if snap.process_count > 0 && snap.tree_rss_kb > 0 {
-            if check_x11_window_mapped(&snap.pids) {
-                startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
-                readiness_signal = "x11-window-mapped";
-                break;
-            }
-            if t0.elapsed() >= fallback_live_threshold && !ready_file_expected(&app.extra_args) {
-                startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
-                readiness_signal = "process-tree-live";
-                break;
+        let now = Instant::now();
+        if window_probe_enabled && now >= next_window_probe {
+            match check_native_window_mapped(root_pid) {
+                WindowProbeOutcome::Mapped(signal) => {
+                    startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
+                    readiness_signal = signal;
+                    break;
+                }
+                WindowProbeOutcome::NotMapped => {
+                    next_window_probe = Instant::now() + window_probe_interval;
+                }
+                WindowProbeOutcome::Unavailable => {
+                    window_probe_enabled = false;
+                }
             }
         }
 
         thread::sleep(Duration::from_millis(2));
     }
-
-    let recorded_startup_ms = startup_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1_000.0);
 
     // Wait for idle settle so child/renderer/GPU helper processes reach steady-state RSS.
     if settle_ms > 0 {
@@ -356,7 +472,7 @@ fn execute_single_app_run(
         app: app.name.clone(),
         version: app.version.clone(),
         run_index,
-        startup_ms: recorded_startup_ms,
+        startup_ms,
         tree_rss_kb: tree_mem.tree_rss_kb,
         tree_pss_kb: tree_mem.tree_pss_kb,
         process_count: tree_mem.process_count,
@@ -370,25 +486,53 @@ fn ready_file_expected(extra_args: &[String]) -> bool {
         .any(|a| a.contains("SHALE_BENCH_READY_FILE"))
 }
 
-fn check_x11_window_mapped(pids: &[u32]) -> bool {
-    // Fast best-effort X11 check only when an X server is active and `xprop` is available.
-    if std::env::var_os("DISPLAY").is_none() || pids.is_empty() {
-        return false;
+fn native_window_probe_possible() -> bool {
+    if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        true
+    } else {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
     }
-    let Ok(out) = Command::new("xprop")
+}
+
+fn check_native_window_mapped(root_pid: u32) -> WindowProbeOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        let pids = collect_process_tree_pids(root_pid);
+        check_macos_window_mapped(&pids)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let pids = collect_process_tree_pids(root_pid);
+        check_windows_hwnd_mapped(&pids)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let pids = collect_process_tree_pids(root_pid);
+        check_x11_window_mapped(&pids)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn check_x11_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
+    if std::env::var_os("DISPLAY").is_none() || pids.is_empty() {
+        return WindowProbeOutcome::Unavailable;
+    }
+    let out = match Command::new("xprop")
         .args(["-root", "_NET_CLIENT_LIST"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    else {
-        return false;
+    {
+        Ok(o) => o,
+        Err(err) if err.kind() == ErrorKind::NotFound => return WindowProbeOutcome::Unavailable,
+        Err(_) => return WindowProbeOutcome::NotMapped,
     };
     if !out.status.success() {
-        return false;
+        return WindowProbeOutcome::NotMapped;
     }
     let listing = String::from_utf8_lossy(&out.stdout);
     let Some((_, ids_part)) = listing.split_once('#') else {
-        return false;
+        return WindowProbeOutcome::NotMapped;
     };
     for win_id in ids_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let Ok(win_out) = Command::new("xprop")
@@ -407,10 +551,89 @@ fn check_x11_window_mapped(pids: &[u32]) -> bool {
             && let Ok(win_pid) = pid_str.trim().parse::<u32>()
             && pids.contains(&win_pid)
         {
-            return true;
+            return WindowProbeOutcome::Mapped("x11-window-mapped");
         }
     }
-    false
+    WindowProbeOutcome::NotMapped
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
+    if pids.is_empty() {
+        return WindowProbeOutcome::NotMapped;
+    }
+    let script = "tell application \"System Events\" to get unix id of (every process whose (count of windows) > 0)";
+    let out = match Command::new("osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) if err.kind() == ErrorKind::NotFound => return WindowProbeOutcome::Unavailable,
+        Err(_) => return WindowProbeOutcome::NotMapped,
+    };
+    if !out.status.success() {
+        return WindowProbeOutcome::NotMapped;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for token in text.split([',', '\n', '\r', ' ']) {
+        if let Ok(win_pid) = token.trim().parse::<u32>()
+            && pids.contains(&win_pid)
+        {
+            return WindowProbeOutcome::Mapped("macos-window-mapped");
+        }
+    }
+    WindowProbeOutcome::NotMapped
+}
+
+#[cfg(target_os = "windows")]
+fn check_windows_hwnd_mapped(pids: &[u32]) -> WindowProbeOutcome {
+    if pids.is_empty() {
+        return WindowProbeOutcome::NotMapped;
+    }
+    let pid_list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "@(Get-Process -Id {pid_list} -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne [IntPtr]::Zero }}).Count"
+    );
+    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+    let out = match Command::new("powershell")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) if err.kind() == ErrorKind::NotFound => match Command::new("pwsh")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(e2) if e2.kind() == ErrorKind::NotFound => {
+                return WindowProbeOutcome::Unavailable;
+            }
+            Err(_) => return WindowProbeOutcome::NotMapped,
+        },
+        Err(_) => return WindowProbeOutcome::NotMapped,
+    };
+    if !out.status.success() {
+        return WindowProbeOutcome::NotMapped;
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    if count > 0 {
+        WindowProbeOutcome::Mapped("windows-hwnd-mapped")
+    } else {
+        WindowProbeOutcome::NotMapped
+    }
 }
 
 fn resolve_app_binary(spec: &AppTargetSpec) -> Option<ResolvedAppInfo> {
@@ -430,6 +653,36 @@ fn resolve_app_binary(spec: &AppTargetSpec) -> Option<ResolvedAppInfo> {
 }
 
 fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
+    let target_dir = std::env::var("CARGO_TARGET_DIR").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let program_files = std::env::var("ProgramFiles").ok();
+    let mut paths = candidate_paths_for_platform(
+        spec,
+        target_dir.as_deref(),
+        local_app_data.as_deref(),
+        program_files.as_deref(),
+        std::env::consts::EXE_SUFFIX,
+    );
+
+    if spec.binary_override.is_none()
+        && let Some(in_path) = search_in_path(&spec.name)
+    {
+        paths.push(in_path);
+    }
+
+    paths
+}
+
+/// Builds deterministic binary discovery candidates for a given platform executable suffix and
+/// environment roots (pure helper so Windows `.exe` discovery can be unit-tested on any host).
+#[must_use]
+pub fn candidate_paths_for_platform(
+    spec: &AppTargetSpec,
+    cargo_target_dir: Option<&str>,
+    local_app_data: Option<&str>,
+    program_files: Option<&str>,
+    exe_suffix: &str,
+) -> Vec<PathBuf> {
     if let Some(ref explicit) = spec.binary_override {
         return vec![explicit.clone()];
     }
@@ -439,13 +692,23 @@ fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
 
     match lower.as_str() {
         "shale" => {
-            if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let shale_bin = format!("shale{exe_suffix}");
+            let shale_app_bin = format!("shale-app{exe_suffix}");
+            if let Some(target_dir) = cargo_target_dir {
                 let base = PathBuf::from(target_dir);
-                paths.push(base.join("release/shale"));
-                paths.push(base.join("release/shale-app"));
+                paths.push(base.join("release").join(&shale_bin));
+                paths.push(base.join("release").join(&shale_app_bin));
             }
-            paths.push(PathBuf::from("target/release/shale"));
-            paths.push(PathBuf::from("target/release/shale-app"));
+            paths.push(PathBuf::from("target").join("release").join(&shale_bin));
+            paths.push(PathBuf::from("target").join("release").join(&shale_app_bin));
+            if let Some(local) = local_app_data {
+                let base = PathBuf::from(local);
+                paths.push(base.join("Programs").join("Shale").join(&shale_bin));
+                paths.push(base.join("Shale").join(&shale_bin));
+            }
+            if let Some(pf) = program_files {
+                paths.push(PathBuf::from(pf).join("Shale").join(&shale_bin));
+            }
             paths.push(PathBuf::from(
                 "/Applications/Shale.app/Contents/MacOS/shale",
             ));
@@ -453,6 +716,19 @@ fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
             paths.push(PathBuf::from("/usr/bin/shale"));
         }
         "cherry-studio" | "cherrystudio" => {
+            if let Some(local) = local_app_data {
+                let base = PathBuf::from(local);
+                paths.push(
+                    base.join("Programs")
+                        .join("Cherry Studio")
+                        .join(format!("Cherry Studio{exe_suffix}")),
+                );
+                paths.push(
+                    base.join("Programs")
+                        .join("cherry-studio")
+                        .join(format!("Cherry Studio{exe_suffix}")),
+                );
+            }
             paths.push(PathBuf::from(
                 "/Applications/Cherry Studio.app/Contents/MacOS/Cherry Studio",
             ));
@@ -461,6 +737,19 @@ fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
             paths.push(PathBuf::from("/usr/local/bin/cherry-studio"));
         }
         "chatbox" => {
+            if let Some(local) = local_app_data {
+                let base = PathBuf::from(local);
+                paths.push(
+                    base.join("Programs")
+                        .join("Chatbox")
+                        .join(format!("Chatbox{exe_suffix}")),
+                );
+                paths.push(
+                    base.join("Programs")
+                        .join("xyz.chatboxapp.app")
+                        .join(format!("Chatbox{exe_suffix}")),
+                );
+            }
             paths.push(PathBuf::from(
                 "/Applications/Chatbox.app/Contents/MacOS/Chatbox",
             ));
@@ -470,11 +759,10 @@ fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
         }
         _ => {
             paths.push(PathBuf::from(&spec.name));
+            if !exe_suffix.is_empty() && !spec.name.ends_with(exe_suffix) {
+                paths.push(PathBuf::from(format!("{}{exe_suffix}", spec.name)));
+            }
         }
-    }
-
-    if let Some(in_path) = search_in_path(&spec.name) {
-        paths.push(in_path);
     }
 
     paths
@@ -482,10 +770,17 @@ fn candidate_paths_for(spec: &AppTargetSpec) -> Vec<PathBuf> {
 
 fn search_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
     for dir in std::env::split_paths(&path_var) {
         let full = dir.join(bin_name);
         if full.is_file() {
             return Some(full);
+        }
+        if !exe_suffix.is_empty() && !bin_name.ends_with(exe_suffix) {
+            let with_ext = dir.join(format!("{bin_name}{exe_suffix}"));
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
         }
     }
     None
@@ -522,6 +817,9 @@ pub fn format_compare_csv(report: &CompareReport) -> String {
     csv.push('\n');
 
     for r in &report.rows {
+        let startup_str = r
+            .startup_ms
+            .map_or_else(String::new, |ms| format!("{ms:.3}"));
         let pss_str = r.tree_pss_kb.map_or_else(String::new, |v| v.to_string());
         let cols = [
             csv_escape(&r.timestamp_utc),
@@ -532,7 +830,7 @@ pub fn format_compare_csv(report: &CompareReport) -> String {
             csv_escape(&r.app),
             csv_escape(&r.version),
             r.run_index.to_string(),
-            format!("{:.3}", r.startup_ms),
+            startup_str,
             r.tree_rss_kb.to_string(),
             pss_str,
             r.process_count.to_string(),
@@ -588,6 +886,10 @@ pub fn format_compare_markdown(report: &CompareReport) -> String {
         md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
 
         for s in &report.summaries {
+            let (startup_p50_col, startup_p95_col) = match s.startup_ms {
+                Some(st) => (format!("{:.2}", st.p50), format!("{:.2}", st.p95)),
+                None => ("unverified".to_owned(), "unverified".to_owned()),
+            };
             let rss_p50_mib = s.tree_rss_kb.p50 / 1_024.0;
             let rss_p95_mib = s.tree_rss_kb.p95 / 1_024.0;
             let pss_col = s
@@ -595,11 +897,11 @@ pub fn format_compare_markdown(report: &CompareReport) -> String {
                 .map_or_else(|| "n/a".to_owned(), |p| format!("{:.2}", p.p50 / 1_024.0));
             let _ = writeln!(
                 md,
-                "| **{}** | {} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.0} |",
+                "| **{}** | {} | {} | {} | {:.2} | {:.2} | {} | {:.0} |",
                 s.info.name,
-                s.startup_ms.count,
-                s.startup_ms.p50,
-                s.startup_ms.p95,
+                s.runs,
+                startup_p50_col,
+                startup_p95_col,
                 rss_p50_mib,
                 rss_p95_mib,
                 pss_col,
@@ -640,5 +942,95 @@ pub fn apply_target_overrides(
         if let Some(existing) = specs.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
             existing.extra_args.extend(args.iter().cloned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_paths_include_windows_exe_and_localappdata() {
+        let shale = AppTargetSpec::parse_token("shale");
+        let paths = candidate_paths_for_platform(
+            &shale,
+            Some("C:\\src\\target"),
+            Some("C:\\Users\\dev\\AppData\\Local"),
+            Some("C:\\Program Files"),
+            ".exe",
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.ends_with(Path::new("release").join("shale.exe")))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| { p.ends_with(Path::new("Programs").join("Shale").join("shale.exe")) })
+        );
+
+        let cherry = AppTargetSpec::parse_token("cherry-studio");
+        let cherry_paths = candidate_paths_for_platform(
+            &cherry,
+            None,
+            Some("C:\\Users\\dev\\AppData\\Local"),
+            None,
+            ".exe",
+        );
+        assert!(cherry_paths.iter().any(|p| {
+            p.ends_with(
+                Path::new("Programs")
+                    .join("Cherry Studio")
+                    .join("Cherry Studio.exe"),
+            )
+        }));
+    }
+
+    #[test]
+    fn isolated_launch_spec_sets_cross_platform_envs_and_app_profile_flags() {
+        let root = Path::new("isolated_profile_root");
+        let shale_info = ResolvedAppInfo {
+            name: "shale".to_owned(),
+            binary_path: PathBuf::from("shale"),
+            binary_size_bytes: 1_024,
+            version: "shale 0.1.0".to_owned(),
+            extra_args: Vec::new(),
+        };
+        let shale_spec = build_isolated_launch_spec(&shale_info, root, 1);
+        assert!(shale_spec.args.iter().any(|a| a == "--db"));
+        assert!(
+            shale_spec
+                .envs
+                .iter()
+                .any(|(k, v)| k == "LOCALAPPDATA" && v == &root.join("data"))
+        );
+        assert!(
+            shale_spec
+                .envs
+                .iter()
+                .any(|(k, v)| k == "HOME" && v == &root.join("home"))
+        );
+        assert!(
+            shale_spec
+                .envs
+                .iter()
+                .any(|(k, v)| k == "APPDATA" && v == &root.join("config"))
+        );
+
+        let cherry_info = ResolvedAppInfo {
+            name: "cherry-studio".to_owned(),
+            binary_path: PathBuf::from("cherry-studio"),
+            binary_size_bytes: 1_024,
+            version: "local-binary".to_owned(),
+            extra_args: Vec::new(),
+        };
+        let cherry_spec = build_isolated_launch_spec(&cherry_info, root, 2);
+        assert!(
+            cherry_spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("--user-data-dir="))
+        );
     }
 }

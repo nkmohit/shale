@@ -14,11 +14,13 @@ pub mod stats;
 pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 pub use compare::{
     AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CompareConfig, CompareReport,
-    CompareRunRow, format_compare_csv, format_compare_markdown, run_comparison,
+    CompareRunRow, IsolatedLaunchSpec, build_isolated_launch_spec, candidate_paths_for_platform,
+    format_compare_csv, format_compare_markdown, run_comparison,
 };
 pub use hardware::{
-    HardwareInfo, ProcessTreeMemory, read_self_pss_kb, read_self_rss_kb,
-    sample_process_tree_memory, terminate_process_tree,
+    HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, collect_process_tree_pids,
+    parse_windows_hardware_kv, parse_windows_process_table, parse_windows_working_set_kb,
+    read_self_pss_kb, read_self_rss_kb, sample_process_tree_memory, terminate_process_tree,
 };
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
@@ -26,15 +28,20 @@ pub use knowledge::{
     generate_knowledge_corpus, run_knowledge_gate,
 };
 pub use mock_server::{
-    ArenaColumnStreamResult, ArenaThroughputReport, IncrementalSseParser, MOCK_ARENA_MODELS,
-    MockServerConfig, MockServerHandle, consume_arena_streams, expected_response_tokens,
+    ArenaColumnStreamResult, ArenaThroughputReport, DEFAULT_BURST_SIZE, DEFAULT_JITTER_RATIO,
+    IncrementalSseParser, MOCK_ARENA_MODELS, MockFaultInjection, MockServerConfig,
+    MockServerHandle, compute_token_emit_offsets, consume_arena_streams, expected_response_tokens,
     run_standalone_mock_server, spawn_mock_server,
 };
-pub use runner::{CiRunConfig, CiSuiteReport, format_ci_csv, format_ci_markdown, run_ci_suite};
+pub use runner::{
+    CiRunConfig, CiSuiteReport, WorkingSetProbeResult, format_ci_csv, format_ci_markdown,
+    release_binary_candidates, run_ci_suite, run_working_set_probe,
+};
 pub use seed::{
     BranchingTreeFixture, DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, DeterministicRng,
     PortableSeedCorpus, SeedConfig, SeedPreset, SeededConversation, execute_fts5_search,
     export_chatgpt_json, export_portable_json, generate_corpus, generate_single_branching_tree,
-    init_sqlite_schema, open_configured_sqlite, sanitize_fts5_query, seed_sqlite_database,
+    init_sqlite_schema, open_configured_sqlite, open_shale_store, sanitize_fts5_query,
+    seed_sqlite_database,
 };
 pub use stats::{SummaryStats, csv_escape, percentile_sorted};

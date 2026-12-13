@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use shale_bench::{
-    AppTargetSpec, CiRunConfig, CompareConfig, DEFAULT_SEED, MockServerConfig, SeedConfig,
-    SeedPreset, compare::apply_target_overrides, export_chatgpt_json, export_portable_json,
-    format_ci_csv, format_ci_markdown, format_compare_csv, format_compare_markdown, run_ci_suite,
-    run_comparison, run_standalone_mock_server, seed_sqlite_database,
+    AppTargetSpec, CiRunConfig, CompareConfig, DEFAULT_SEED, MockFaultInjection, MockServerConfig,
+    SeedConfig, SeedPreset, compare::apply_target_overrides, export_chatgpt_json,
+    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
+    format_compare_markdown, run_ci_suite, run_comparison, run_standalone_mock_server,
+    run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -42,6 +43,7 @@ async fn main() -> Result<()> {
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
+        "working-set-probe" => cmd_working_set_probe(&args[1..]),
         other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
     }
 }
@@ -369,6 +371,22 @@ async fn cmd_mock_server(args: &[String]) -> Result<()> {
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
+            "--burst-size" => {
+                cfg.burst_size = parse_next_usize(args, &mut i, "--burst-size")?.max(1);
+            }
+            "--jitter" => {
+                cfg.jitter_ratio = parse_next_f64(args, &mut i, "--jitter")?.clamp(0.0, 0.85);
+            }
+            "--emit-reasoning" => {
+                cfg.emit_reasoning = true;
+            }
+            "--emit-tool-calls" => {
+                cfg.emit_tool_calls = true;
+            }
+            "--fault" => {
+                let raw = next_arg(args, &mut i, "--fault")?;
+                cfg.fault_injection = MockFaultInjection::parse(raw)?;
+            }
             unknown => bail!("unknown flag '{unknown}' for `shale-bench mock-server`"),
         }
         i += 1;
@@ -376,6 +394,27 @@ async fn cmd_mock_server(args: &[String]) -> Result<()> {
 
     cfg.bind_addr = SocketAddr::new(host, port);
     run_standalone_mock_server(cfg).await
+}
+
+fn cmd_working_set_probe(args: &[String]) -> Result<()> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db_path = Some(PathBuf::from(next_arg(args, &mut i, "--db")?));
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench working-set-probe`"),
+        }
+        i += 1;
+    }
+
+    let path = db_path.context("missing required `--db <PATH>` for `working-set-probe`")?;
+    let probe = run_working_set_probe(&path)?;
+    let encoded =
+        serde_json::to_string(&probe).context("failed to serialize working-set probe JSON")?;
+    println!("{encoded}");
+    Ok(())
 }
 
 fn cmd_compare(args: &[String]) -> Result<()> {
@@ -578,9 +617,14 @@ fn print_mock_server_help() {
 OPTIONS:
     --host <IP>         Bind IP address [default: 127.0.0.1]
     --port <PORT>       Bind TCP port [default: 11499]
-    --tps <RATE>        Streamed tokens per second per request [default: 80]
+    --tps <RATE>        Average streamed tokens per second per request [default: 80]
     --ttft-ms <MS>      Time-to-first-token latency in milliseconds [default: 120]
     --tokens <N>        Default tokens streamed per response [default: 200]
+    --burst-size <N>    Max tokens grouped per realistic decode burst [default: 3]
+    --jitter <RATIO>    Deterministic inter-burst jitter ratio 0.0..0.85 [default: 0.35]
+    --emit-reasoning    Emit delta.reasoning_content chunks before visible tokens
+    --emit-tool-calls   Emit incremental delta.tool_calls fragments before completion
+    --fault <MODE>      Fault injection: none | http-429 | http-500 | truncate-after=N
     --seed <U64>        Deterministic seed"
     );
 }

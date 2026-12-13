@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use shale_core::ConversationTree;
 use tempfile::TempDir;
@@ -21,8 +22,8 @@ use crate::mock_server::{
     spawn_mock_server,
 };
 use crate::seed::{
-    DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, SeedConfig, execute_fts5_search, generate_corpus,
-    generate_single_branching_tree, open_configured_sqlite, seed_sqlite_database,
+    DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, SeedConfig, generate_single_branching_tree,
+    open_shale_store, seed_sqlite_database,
 };
 use crate::stats::{SummaryStats, csv_escape};
 
@@ -102,6 +103,16 @@ impl CiRunConfig {
     }
 }
 
+/// Output captured by [`run_working_set_probe`] (typically inside a clean isolated child process).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingSetProbeResult {
+    pub rss_before_kb: u64,
+    pub rss_after_kb: u64,
+    pub pss_after_kb: Option<u64>,
+    pub loaded_chats: usize,
+    pub loaded_messages: usize,
+}
+
 /// Complete report returned by [`run_ci_suite`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CiSuiteReport {
@@ -132,15 +143,15 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     gates.push(gate_load);
     gates.push(gate_switch);
 
-    // Gate 2: SQLite WAL + FTS5 full-text search across 100k (or configured) seeded messages.
+    // Gate 2: SQLite WAL + FTS5 full-text search via `shale_store::Store::search_messages`.
     let gate_fts = bench_sqlite_fts5(config)?;
     gates.push(gate_fts);
 
-    // Gate 3: Loaded working-set RSS (50 chats × 500 messages = 25,000 messages in memory).
+    // Gate 3: Loaded working-set RSS in an isolated process loading from `shale_store::Store`.
     let gate_rss = bench_working_set_rss(config)?;
     gates.push(gate_rss);
 
-    // Gate 4: 4-way parallel Arena SSE streaming throughput (80 tok/s × 4 = 320 tok/s, 8ms coalescer).
+    // Gate 4: 4-way parallel Arena SSE streaming throughput via `shale-providers` + `shale-core::markdown`.
     let (gate_arena, arena_detail) = bench_arena_parallel_sse(config).await?;
     gates.push(gate_arena);
 
@@ -165,6 +176,47 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
         knowledge_detail,
         budgets: config.budgets,
         desktop_budgets: config.desktop_budgets,
+    })
+}
+
+/// Loads every conversation summary and full [`ConversationTree`] from `db_path` via
+/// [`shale_store::Store`] and records before/after resident memory in KiB.
+///
+/// Invoked inside a fresh child process (`shale-bench working-set-probe --db <path>`) by
+/// Gate 3 so allocator/mmap pages from earlier benchmark gates never contaminate the delta.
+pub fn run_working_set_probe(db_path: &Path) -> Result<WorkingSetProbeResult> {
+    let rss_before_kb = read_self_rss_kb().unwrap_or(0);
+    let store = open_shale_store(db_path)?;
+
+    let summaries = store
+        .list_conversations()
+        .context("working-set probe failed to list conversations from shale-store")?;
+    let mut loaded_trees = Vec::with_capacity(summaries.len());
+    for summary in &summaries {
+        let tree = store.load_tree(summary.id).with_context(|| {
+            format!(
+                "working-set probe failed to load ConversationTree {} from shale-store",
+                summary.id
+            )
+        })?;
+        loaded_trees.push(tree);
+    }
+
+    let loaded_chats = loaded_trees.len();
+    let loaded_messages: usize = loaded_trees.iter().map(ConversationTree::len).sum();
+    let rss_after_kb = read_self_rss_kb().unwrap_or(0);
+    let pss_after_kb = read_self_pss_kb();
+
+    std::hint::black_box(&loaded_trees);
+    std::hint::black_box(&summaries);
+    std::hint::black_box(&store);
+
+    Ok(WorkingSetProbeResult {
+        rss_before_kb,
+        rss_after_kb,
+        pss_after_kb,
+        loaded_chats,
+        loaded_messages,
     })
 }
 
@@ -314,21 +366,26 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
     let (conv_count, msg_count) = seed_sqlite_database(seed_cfg, &db_path)?;
     let seed_secs = seed_start.elapsed().as_secs_f64();
 
-    let conn = open_configured_sqlite(&db_path)?;
+    // Benchmark the real `shale_store::Store::search_messages` query path.
+    let store = open_shale_store(&db_path)?;
 
     // 5 warmup queries
     for &q in DEFAULT_FTS5_BENCH_QUERIES.iter().take(5) {
-        let hits = execute_fts5_search(&conn, q, 50)?;
+        let (hits, _) = store
+            .search_messages(q, 50)
+            .with_context(|| format!("warmup Store::search_messages failed for '{q}'"))?;
         std::hint::black_box(hits.len());
     }
 
-    // 50 measured diverse queries (`bm25` + `snippet()`, `LIMIT 50`)
+    // 50 measured diverse queries via `shale_store::Store::search_messages` (`LIMIT 50`)
     let mut query_samples_ms = Vec::with_capacity(DEFAULT_FTS5_BENCH_QUERIES.len());
     let mut total_hits = 0usize;
 
     for &q in DEFAULT_FTS5_BENCH_QUERIES {
         let t0 = Instant::now();
-        let hits = execute_fts5_search(&conn, q, 50)?;
+        let (hits, _) = store
+            .search_messages(q, 50)
+            .with_context(|| format!("measured Store::search_messages failed for '{q}'"))?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         total_hits += hits.len();
         std::hint::black_box(hits);
@@ -337,7 +394,7 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
 
     let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len())
         + fs::metadata(temp_dir.path().join("shale_fts5_bench.sqlite-wal")).map_or(0, |m| m.len());
-    let db_mb = (db_bytes as f64) / (1024.0 * 1024.0);
+    let db_mib = (db_bytes as f64) / (1_024.0 * 1_024.0);
 
     let stats = SummaryStats::from_samples(&query_samples_ms);
     let status = if total_hits > 0 {
@@ -350,7 +407,7 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
         gate_id: "gate2_sqlite_fts5".to_owned(),
         title: "SQLite FTS5 Search".to_owned(),
         workload: format!(
-            "{msg_count} messages ({conv_count} chats × {}), 50 `bm25`+`snippet` queries (`LIMIT 50`)",
+            "{msg_count} messages ({conv_count} chats × {}), 50 `Store::search_messages` queries (`LIMIT 50`)",
             config.fts_messages_per_chat
         ),
         unit: "ms".to_owned(),
@@ -359,17 +416,16 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
         stats: Some(stats),
         status,
         notes: format!(
-            "{total_hits} ranked hits across 50 queries; DB size {db_mb:.1} MiB (seeded in {seed_secs:.2}s, WAL + porter unicode61)"
+            "{total_hits} ranked hits across 50 `shale-store` queries; DB size {db_mib:.1} MiB (seeded in {seed_secs:.2}s, WAL + porter unicode61)"
         ),
     })
 }
 
 fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
     let total_ws_messages = config.working_set_chats * config.working_set_messages_per_chat;
-    let rss_before_kb = read_self_rss_kb().unwrap_or(0);
 
     let temp_dir =
-        TempDir::new().context("failed to create temp directory for working-set SQLite handle")?;
+        TempDir::new().context("failed to create temp directory for working-set SQLite DB")?;
     let db_path = temp_dir.path().join("shale_working_set.sqlite");
     let ws_cfg = SeedConfig::custom(
         config.seed ^ 0xABCD_0025,
@@ -377,36 +433,32 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
         config.working_set_messages_per_chat,
     );
 
-    // Keep an active SQLite WAL connection open alongside all in-memory trees + sidebar summaries.
+    // Seed the database and close all parent handles before probing in an isolated child process.
     let _ = seed_sqlite_database(ws_cfg, &db_path)?;
-    let open_conn = open_configured_sqlite(&db_path)?;
-    let corpus = generate_corpus(ws_cfg)?;
 
-    let mut summaries = Vec::with_capacity(corpus.conversations.len());
-    let mut loaded_trees = Vec::with_capacity(corpus.conversations.len());
-    for seeded in corpus.conversations {
-        summaries.push(seeded.summary());
-        loaded_trees.push(seeded.into_tree()?);
-    }
+    let (probe, isolation_label) = match resolve_working_set_probe_binary() {
+        Some(probe_bin) => (
+            spawn_isolated_working_set_probe(&probe_bin, &db_path)?,
+            "isolated child process",
+        ),
+        None => (
+            run_working_set_probe(&db_path)?,
+            "in-process fallback (probe binary unavailable)",
+        ),
+    };
 
-    // Hold all 50 ConversationTrees, summaries, and SQLite connection live across RSS read.
-    let loaded_msg_count: usize = loaded_trees.iter().map(ConversationTree::len).sum();
-    let rss_after_kb = read_self_rss_kb().unwrap_or(0);
-    let pss_after_kb = read_self_pss_kb();
-
-    std::hint::black_box(&loaded_trees);
-    std::hint::black_box(&summaries);
-    std::hint::black_box(&open_conn);
-
-    let rss_after_mb = (rss_after_kb as f64) / 1_024.0;
-    let delta_mb = (rss_after_kb.saturating_sub(rss_before_kb) as f64) / 1_024.0;
-    let pss_note = pss_after_kb.map_or_else(
+    let rss_after_mib = (probe.rss_after_kb as f64) / 1_024.0;
+    let delta_mib = (probe.rss_after_kb.saturating_sub(probe.rss_before_kb) as f64) / 1_024.0;
+    let pss_note = probe.pss_after_kb.map_or_else(
         || "PSS n/a on platform".to_owned(),
         |pss_kb| format!("PSS {:.1} MiB", (pss_kb as f64) / 1_024.0),
     );
 
-    let status = if rss_after_kb > 0 && loaded_msg_count == total_ws_messages {
-        GateMeasurement::evaluate_upper_bound(rss_after_mb, config.budgets.working_set_rss_max_mb)
+    let status = if probe.rss_after_kb > 0
+        && probe.loaded_messages == total_ws_messages
+        && probe.loaded_chats == config.working_set_chats
+    {
+        GateMeasurement::evaluate_upper_bound(rss_after_mib, config.budgets.working_set_rss_max_mib)
     } else {
         GateStatus::Fail
     };
@@ -415,18 +467,92 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
         gate_id: "gate3_working_set_rss".to_owned(),
         title: "Working-Set Memory RSS".to_owned(),
         workload: format!(
-            "{} chats × {} messages = {loaded_msg_count} loaded nodes + summaries + WAL handle",
-            loaded_trees.len(),
-            config.working_set_messages_per_chat
+            "{} chats × {} messages = {} loaded `shale-store` trees + summaries + WAL handle",
+            probe.loaded_chats, config.working_set_messages_per_chat, probe.loaded_messages
         ),
         unit: "MiB".to_owned(),
-        budget_label: format!("< {:.0} MB", config.budgets.working_set_rss_max_mb),
-        budget_limit: config.budgets.working_set_rss_max_mb,
-        stats: Some(SummaryStats::single(rss_after_mb)),
+        budget_label: format!("< {:.0} MiB", config.budgets.working_set_rss_max_mib),
+        budget_limit: config.budgets.working_set_rss_max_mib,
+        stats: Some(SummaryStats::single(rss_after_mib)),
         status,
         notes: format!(
-            "VmRSS {rss_after_mb:.1} MiB ({pss_note}; working-set delta +{delta_mb:.1} MiB)"
+            "VmRSS {rss_after_mib:.1} MiB ({pss_note}; working-set delta +{delta_mib:.1} MiB; {isolation_label})"
         ),
+    })
+}
+
+fn resolve_working_set_probe_binary() -> Option<PathBuf> {
+    let bin_name = format!("shale-bench{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("shale-bench"))
+        {
+            return Some(exe);
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            if let Some(parent) = dir.parent() {
+                let parent_bin = parent.join(&bin_name);
+                if parent_bin.is_file() {
+                    return Some(parent_bin);
+                }
+            }
+        }
+    }
+
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let candidate = PathBuf::from(target_dir).join(profile).join(&bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let default_candidate = PathBuf::from("target").join(profile).join(&bin_name);
+    default_candidate.is_file().then_some(default_candidate)
+}
+
+fn spawn_isolated_working_set_probe(
+    probe_bin: &Path,
+    db_path: &Path,
+) -> Result<WorkingSetProbeResult> {
+    let output = Command::new(probe_bin)
+        .arg("working-set-probe")
+        .arg("--db")
+        .arg(db_path)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed spawning isolated working-set probe '{}'",
+                probe_bin.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "isolated working-set probe exited with {}: {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .context("isolated working-set probe emitted non-UTF-8 stdout")?;
+    serde_json::from_str::<WorkingSetProbeResult>(stdout.trim()).with_context(|| {
+        format!(
+            "failed to parse working-set probe JSON output: {}",
+            stdout.trim()
+        )
     })
 }
 
@@ -439,6 +565,7 @@ async fn bench_arena_parallel_sse(
         ttft_ms: config.arena_ttft_ms,
         tokens_per_response: config.arena_tokens_per_column,
         seed: config.seed,
+        ..MockServerConfig::default()
     };
 
     let server = spawn_mock_server(mock_cfg).await?;
@@ -465,12 +592,20 @@ async fn bench_arena_parallel_sse(
         let max_expected = ((c.latency.total_ms / 8) as usize).saturating_add(15);
         c.coalesced_flushes > 0 && c.coalesced_flushes <= max_expected
     });
+    // Genuine 8 ms coalescing must merge multi-token bursts so flushes < raw token chunks.
+    let coalescing_effective = report
+        .columns
+        .iter()
+        .all(|c| c.token_chunks_received <= 1 || c.coalesced_flushes < c.token_chunks_received);
+    let markdown_exercised = report.columns.iter().all(|c| c.markdown_blocks_parsed > 0);
 
     let flush_p95 = report.flush_cpu_stats_ms.p95;
     let status = if report.dropped_tokens == 0
         && report.exact_content_match
         && all_usage_accurate
         && coalescing_bounded
+        && coalescing_effective
+        && markdown_exercised
         && flush_p95 <= config.budgets.arena_flush_cpu_p95_ms
     {
         GateStatus::Pass
@@ -484,12 +619,17 @@ async fn bench_arena_parallel_sse(
         .map(|c| c.latency.ttft_ms as f64)
         .sum::<f64>()
         / (report.columns.len() as f64);
+    let reduction_pct = if report.total_tokens_received > 0 {
+        (1.0 - (report.total_flushes as f64) / (report.total_tokens_received as f64)) * 100.0
+    } else {
+        0.0
+    };
 
     let gate = GateMeasurement {
         gate_id: "gate4_arena_4way_sse".to_owned(),
         title: "4-Way Arena Parallel SSE Flush CPU".to_owned(),
         workload: format!(
-            "4 concurrent streams × {:.0} tok/s ({} tokens total, 8 ms frame coalescer)",
+            "4 concurrent `shale-providers` streams × {:.0} tok/s ({} tokens, 8 ms coalescer + incremental Markdown)",
             config.arena_tps, report.expected_total_tokens
         ),
         unit: "ms".to_owned(),
@@ -501,12 +641,13 @@ async fn bench_arena_parallel_sse(
         stats: Some(report.flush_cpu_stats_ms),
         status,
         notes: format!(
-            "{}/{} tokens verified (0 dropped), {:.1} agg tok/s, avg TTFT {:.1} ms, {} coalesced flushes",
+            "{}/{} tokens verified (0 dropped), {:.1} agg tok/s, avg TTFT {:.1} ms, {} coalesced flushes ({reduction_pct:.0}% reduction), {} Markdown blocks parsed",
             report.total_tokens_received,
             report.expected_total_tokens,
             report.aggregate_tokens_per_sec,
             avg_ttft,
-            report.total_flushes
+            report.total_flushes,
+            report.total_markdown_blocks_parsed,
         ),
     };
 
@@ -550,7 +691,7 @@ fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
     GateMeasurement {
         gate_id: "gate5_release_binary_size".to_owned(),
         title: "Stripped Release Binary Size".to_owned(),
-        workload: "`target/release/shale`".to_owned(),
+        workload: format!("`target/release/shale{}`", std::env::consts::EXE_SUFFIX),
         unit: "MB".to_owned(),
         budget_label: format!("< {limit_mb:.1} MB (< 30,000,000 B)"),
         budget_limit: limit_mb,
@@ -560,21 +701,31 @@ fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
     }
 }
 
+/// Builds candidate release binary paths for `shale` / `shale-app` with platform `exe_suffix`.
+#[must_use]
+pub fn release_binary_candidates(cargo_target_dir: Option<&str>, exe_suffix: &str) -> Vec<PathBuf> {
+    let shale_bin = format!("shale{exe_suffix}");
+    let shale_app_bin = format!("shale-app{exe_suffix}");
+    let mut candidates = Vec::new();
+    if let Some(target_dir) = cargo_target_dir {
+        let base = PathBuf::from(target_dir);
+        candidates.push(base.join("release").join(&shale_bin));
+        candidates.push(base.join("release").join(&shale_app_bin));
+    }
+    candidates.push(PathBuf::from("target").join("release").join(&shale_bin));
+    candidates.push(PathBuf::from("target").join("release").join(&shale_app_bin));
+    candidates
+}
+
 fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        let base = PathBuf::from(target_dir);
-        candidates.push(base.join("release/shale"));
-        candidates.push(base.join("release/shale-app"));
-    }
-    candidates.push(PathBuf::from("target/release/shale"));
-    candidates.push(PathBuf::from("target/release/shale-app"));
-
-    candidates.into_iter().find(|p| p.is_file())
+    let target_dir = std::env::var("CARGO_TARGET_DIR").ok();
+    release_binary_candidates(target_dir.as_deref(), std::env::consts::EXE_SUFFIX)
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 // ============================================================================
@@ -640,16 +791,17 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     }
 
     md.push_str("\n## 2. 4-Way Parallel Arena SSE Stream Telemetry\n\n");
-    md.push_str("| Column | Model | Tokens | Coalesced Flushes | TTFT (ms) | Total (ms) | Stream Rate (tok/s) |\n");
-    md.push_str("| :---: | --- | ---: | ---: | ---: | ---: | ---: |\n");
+    md.push_str("| Column | Model | Tokens | Coalesced Flushes | Markdown Blocks | TTFT (ms) | Total (ms) | Stream Rate (tok/s) |\n");
+    md.push_str("| :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for col in &report.arena_detail.columns {
         let _ = writeln!(
             md,
-            "| {} | `{}` | {} | {} | {} | {} | {:.1} |",
+            "| {} | `{}` | {} | {} | {} | {} | {} | {:.1} |",
             col.column_index + 1,
             col.model_id,
             col.token_chunks_received,
             col.coalesced_flushes,
+            col.markdown_blocks_parsed,
             col.latency.ttft_ms,
             col.latency.total_ms,
             col.latency.tokens_per_sec,
@@ -713,8 +865,8 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MB` | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
-        report.desktop_budgets.idle_tree_rss_p50_mb
+        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MiB` | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
+        report.desktop_budgets.idle_tree_rss_p50_mib
     );
     let _ = writeln!(
         md,
@@ -794,4 +946,31 @@ pub fn format_ci_csv(report: &CiSuiteReport) -> String {
     }
 
     csv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_binary_candidates_append_exe_suffix_on_windows() {
+        let win = release_binary_candidates(Some("C:\\build\\target"), ".exe");
+        assert!(
+            win.iter()
+                .any(|p| p.ends_with(Path::new("release").join("shale.exe")))
+        );
+        assert!(
+            win.iter()
+                .any(|p| p.ends_with(Path::new("release").join("shale-app.exe")))
+        );
+
+        let unix = release_binary_candidates(None, "");
+        assert_eq!(
+            unix,
+            vec![
+                PathBuf::from("target").join("release").join("shale"),
+                PathBuf::from("target").join("release").join("shale-app"),
+            ]
+        );
+    }
 }
