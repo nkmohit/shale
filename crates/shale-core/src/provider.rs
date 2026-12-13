@@ -424,12 +424,30 @@ impl Default for ModelParams {
     }
 }
 
-/// Looks up built-in default pricing for major OpenAI, Anthropic, Google, and
-/// open-weights models. Strips provider prefixes such as `"openai/"` or
-/// `"anthropic/"` (common on OpenRouter) before matching.
+/// Looks up built-in default pricing for major OpenAI, Anthropic, Google, DeepSeek,
+/// Mistral, and local open-weights models. Strips provider prefixes such as `"openai/"`
+/// or `"anthropic/"` (common on OpenRouter) before matching, and treats explicit local
+/// provider prefixes (`"ollama/"`, `"lmstudio/"`, `"lm-studio/"`) and local model
+/// families (`llama`, `qwen`, `phi`, `gemma`) as zero-cost.
 #[must_use]
 pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
     let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // Explicit local runtime prefixes are always zero-cost regardless of model tag.
+    if lower.starts_with("ollama/")
+        || lower.starts_with("lmstudio/")
+        || lower.starts_with("lm-studio/")
+        || lower.starts_with("local/")
+        || lower == "ollama"
+        || lower == "lmstudio"
+        || lower == "lm-studio"
+    {
+        return Some(ModelPricing::free());
+    }
+
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
 
     // Order more-specific prefixes before general prefixes.
@@ -444,18 +462,55 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("gpt-4o-mini", ModelPricing::with_cached(0.15, 0.60, 0.075)),
         ("gpt-4o", ModelPricing::with_cached(2.50, 10.00, 1.25)),
         ("o4-mini", ModelPricing::with_cached(1.10, 4.40, 0.275)),
+        ("o3-pro", ModelPricing::new(20.00, 80.00)),
         ("o3-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
         ("o3", ModelPricing::with_cached(2.00, 8.00, 0.50)),
         ("o1-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
         ("o1", ModelPricing::with_cached(15.00, 60.00, 7.50)),
-        // Anthropic
+        // Anthropic (specific minor versions before family prefixes)
+        (
+            "claude-opus-4-5",
+            ModelPricing::with_cached(5.00, 25.00, 0.50),
+        ),
+        (
+            "claude-opus-4.5",
+            ModelPricing::with_cached(5.00, 25.00, 0.50),
+        ),
+        (
+            "claude-opus-4-1",
+            ModelPricing::with_cached(15.00, 75.00, 1.50),
+        ),
+        (
+            "claude-opus-4.1",
+            ModelPricing::with_cached(15.00, 75.00, 1.50),
+        ),
         (
             "claude-opus-4",
             ModelPricing::with_cached(15.00, 75.00, 1.50),
         ),
         (
+            "claude-sonnet-4-5",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-sonnet-4.5",
+            ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
             "claude-sonnet-4",
             ModelPricing::with_cached(3.00, 15.00, 0.30),
+        ),
+        (
+            "claude-haiku-4-5",
+            ModelPricing::with_cached(1.00, 5.00, 0.10),
+        ),
+        (
+            "claude-haiku-4.5",
+            ModelPricing::with_cached(1.00, 5.00, 0.10),
+        ),
+        (
+            "claude-haiku-4",
+            ModelPricing::with_cached(0.80, 4.00, 0.08),
         ),
         (
             "claude-3-7-sonnet",
@@ -479,10 +534,6 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ),
         (
             "claude-3.5-haiku",
-            ModelPricing::with_cached(0.80, 4.00, 0.08),
-        ),
-        (
-            "claude-haiku-4",
             ModelPricing::with_cached(0.80, 4.00, 0.08),
         ),
         // Google Gemini
@@ -511,9 +562,28 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
             "gemini-1.5-flash",
             ModelPricing::with_cached(0.075, 0.30, 0.01875),
         ),
-        // Open-weight hosted models
+        // DeepSeek
         ("deepseek-r1", ModelPricing::with_cached(0.55, 2.19, 0.14)),
+        (
+            "deepseek-reasoner",
+            ModelPricing::with_cached(0.55, 2.19, 0.14),
+        ),
+        ("deepseek-v3", ModelPricing::with_cached(0.27, 1.10, 0.07)),
         ("deepseek-chat", ModelPricing::with_cached(0.27, 1.10, 0.07)),
+        // Mistral
+        ("mistral-large", ModelPricing::new(2.00, 6.00)),
+        ("mistral-medium", ModelPricing::new(0.40, 2.00)),
+        ("mistral-small", ModelPricing::new(0.10, 0.30)),
+        ("codestral", ModelPricing::new(0.30, 0.90)),
+        ("ministral-8b", ModelPricing::new(0.10, 0.10)),
+        ("ministral-3b", ModelPricing::new(0.04, 0.04)),
+        // Free local open-weight model families
+        ("llama", ModelPricing::free()),
+        ("qwen", ModelPricing::free()),
+        ("phi-", ModelPricing::free()),
+        ("phi3", ModelPricing::free()),
+        ("phi4", ModelPricing::free()),
+        ("gemma", ModelPricing::free()),
     ];
 
     for &(prefix, pricing) in TABLE {

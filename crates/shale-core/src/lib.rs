@@ -8,10 +8,12 @@ pub mod arena;
 pub mod error;
 pub mod events;
 pub mod ids;
+pub mod markdown;
 pub mod mcp;
 pub mod preset;
 pub mod provider;
 pub mod theme;
+pub mod tokens;
 pub mod tree;
 
 pub use analytics::{CostSummary, ModelCostBreakdown, SearchHit};
@@ -23,6 +25,9 @@ pub use events::{
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId,
+};
+pub use markdown::{
+    MarkdownBlock, MarkdownBlockKind, split_frozen_and_tail, split_markdown_blocks,
 };
 pub use mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolApprovalState, ToolCallOutput,
@@ -36,11 +41,15 @@ pub use provider::{
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
-    import_zed_theme_json,
+    builtin_community_themes, import_zed_theme_json,
+};
+pub use tokens::{
+    ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MESSAGE_OVERHEAD_TOKENS,
+    estimate_context_usage, estimate_message_tokens, estimate_tokens,
 };
 pub use tree::{
-    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, Message, MessageStatus,
-    Role, SubtreeNode,
+    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
+    MessageStatus, Role, SubtreeNode,
 };
 
 #[cfg(test)]
