@@ -14,11 +14,12 @@
 //! 3. ChatGPT-compatible `conversations.json` archive for cross-app import into
 //!    Shale, Cherry Studio, and Chatbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
@@ -28,6 +29,7 @@ use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, Folder, FolderId, Message,
     MessageId, MessageStatus, ProviderKind, ResponseLatency, Role, SearchHit, TokenUsage,
 };
+use shale_store::{MemorySecretStore, Store};
 use uuid::Uuid;
 
 /// Default 64-bit deterministic seed (`"SHALE_B1"` in ASCII hex).
@@ -1038,6 +1040,13 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
 // Exporters: SQLite WAL + FTS5, Portable Shale JSON, and ChatGPT Export JSON
 // ============================================================================
 
+/// Opens a [`shale_store::Store`] backed by `path` using an in-memory secret store
+/// so migrations, WAL pragmas, and built-in defaults match the Shale desktop application.
+pub fn open_shale_store(path: &Path) -> Result<Store> {
+    Store::open(path, Arc::new(MemorySecretStore::new()))
+        .with_context(|| format!("failed to open shale-store database at {}", path.display()))
+}
+
 /// Opens a SQLite database at `path` and configures Shale's required WAL & safety pragmas.
 pub fn open_configured_sqlite(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)
@@ -1055,158 +1064,53 @@ pub fn open_configured_sqlite(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Initializes Shale's conversations, messages, and FTS5 `porter unicode61` virtual table + sync triggers.
-pub fn init_sqlite_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS folders (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            sort_order INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS conversations (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
-            pinned INTEGER NOT NULL DEFAULT 0,
-            preset_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            active_leaf TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-            parent_id TEXT,
-            role TEXT NOT NULL,
-            content TEXT NOT NULL,
-            reasoning TEXT,
-            model_id TEXT,
-            provider_id TEXT,
-            attachments_json TEXT NOT NULL DEFAULT '[]',
-            tool_calls_json TEXT NOT NULL DEFAULT '[]',
-            usage_json TEXT,
-            latency_json TEXT,
-            status_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
-            ON messages(conversation_id, created_at ASC);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-            content,
-            content='messages',
-            content_rowid='rowid',
-            tokenize='porter unicode61'
-        );
-
-        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-            INSERT INTO messages_fts(rowid, content)
-            VALUES (new.rowid, new.content);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, content)
-            VALUES ('delete', old.rowid, old.content);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, content)
-            VALUES ('delete', old.rowid, old.content);
-            INSERT INTO messages_fts(rowid, content)
-            VALUES (new.rowid, new.content);
-        END;",
-    )
-    .context("failed to initialize Shale SQLite + FTS5 schema")
+/// Applies all versioned `shale-store` SQLite migrations (V1 core tables + 3-column FTS5,
+/// V2 local knowledge base tables) onto `conn`.
+pub fn init_sqlite_schema(conn: &mut Connection) -> Result<()> {
+    shale_store::migrations::run(conn)
+        .context("failed to apply shale-store SQLite + FTS5 migrations")
 }
 
-/// Streams a deterministic dataset directly into a configured SQLite WAL + FTS5 database.
+/// Streams a deterministic dataset directly into a real [`shale_store::Store`] SQLite WAL + FTS5
+/// database so `shale --db <path>` opens it seamlessly without schema drift.
 ///
 /// Returns `(conversation_count, message_count)`.
 pub fn seed_sqlite_database(config: SeedConfig, db_path: &Path) -> Result<(usize, usize)> {
-    let mut conn = open_configured_sqlite(db_path)?;
-    init_sqlite_schema(&conn)?;
+    let store = open_shale_store(db_path)?;
 
-    let folders = generate_folders(config.seed);
-    {
-        let tx = conn.transaction().context("begin folders transaction")?;
-        for folder in &folders {
-            tx.execute(
-                "INSERT OR REPLACE INTO folders (id, name, sort_order) VALUES (?1, ?2, ?3)",
-                params![folder.id.to_string(), folder.name, folder.sort_order],
-            )?;
+    let existing_folders: HashSet<FolderId> = store
+        .list_folders()
+        .context("failed to list existing folders before seeding")?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    for folder in &generate_folders(config.seed) {
+        if !existing_folders.contains(&folder.id) {
+            store
+                .create_folder(folder)
+                .with_context(|| format!("failed to insert seeded folder '{}'", folder.name))?;
         }
-        tx.commit().context("commit folders transaction")?;
     }
 
     let mut total_convs = 0usize;
     let mut total_msgs = 0usize;
 
-    let tx = conn.transaction().context("begin seed batch transaction")?;
-    {
-        let mut insert_conv = tx.prepare(
-            "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        let mut insert_msg = tx.prepare(
-            "INSERT INTO messages (
-                id, conversation_id, parent_id, role, content, reasoning, model_id, provider_id,
-                attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', '[]', ?9, ?10, ?11, ?12)",
-        )?;
+    for_each_seeded_conversation(config, |seeded| {
+        let msg_count = seeded.messages.len();
+        let tree = seeded
+            .into_tree()
+            .context("seeded conversation failed ConversationTree validation")?;
+        store
+            .save_tree(&tree)
+            .context("failed to persist seeded conversation tree via shale-store")?;
+        total_convs += 1;
+        total_msgs += msg_count;
+        Ok(())
+    })?;
 
-        for_each_seeded_conversation(config, |seeded| {
-            let c = &seeded.conversation;
-            insert_conv.execute(params![
-                c.id.to_string(),
-                c.title,
-                c.folder_id.map(|f| f.to_string()),
-                i32::from(c.pinned),
-                c.preset_id.map(|p| p.to_string()),
-                c.created_at.to_rfc3339(),
-                c.updated_at.to_rfc3339(),
-                c.active_leaf.map(|m| m.to_string()),
-            ])?;
-
-            for m in &seeded.messages {
-                let provider_str = m
-                    .provider_id
-                    .map(|p| serde_json::to_string(&p))
-                    .transpose()?;
-                let usage_json = m.usage.map(|u| serde_json::to_string(&u)).transpose()?;
-                let latency_json = m.latency.map(|l| serde_json::to_string(&l)).transpose()?;
-                let status_json = serde_json::to_string(&m.status)?;
-
-                insert_msg.execute(params![
-                    m.id.to_string(),
-                    m.conversation_id.to_string(),
-                    m.parent_id.map(|p| p.to_string()),
-                    m.role.to_string(),
-                    m.content,
-                    m.reasoning,
-                    m.model_id,
-                    provider_str,
-                    usage_json,
-                    latency_json,
-                    status_json,
-                    m.created_at.to_rfc3339(),
-                ])?;
-            }
-
-            total_convs += 1;
-            total_msgs += seeded.messages.len();
-            Ok(())
-        })?;
-    }
-    tx.commit().context("commit seeded SQLite database")?;
-
-    conn.execute(
-        "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
-        [],
-    )
-    .context("optimize FTS5 index after bulk seed")?;
+    store
+        .optimize_fts()
+        .context("failed to optimize messages_fts index after bulk seed")?;
 
     Ok((total_convs, total_msgs))
 }
@@ -1265,8 +1169,9 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     (!clauses.is_empty()).then(|| clauses.join(" "))
 }
 
-/// Executes a ranked FTS5 top-N query (`ORDER BY rank LIMIT ?2`) and builds highlighted
-/// excerpts for only the winning rows, mapping results into [`SearchHit`].
+/// Executes a ranked FTS5 top-N query (`ORDER BY rank LIMIT ?2`) directly against the
+/// `shale-store` schema (`messages.seq`, `i64` microsecond `created_at`) and maps rows into
+/// [`SearchHit`].
 pub fn execute_fts5_search(
     conn: &Connection,
     raw_query: &str,
@@ -1303,7 +1208,7 @@ pub fn execute_fts5_search(
             m.role,
             m.created_at
          FROM top_hits t
-         JOIN messages m ON m.rowid = t.fts_rowid
+         JOIN messages m ON m.seq = t.fts_rowid
          JOIN conversations c ON c.id = m.conversation_id
          ORDER BY t.fts_rank ASC",
     )?;
@@ -1317,7 +1222,7 @@ pub fn execute_fts5_search(
         let msg_id_s: String = row.get(2)?;
         let content: String = row.get(3)?;
         let role_s: String = row.get(4)?;
-        let created_s: String = row.get(5)?;
+        let created_us: i64 = row.get(5)?;
 
         let snippet = format_excerpt(&content, &highlight_terms, 16);
         let conversation_id = ConversationId::parse_str(&conv_id_s)
@@ -1330,9 +1235,7 @@ pub fn execute_fts5_search(
             "tool" => Role::Tool,
             _ => Role::User,
         };
-        let created_at = DateTime::parse_from_rfc3339(&created_s)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_default();
+        let created_at = DateTime::from_timestamp_micros(created_us).unwrap_or_default();
 
         hits.push(SearchHit {
             conversation_id,

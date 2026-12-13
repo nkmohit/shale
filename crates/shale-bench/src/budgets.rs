@@ -17,8 +17,9 @@ pub struct CiBudgets {
     pub tree_switch_d1000_p50_ms: f64,
     /// Maximum median (`p50`) SQLite FTS5 query time in ms over 100,000 messages.
     pub fts5_100k_p50_ms: f64,
-    /// Maximum process `VmRSS` in MB with 50 chats × 500 messages (25,000 messages) loaded.
-    pub working_set_rss_max_mb: f64,
+    /// Maximum process `VmRSS` in MiB (`1 MiB = 1,024 KiB`) with 50 chats × 500 messages (25,000 messages) loaded.
+    #[serde(alias = "working_set_rss_max_mb")]
+    pub working_set_rss_max_mib: f64,
     /// Maximum per-flush CPU accumulator overhead in ms during 4-way 80 tok/s Arena streaming.
     pub arena_flush_cpu_p95_ms: f64,
     /// Maximum stripped release binary size in bytes (`< 30_000_000` bytes / `< 30 MB`).
@@ -34,7 +35,7 @@ impl Default for CiBudgets {
             tree_load_10k_target_ms: 10.0,
             tree_switch_d1000_p50_ms: 1.0,
             fts5_100k_p50_ms: 50.0,
-            working_set_rss_max_mb: 250.0,
+            working_set_rss_max_mib: 250.0,
             arena_flush_cpu_p95_ms: 2.0,
             release_binary_max_bytes: 30_000_000,
             knowledge_1k_p50_ms: 200.0,
@@ -47,8 +48,9 @@ impl Default for CiBudgets {
 pub struct DesktopBudgets {
     /// Cold launch to first mapped window (`p50 < 150 ms`).
     pub cold_start_p50_ms: f64,
-    /// Idle full process-tree memory footprint (`p50 < 50 MB`).
-    pub idle_tree_rss_p50_mb: f64,
+    /// Idle full process-tree memory footprint (`p50 < 50 MiB`).
+    #[serde(alias = "idle_tree_rss_p50_mb")]
+    pub idle_tree_rss_p50_mib: f64,
     /// 10,000-message virtualized GPU scroll frame time (`p50 < 8.3 ms` / 120 FPS).
     pub scroll_frame_p50_ms: f64,
     /// 10,000-message virtualized GPU scroll p95 frame time (`p95 < 12.0 ms`).
@@ -59,7 +61,7 @@ impl Default for DesktopBudgets {
     fn default() -> Self {
         Self {
             cold_start_p50_ms: 150.0,
-            idle_tree_rss_p50_mb: 50.0,
+            idle_tree_rss_p50_mib: 50.0,
             scroll_frame_p50_ms: 8.3,
             scroll_frame_p95_ms: 12.0,
         }

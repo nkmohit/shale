@@ -7306,6 +7306,7 @@ dependencies = [
  "shale-store",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

@@ -1,13 +1,16 @@
 //! Host hardware disclosure and full child-process tree RSS/PSS sampling.
 //!
 //! Supports Linux `/proc` inspection (`VmRSS` + `smaps_rollup` `Pss` across
-//! arbitrary child process trees) and macOS/Unix `ps` fallbacks.
+//! arbitrary child process trees), macOS/Unix `ps` fallbacks, and Windows
+//! PowerShell/CIM working-set inspection + `taskkill /T /F /PID` teardown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+#[cfg(not(target_os = "windows"))]
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
+#[cfg(not(target_os = "windows"))]
 use std::time::Duration;
 
 use chrono::Utc;
@@ -22,6 +25,7 @@ pub struct HardwareInfo {
     pub arch: String,
     pub cpu_model: String,
     pub logical_cores: usize,
+    /// Total installed physical RAM in MiB (`bytes / 1_048_576`).
     pub total_ram_mb: u64,
     pub gpu_and_display: String,
     pub rustc_version: String,
@@ -29,7 +33,7 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
-    /// Collects real hardware, OS, display/Vulkan ICD, and Rust compiler metadata from the host.
+    /// Collects real hardware, OS, display/GPU, and Rust compiler metadata from the host.
     #[must_use]
     pub fn detect() -> Self {
         let timestamp_utc = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -37,11 +41,35 @@ impl HardwareInfo {
         let logical_cores = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let os = detect_os_name();
-        let kernel = detect_kernel_version();
-        let cpu_model = detect_cpu_model();
-        let total_ram_mb = detect_total_ram_mb();
-        let gpu_and_display = detect_gpu_and_display();
+
+        #[cfg(target_os = "windows")]
+        let (os, kernel, cpu_model, total_ram_mb, gpu_and_display) = {
+            let win = detect_windows_hardware();
+            (
+                win.os.unwrap_or_else(|| "Windows".to_owned()),
+                win.kernel.unwrap_or_else(|| "Windows NT".to_owned()),
+                win.cpu_model
+                    .or_else(|| {
+                        std::env::var("PROCESSOR_IDENTIFIER")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| format!("{arch} CPU")),
+                win.total_ram_mib,
+                win.gpu_and_display
+                    .unwrap_or_else(|| "DirectX / DWM (Windows)".to_owned()),
+            )
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (os, kernel, cpu_model, total_ram_mb, gpu_and_display) = (
+            detect_os_name(),
+            detect_kernel_version(),
+            detect_cpu_model(),
+            detect_total_ram_mb(),
+            detect_gpu_and_display(),
+        );
+
         let rustc_version = run_command_trimmed("rustc", &["--version"])
             .unwrap_or_else(|| "rustc (unknown)".to_owned());
         let build_profile = if cfg!(debug_assertions) {
@@ -76,7 +104,7 @@ impl HardwareInfo {
 pub struct ProcessTreeMemory {
     /// Root PID of the inspected process tree.
     pub root_pid: u32,
-    /// Sum of resident set size (`VmRSS` / `rss`) in KiB across all processes in the tree.
+    /// Sum of resident set size (`VmRSS` / `rss` / Windows `WorkingSetSize`) in KiB across the tree.
     pub tree_rss_kb: u64,
     /// Sum of proportional set size (`Pss` from `/proc/<pid>/smaps_rollup`) in KiB when supported.
     pub tree_pss_kb: Option<u64>,
@@ -86,17 +114,34 @@ pub struct ProcessTreeMemory {
     pub pids: Vec<u32>,
 }
 
-/// Reads the current benchmark process's own `VmRSS` in KiB.
+/// Parsed fields returned by a single-shot Windows CIM hardware disclosure query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsHardwareFields {
+    pub os: Option<String>,
+    pub kernel: Option<String>,
+    pub cpu_model: Option<String>,
+    pub total_ram_mib: u64,
+    pub gpu_and_display: Option<String>,
+}
+
+/// Reads the current benchmark process's own resident set size (`VmRSS` / `WorkingSet64`) in KiB.
 #[must_use]
 pub fn read_self_rss_kb() -> Option<u64> {
-    if let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(rss) = parse_status_vm_rss_kb(&status)
+    #[cfg(target_os = "windows")]
     {
-        return Some(rss);
+        sample_windows_self_rss_kb(std::process::id())
     }
-    let pid_str = std::process::id().to_string();
-    let out = run_command_trimmed("ps", &["-o", "rss=", "-p", &pid_str])?;
-    out.trim().parse::<u64>().ok()
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status")
+            && let Some(rss) = parse_status_vm_rss_kb(&status)
+        {
+            return Some(rss);
+        }
+        let pid_str = std::process::id().to_string();
+        let out = run_command_trimmed("ps", &["-o", "rss=", "-p", &pid_str])?;
+        out.trim().parse::<u64>().ok()
+    }
 }
 
 /// Reads the current benchmark process's own `Pss` in KiB on Linux via `/proc/self/smaps_rollup`.
@@ -106,21 +151,54 @@ pub fn read_self_pss_kb() -> Option<u64> {
     parse_smaps_pss_kb(&smaps)
 }
 
-/// Walks the entire child-process tree rooted at `root_pid` and sums `VmRSS` (and `PSS` on Linux).
+/// Walks the entire child-process tree rooted at `root_pid` and sums resident memory in KiB
+/// (plus Linux `PSS` when available).
 #[must_use]
 pub fn sample_process_tree_memory(root_pid: u32) -> ProcessTreeMemory {
-    if Path::new("/proc").is_dir()
-        && let Some(sample) = sample_linux_proc_tree(root_pid)
+    #[cfg(target_os = "windows")]
     {
-        return sample;
+        sample_windows_cim_tree(root_pid).unwrap_or(ProcessTreeMemory {
+            root_pid,
+            tree_rss_kb: 0,
+            tree_pss_kb: None,
+            process_count: 0,
+            pids: Vec::new(),
+        })
     }
-    sample_ps_fallback_tree(root_pid).unwrap_or(ProcessTreeMemory {
-        root_pid,
-        tree_rss_kb: 0,
-        tree_pss_kb: None,
-        process_count: 0,
-        pids: Vec::new(),
-    })
+    #[cfg(not(target_os = "windows"))]
+    {
+        if Path::new("/proc").is_dir()
+            && let Some(sample) = sample_linux_proc_tree(root_pid)
+        {
+            return sample;
+        }
+        sample_ps_fallback_tree(root_pid).unwrap_or(ProcessTreeMemory {
+            root_pid,
+            tree_rss_kb: 0,
+            tree_pss_kb: None,
+            process_count: 0,
+            pids: Vec::new(),
+        })
+    }
+}
+
+/// Collects live PIDs in the process tree rooted at `root_pid` without reading per-process
+/// memory maps (`status`/`smaps_rollup`), suitable for low-overhead window-mapping checks.
+#[must_use]
+pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        sample_windows_cim_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if Path::new("/proc").is_dir()
+            && let Some(pids) = collect_linux_proc_tree_pids(root_pid)
+        {
+            return pids;
+        }
+        sample_ps_fallback_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+    }
 }
 
 /// Parses `(pid, ppid)` from Linux `/proc/<pid>/stat` contents.
@@ -189,6 +267,66 @@ pub fn parse_ps_table(ps_output: &str) -> Vec<(u32, u32, u64)> {
     rows
 }
 
+/// Parses a Windows `WorkingSet64` byte count string into KiB (`bytes / 1024`).
+#[must_use]
+pub fn parse_windows_working_set_kb(raw: &str) -> Option<u64> {
+    let token = raw.split_whitespace().next()?;
+    let bytes = token.parse::<u64>().ok()?;
+    (bytes > 0).then_some((bytes / 1_024).max(1))
+}
+
+/// Parses whitespace-delimited Windows CIM `Win32_Process` rows (`ProcessId ParentProcessId WorkingSetSizeBytes`)
+/// into `(pid, ppid, rss_kb)` tuples.
+#[must_use]
+pub fn parse_windows_process_table(cim_output: &str) -> Vec<(u32, u32, u64)> {
+    let mut rows = Vec::new();
+    for line in cim_output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(bytes_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(ws_bytes)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            bytes_s.parse::<u64>(),
+        ) {
+            rows.push((pid, ppid, ws_bytes / 1_024));
+        }
+    }
+    rows
+}
+
+/// Parses key=value lines emitted by the single-shot Windows CIM hardware disclosure query.
+#[must_use]
+pub fn parse_windows_hardware_kv(output: &str) -> WindowsHardwareFields {
+    let mut fields = WindowsHardwareFields::default();
+    for line in output.lines() {
+        let Some((key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "OS" => fields.os = Some(val.to_owned()),
+            "KERNEL" => fields.kernel = Some(val.to_owned()),
+            "CPU" => fields.cpu_model = Some(val.to_owned()),
+            "RAM_BYTES" => {
+                if let Ok(bytes) = val.parse::<u64>() {
+                    fields.total_ram_mib = bytes / (1_024 * 1_024);
+                }
+            }
+            "GPU" => {
+                fields.gpu_and_display = Some(format!("{val} (DirectX / DWM)"));
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
 /// Collects `root_pid` and all transitive descendants in breadth-first order.
 #[must_use]
 pub fn collect_descendant_pids(
@@ -221,36 +359,142 @@ pub fn collect_descendant_pids(
     ordered
 }
 
-/// Terminates an entire process tree (children first, then root) using `SIGTERM` followed by `SIGKILL`.
+/// Terminates an entire process tree (children and root).
+///
+/// - On Windows: executes `taskkill /T /F /PID <root_pid>` and cleans up any remaining descendants.
+/// - On Unix: signals descendants in reverse BFS order with `SIGTERM`, waits up to 300 ms,
+///   then issues `SIGKILL` to survivors.
 pub fn terminate_process_tree(root_pid: u32) {
-    let snapshot = sample_process_tree_memory(root_pid);
-    if snapshot.pids.is_empty() {
-        return;
+    #[cfg(target_os = "windows")]
+    {
+        let snapshot = sample_process_tree_memory(root_pid);
+        let root_str = root_pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &root_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        // Ensure any previously-observed descendants that detached before root exit are also gone.
+        for &pid in snapshot.pids.iter().rev() {
+            if pid == root_pid {
+                continue;
+            }
+            let pid_str = pid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
-    // Signal children in reverse BFS order (leaves first, root last).
-    for &pid in snapshot.pids.iter().rev() {
-        let pid_s = pid.to_string();
-        let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
-    }
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(300);
-    while std::time::Instant::now() < deadline {
-        let remaining = sample_process_tree_memory(root_pid);
-        if remaining.pids.is_empty() {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let snapshot = sample_process_tree_memory(root_pid);
+        if snapshot.pids.is_empty() {
             return;
         }
-        thread::sleep(Duration::from_millis(20));
-    }
 
-    let remaining = sample_process_tree_memory(root_pid);
-    for &pid in remaining.pids.iter().rev() {
-        let pid_s = pid.to_string();
-        let _ = Command::new("kill").args(["-KILL", &pid_s]).status();
+        // Signal children in reverse BFS order (leaves first, root last).
+        for &pid in snapshot.pids.iter().rev() {
+            let pid_s = pid.to_string();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid_s])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            let remaining = sample_process_tree_memory(root_pid);
+            if remaining.pids.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let remaining = sample_process_tree_memory(root_pid);
+        for &pid in remaining.pids.iter().rev() {
+            let pid_s = pid.to_string();
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid_s])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
-fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
+#[cfg(target_os = "windows")]
+fn run_windows_powershell(script: &str) -> Option<String> {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    run_command_trimmed("powershell", &args).or_else(|| run_command_trimmed("pwsh", &args))
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_self_rss_kb(pid: u32) -> Option<u64> {
+    let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).WorkingSet64");
+    let out = run_windows_powershell(&script)?;
+    parse_windows_working_set_kb(&out)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_cim_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
+    let script = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)\" }";
+    let output = run_windows_powershell(script)?;
+    let rows = parse_windows_process_table(&output);
+
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
+    for (pid, ppid, rss_kb) in rows {
+        live_pids.insert(pid);
+        rss_by_pid.insert(pid, rss_kb);
+        children_map.entry(ppid).or_default().push(pid);
+    }
+
+    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    let tree_rss_kb = pids
+        .iter()
+        .filter_map(|pid| rss_by_pid.get(pid).copied())
+        .fold(0u64, u64::saturating_add);
+
+    Some(ProcessTreeMemory {
+        root_pid,
+        tree_rss_kb,
+        tree_pss_kb: None,
+        process_count: pids.len(),
+        pids,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_hardware() -> WindowsHardwareFields {
+    let script = concat!(
+        "$os = Get-CimInstance Win32_OperatingSystem; ",
+        "$cs = Get-CimInstance Win32_ComputerSystem; ",
+        "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; ",
+        "$gpus = (Get-CimInstance Win32_VideoController | Where-Object { $_.Name } | ForEach-Object { $_.Name.Trim() }) -join ', '; ",
+        "Write-Output \"OS=$($os.Caption)\"; ",
+        "Write-Output \"KERNEL=Windows NT $($os.Version) (Build $($os.BuildNumber))\"; ",
+        "Write-Output \"CPU=$($cpu.Name)\"; ",
+        "Write-Output \"RAM_BYTES=$($cs.TotalPhysicalMemory)\"; ",
+        "Write-Output \"GPU=$gpus\""
+    );
+    run_windows_powershell(script)
+        .map(|out| parse_windows_hardware_kv(&out))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_linux_proc_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     let entries = fs::read_dir("/proc").ok()?;
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut live_pids: HashSet<u32> = HashSet::new();
@@ -273,7 +517,12 @@ fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
         }
     }
 
-    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    Some(collect_descendant_pids(root_pid, &children_map, &live_pids))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
+    let pids = collect_linux_proc_tree_pids(root_pid)?;
     if pids.is_empty() {
         return Some(ProcessTreeMemory {
             root_pid,
@@ -316,6 +565,7 @@ fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
     let output = run_command_trimmed("ps", &["-eo", "pid=,ppid=,rss="])?;
     let rows = parse_ps_table(&output);
@@ -344,6 +594,7 @@ fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_os_name() -> String {
     if let Ok(os_release) = fs::read_to_string("/etc/os-release") {
         for line in os_release.lines() {
@@ -360,10 +611,12 @@ fn detect_os_name() -> String {
     std::env::consts::OS.to_owned()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_kernel_version() -> String {
     run_command_trimmed("uname", &["-sr"]).unwrap_or_else(|| std::env::consts::OS.to_owned())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_cpu_model() -> String {
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         for line in cpuinfo.lines() {
@@ -386,6 +639,7 @@ fn detect_cpu_model() -> String {
     format!("{} CPU", std::env::consts::ARCH)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_total_ram_mb() -> u64 {
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
@@ -406,6 +660,7 @@ fn detect_total_ram_mb() -> u64 {
     0
 }
 
+#[cfg(not(target_os = "windows"))]
 fn detect_gpu_and_display() -> String {
     let mut parts = Vec::new();
 
@@ -442,7 +697,12 @@ fn detect_gpu_and_display() -> String {
 }
 
 fn run_command_trimmed(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -487,5 +747,58 @@ mod tests {
 
         let tree = collect_descendant_pids(100, &children, &live);
         assert_eq!(tree, vec![100, 101, 102, 103, 104, 105]);
+    }
+
+    #[test]
+    fn parses_windows_cim_process_table_and_working_set() {
+        assert_eq!(
+            parse_windows_working_set_kb("  35651584 \r\n"),
+            Some(34_816)
+        );
+        assert_eq!(parse_windows_working_set_kb("0"), None);
+
+        let cim = "\
+400 100 16777216\r\n\
+401 400 8388608\r\n\
+402 400 4194304\r\n\
+999 1 1048576\r\n";
+        let rows = parse_windows_process_table(cim);
+        assert_eq!(
+            rows,
+            vec![
+                (400, 100, 16_384),
+                (401, 400, 8_192),
+                (402, 400, 4_096),
+                (999, 1, 1_024),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_windows_hardware_kv_disclosure() {
+        let output = "\
+OS=Microsoft Windows Server 2022 Datacenter\r\n\
+KERNEL=Windows NT 10.0.20348 (Build 20348)\r\n\
+CPU=AMD EPYC 7763 64-Core Processor\r\n\
+RAM_BYTES=17179869184\r\n\
+GPU=Microsoft Hyper-V Video\r\n";
+        let hw = parse_windows_hardware_kv(output);
+        assert_eq!(
+            hw.os.as_deref(),
+            Some("Microsoft Windows Server 2022 Datacenter")
+        );
+        assert_eq!(
+            hw.kernel.as_deref(),
+            Some("Windows NT 10.0.20348 (Build 20348)")
+        );
+        assert_eq!(
+            hw.cpu_model.as_deref(),
+            Some("AMD EPYC 7763 64-Core Processor")
+        );
+        assert_eq!(hw.total_ram_mib, 16_384);
+        assert_eq!(
+            hw.gpu_and_display.as_deref(),
+            Some("Microsoft Hyper-V Video (DirectX / DWM)")
+        );
     }
 }

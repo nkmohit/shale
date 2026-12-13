@@ -351,7 +351,7 @@ const DOMAINS: &[KnowledgeDomain] = &[
         mitigation: "Drain stderr asynchronously into a fixed ring buffer, enforce per-tool execution deadlines, and send SIGTERM before escalating to process-group cleanup.",
     },
     KnowledgeDomain {
-        slug: "keychain_secrets",
+        slug: "keychain_vault",
         title: "OS Keychain Secret Isolation and Log Redaction",
         subsystem: "security-vault",
         rust_type: "KeychainVaultAdapter",

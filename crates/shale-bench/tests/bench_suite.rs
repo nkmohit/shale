@@ -1,26 +1,35 @@
 //! End-to-end integration tests for `shale-bench`:
-//! - Deterministic seed corpus generation & SQLite FTS5 / JSON / ChatGPT exports
+//! - Deterministic seed corpus generation & `shale-store` SQLite FTS5 / JSON / ChatGPT exports
 //! - 10,000-node branching `ConversationTree` load & depth-1,000 `switch_sibling`
-//! - OpenAI-compatible `axum` mock SSE server & 4-way Arena 8 ms frame coalescer
-//! - Multi-process child-tree `VmRSS` + `smaps_rollup` `PSS` summation & CSV schema
-//! - Deterministic CI benchmark suite runner & Markdown/CSV report generation
+//! - OpenAI-compatible `axum` mock SSE server, burst/jitter 8 ms coalescing, reasoning/tool_calls,
+//!   fault injection, and real `shale-providers` + `shale-core::markdown` Arena pipeline
+//! - Multi-process child-tree `VmRSS` + `smaps_rollup` `PSS` summation, honest cold-start
+//!   verification (no ~50 ms fallback), and exact 13-column CSV schema
+//! - Deterministic 7-gate CI benchmark suite runner & Markdown/CSV report generation
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use serde_json::Value;
 use shale_bench::{
     AppTargetSpec, COMPARE_CSV_HEADER, CiRunConfig, CompareConfig, DEFAULT_KNOWLEDGE_BENCH_QUERIES,
     DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_SEED, GateStatus, KnowledgeBenchConfig, MOCK_ARENA_MODELS,
-    MockServerConfig, PortableSeedCorpus, SeedConfig, consume_arena_streams, execute_fts5_search,
-    export_chatgpt_json, export_portable_json, format_ci_csv, format_ci_markdown,
-    format_compare_csv, format_compare_markdown, generate_knowledge_corpus,
-    generate_single_branching_tree, open_configured_sqlite, run_ci_suite, run_comparison,
-    run_knowledge_gate, seed_sqlite_database, spawn_mock_server,
+    MockFaultInjection, MockServerConfig, PortableSeedCorpus, SeedConfig, consume_arena_streams,
+    execute_fts5_search, export_chatgpt_json, export_portable_json, format_ci_csv,
+    format_ci_markdown, format_compare_csv, format_compare_markdown, generate_knowledge_corpus,
+    generate_single_branching_tree, open_configured_sqlite, read_self_rss_kb, run_ci_suite,
+    run_comparison, run_knowledge_gate, seed_sqlite_database, spawn_mock_server,
 };
-use shale_core::ConversationTree;
+use shale_core::{
+    ConversationId, ConversationTree, Message, ModelParams, ProviderConfig, ProviderId,
+    ProviderKind,
+};
+use shale_providers::{ChatRequest, LlmProvider, OpenAiProvider, ProviderError};
+use shale_store::{MemorySecretStore, SNIPPET_OPEN, Store};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 #[test]
 fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
@@ -37,7 +46,56 @@ fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
     assert_eq!(convs, 10);
     assert_eq!(msgs, 300);
 
-    // Verify SQLite WAL mode, row counts, and FTS5 ranked search + adversarial query safety.
+    // 1. Verify `shale_store::Store::open` opens the seeded DB seamlessly with real migrations.
+    let store = Store::open(&sqlite_path, Arc::new(MemorySecretStore::new()))
+        .expect("shale_store::Store::open must open seeded SQLite cleanly");
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        shale_store::migrations::latest_version()
+    );
+    assert!(
+        !store.list_folders().expect("list folders").is_empty(),
+        "expected seeded folders in shale-store"
+    );
+    let listed_convs = store.list_conversations().expect("list conversations");
+    assert_eq!(listed_convs.len(), 10);
+    assert_eq!(store.count_messages().expect("count messages"), 300);
+
+    let mut store_loaded_msgs = 0usize;
+    let mut store_saw_branch = false;
+    for summary in &listed_convs {
+        let tree = store
+            .load_tree(summary.id)
+            .expect("Store::load_tree on seeded conversation");
+        store_loaded_msgs += tree.len();
+        if tree.subtree_map().iter().any(|n| n.sibling_count >= 2) {
+            store_saw_branch = true;
+        }
+    }
+    assert_eq!(store_loaded_msgs, 300);
+    assert!(
+        store_saw_branch,
+        "expected Store::load_tree to preserve seeded sibling branches"
+    );
+
+    let (store_hits, _elapsed_ms) = store
+        .search_messages("sqlite checkpoint*", 25)
+        .expect("Store::search_messages");
+    assert!(
+        !store_hits.is_empty(),
+        "expected Store::search_messages hits on seeded corpus"
+    );
+    assert!(
+        store_hits.iter().any(|h| h.snippet.contains(SNIPPET_OPEN)),
+        "expected shale-store <mark> highlight markers"
+    );
+    let (safe_store_hits, _) = store
+        .search_messages("\"unclosed OR NEAR( foo:bar -baz *", 10)
+        .expect("safe Store::search_messages query");
+    let _ = safe_store_hits.len();
+    drop(store);
+
+    // 2. Verify SQLite WAL mode, row counts, and raw FTS5 search compatibility.
     let conn = open_configured_sqlite(&sqlite_path).expect("open sqlite");
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -61,7 +119,7 @@ fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
         execute_fts5_search(&conn, "\"unclosed OR NEAR( foo:bar -baz *", 10).expect("safe query");
     let _ = safe_hits.len();
 
-    // Verify byte-for-byte determinism across two separate exports.
+    // 3. Verify byte-for-byte determinism across two separate exports.
     export_portable_json(cfg, &json_a_path).expect("export json a");
     export_portable_json(cfg, &json_b_path).expect("export json b");
     let raw_json_a = fs::read_to_string(&json_a_path).expect("read json a");
@@ -85,7 +143,7 @@ fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
         "expected seeded corpus to include non-destructive sibling branches"
     );
 
-    // Verify ChatGPT export schema & determinism.
+    // 4. Verify ChatGPT export schema & determinism.
     export_chatgpt_json(cfg, &chatgpt_a_path).expect("export chatgpt a");
     export_chatgpt_json(cfg, &chatgpt_b_path).expect("export chatgpt b");
     let raw_cg_a = fs::read_to_string(&chatgpt_a_path).expect("read chatgpt a");
@@ -124,6 +182,12 @@ fn seed_exports_sqlite_fts5_portable_json_and_chatgpt_deterministically() {
 }
 
 #[test]
+fn self_rss_probe_returns_nonzero_on_current_platform() {
+    let rss_kb = read_self_rss_kb().expect("read_self_rss_kb must succeed on this OS");
+    assert!(rss_kb > 0, "expected non-zero self RSS, got {rss_kb} KiB");
+}
+
+#[test]
 fn branching_tree_10k_verifies_depth_1000_sibling_switch() {
     let fixture =
         generate_single_branching_tree(DEFAULT_SEED, 10_000, 1_000).expect("10k tree fixture");
@@ -156,7 +220,7 @@ fn branching_tree_10k_verifies_depth_1000_sibling_switch() {
 
 #[tokio::test]
 async fn mock_sse_server_lists_4_models_and_streams_4way_arena_with_zero_drops() {
-    let server = spawn_mock_server(MockServerConfig::ephemeral(240.0, 15, 100))
+    let server = spawn_mock_server(MockServerConfig::ephemeral(80.0, 15, 60))
         .await
         .expect("spawn mock server");
     let base_url = server.base_url_v1();
@@ -198,12 +262,13 @@ async fn mock_sse_server_lists_4_models_and_streams_4way_arena_with_zero_drops()
         .expect("decode completion");
     assert_eq!(non_stream["usage"]["completion_tokens"].as_u64(), Some(25));
 
-    // 3. Verify 4-way concurrent Arena SSE streaming through 8 ms frame coalescer.
+    // 3. Verify 4-way concurrent Arena SSE streaming at realistic 80 tok/s through
+    //    `shale-providers`' real 8 ms coalescer and `shale-core::markdown` block splitter.
     let model_ids: Vec<&str> = MOCK_ARENA_MODELS.iter().map(|&(id, ..)| id).collect();
     let arena = consume_arena_streams(
         &base_url,
         &model_ids,
-        100,
+        60,
         Duration::from_millis(8),
         DEFAULT_SEED,
     )
@@ -211,10 +276,11 @@ async fn mock_sse_server_lists_4_models_and_streams_4way_arena_with_zero_drops()
     .expect("4-way arena stream");
 
     assert_eq!(arena.columns.len(), 4);
-    assert_eq!(arena.expected_total_tokens, 400);
-    assert_eq!(arena.total_tokens_received, 400);
+    assert_eq!(arena.expected_total_tokens, 240);
+    assert_eq!(arena.total_tokens_received, 240);
     assert_eq!(arena.dropped_tokens, 0);
     assert!(arena.exact_content_match);
+    assert!(arena.total_markdown_blocks_parsed > 0);
     assert!(
         arena.flush_cpu_stats_ms.p95 < 2.0,
         "flush CPU p95 was {:.3} ms",
@@ -224,22 +290,122 @@ async fn mock_sse_server_lists_4_models_and_streams_4way_arena_with_zero_drops()
     for col in &arena.columns {
         assert!(col.saw_done_sentinel);
         assert!(
-            col.coalesced_flushes < 100,
-            "expected 8ms coalescer to merge 240 tok/s chunks (< 100 flushes), got {}",
+            col.coalesced_flushes < col.token_chunks_received,
+            "expected genuine 8ms coalescing at 80 tok/s (< {} flushes), got {}",
+            col.token_chunks_received,
             col.coalesced_flushes
+        );
+        assert!(
+            col.markdown_blocks_parsed > 0,
+            "expected incremental Markdown blocks parsed per column"
         );
         assert!(col.content.contains("```rust"));
         assert!(col.content.contains("| Metric "));
         assert!(col.content.contains("µs"));
-        assert_eq!(col.usage.map(|u| u.output_tokens), Some(100));
+        assert_eq!(col.usage.map(|u| u.output_tokens), Some(60));
     }
 
     assert!(server.requests_served() >= 5);
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn mock_server_supports_reasoning_tool_calls_and_fault_injection() {
+    // 1. Reasoning deltas + incremental tool_calls parsed by real `OpenAiProvider`.
+    let mut rich_cfg = MockServerConfig::ephemeral(240.0, 5, 24);
+    rich_cfg.emit_reasoning = true;
+    rich_cfg.emit_tool_calls = true;
+    let rich_server = spawn_mock_server(rich_cfg)
+        .await
+        .expect("spawn rich mock server");
+
+    let arena = consume_arena_streams(
+        &rich_server.base_url_v1(),
+        &["shale-mock-gamma"],
+        24,
+        Duration::from_millis(8),
+        DEFAULT_SEED,
+    )
+    .await
+    .expect("consume reasoning + tool_calls stream");
+    assert_eq!(arena.columns.len(), 1);
+    let col = &arena.columns[0];
+    assert!(
+        col.reasoning_content
+            .as_deref()
+            .is_some_and(|r| r.contains("8 ms frame coalescer")),
+        "expected streamed reasoning_content deltas"
+    );
+    assert_eq!(col.tool_calls_received, 1);
+    assert!(col.saw_done_sentinel);
+    rich_server.shutdown().await;
+
+    // 2. HTTP 429 fault injection -> `ProviderError::RateLimit`.
+    let mut cfg_429 = MockServerConfig::ephemeral(240.0, 0, 10);
+    cfg_429.fault_injection = MockFaultInjection::Http429;
+    let srv_429 = spawn_mock_server(cfg_429).await.expect("spawn 429 server");
+    let err_429 = stream_once_expect_err(&srv_429.base_url_v1()).await;
+    assert!(
+        matches!(err_429, ProviderError::RateLimit { .. }),
+        "expected RateLimit error, got {err_429:?}"
+    );
+    srv_429.shutdown().await;
+
+    // 3. HTTP 500 fault injection -> `ProviderError::Http { status: 500, .. }`.
+    let mut cfg_500 = MockServerConfig::ephemeral(240.0, 0, 10);
+    cfg_500.fault_injection = MockFaultInjection::Http500;
+    let srv_500 = spawn_mock_server(cfg_500).await.expect("spawn 500 server");
+    let err_500 = stream_once_expect_err(&srv_500.base_url_v1()).await;
+    assert!(
+        matches!(err_500, ProviderError::Http { status: 500, .. }),
+        "expected HTTP 500 error, got {err_500:?}"
+    );
+    srv_500.shutdown().await;
+
+    // 4. Mid-stream truncation -> `ProviderError::Truncated`.
+    let mut cfg_trunc = MockServerConfig::ephemeral(240.0, 0, 30);
+    cfg_trunc.fault_injection = MockFaultInjection::TruncateAfter { after_tokens: 5 };
+    let srv_trunc = spawn_mock_server(cfg_trunc)
+        .await
+        .expect("spawn truncation server");
+    let err_trunc = stream_once_expect_err(&srv_trunc.base_url_v1()).await;
+    assert!(
+        matches!(err_trunc, ProviderError::Truncated(_)),
+        "expected Truncated error, got {err_trunc:?}"
+    );
+    srv_trunc.shutdown().await;
+}
+
+async fn stream_once_expect_err(base_url_v1: &str) -> ProviderError {
+    let provider_cfg = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "Fault Mock".to_owned(),
+        base_url: base_url_v1.to_owned(),
+        enabled: true,
+        keychain_account: String::new(),
+    };
+    let provider = OpenAiProvider::new(&provider_cfg, None).expect("build provider");
+    let msg = Message::user(ConversationId::new(), None, "trigger fault");
+    let req = ChatRequest::new("shale-mock-alpha", vec![msg], ModelParams::default());
+    match provider.stream_chat(req, CancellationToken::new()).await {
+        Err(err) => err,
+        Ok(mut stream) => {
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    return err;
+                }
+            }
+            panic!("expected provider error from fault-injected stream");
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn compare_harness_sums_multiprocess_tree_rss_pss_and_emits_exact_csv_schema() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = TempDir::new().expect("tempdir");
     let helper_path = dir.path().join("mock_electron_tree.py");
 
@@ -310,12 +476,16 @@ while True:
 
     let report = run_comparison(&cfg).expect("run comparison");
     assert_eq!(report.summaries.len(), 1);
+    assert_eq!(report.summaries[0].runs, 3);
+    assert_eq!(report.summaries[0].verified_startup_runs, 3);
+    assert!(report.summaries[0].startup_ms.is_some());
     assert_eq!(report.rows.len(), 3);
     assert_eq!(report.skipped_apps.len(), 1);
     assert_eq!(report.skipped_apps[0].0, "nonexistent-desktop-client");
 
     for (idx, row) in report.rows.iter().enumerate() {
         assert_eq!(row.run_index, idx + 1);
+        assert!(row.startup_ms.is_some_and(|ms| ms > 0.0));
         assert!(
             row.process_count >= 3,
             "expected parent + 2 worker processes (>= 3), got {}",
@@ -350,6 +520,141 @@ while True:
     assert!(md.contains("nonexistent-desktop-client"));
 }
 
+#[cfg(windows)]
+#[test]
+fn compare_harness_sums_multiprocess_tree_rss_on_windows() {
+    let dir = TempDir::new().expect("tempdir");
+    let helper_script = dir.path().join("mock_tree.ps1");
+
+    let script = r#"
+param([switch]$Worker, [string]$Mode = "")
+if ($Worker) {
+    $buf = New-Object byte[] (4 * 1024 * 1024)
+    $buf[0] = 0x5A
+    $buf[$buf.Length - 1] = 0x5A
+    Start-Sleep -Seconds 30
+    exit 0
+}
+$p1 = Start-Process -NoNewWindow -PassThru powershell -ArgumentList "-NoProfile","-NonInteractive","-File",$PSCommandPath,"-Worker"
+$p2 = Start-Process -NoNewWindow -PassThru powershell -ArgumentList "-NoProfile","-NonInteractive","-File",$PSCommandPath,"-Worker"
+$parentBuf = New-Object byte[] (4 * 1024 * 1024)
+$parentBuf[0] = 0xA5
+Start-Sleep -Milliseconds 300
+if ($env:SHALE_BENCH_READY_FILE) {
+    Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value "ready"
+}
+Start-Sleep -Seconds 30
+"#;
+    fs::write(&helper_script, script).expect("write powershell helper");
+
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .expect("SystemRoot");
+
+    let cfg = CompareConfig {
+        apps: vec![AppTargetSpec {
+            name: "win-tree-helper".to_owned(),
+            binary_override: Some(ps_exe),
+            extra_args: vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-File".to_owned(),
+                helper_script.to_string_lossy().into_owned(),
+                "-Mode".to_owned(),
+                "SHALE_BENCH_READY_FILE".to_owned(),
+            ],
+        }],
+        runs: 1,
+        settle_ms: 400,
+        startup_timeout_ms: 15_000,
+        warm_profile: false,
+        strict: true,
+    };
+
+    let report = run_comparison(&cfg).expect("run windows comparison");
+    assert_eq!(report.rows.len(), 1);
+    let row = &report.rows[0];
+    assert!(row.startup_ms.is_some());
+    assert!(row.notes.contains("ready-file-signal"));
+    assert!(
+        row.process_count >= 3,
+        "expected parent + 2 PowerShell worker processes, got {}",
+        row.process_count
+    );
+    assert!(row.tree_rss_kb > 0);
+
+    let csv = format_compare_csv(&report);
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some(COMPARE_CSV_HEADER));
+    assert_eq!(lines.count(), 1);
+
+    let md = format_compare_markdown(&report);
+    assert!(md.contains("win-tree-helper"));
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_harness_marks_unverified_timeout_instead_of_fabricating_startup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let helper_path = dir.path().join("silent_no_window.py");
+    let script = "#!/usr/bin/env python3\nimport time\nwhile True:\n    time.sleep(0.1)\n";
+    fs::write(&helper_path, script).expect("write silent helper");
+    let mut perms = fs::metadata(&helper_path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&helper_path, perms).expect("chmod +x");
+
+    let cfg = CompareConfig {
+        apps: vec![AppTargetSpec {
+            name: "silent-app".to_owned(),
+            binary_override: Some(helper_path),
+            extra_args: Vec::new(),
+        }],
+        runs: 1,
+        settle_ms: 40,
+        startup_timeout_ms: 120,
+        warm_profile: false,
+        strict: true,
+    };
+
+    let report = run_comparison(&cfg).expect("run comparison on silent process");
+    assert_eq!(report.rows.len(), 1);
+    let row = &report.rows[0];
+    assert_eq!(
+        row.startup_ms, None,
+        "must not fabricate a ~50 ms startup timing when neither ready file nor mapped window appeared"
+    );
+    assert!(
+        row.notes.contains("signal=unverified-timeout"),
+        "unexpected notes: {}",
+        row.notes
+    );
+    assert!(row.tree_rss_kb > 0);
+    assert!(row.process_count >= 1);
+
+    assert_eq!(report.summaries[0].verified_startup_runs, 0);
+    assert_eq!(report.summaries[0].startup_ms, None);
+
+    let md = format_compare_markdown(&report);
+    assert!(md.contains("unverified"));
+
+    let csv = format_compare_csv(&report);
+    let data_line = csv.lines().nth(1).expect("csv row");
+    let cols: Vec<&str> = data_line.split(',').collect();
+    assert_eq!(cols.len(), 13);
+    assert_eq!(
+        cols[8], "",
+        "startup_ms CSV column must be empty when unverified"
+    );
+}
+
 #[tokio::test]
 async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     let dir = TempDir::new().expect("tempdir");
@@ -358,7 +663,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     fs::write(&fake_release_bin, vec![0x7Fu8; 1_500_000]).expect("write mock binary");
 
     let mut cfg = CiRunConfig::default().with_message_scale(1_200);
-    cfg.arena_tps = 300.0;
+    cfg.arena_tps = 160.0;
     cfg.arena_ttft_ms = 10;
     cfg.arena_tokens_per_column = 60;
     cfg.binary_path = Some(fake_release_bin);
@@ -383,6 +688,29 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
             gate.notes
         );
     }
+
+    // Verify Gate 3 uses consistent MiB units and isolated child-process RSS delta.
+    let gate3 = report
+        .gates
+        .iter()
+        .find(|g| g.gate_id == "gate3_working_set_rss")
+        .expect("gate 3 present");
+    assert_eq!(gate3.unit, "MiB");
+    assert_eq!(gate3.budget_label, "< 250 MiB");
+    assert!(
+        gate3.notes.contains("isolated child process"),
+        "expected Gate 3 to execute in isolated child process, got: {}",
+        gate3.notes
+    );
+    assert!(
+        !gate3.notes.contains("working-set delta +0.0 MiB"),
+        "expected positive working-set RSS delta without Gate 2 carryover, got: {}",
+        gate3.notes
+    );
+
+    // Verify Gate 4 genuinely coalesced bursts and parsed Markdown blocks.
+    assert!(report.arena_detail.total_flushes < report.arena_detail.total_tokens_received);
+    assert!(report.arena_detail.total_markdown_blocks_parsed > 0);
 
     let md = format_ci_markdown(&report);
     assert!(md.contains("# Shale Performance Benchmarks"));
