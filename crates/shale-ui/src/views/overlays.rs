@@ -35,7 +35,6 @@ enum PaletteAction {
     OpenGlobalSearch,
     OpenSettings(SettingsTab),
     ToggleSidebar,
-    ToggleInspector,
     SetThemeDark(bool),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -97,14 +96,6 @@ impl ShaleRootView {
                 subtitle: None,
                 shortcut: Some(platform_shortcut("⌘B", "Ctrl+B")),
                 action: PaletteAction::ToggleSidebar,
-            },
-            PaletteEntry {
-                group: "ACTIONS",
-                icon: IconName::PanelRight,
-                label: "Toggle Inspector".into(),
-                subtitle: None,
-                shortcut: Some(platform_shortcut("⌘I", "Ctrl+I")),
-                action: PaletteAction::ToggleInspector,
             },
             PaletteEntry {
                 group: "ACTIONS",
@@ -176,7 +167,7 @@ impl ShaleRootView {
                         .as_deref()
                         .is_some_and(|s| s.to_lowercase().contains(&query))
             })
-            .take(10)
+            .take(9)
             .collect();
 
         let mut list = v_flex().w_full().py(px(6.));
@@ -326,10 +317,10 @@ impl ShaleRootView {
                             .child(kbd_chip("Esc", cx)),
                     )
                     .child(
-                        div().max_h(px(390.)).w_full().overflow_hidden().child(
+                        div().max_h(px(430.)).w_full().overflow_hidden().child(
                             v_flex()
                                 .id("palette-results-scroll")
-                                .max_h(px(390.))
+                                .max_h(px(430.))
                                 .overflow_y_scrollbar()
                                 .child(list),
                         ),
@@ -632,9 +623,6 @@ impl ShaleRootView {
             }
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
-            }
-            PaletteAction::ToggleInspector => {
-                self.state.inspector_collapsed = !self.state.inspector_collapsed;
             }
             PaletteAction::SetThemeDark(dark) => self.set_theme_dark(dark, cx),
             PaletteAction::SelectConversation(conversation_id) => {

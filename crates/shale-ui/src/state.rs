@@ -814,22 +814,19 @@ pub fn demo_showcase_state() -> ShaleUiState {
     a1_alt1.latency = Some(ResponseLatency::from_metrics(290, 2100, 88));
     let _ = tree.insert_message(a1_alt1);
 
-    // Branch 2 of 3 (active main branch with H3, list, Rust code block, and 4-column table)
+    // Branch 2 of 3 (active main branch with table + syntax-highlighted Rust code block)
     let rich_markdown = r#"### Variable-Height Virtualization on GPUI `SumTree`
-
-- **Uniform height hint:** seed `.with_uniform_item_height(px(88.))` before measuring off-screen rows.
-- **Targeted remeasure:** coalesce stream deltas on an `8 ms` frame budget and remeasure only the active row.
-
-```rust
-pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, row_ix: usize, cx: &mut App) {
-    scroller.update(cx, |state, cx| state.remeasure_items(row_ix..row_ix + 1, cx));
-}
-```
 
 | Primitive | Layout Cost | Variable Height | Tail Follow |
 | --- | --- | --- | --- |
 | `MessageScroller` | O(log N) SumTree | Native | Built-in |
-| `v_virtual_list` | O(log N) prefix | Pre-measured | Manual |"#;
+| `v_virtual_list` | O(log N) prefix | Pre-measured | Manual |
+
+```rust
+pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx: &mut App) {
+    scroller.update(cx, |s, cx| s.remeasure_items(ix..ix + 1, cx));
+}
+```"#;
 
     let mut a1_main = Message::assistant(
         active_conv_id,
@@ -898,7 +895,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, row_ix: usize
         Some(u2_id),
         ProviderKind::Anthropic,
         "claude-sonnet-4-20250514",
-        "Waiting for your approval on `filesystem/read_file` to inspect `crates/shale-core/Cargo.toml` and verify zero I/O dependencies",
+        "Waiting for approval on `filesystem/read_file` to inspect `crates/shale-core/Cargo.toml` and verify zero network or disk I/O.",
         MessageStatus::Streaming,
     );
     a2.created_at = now - Duration::seconds(18);
@@ -1061,7 +1058,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, row_ix: usize
         ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
     ];
 
-    arena_cols[0].content = "Use a single `mpsc` command channel from GPUI to a dedicated Tokio runtime, coalescing SSE deltas on an **8 ms** tick:\n\n```rust\nwhile let Some(chunk) = rx.recv().await {\n    buf.push_str(&chunk);\n    if last_flush.elapsed() >= Duration::from_millis(8) {\n        emit_delta(std::mem::take(&mut buf));\n    }\n}\n```\n\nThis bounds UI redraws to 120 Hz and avoids per-token layout thrash.".into();
+    arena_cols[0].content = "Use a single `mpsc` channel from GPUI to Tokio, coalescing SSE deltas on an **8 ms** tick:\n\n```rust\nwhile let Some(c) = rx.next() {\n    buf.push_str(&c);\n    if elapsed >= frame_8ms {\n        emit(take(&mut buf));\n    }\n}\n```\n\nThis bounds UI redraws to 120 Hz and avoids per-token layout thrash.".into();
     arena_cols[0].status = MessageStatus::Complete;
     arena_cols[0].usage = Some(TokenUsage {
         input_tokens: 420,
