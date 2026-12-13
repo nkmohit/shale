@@ -8,13 +8,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use shale_core::mcp::{REDACTED_PLACEHOLDER, redact_url};
 use shale_core::{
-    ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, ToolCallId, ToolCallOutput,
-    ToolCallRecord,
+    ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolCallId,
+    ToolCallOutput, ToolCallRecord,
 };
 use tokio::sync::watch;
 
-use crate::approval::{ApprovalError, ApprovalGate, Decision};
+use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
 use crate::client::{CallHealth, ClientOptions, McpClient};
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
@@ -26,6 +27,81 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Consecutive transport/protocol failures allowed before automatically
 /// disconnecting an unhealthy MCP server.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// Scrubs configured secret env values, HTTP header values, and URL query /
+/// fragment / userinfo credentials from server error strings before they reach
+/// UI state or events.
+fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
+    let mut out = text.to_owned();
+    let scrub_token = |buf: &mut String, secret: &str| {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 4 {
+            *buf = buf.replace(trimmed, REDACTED_PLACEHOLDER);
+        }
+    };
+    let scrub_kv_segment = |buf: &mut String, segment: &str| {
+        scrub_token(buf, segment);
+        for pair in segment.split('&') {
+            if let Some((_, val)) = pair.split_once('=') {
+                scrub_token(buf, val);
+            }
+            scrub_token(buf, pair);
+        }
+    };
+    match &config.transport {
+        McpTransport::Stdio { env, .. } => {
+            for value in env.values() {
+                scrub_token(&mut out, value);
+            }
+        }
+        McpTransport::Http { url, headers } => {
+            let trimmed_url = url.trim();
+            if !trimmed_url.is_empty() {
+                let safe_url = redact_url(trimmed_url);
+                if safe_url != trimmed_url {
+                    out = out.replace(trimmed_url, &safe_url);
+                }
+                let before_frag = if let Some((before, frag)) = trimmed_url.split_once('#') {
+                    scrub_kv_segment(&mut out, frag);
+                    before
+                } else {
+                    trimmed_url
+                };
+                let before_query = if let Some((before, query)) = before_frag.split_once('?') {
+                    scrub_kv_segment(&mut out, query);
+                    before
+                } else {
+                    before_frag
+                };
+                let after_scheme = before_query
+                    .find("://")
+                    .filter(|&pos| !before_query[..pos].contains('/'))
+                    .map(|pos| &before_query[pos + 3..])
+                    .or_else(|| before_query.strip_prefix("//"))
+                    .unwrap_or(before_query);
+                let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                if let Some(at_pos) = authority.rfind('@') {
+                    let userinfo = &authority[..at_pos];
+                    scrub_token(&mut out, userinfo);
+                    if let Some((user, pass)) = userinfo.split_once(':') {
+                        scrub_token(&mut out, user);
+                        scrub_token(&mut out, pass);
+                    }
+                }
+            }
+            for value in headers.values() {
+                let raw = value.trim();
+                scrub_token(&mut out, raw);
+                for prefix in ["Bearer ", "bearer ", "Basic ", "basic "] {
+                    if let Some(token) = raw.strip_prefix(prefix) {
+                        scrub_token(&mut out, token);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 struct ServerEntry {
     config: McpServerConfig,
@@ -46,14 +122,14 @@ impl ServerEntry {
         }
         if let Some(client) = &self.client {
             return match client.closed_reason() {
-                Some(reason) => McpServerStatus::Error(reason),
+                Some(reason) => McpServerStatus::Error(scrub_server_secrets(&self.config, &reason)),
                 None => McpServerStatus::Connected {
                     tool_count: client.tools().len(),
                 },
             };
         }
         match &self.last_error {
-            Some(err) => McpServerStatus::Error(err.clone()),
+            Some(err) => McpServerStatus::Error(scrub_server_secrets(&self.config, err)),
             None => McpServerStatus::Disconnected,
         }
     }
@@ -138,7 +214,8 @@ impl McpManager {
         }
     }
 
-    /// Receiver bumped whenever statuses or tool lists may have changed.
+    /// Receiver bumped whenever statuses, tool lists, or approval policy may
+    /// have changed.
     #[must_use]
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
@@ -152,19 +229,25 @@ impl McpManager {
 
     // ---- server lifecycle -------------------------------------------------
 
-    /// Adds or replaces a server definition. A replaced server is disconnected.
+    /// Adds or replaces a server definition. A replaced server is disconnected
+    /// and any prior `Always allow` grants scoped to `config.id` are revoked.
     pub async fn upsert_server(&self, config: McpServerConfig) {
+        let server_id = config.id.clone();
         let existed = self
             .inner
             .servers()
             .iter()
-            .any(|s| s.config.id == config.id);
+            .any(|s| s.config.id == server_id);
         if existed {
-            self.disconnect(&config.id).await;
+            self.disconnect(&server_id).await;
         }
+        // Reconfiguring (or re-adding) a server always revokes prior Always allow
+        // grants for that server_id so credentials, transport, or endpoint changes
+        // cannot inherit old approvals.
+        self.inner.gate.revoke_always_allow_for_server(&server_id);
         {
             let mut servers = self.inner.servers();
-            if let Some(entry) = servers.iter_mut().find(|s| s.config.id == config.id) {
+            if let Some(entry) = servers.iter_mut().find(|s| s.config.id == server_id) {
                 entry.config = config;
                 entry.last_error = None;
                 entry.consecutive_failures = 0;
@@ -181,9 +264,10 @@ impl McpManager {
         self.inner.bump();
     }
 
-    /// Disconnects and forgets a server.
+    /// Disconnects and forgets a server, revoking its `Always allow` grants.
     pub async fn remove_server(&self, server_id: &str) {
         self.disconnect(server_id).await;
+        self.inner.gate.revoke_always_allow_for_server(server_id);
         self.inner.servers().retain(|s| s.config.id != server_id);
         self.inner.bump();
     }
@@ -256,6 +340,11 @@ impl McpManager {
                 }
             }
         };
+        if let Ok(Some((ref client, true))) = outcome {
+            self.inner
+                .gate
+                .reconcile_server_tools(server_id, &client.tools());
+        }
         self.inner.bump();
         match outcome {
             Ok(Some((client, true))) => {
@@ -338,14 +427,18 @@ impl McpManager {
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else { break };
-                if let Some(client) = weak_client.upgrade()
-                    && let Some(reason) = client.closed_reason()
-                {
-                    inner
-                        .gate
-                        .cancel_where(&format!("server disconnected: {reason}"), |r| {
-                            r.server_id == server_id
-                        });
+                if let Some(client) = weak_client.upgrade() {
+                    if let Some(reason) = client.closed_reason() {
+                        inner
+                            .gate
+                            .cancel_where(&format!("server disconnected: {reason}"), |r| {
+                                r.server_id == server_id
+                            });
+                    } else {
+                        inner
+                            .gate
+                            .reconcile_server_tools(&server_id, &client.tools());
+                    }
                 }
                 inner.bump();
             }
@@ -355,12 +448,17 @@ impl McpManager {
     // ---- inspection --------------------------------------------------------
 
     /// Configured servers with their live status.
+    ///
+    /// Every returned [`McpServerConfig`] is passed through
+    /// [`McpServerConfig::redacted_for_ui`] so plaintext env values, HTTP auth
+    /// headers, and URL credentials/query/fragment tokens never escape into UI
+    /// state or serializable events.
     #[must_use]
     pub fn servers(&self) -> Vec<(McpServerConfig, McpServerStatus)> {
         self.inner
             .servers()
             .iter()
-            .map(|s| (s.config.clone(), s.status()))
+            .map(|s| (s.config.redacted_for_ui(), s.status()))
             .collect()
     }
 
@@ -448,7 +546,9 @@ impl McpManager {
         }
     }
 
-    /// Re-fetches the tool list from a connected server.
+    /// Re-fetches the tool list from a connected server and revokes any
+    /// `Always allow` grants whose tool disappeared or whose `input_schema`
+    /// changed.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
             .inner
@@ -460,6 +560,7 @@ impl McpManager {
             .ok_or_else(|| McpError::NotConnected(server_id.to_owned()))?;
         match client.refresh_tools().await {
             Ok(tools) => {
+                self.inner.gate.reconcile_server_tools(server_id, &tools);
                 self.record_health(server_id, CallHealth::Healthy).await;
                 self.inner.bump();
                 Ok(tools)
@@ -478,54 +579,169 @@ impl McpManager {
         }
     }
 
-    // ---- approval gate -----------------------------------------------------
+    // ---- server-scoped always-allow policy --------------------------------
 
-    fn callable_client(
+    /// Grants or revokes `Always allow` strictly for `(server_id, tool_name)`.
+    ///
+    /// When enabling (`allowed = true`), the server must be enabled and
+    /// connected and must currently expose `tool_name`; the grant is bound to
+    /// the tool's live `input_schema` and is automatically invalidated if the
+    /// server is reconfigured, removed, or changes the tool's schema.
+    pub fn set_always_allow(
         &self,
         server_id: &str,
         tool_name: &str,
-    ) -> Result<Arc<McpClient>, ApprovalError> {
-        let servers = self.inner.servers();
-        let entry = servers
-            .iter()
-            .find(|s| s.config.id == server_id)
-            .ok_or_else(|| ApprovalError::UnknownServer(server_id.to_owned()))?;
-        if !entry.config.enabled {
-            return Err(ApprovalError::ServerDisabled(server_id.to_owned()));
+        allowed: bool,
+    ) -> Result<(), ApprovalError> {
+        if !allowed {
+            if self.inner.gate.revoke_tool_always(server_id, tool_name) {
+                self.inner.bump();
+            }
+            return Ok(());
         }
-        let client = entry
-            .live_client()
-            .ok_or_else(|| ApprovalError::ServerNotConnected(server_id.to_owned()))?;
-        if !client.has_tool(tool_name) {
-            return Err(ApprovalError::UnknownTool {
-                server: server_id.to_owned(),
-                tool: tool_name.to_owned(),
-            });
-        }
-        Ok(Arc::clone(client))
+        let (_, tool_spec) = self.callable_tool(server_id, tool_name)?;
+        self.inner
+            .gate
+            .allow_tool_always(server_id, tool_name, Some(tool_spec.input_schema));
+        self.inner.bump();
+        Ok(())
     }
 
-    /// Registers a model-initiated call as `Pending`.
+    /// Transitions `tool_call_id` from `Pending → Approved` and grants
+    /// server-scoped, schema-bound `Always allow` for that call's
+    /// `(server_id, tool_name)`.
+    pub fn approve_and_always_allow(
+        &self,
+        tool_call_id: ToolCallId,
+    ) -> Result<ToolCallRecord, ApprovalError> {
+        let pending = self
+            .inner
+            .gate
+            .get(tool_call_id)
+            .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+        let (_, tool_spec) = self.callable_tool(&pending.server_id, &pending.tool_name)?;
+        let approved = self.inner.gate.approve(tool_call_id)?;
+        self.inner.gate.allow_tool_always(
+            &approved.server_id,
+            &approved.tool_name,
+            Some(tool_spec.input_schema),
+        );
+        self.inner.bump();
+        Ok(approved)
+    }
+
+    /// Revokes `Always allow` for `(server_id, tool_name)`.
+    pub fn revoke_always_allow(&self, server_id: &str, tool_name: &str) -> bool {
+        let removed = self.inner.gate.revoke_tool_always(server_id, tool_name);
+        if removed {
+            self.inner.bump();
+        }
+        removed
+    }
+
+    /// Revokes all `Always allow` grants belonging to `server_id`.
+    pub fn revoke_always_allow_for_server(&self, server_id: &str) -> usize {
+        let removed = self.inner.gate.revoke_always_allow_for_server(server_id);
+        if removed > 0 {
+            self.inner.bump();
+        }
+        removed
+    }
+
+    /// Returns whether `(server_id, tool_name)` currently has a valid
+    /// `Always allow` grant matching the connected server's live tool schema.
+    #[must_use]
+    pub fn is_always_allowed(&self, server_id: &str, tool_name: &str) -> bool {
+        let Ok((_, tool_spec)) = self.callable_tool(server_id, tool_name) else {
+            return false;
+        };
+        self.inner
+            .gate
+            .is_always_allowed(server_id, tool_name, Some(&tool_spec.input_schema))
+    }
+
+    /// Lists all active `(server_id, tool_name)` `Always allow` grants.
+    #[must_use]
+    pub fn always_allowed_tools(&self) -> Vec<ToolAllowKey> {
+        self.inner.gate.always_allowed_tools()
+    }
+
+    /// Lists all active `Always allow` grants in canonical
+    /// `"{server_id}::{tool_name}"` format.
+    #[must_use]
+    pub fn always_allowed_canonical_keys(&self) -> Vec<String> {
+        self.inner.gate.always_allowed_canonical_keys()
+    }
+
+    // ---- approval gate -----------------------------------------------------
+
+    fn callable_tool(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Result<(Arc<McpClient>, McpToolSpec), ApprovalError> {
+        let client = {
+            let servers = self.inner.servers();
+            let entry = servers
+                .iter()
+                .find(|s| s.config.id == server_id)
+                .ok_or_else(|| ApprovalError::UnknownServer(server_id.to_owned()))?;
+            if !entry.config.enabled {
+                return Err(ApprovalError::ServerDisabled(server_id.to_owned()));
+            }
+            let client = entry
+                .live_client()
+                .ok_or_else(|| ApprovalError::ServerNotConnected(server_id.to_owned()))?;
+            Arc::clone(client)
+        };
+        let spec = client
+            .tools()
+            .into_iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(|| ApprovalError::UnknownTool {
+                server: server_id.to_owned(),
+                tool: tool_name.to_owned(),
+            })?;
+        Ok((client, spec))
+    }
+
+    /// Registers a model-initiated call as `Pending` (or immediately `Approved`
+    /// if a matching server-scoped, schema-bound `Always allow` grant exists).
     ///
     /// The tool must exist on an enabled, connected server and the arguments
     /// must be a JSON object of at most 256 KiB and nesting depth 32. Nothing
     /// is sent to the server.
     pub fn request_approval(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
-        self.callable_client(&record.server_id, &record.tool_name)?;
-        self.inner.gate.register(record)
+        let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
+        let outcome =
+            self.inner
+                .gate
+                .register_with_policy(None, record, Some(&tool_spec.input_schema))?;
+        if outcome.revoked_stale_allow {
+            self.inner.bump();
+        }
+        Ok(outcome.id)
     }
 
-    /// Registers a model-initiated call as `Pending`, scoped to `conversation_id`
-    /// so stopping generation in one conversation never cancels pending calls in another.
+    /// Registers a model-initiated call as `Pending` (or immediately `Approved`
+    /// if a matching server-scoped, schema-bound `Always allow` grant exists),
+    /// scoped to `conversation_id` so stopping generation in one conversation
+    /// never cancels pending calls in another.
     pub fn request_approval_for_conversation(
         &self,
         conversation_id: ConversationId,
         record: ToolCallRecord,
     ) -> Result<ToolCallId, ApprovalError> {
-        self.callable_client(&record.server_id, &record.tool_name)?;
-        self.inner
-            .gate
-            .register_for_conversation(Some(conversation_id), record)
+        let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
+        let outcome = self.inner.gate.register_with_policy(
+            Some(conversation_id),
+            record,
+            Some(&tool_spec.input_schema),
+        )?;
+        if outcome.revoked_stale_allow {
+            self.inner.bump();
+        }
+        Ok(outcome.id)
     }
 
     /// `Pending → Approved`. Rejects unknown or already-decided ids.
@@ -563,9 +779,9 @@ impl McpManager {
     ///
     /// * Denied → returns the record with the `"User denied this tool call"`
     ///   error output; the server is never contacted.
-    /// * Approved → re-validates the approval under the gate's lock, runs
-    ///   `tools/call` with `timeout` (clamped to 10 minutes) and returns the
-    ///   completed record.
+    /// * Approved → re-validates the approval under the gate's lock, verifies
+    ///   any auto-approved tool schema has not changed, runs `tools/call` with
+    ///   `timeout` (clamped to 10 minutes), and returns the completed record.
     ///
     /// Dropping the returned future discards the call.
     pub async fn await_and_execute(
@@ -591,19 +807,27 @@ impl McpManager {
             }
         }
         // Authorization is re-checked under the lock right before dispatch.
-        let record = gate.authorize_execution(tool_call_id)?;
+        let (record, auto_approved_schema) = gate.authorize_execution_with_schema(tool_call_id)?;
         let timeout = timeout.clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
-        let output: ToolCallOutput =
-            match self.callable_client(&record.server_id, &record.tool_name) {
-                Ok(client) => {
+        let output: ToolCallOutput = match self.callable_tool(&record.server_id, &record.tool_name)
+        {
+            Ok((client, tool_spec)) => {
+                if let Some(expected_schema) = auto_approved_schema
+                    && tool_spec.input_schema != expected_schema
+                {
+                    gate.revoke_tool_always(&record.server_id, &record.tool_name);
+                    self.inner.bump();
+                    error_output("tool call aborted: tool input schema changed after auto-approval")
+                } else {
                     let (out, health) = client
                         .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
                         .await;
                     self.record_health(&record.server_id, health).await;
                     out
                 }
-                Err(err) => error_output(format!("tool call failed: {err}")),
-            };
+            }
+            Err(err) => error_output(format!("tool call failed: {err}")),
+        };
         let finished = gate
             .finish(tool_call_id, output)
             .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;

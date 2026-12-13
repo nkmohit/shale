@@ -19,7 +19,11 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::Utc;
-use shale_core::{ConversationId, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord};
+use serde_json::Value;
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::{
+    ConversationId, McpToolSpec, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+};
 use thiserror::Error;
 use tokio::sync::oneshot;
 
@@ -30,6 +34,56 @@ pub const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 
 /// Maximum JSON container nesting depth accepted in tool arguments.
 pub const MAX_ARGUMENT_DEPTH: usize = 32;
+
+/// Canonical `(server_id, tool_name)` scope for an `Always allow` grant.
+///
+/// Storing `server_id` and `tool_name` as distinct fields prevents cross-server
+/// tool-name confusion and delimiter-injection collisions (for example,
+/// `("a", "b::read_file")` vs `("a::b", "read_file")`), while
+/// [`Self::canonical`] formats the UI-facing `"{server_id}::{tool_name}"` key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToolAllowKey {
+    pub server_id: String,
+    pub tool_name: String,
+}
+
+impl ToolAllowKey {
+    /// Constructs a scoped allow key, returning `None` if either identifier is empty.
+    #[must_use]
+    pub fn new(server_id: impl Into<String>, tool_name: impl Into<String>) -> Option<Self> {
+        let server_id = server_id.into();
+        let tool_name = tool_name.into();
+        if server_id.is_empty() || tool_name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            server_id,
+            tool_name,
+        })
+    }
+
+    /// Formats the canonical `"{server_id}::{tool_name}"` key.
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        scoped_tool_key(&self.server_id, &self.tool_name)
+    }
+
+    /// Parses a canonical `"{server_id}::{tool_name}"` key.
+    ///
+    /// Bare tool names without `::`, empty segments, and ambiguous multi-`::`
+    /// strings are rejected (`None`).
+    #[must_use]
+    pub fn parse_canonical(key: &str) -> Option<Self> {
+        let (server_id, tool_name) = parse_scoped_tool_key(key)?;
+        Self::new(server_id, tool_name)
+    }
+}
+
+impl fmt::Display for ToolAllowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical())
+    }
+}
 
 /// Reasons the approval gate rejects an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -66,30 +120,54 @@ pub(crate) enum Decision {
     Denied(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegisterOutcome {
+    pub id: ToolCallId,
+    pub auto_approved: bool,
+    pub revoked_stale_allow: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AlwaysAllowEntry {
+    /// Tool `input_schema` captured when the grant was created. When `Some`,
+    /// auto-approval only applies while the live tool's schema matches exactly.
+    expected_schema: Option<Value>,
+}
+
 struct Entry {
     record: ToolCallRecord,
     conversation_id: Option<ConversationId>,
     decision_tx: Option<oneshot::Sender<Decision>>,
     decision_rx: Option<oneshot::Receiver<Decision>>,
     executing: bool,
+    auto_approved_schema: Option<Value>,
 }
 
-/// Registry of tool calls awaiting or holding an approval decision.
+#[derive(Default)]
+struct GateState {
+    entries: HashMap<ToolCallId, Entry>,
+    always_allow: HashMap<ToolAllowKey, AlwaysAllowEntry>,
+}
+
+/// Registry of tool calls awaiting or holding an approval decision, plus
+/// server-scoped `Always allow` grants.
 #[derive(Default)]
 pub struct ApprovalGate {
-    entries: Mutex<HashMap<ToolCallId, Entry>>,
+    state: Mutex<GateState>,
 }
 
 impl fmt::Debug for ApprovalGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries = self.entries();
-        let pending = entries
+        let state = self.state();
+        let pending = state
+            .entries
             .values()
             .filter(|e| e.record.approval == ToolApprovalState::Pending)
             .count();
         f.debug_struct("ApprovalGate")
-            .field("total_entries", &entries.len())
+            .field("total_entries", &state.entries.len())
             .field("pending", &pending)
+            .field("always_allow_count", &state.always_allow.len())
             .finish()
     }
 }
@@ -100,11 +178,173 @@ impl ApprovalGate {
         Self::default()
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<ToolCallId, Entry>> {
-        self.entries
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    // ---- server-scoped always-allow policy --------------------------------
+
+    /// Grants `Always allow` strictly for `(server_id, tool_name)`, optionally
+    /// bound to the tool's `expected_schema`.
+    ///
+    /// Returns `false` if either `server_id` or `tool_name` is empty.
+    pub fn allow_tool_always(
+        &self,
+        server_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        expected_schema: Option<Value>,
+    ) -> bool {
+        let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
+            return false;
+        };
+        self.state()
+            .always_allow
+            .insert(key, AlwaysAllowEntry { expected_schema });
+        true
+    }
+
+    /// Grants `Always allow` from a canonical `"{server_id}::{tool_name}"` key.
+    ///
+    /// Bare tool names (without `::`), empty segments, and ambiguous multi-`::`
+    /// keys are rejected (`false`).
+    pub fn allow_tool_always_canonical(
+        &self,
+        canonical_key: &str,
+        expected_schema: Option<Value>,
+    ) -> bool {
+        let Some(key) = ToolAllowKey::parse_canonical(canonical_key) else {
+            return false;
+        };
+        self.state()
+            .always_allow
+            .insert(key, AlwaysAllowEntry { expected_schema });
+        true
+    }
+
+    /// Revokes an `Always allow` grant for `(server_id, tool_name)`.
+    pub fn revoke_tool_always(&self, server_id: &str, tool_name: &str) -> bool {
+        let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
+            return false;
+        };
+        self.state().always_allow.remove(&key).is_some()
+    }
+
+    /// Revokes an `Always allow` grant by canonical `"{server_id}::{tool_name}"` key.
+    pub fn revoke_tool_always_canonical(&self, canonical_key: &str) -> bool {
+        let Some(key) = ToolAllowKey::parse_canonical(canonical_key) else {
+            return false;
+        };
+        self.state().always_allow.remove(&key).is_some()
+    }
+
+    /// Revokes every `Always allow` grant belonging to `server_id`, leaving
+    /// grants for all other servers untouched. Returns how many were removed.
+    pub fn revoke_always_allow_for_server(&self, server_id: &str) -> usize {
+        let mut state = self.state();
+        let before = state.always_allow.len();
+        state.always_allow.retain(|k, _| k.server_id != server_id);
+        before.saturating_sub(state.always_allow.len())
+    }
+
+    /// Clears every `Always allow` grant across all servers.
+    pub fn clear_always_allow(&self) -> usize {
+        let mut state = self.state();
+        let count = state.always_allow.len();
+        state.always_allow.clear();
+        count
+    }
+
+    /// Returns whether `(server_id, tool_name)` currently has a valid
+    /// `Always allow` grant for `current_schema`.
+    ///
+    /// Schema-bound grants fail closed (`false`) if `current_schema` is `None`
+    /// or differs from the schema recorded when the grant was created.
+    #[must_use]
+    pub fn is_always_allowed(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        current_schema: Option<&Value>,
+    ) -> bool {
+        let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
+            return false;
+        };
+        let state = self.state();
+        let Some(entry) = state.always_allow.get(&key) else {
+            return false;
+        };
+        match (&entry.expected_schema, current_schema) {
+            (Some(expected), Some(current)) => expected == current,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// Returns whether a canonical `"{server_id}::{tool_name}"` key currently
+    /// has a valid `Always allow` grant. Bare tool names always return `false`.
+    #[must_use]
+    pub fn is_always_allowed_canonical(
+        &self,
+        canonical_key: &str,
+        current_schema: Option<&Value>,
+    ) -> bool {
+        let Some(key) = ToolAllowKey::parse_canonical(canonical_key) else {
+            return false;
+        };
+        self.is_always_allowed(&key.server_id, &key.tool_name, current_schema)
+    }
+
+    /// Returns all currently allowlisted `(server_id, tool_name)` keys in
+    /// deterministic sorted order.
+    #[must_use]
+    pub fn always_allowed_tools(&self) -> Vec<ToolAllowKey> {
+        let mut keys: Vec<ToolAllowKey> = self.state().always_allow.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// Returns all currently allowlisted entries formatted as canonical
+    /// `"{server_id}::{tool_name}"` strings in deterministic sorted order.
+    #[must_use]
+    pub fn always_allowed_canonical_keys(&self) -> Vec<String> {
+        self.always_allowed_tools()
+            .into_iter()
+            .map(|k| k.canonical())
+            .collect()
+    }
+
+    /// Reconciles `Always allow` grants for `server_id` against its latest
+    /// discovered `tools` list.
+    ///
+    /// Revokes any grant for `server_id` whose tool was removed or whose
+    /// `input_schema` changed, while leaving grants for all other servers
+    /// untouched. Returns the number of revoked grants.
+    pub fn reconcile_server_tools(&self, server_id: &str, tools: &[McpToolSpec]) -> usize {
+        let by_name: HashMap<&str, &Value> = tools
+            .iter()
+            .filter(|t| t.server_id == server_id)
+            .map(|t| (t.name.as_str(), &t.input_schema))
+            .collect();
+        let mut state = self.state();
+        let before = state.always_allow.len();
+        state.always_allow.retain(|key, entry| {
+            if key.server_id != server_id {
+                return true;
+            }
+            let Some(&live_schema) = by_name.get(key.tool_name.as_str()) else {
+                return false;
+            };
+            match &entry.expected_schema {
+                Some(expected) => expected == live_schema,
+                None => true,
+            }
+        });
+        before.saturating_sub(state.always_allow.len())
+    }
+
+    // ---- call registration & decision state machine -----------------------
 
     /// Registers a pending call. The record must be `Pending` with no output.
     pub fn register(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
@@ -117,6 +357,18 @@ impl ApprovalGate {
         conversation_id: Option<ConversationId>,
         record: ToolCallRecord,
     ) -> Result<ToolCallId, ApprovalError> {
+        self.register_with_policy(conversation_id, record, None)
+            .map(|outcome| outcome.id)
+    }
+
+    /// Registers a pending call and evaluates the server-scoped `Always allow`
+    /// policy against `live_schema` atomically under the gate lock.
+    pub(crate) fn register_with_policy(
+        &self,
+        conversation_id: Option<ConversationId>,
+        mut record: ToolCallRecord,
+        live_schema: Option<&Value>,
+    ) -> Result<RegisterOutcome, ApprovalError> {
         if record.approval != ToolApprovalState::Pending
             || record.output.is_some()
             || record.finished_at.is_some()
@@ -138,28 +390,71 @@ impl ApprovalGate {
                 limit: MAX_ARGUMENT_BYTES,
             });
         }
+
         let id = record.id;
         let (tx, rx) = oneshot::channel();
-        let mut entries = self.entries();
-        if entries.contains_key(&id) {
+        let mut state = self.state();
+        if state.entries.contains_key(&id) {
             return Err(ApprovalError::DuplicateToolCall(id));
         }
-        entries.insert(
+
+        let mut auto_approved = false;
+        let mut revoked_stale_allow = false;
+        let mut auto_approved_schema = None;
+
+        if let Some(key) = ToolAllowKey::new(record.server_id.clone(), record.tool_name.clone())
+            && let Some(policy) = state.always_allow.get(&key)
+        {
+            match (&policy.expected_schema, live_schema) {
+                (Some(expected), Some(current)) if expected == current => {
+                    auto_approved = true;
+                    auto_approved_schema = Some(expected.clone());
+                }
+                (Some(_), Some(_)) => {
+                    // Tool input_schema mutated: revoke the stale grant and fail closed.
+                    state.always_allow.remove(&key);
+                    revoked_stale_allow = true;
+                }
+                (Some(_), None) => {
+                    // Schema-bound grant cannot be verified without live schema; fail closed.
+                }
+                (None, _) => {
+                    auto_approved = true;
+                }
+            }
+        }
+
+        let decision_tx = if auto_approved {
+            record.approval = ToolApprovalState::Approved;
+            record.started_at = Utc::now();
+            let _ = tx.send(Decision::Approved);
+            None
+        } else {
+            Some(tx)
+        };
+
+        state.entries.insert(
             id,
             Entry {
                 record,
                 conversation_id,
-                decision_tx: Some(tx),
+                decision_tx,
                 decision_rx: Some(rx),
                 executing: false,
+                auto_approved_schema,
             },
         );
-        Ok(id)
+        Ok(RegisterOutcome {
+            id,
+            auto_approved,
+            revoked_stale_allow,
+        })
     }
 
     fn decide(&self, id: ToolCallId, decision: Decision) -> Result<ToolCallRecord, ApprovalError> {
-        let mut entries = self.entries();
-        let entry = entries
+        let mut state = self.state();
+        let entry = state
+            .entries
             .get_mut(&id)
             .ok_or(ApprovalError::UnknownToolCall(id))?;
         if entry.record.approval != ToolApprovalState::Pending {
@@ -224,9 +519,9 @@ impl ApprovalGate {
     }
 
     fn cancel_entries_where(&self, reason: &str, predicate: impl Fn(&Entry) -> bool) -> usize {
-        let mut entries = self.entries();
+        let mut state = self.state();
         let mut count = 0;
-        for entry in entries.values_mut() {
+        for entry in state.entries.values_mut() {
             if entry.record.approval == ToolApprovalState::Pending && predicate(entry) {
                 entry.record.approval = ToolApprovalState::Denied {
                     reason: reason.to_owned(),
@@ -243,14 +538,15 @@ impl ApprovalGate {
     /// Returns a snapshot of one call.
     #[must_use]
     pub fn get(&self, id: ToolCallId) -> Option<ToolCallRecord> {
-        self.entries().get(&id).map(|e| e.record.clone())
+        self.state().entries.get(&id).map(|e| e.record.clone())
     }
 
     /// Returns all calls currently waiting for a decision.
     #[must_use]
     pub fn pending(&self) -> Vec<ToolCallRecord> {
         let mut out: Vec<ToolCallRecord> = self
-            .entries()
+            .state()
+            .entries
             .values()
             .filter(|e| e.record.approval == ToolApprovalState::Pending)
             .map(|e| e.record.clone())
@@ -263,7 +559,8 @@ impl ApprovalGate {
     #[must_use]
     pub fn pending_for_conversation(&self, conversation_id: ConversationId) -> Vec<ToolCallRecord> {
         let mut out: Vec<ToolCallRecord> = self
-            .entries()
+            .state()
+            .entries
             .values()
             .filter(|e| {
                 e.record.approval == ToolApprovalState::Pending
@@ -280,7 +577,8 @@ impl ApprovalGate {
         &self,
         id: ToolCallId,
     ) -> Result<oneshot::Receiver<Decision>, ApprovalError> {
-        self.entries()
+        self.state()
+            .entries
             .get_mut(&id)
             .ok_or(ApprovalError::UnknownToolCall(id))?
             .decision_rx
@@ -290,25 +588,37 @@ impl ApprovalGate {
 
     /// Final authorization check, performed under the lock immediately before
     /// dispatch: the call must be `Approved` and not already executing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authorize_execution(
         &self,
         id: ToolCallId,
     ) -> Result<ToolCallRecord, ApprovalError> {
-        let mut entries = self.entries();
-        let entry = entries
+        self.authorize_execution_with_schema(id)
+            .map(|(record, _)| record)
+    }
+
+    /// Final authorization check returning the record together with the tool
+    /// schema bound at auto-approval time (if any).
+    pub(crate) fn authorize_execution_with_schema(
+        &self,
+        id: ToolCallId,
+    ) -> Result<(ToolCallRecord, Option<Value>), ApprovalError> {
+        let mut state = self.state();
+        let entry = state
+            .entries
             .get_mut(&id)
             .ok_or(ApprovalError::UnknownToolCall(id))?;
         if entry.record.approval != ToolApprovalState::Approved || entry.executing {
             return Err(ApprovalError::AlreadyDecided(id));
         }
         entry.executing = true;
-        Ok(entry.record.clone())
+        Ok((entry.record.clone(), entry.auto_approved_schema.clone()))
     }
 
     /// Completes a call: stores `output`, removes it from the gate and returns
     /// the final record. A still-pending call is finalized as denied.
     pub(crate) fn finish(&self, id: ToolCallId, output: ToolCallOutput) -> Option<ToolCallRecord> {
-        let mut entry = self.entries().remove(&id)?;
+        let mut entry = self.state().entries.remove(&id)?;
         entry.record.output = Some(output);
         entry.record.finished_at = Some(Utc::now());
         Some(entry.record)
@@ -333,7 +643,7 @@ impl ApprovalGate {
 
     /// Drops a call without producing output (caller cancelled).
     pub(crate) fn discard(&self, id: ToolCallId) {
-        self.entries().remove(&id);
+        self.state().entries.remove(&id);
     }
 }
 
@@ -488,5 +798,110 @@ mod tests {
         );
         assert!(gate.pending_for_conversation(conv_a).is_empty());
         assert_eq!(gate.pending_for_conversation(conv_b).len(), 1);
+    }
+
+    #[test]
+    fn always_allow_is_scoped_by_server_and_rejects_bare_or_colliding_keys() {
+        let gate = ApprovalGate::new();
+        let schema_v1 = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+
+        // Bare tool names and empty/ambiguous canonical keys must be rejected.
+        assert!(!gate.allow_tool_always_canonical("read_file", Some(schema_v1.clone())));
+        assert!(!gate.allow_tool_always_canonical("::read_file", Some(schema_v1.clone())));
+        assert!(!gate.allow_tool_always_canonical("server_a::", Some(schema_v1.clone())));
+        assert!(!gate.allow_tool_always_canonical("a::b::read_file", Some(schema_v1.clone())));
+        assert!(!gate.allow_tool_always("", "read_file", None));
+        assert!(!gate.allow_tool_always("server_a", "", None));
+        assert!(gate.always_allowed_tools().is_empty());
+
+        // Grant only (server_a, read_file).
+        assert!(gate.allow_tool_always("server_a", "read_file", Some(schema_v1.clone())));
+        assert!(gate.is_always_allowed("server_a", "read_file", Some(&schema_v1)));
+        assert!(gate.is_always_allowed_canonical("server_a::read_file", Some(&schema_v1)));
+        assert!(!gate.is_always_allowed("server_b", "read_file", Some(&schema_v1)));
+        assert!(!gate.is_always_allowed_canonical("read_file", Some(&schema_v1)));
+        assert!(!gate.is_always_allowed("server_a", "read_file", None));
+
+        // Delimiter injection: ("a", "b::read_file") must never collide with ("a::b", "read_file").
+        assert!(gate.allow_tool_always("a", "b::read_file", None));
+        assert!(gate.is_always_allowed("a", "b::read_file", None));
+        assert!(!gate.is_always_allowed("a::b", "read_file", None));
+
+        // Policy evaluation on registration only auto-approves server_a, never server_b.
+        let rec_a = ToolCallRecord::pending("server_a", "read_file", json!({"path": "a.txt"}));
+        let out_a = gate.register_with_policy(None, rec_a, Some(&schema_v1));
+        assert!(matches!(
+            out_a,
+            Ok(RegisterOutcome {
+                auto_approved: true,
+                revoked_stale_allow: false,
+                ..
+            })
+        ));
+        if let Ok(outcome) = out_a {
+            assert_eq!(
+                gate.get(outcome.id).map(|r| r.approval),
+                Some(ToolApprovalState::Approved)
+            );
+        }
+
+        let rec_b = ToolCallRecord::pending("server_b", "read_file", json!({"path": "b.txt"}));
+        let out_b = gate.register_with_policy(None, rec_b, Some(&schema_v1));
+        assert!(matches!(
+            out_b,
+            Ok(RegisterOutcome {
+                auto_approved: false,
+                revoked_stale_allow: false,
+                ..
+            })
+        ));
+        if let Ok(outcome) = out_b {
+            assert_eq!(
+                gate.get(outcome.id).map(|r| r.approval),
+                Some(ToolApprovalState::Pending)
+            );
+        }
+    }
+
+    #[test]
+    fn always_allow_revokes_on_schema_mutation_and_tool_reconciliation() {
+        let gate = ApprovalGate::new();
+        let schema_v1 = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        let schema_v2 = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "exec": {"type": "boolean"}
+            }
+        });
+
+        assert!(gate.allow_tool_always("server_a", "read_file", Some(schema_v1.clone())));
+        assert!(gate.allow_tool_always("server_b", "read_file", Some(schema_v1.clone())));
+
+        // Schema mutation during registration fails closed and revokes the stale grant.
+        let rec_mutated =
+            ToolCallRecord::pending("server_a", "read_file", json!({"path": "a.txt"}));
+        let outcome = gate.register_with_policy(None, rec_mutated, Some(&schema_v2));
+        assert!(matches!(
+            outcome,
+            Ok(RegisterOutcome {
+                auto_approved: false,
+                revoked_stale_allow: true,
+                ..
+            })
+        ));
+        assert!(!gate.is_always_allowed("server_a", "read_file", Some(&schema_v1)));
+        // server_b's grant remains unaffected.
+        assert!(gate.is_always_allowed("server_b", "read_file", Some(&schema_v1)));
+
+        // Reconciling server_b with a mutated tool schema revokes server_b's grant.
+        let updated_tools = vec![McpToolSpec {
+            server_id: "server_b".into(),
+            name: "read_file".into(),
+            description: "Read file".into(),
+            input_schema: schema_v2,
+        }];
+        assert_eq!(gate.reconcile_server_tools("server_b", &updated_tools), 1);
+        assert!(gate.always_allowed_tools().is_empty());
     }
 }
