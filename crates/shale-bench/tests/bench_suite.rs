@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use shale_bench::{
-    AppTargetSpec, COMPARE_CSV_HEADER, CiRunConfig, CompareConfig, DEFAULT_SEED, GateStatus,
-    MOCK_ARENA_MODELS, MockServerConfig, PortableSeedCorpus, SeedConfig, consume_arena_streams,
-    execute_fts5_search, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown,
+    AppTargetSpec, COMPARE_CSV_HEADER, CiRunConfig, CompareConfig, DEFAULT_KNOWLEDGE_BENCH_QUERIES,
+    DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_SEED, GateStatus, KnowledgeBenchConfig, MOCK_ARENA_MODELS,
+    MockServerConfig, PortableSeedCorpus, SeedConfig, consume_arena_streams, execute_fts5_search,
+    export_chatgpt_json, export_portable_json, format_ci_csv, format_ci_markdown,
+    format_compare_csv, format_compare_markdown, generate_knowledge_corpus,
     generate_single_branching_tree, open_configured_sqlite, run_ci_suite, run_comparison,
-    seed_sqlite_database, spawn_mock_server,
+    run_knowledge_gate, seed_sqlite_database, spawn_mock_server,
 };
 use shale_core::ConversationTree;
 use tempfile::TempDir;
@@ -363,7 +364,15 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     cfg.binary_path = Some(fake_release_bin);
 
     let report = run_ci_suite(&cfg).await.expect("run ci suite");
-    assert_eq!(report.gates.len(), 6);
+    assert_eq!(report.gates.len(), 7);
+    assert!(
+        report
+            .gates
+            .iter()
+            .any(|g| g.gate_id == "gate7_knowledge_hybrid_search"),
+        "expected Gate 7 in CI suite report"
+    );
+    assert!(!report.has_failures());
 
     for gate in &report.gates {
         assert_eq!(
@@ -378,8 +387,127 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     let md = format_ci_markdown(&report);
     assert!(md.contains("# Shale Performance Benchmarks"));
     assert!(md.contains("Host & Build Environment Disclosure"));
+    assert!(md.contains("Knowledge Base Hybrid Search"));
+    assert!(md.contains("Local Knowledge Base Indexing & Hybrid Search Telemetry"));
+    assert!(md.contains("docs/sec"));
     assert!(md.contains("Run `shale-bench compare` on target hardware"));
 
     let csv = format_ci_csv(&report);
-    assert_eq!(csv.lines().count(), 7); // header + 6 gates
+    assert_eq!(csv.lines().count(), 8); // header + 7 gates
+    assert!(csv.contains("gate7_knowledge_hybrid_search"));
+}
+
+#[test]
+fn knowledge_corpus_1000_docs_is_deterministic_multiformat_and_cleaned_up() {
+    let dir_a = TempDir::new().expect("tempdir a");
+    let dir_b = TempDir::new().expect("tempdir b");
+    let root_a = dir_a.path().join("corpus");
+    let root_b = dir_b.path().join("corpus");
+
+    let summary_a = generate_knowledge_corpus(&root_a, DEFAULT_SEED, DEFAULT_KNOWLEDGE_DOC_COUNT)
+        .expect("generate 1,000 docs (run A)");
+    let summary_b = generate_knowledge_corpus(&root_b, DEFAULT_SEED, DEFAULT_KNOWLEDGE_DOC_COUNT)
+        .expect("generate 1,000 docs (run B)");
+
+    assert_eq!(summary_a, summary_b);
+    assert_eq!(summary_a.total_docs, 1_000);
+    assert_eq!(
+        summary_a.markdown_docs
+            + summary_a.rust_docs
+            + summary_a.typescript_docs
+            + summary_a.plaintext_docs,
+        1_000
+    );
+    assert_eq!(summary_a.markdown_docs, 300);
+    assert_eq!(summary_a.rust_docs, 300);
+    assert_eq!(summary_a.typescript_docs, 200);
+    assert_eq!(summary_a.plaintext_docs, 200);
+    assert!(summary_a.total_bytes > 1_000_000);
+    assert!(summary_a.total_lines > 30_000);
+
+    // Verify clean temp dir removal on drop.
+    drop(dir_a);
+    assert!(
+        !root_a.exists(),
+        "temporary knowledge corpus should be deleted cleanly on TempDir drop"
+    );
+}
+
+#[test]
+fn gate7_knowledge_base_1000_docs_passes_budget_and_enforces_failure_limit() {
+    // 1. Full 1,000-document hybrid search Gate 7 run against p50 < 200 ms budget.
+    let pass_cfg = KnowledgeBenchConfig::default();
+    let (pass_gate, pass_detail) =
+        run_knowledge_gate(&pass_cfg).expect("Gate 7 1,000-doc benchmark");
+
+    assert_eq!(pass_gate.gate_id, "gate7_knowledge_hybrid_search");
+    assert_eq!(pass_detail.doc_count, 1_000);
+    assert_eq!(pass_detail.files_indexed, 1_000);
+    assert!(pass_detail.chunks_written >= 1_000);
+    assert!(pass_detail.index_elapsed_ms > 0.0);
+    assert!(pass_detail.index_docs_per_sec > 0.0);
+    assert_eq!(
+        pass_detail.query_count,
+        DEFAULT_KNOWLEDGE_BENCH_QUERIES.len()
+    );
+    assert_eq!(pass_detail.query_count, 30);
+    assert!(
+        pass_detail.queries_with_hits >= 25,
+        "expected most of the 30 hybrid queries to return cited passages, got {}/{}",
+        pass_detail.queries_with_hits,
+        pass_detail.query_count
+    );
+    assert!(pass_detail.total_passages_returned >= pass_detail.queries_with_hits);
+
+    let stats = pass_gate.stats.expect("Gate 7 query latency stats");
+    assert_eq!(stats.count, 30);
+    assert!(
+        stats.p50 < 200.0,
+        "Gate 7 p50 latency ({:.3} ms) exceeded 200 ms budget",
+        stats.p50
+    );
+    assert_eq!(
+        pass_gate.status,
+        GateStatus::Pass,
+        "Gate 7 failed unexpectedly: {}",
+        pass_gate.notes
+    );
+    assert!(pass_gate.notes.contains("docs/s"));
+    assert!(pass_gate.notes.contains("ms"));
+
+    // 2. Budget failure enforcement: an impossibly tight budget must fail Gate 7.
+    let fail_cfg = KnowledgeBenchConfig {
+        seed: DEFAULT_SEED,
+        doc_count: 40,
+        top_k: 5,
+        budget_p50_ms: 0.000_1,
+    };
+    let (fail_gate, _) = run_knowledge_gate(&fail_cfg).expect("Gate 7 failure check");
+    assert_eq!(fail_gate.status, GateStatus::Fail);
+    assert!(fail_gate.status.is_failure());
+}
+
+#[tokio::test]
+async fn ci_suite_reports_failure_when_gate7_exceeds_budget() {
+    let mut cfg = CiRunConfig::default().with_message_scale(400);
+    cfg.arena_tps = 300.0;
+    cfg.arena_ttft_ms = 10;
+    cfg.arena_tokens_per_column = 30;
+    cfg.knowledge_docs = 40;
+    cfg.budgets.knowledge_1k_p50_ms = 0.000_1;
+
+    let report = run_ci_suite(&cfg)
+        .await
+        .expect("run ci suite with tight gate 7 budget");
+    assert_eq!(report.gates.len(), 7);
+    let gate7 = report
+        .gates
+        .iter()
+        .find(|g| g.gate_id == "gate7_knowledge_hybrid_search")
+        .expect("gate 7 present");
+    assert_eq!(gate7.status, GateStatus::Fail);
+    assert!(
+        report.has_failures(),
+        "CiSuiteReport::has_failures() must return true when Gate 7 fails (--fail-on-budget)"
+    );
 }
