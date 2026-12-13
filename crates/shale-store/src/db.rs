@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
@@ -278,10 +278,14 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 }
 
 /// Pragmas applied to every connection on open.
-const CONNECTION_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
+///
+/// `busy_timeout` is set first so concurrent connections waiting on WAL
+/// initialization or an active writer wait up to 5 seconds instead of failing
+/// immediately with `SQLITE_BUSY`.
+const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
 PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
@@ -407,13 +411,18 @@ impl Store {
         f(&mut guard)
     }
 
-    /// Runs `f` inside a transaction that commits on `Ok` and rolls back on `Err`.
+    /// Runs `f` inside a `BEGIN IMMEDIATE` write transaction that commits on
+    /// `Ok` and rolls back on `Err`.
+    ///
+    /// Acquiring the write lock immediately ensures concurrent writers
+    /// serialize cleanly through `busy_timeout` instead of hitting
+    /// `SQLITE_BUSY` on read-to-write lock upgrades.
     pub(crate) fn with_tx<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
         self.with_conn(|conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
             Ok(out)
@@ -423,10 +432,14 @@ impl Store {
     /// Seeds built-in presets and default provider configs exactly once.
     ///
     /// A flag in `app_settings` records completion so presets or providers the
-    /// user later deletes are never resurrected.
+    /// user later deletes are never resurrected. Each flag is re-checked inside
+    /// a `BEGIN IMMEDIATE` transaction so concurrent first-run opens never race.
     fn seed_defaults(&self) -> StoreResult<()> {
         if self.get_setting(SEED_PRESETS_FLAG)?.is_none() {
             self.with_tx(|tx| {
+                if crate::repo::get_setting_tx(tx, SEED_PRESETS_FLAG)?.is_some() {
+                    return Ok(());
+                }
                 for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
                     crate::repo::upsert_preset_tx(tx, preset, idx as i64)?;
                 }
@@ -435,6 +448,9 @@ impl Store {
         }
         if self.get_setting(SEED_PROVIDERS_FLAG)?.is_none() {
             self.with_tx(|tx| {
+                if crate::repo::get_setting_tx(tx, SEED_PROVIDERS_FLAG)?.is_some() {
+                    return Ok(());
+                }
                 for (idx, cfg) in shale_core::ProviderConfig::default_configs()
                     .iter()
                     .enumerate()

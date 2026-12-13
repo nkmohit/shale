@@ -4,7 +4,7 @@
 //! row, so a crash never leaves a half-applied schema. Migrations are
 //! append-only: never edit a released migration, add a new one.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -213,8 +213,8 @@ pub fn latest_version() -> i64 {
     MIGRATIONS.last().map_or(0, |m| m.version)
 }
 
-/// Returns the highest applied schema version (0 for a fresh database).
-pub fn current_version(conn: &Connection) -> StoreResult<i64> {
+/// Creates the `schema_migrations` tracking table if it does not already exist.
+fn ensure_migrations_table(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version    INTEGER PRIMARY KEY NOT NULL,
@@ -222,6 +222,21 @@ pub fn current_version(conn: &Connection) -> StoreResult<i64> {
             applied_at INTEGER NOT NULL
         );",
     )?;
+    Ok(())
+}
+
+/// Returns the highest applied schema version (0 for a fresh database).
+///
+/// This query is read-only and does not create tables or acquire a write lock.
+pub fn current_version(conn: &Connection) -> StoreResult<i64> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table_exists {
+        return Ok(0);
+    }
     let v: Option<i64> = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
         r.get(0)
     })?;
@@ -229,17 +244,42 @@ pub fn current_version(conn: &Connection) -> StoreResult<i64> {
 }
 
 /// Applies every pending migration.
+///
+/// Each pending migration acquires a `BEGIN IMMEDIATE` write lock and re-checks
+/// the applied schema version before executing DDL so concurrent connections
+/// opening the same database serialize cleanly via `busy_timeout` instead of
+/// racing on `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
-    let applied = current_version(conn)?;
     let latest = latest_version();
+    let mut applied = current_version(conn)?;
     if applied > latest {
         return Err(StoreError::SchemaTooNew {
             found: applied,
             supported: latest,
         });
     }
-    for migration in MIGRATIONS.iter().filter(|m| m.version > applied) {
-        let tx = conn.transaction()?;
+    if applied == latest {
+        return Ok(());
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version <= applied {
+            continue;
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_migrations_table(&tx)?;
+        let current = current_version(&tx)?;
+        if current > latest {
+            return Err(StoreError::SchemaTooNew {
+                found: current,
+                supported: latest,
+            });
+        }
+        if migration.version <= current {
+            applied = current;
+            tx.commit()?;
+            continue;
+        }
         tx.execute_batch(migration.sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -250,6 +290,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
             ],
         )?;
         tx.commit()?;
+        applied = migration.version;
         tracing::debug!(
             version = migration.version,
             name = migration.name,
