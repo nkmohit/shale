@@ -465,6 +465,7 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("o3-pro", ModelPricing::new(20.00, 80.00)),
         ("o3-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
         ("o3", ModelPricing::with_cached(2.00, 8.00, 0.50)),
+        ("o1-pro", ModelPricing::new(150.00, 600.00)),
         ("o1-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
         ("o1", ModelPricing::with_cached(15.00, 60.00, 7.50)),
         // Anthropic (specific minor versions before family prefixes)
@@ -577,21 +578,40 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("codestral", ModelPricing::new(0.30, 0.90)),
         ("ministral-8b", ModelPricing::new(0.10, 0.10)),
         ("ministral-3b", ModelPricing::new(0.04, 0.04)),
-        // Free local open-weight model families
-        ("llama", ModelPricing::free()),
-        ("qwen", ModelPricing::free()),
-        ("phi-", ModelPricing::free()),
-        ("phi3", ModelPricing::free()),
-        ("phi4", ModelPricing::free()),
-        ("gemma", ModelPricing::free()),
     ];
 
     for &(prefix, pricing) in TABLE {
-        if normalized == prefix || normalized.starts_with(prefix) {
+        if matches_model_prefix(normalized, prefix) {
             return Some(pricing);
         }
     }
+
+    // Free local open-weight model families accept either a standard delimiter
+    // (`llama-3.3`, `phi-3`) or an immediate version digit (`llama3.2:3b`,
+    // `qwen3:8b`, `qwen2.5-coder:14b`, `phi4`, `gemma2:9b`), without matching
+    // unrelated alphabetic words.
+    const LOCAL_OPEN_WEIGHT_FAMILIES: &[&str] = &["llama", "qwen", "phi", "gemma"];
+    for &family in LOCAL_OPEN_WEIGHT_FAMILIES {
+        if let Some(rest) = normalized.strip_prefix(family)
+            && rest
+                .as_bytes()
+                .first()
+                .is_none_or(|b| matches!(b, b'-' | b'.' | b':' | b'_' | b'0'..=b'9'))
+        {
+            return Some(ModelPricing::free());
+        }
+    }
+
     None
+}
+
+fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
+    let Some(rest) = normalized.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.as_bytes()
+        .first()
+        .is_none_or(|b| matches!(b, b'-' | b'.' | b':' | b'_'))
 }
 
 /// Estimates USD cost for a specific provider and model, returning `Some(0.0)`

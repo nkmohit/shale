@@ -485,12 +485,15 @@ pub fn builtin_community_themes() -> Vec<ShaleThemeTokens> {
     ]
 }
 
-/// Imports one or more themes from a standard Zed theme family JSON document.
+/// Imports one or more themes from a standard Zed theme family JSON or JSONC document.
 ///
-/// Missing keys gracefully inherit sensible defaults from [`ShaleThemeTokens::shale_dark`]
-/// or [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
+/// Supports JSONC `//` line comments, `/* ... */` block comments, and trailing commas.
+/// Missing or fully transparent keys gracefully fall back to secondary Zed keys or
+/// inherit sensible defaults from [`ShaleThemeTokens::shale_dark`] or
+/// [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
 pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
-    let root: Value = serde_json::from_str(json)
+    let cleaned = strip_jsonc(json)?;
+    let root: Value = serde_json::from_str(&cleaned)
         .map_err(|e| CoreError::InvalidThemeJson(format!("failed to parse JSON: {e}")))?;
 
     let themes_arr = root
@@ -517,8 +520,8 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
         })?;
 
         let appearance = match obj.get("appearance").and_then(Value::as_str) {
-            Some("light") => ThemeAppearance::Light,
-            Some("dark") => ThemeAppearance::Dark,
+            Some(raw) if raw.trim().eq_ignore_ascii_case("light") => ThemeAppearance::Light,
+            Some(raw) if raw.trim().eq_ignore_ascii_case("dark") => ThemeAppearance::Dark,
             Some(other) => {
                 return Err(CoreError::InvalidThemeJson(format!(
                     "themes[{idx}].appearance has unsupported value \"{other}\""
@@ -542,49 +545,59 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
             CoreError::InvalidThemeJson(format!("themes[{idx}] is missing \"style\" object"))
         })?;
 
-        if let Some(c) = style_color(style, &["editor.background", "background"])? {
+        if let Some(c) = style_color_visible(style, &["editor.background", "background"])? {
             tokens.background = c;
         }
-        if let Some(c) = style_color(
+        if let Some(c) = style_color_visible(
             style,
             &["surface.background", "panel.background", "background"],
         )? {
             tokens.surface = c;
         }
-        if let Some(c) = style_color(
+        if let Some(c) = style_color_visible(
             style,
-            &["elevated_surface.background", "surface.background"],
+            &[
+                "elevated_surface.background",
+                "surface.background",
+                "panel.background",
+                "background",
+            ],
         )? {
             tokens.elevated_surface = c;
         }
-        if let Some(c) = style_color(style, &["border"])? {
+        if let Some(c) = style_color_visible(style, &["border"])? {
             tokens.border = c;
         }
-        if let Some(c) = style_color(style, &["border.variant", "border.disabled", "border"])? {
+        if let Some(c) =
+            style_color_visible(style, &["border.variant", "border.disabled", "border"])?
+        {
             tokens.border_subtle = c;
         }
-        if let Some(c) = style_color(style, &["text"])? {
+        if let Some(c) = style_color_visible(style, &["text"])? {
             tokens.text = c;
         }
-        if let Some(c) = style_color(style, &["text.muted", "text.placeholder"])? {
+        if let Some(c) = style_color_visible(style, &["text.muted", "text.placeholder"])? {
             tokens.text_muted = c;
         }
-        if let Some(c) = style_color(style, &["text.accent"])? {
+        if let Some(c) = style_color_visible(style, &["text.accent", "link_text.hover"])? {
             tokens.text_accent = c;
             tokens.accent = c;
+            tokens.accent_foreground = contrasting_accent_foreground(c, tokens.background);
         }
-        if let Some(c) = style_color(style, &["element.selected", "ghost_element.selected"])? {
+        if let Some(c) =
+            style_color_visible(style, &["element.selected", "ghost_element.selected"])?
+        {
             tokens.selection = c;
         } else if let Some(c) = first_player_selection(style)? {
             tokens.selection = c;
         }
-        if let Some(c) = style_color(style, &["success", "created"])? {
+        if let Some(c) = style_color_visible(style, &["success", "created"])? {
             tokens.success = c;
         }
-        if let Some(c) = style_color(style, &["warning", "modified"])? {
+        if let Some(c) = style_color_visible(style, &["warning", "modified"])? {
             tokens.warning = c;
         }
-        if let Some(c) = style_color(style, &["error", "deleted"])? {
+        if let Some(c) = style_color_visible(style, &["error", "deleted"])? {
             tokens.error = c;
         }
 
@@ -604,7 +617,7 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
             if let Some(c) = syntax_color(syntax, &["type", "constructor"])? {
                 tokens.syntax.type_name = c;
             }
-            if let Some(c) = syntax_color(syntax, &["number"])? {
+            if let Some(c) = syntax_color(syntax, &["number", "constant.numeric"])? {
                 tokens.syntax.number = c;
             }
             if let Some(c) = syntax_color(syntax, &["operator"])? {
@@ -616,7 +629,14 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
             if let Some(c) = syntax_color(syntax, &["variable", "property"])? {
                 tokens.syntax.variable = c;
             }
-            if let Some(c) = syntax_color(syntax, &["punctuation", "punctuation.bracket"])? {
+            if let Some(c) = syntax_color(
+                syntax,
+                &[
+                    "punctuation",
+                    "punctuation.bracket",
+                    "punctuation.delimiter",
+                ],
+            )? {
                 tokens.syntax.punctuation = c;
             }
         }
@@ -627,17 +647,221 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
     Ok(result)
 }
 
-fn style_color(
+/// Computes a WCAG-AA compliant (`>= 4.5:1`) foreground color for text rendered
+/// over `accent`, compositing translucent accents over `background` first.
+fn contrasting_accent_foreground(accent: RgbaColor, background: RgbaColor) -> RgbaColor {
+    const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
+    const LIGHT_INK: RgbaColor = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+    const DARK_INK: RgbaColor = RgbaColor::rgb(0x0F, 0x10, 0x13);
+    const PURE_BLACK: RgbaColor = RgbaColor::rgb(0x00, 0x00, 0x00);
+
+    let effective_accent = composite_over(accent, background);
+    let light_contrast = effective_accent.contrast_ratio(LIGHT_INK);
+    let dark_contrast = effective_accent.contrast_ratio(DARK_INK);
+
+    let (preferred, preferred_contrast) = if light_contrast >= dark_contrast {
+        (LIGHT_INK, light_contrast)
+    } else {
+        (DARK_INK, dark_contrast)
+    };
+
+    if preferred_contrast >= WCAG_AA_NORMAL_TEXT {
+        return preferred;
+    }
+
+    // In the narrow mid-luminance band (~0.183..0.198) where `#0f1013` and `#ffffff`
+    // both dip slightly below 4.5:1, `#000000` is guaranteed to clear 4.5:1.
+    let black_contrast = effective_accent.contrast_ratio(PURE_BLACK);
+    if black_contrast > preferred_contrast {
+        PURE_BLACK
+    } else {
+        preferred
+    }
+}
+
+/// Composites `fg` over opaque `bg` using standard source-over alpha blending.
+fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
+    if fg.a == 255 {
+        return fg;
+    }
+    let alpha = f64::from(fg.a) / 255.0;
+    let inv = 1.0 - alpha;
+    let blend = |f: u8, b: u8| -> u8 {
+        (f64::from(f) * alpha + f64::from(b) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    RgbaColor::rgb(blend(fg.r, bg.r), blend(fg.g, bg.g), blend(fg.b, bg.b))
+}
+
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing
+/// commas before `}` or `]` while leaving string literals untouched.
+fn strip_jsonc(input: &str) -> CoreResult<String> {
+    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let without_comments = strip_jsonc_comments(without_bom)?;
+    Ok(strip_trailing_commas(&without_comments))
+}
+
+fn strip_jsonc_comments(input: &str) -> CoreResult<String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'/' {
+                out.push_str(&input[copy_from..i]);
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                copy_from = i;
+                continue;
+            }
+            if next == b'*' {
+                out.push_str(&input[copy_from..i]);
+                i += 2;
+                let mut closed = false;
+                let mut saw_newline = false;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                        saw_newline = true;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(CoreError::InvalidThemeJson(
+                        "unterminated /* block comment in theme JSON".into(),
+                    ));
+                }
+                if !saw_newline {
+                    out.push(' ');
+                }
+                copy_from = i;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
+    Ok(out)
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b',' {
+            let mut lookahead = i + 1;
+            while lookahead < len && matches!(bytes[lookahead], b' ' | b'\t' | b'\r' | b'\n') {
+                lookahead += 1;
+            }
+            if lookahead < len && matches!(bytes[lookahead], b'}' | b']') {
+                out.push_str(&input[copy_from..i]);
+                copy_from = i + 1;
+            }
+        }
+
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+/// Parses a Zed theme color string, recognizing CSS `"transparent"` as `#00000000`.
+fn parse_zed_color(raw: &str) -> CoreResult<RgbaColor> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Ok(RgbaColor::rgba(0, 0, 0, 0));
+    }
+    RgbaColor::from_hex(trimmed)
+}
+
+/// Resolves the first visible (`a > 0`) color among `keys`.
+///
+/// Fully transparent colors (`#RRGGBB00` or `"transparent"`) and unparseable
+/// earlier keys allow resolution to continue to later fallback keys. An
+/// [`CoreError::InvalidColor`] is surfaced only when no fallback key yields a
+/// valid color and at least one candidate failed to parse.
+fn style_color_visible(
     style: &serde_json::Map<String, Value>,
     keys: &[&str],
 ) -> CoreResult<Option<RgbaColor>> {
+    let mut first_error: Option<CoreError> = None;
     for &key in keys {
         if let Some(val) = style.get(key)
-            && let Some(hex) = val.as_str()
-            && !hex.trim().is_empty()
+            && let Some(raw) = val.as_str()
+            && !raw.trim().is_empty()
         {
-            return Ok(Some(RgbaColor::from_hex(hex)?));
+            match parse_zed_color(raw) {
+                Ok(color) if color.a > 0 => return Ok(Some(color)),
+                Ok(_) => {}
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
     Ok(None)
 }
@@ -646,13 +870,25 @@ fn syntax_color(
     syntax: &serde_json::Map<String, Value>,
     keys: &[&str],
 ) -> CoreResult<Option<RgbaColor>> {
+    let mut first_error: Option<CoreError> = None;
     for &key in keys {
         if let Some(entry) = syntax.get(key).and_then(Value::as_object)
-            && let Some(hex) = entry.get("color").and_then(Value::as_str)
-            && !hex.trim().is_empty()
+            && let Some(raw) = entry.get("color").and_then(Value::as_str)
+            && !raw.trim().is_empty()
         {
-            return Ok(Some(RgbaColor::from_hex(hex)?));
+            match parse_zed_color(raw) {
+                Ok(color) if color.a > 0 => return Ok(Some(color)),
+                Ok(_) => {}
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
     Ok(None)
 }
@@ -661,13 +897,25 @@ fn first_player_selection(style: &serde_json::Map<String, Value>) -> CoreResult<
     let Some(players) = style.get("players").and_then(Value::as_array) else {
         return Ok(None);
     };
-    let Some(first) = players.first().and_then(Value::as_object) else {
-        return Ok(None);
-    };
-    if let Some(hex) = first.get("selection").and_then(Value::as_str)
-        && !hex.trim().is_empty()
-    {
-        return Ok(Some(RgbaColor::from_hex(hex)?));
+    let mut first_error: Option<CoreError> = None;
+    for player in players {
+        if let Some(obj) = player.as_object()
+            && let Some(raw) = obj.get("selection").and_then(Value::as_str)
+            && !raw.trim().is_empty()
+        {
+            match parse_zed_color(raw) {
+                Ok(color) if color.a > 0 => return Ok(Some(color)),
+                Ok(_) => {}
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
     Ok(None)
 }
