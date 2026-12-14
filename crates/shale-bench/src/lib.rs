@@ -35,7 +35,7 @@ pub use mock_server::{
 };
 pub use runner::{
     CiRunConfig, CiSuiteReport, WorkingSetProbeResult, format_ci_csv, format_ci_markdown,
-    release_binary_candidates, run_ci_suite, run_working_set_probe,
+    release_binary_candidates, resolve_bench_binary, run_ci_suite, run_working_set_probe,
 };
 pub use seed::{
     BranchingTreeFixture, DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, DeterministicRng,

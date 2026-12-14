@@ -103,6 +103,10 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "--binary" => {
                 cfg.binary_path = Some(PathBuf::from(next_arg(args, &mut i, "--binary")?));
             }
+            "--bench-binary" => {
+                cfg.bench_binary_path =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--bench-binary")?));
+            }
             "--require-binary" => {
                 cfg.require_binary = true;
             }
@@ -401,6 +405,10 @@ fn cmd_working_set_probe(args: &[String]) -> Result<()> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("USAGE:\n    shale-bench working-set-probe --db <PATH>");
+                return Ok(());
+            }
             "--db" => {
                 db_path = Some(PathBuf::from(next_arg(args, &mut i, "--db")?));
             }
@@ -582,6 +590,7 @@ OPTIONS:
     --arena-ttft-ms <MS>    Gate 4 mock server TTFT in ms [default: 40]
     --arena-tokens <N>      Gate 4 tokens per Arena column [default: 200]
     --binary <PATH>         Path to stripped release binary for Gate 5 (< 30 MB)
+    --bench-binary <PATH>   Path to `shale-bench` binary for Gate 3 isolated probe
     --require-binary        Fail Gate 5 when release binary is absent
     --knowledge-docs <N>    Gate 7 local knowledge document count [default: 1000]
     --knowledge-top-k <K>   Gate 7 top-K cited passages per hybrid query [default: 8]

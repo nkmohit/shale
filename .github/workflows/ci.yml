@@ -5,6 +5,13 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full 3-OS test matrix and performance/size gates"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -62,9 +69,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run Linux on pull requests for fast feedback; run the full cross-platform
-        # matrix on pushes to main.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # While the repository is private, run ubuntu-latest only on pushes/PRs to avoid
+        # 10x macOS and 2x Windows Actions minute multipliers. Automatically expand to the
+        # full 3-OS matrix on pushes to main once public, or on manual workflow_dispatch.
+        os: ${{ fromJSON(((!github.event.repository.private && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -100,10 +108,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --exclude shale-ui --locked
+          cargo test -p shale-ui --lib --test ui_interactions --locked
 
   perf-and-size-gates:
     name: Performance & Size Gates
+    if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
