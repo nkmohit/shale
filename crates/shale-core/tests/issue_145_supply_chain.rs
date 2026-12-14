@@ -61,20 +61,52 @@ fn is_forbidden(license: &str) -> bool {
         || upper.starts_with("SSPL-")
 }
 
-fn assert_toolchain_input(workflow: &str, label: &str) {
+/// Returns whether the workflow installs `"1.100.1"` and `"1.100.0"`.
+///
+/// Every `dtolnay/rust-toolchain@` step must be one of those two quoted
+/// versions. A floating `stable` channel is rejected.
+fn toolchain_versions(workflow: &str, label: &str) -> (bool, bool) {
     let lines: Vec<&str> = workflow.lines().collect();
+    let mut saw_known_good = false;
+    let mut saw_msrv = false;
+    let mut saw_any = false;
     for (idx, line) in lines.iter().enumerate() {
         if !line.contains("dtolnay/rust-toolchain@") {
             continue;
         }
-        let end = (idx + 6).min(lines.len());
-        let window = lines[idx..end].join("\n");
-        assert!(
-            window.contains("toolchain:"),
-            "{label}:{} rust-toolchain step must set a toolchain input",
+        saw_any = true;
+        let spec = line.split("dtolnay/rust-toolchain@").nth(1).unwrap_or("");
+        let sha = spec.split('#').next().unwrap_or("").trim();
+        assert_eq!(
+            sha.len(),
+            40,
+            "{label}:{} rust-toolchain action must be pinned to a commit SHA",
             idx + 1
         );
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "{label}:{} rust-toolchain pin is not a commit SHA",
+            idx + 1
+        );
+        let end = (idx + 6).min(lines.len());
+        let window = lines[idx..end].join("\n");
+        let known_good = window.contains("toolchain: \"1.100.1\"");
+        let msrv = window.contains("toolchain: \"1.100.0\"");
+        assert!(
+            known_good || msrv,
+            "{label}:{} rust-toolchain step must set toolchain: \"1.100.1\" or \"1.100.0\"",
+            idx + 1
+        );
+        assert!(
+            !window.contains("toolchain: stable"),
+            "{label}:{} rust-toolchain step must not float on stable",
+            idx + 1
+        );
+        saw_known_good |= known_good;
+        saw_msrv |= msrv;
     }
+    assert!(saw_any, "{label} must install a Rust toolchain");
+    (saw_known_good, saw_msrv)
 }
 
 fn assert_actions_pinned(workflow: &str, label: &str) {
@@ -189,8 +221,20 @@ fn actions_are_pinned_to_commit_shas() {
     let release = read_repo(".github/workflows/release.yml");
     assert_actions_pinned(&ci, "ci.yml");
     assert_actions_pinned(&release, "release.yml");
-    assert_toolchain_input(&ci, "ci.yml");
-    assert_toolchain_input(&release, "release.yml");
+    let (ci_known_good, ci_msrv) = toolchain_versions(&ci, "ci.yml");
+    assert!(
+        ci_known_good,
+        "ci.yml must install the known-good compiler toolchain: \"1.100.1\""
+    );
+    assert!(
+        ci_msrv,
+        "ci.yml must install the MSRV compiler toolchain: \"1.100.0\""
+    );
+    let (release_known_good, _) = toolchain_versions(&release, "release.yml");
+    assert!(
+        release_known_good,
+        "release.yml must install the known-good compiler toolchain: \"1.100.1\""
+    );
 
     let dependabot = read_repo(".github/dependabot.yml");
     assert!(dependabot.contains("package-ecosystem: cargo"));
