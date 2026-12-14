@@ -34,6 +34,24 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// Chooses the turn finish reason when tool-call deltas may also be present.
+///
+/// A length stop means the output was cut off, and a content-filter stop means
+/// the provider aborted the turn. Either reason must survive tool-call
+/// fragments so callers do not execute those calls.
+pub(crate) fn finish_reason_for_turn(
+    reported: Option<FinishReason>,
+    saw_tool_calls: bool,
+) -> FinishReason {
+    match reported {
+        Some(FinishReason::Length) => FinishReason::Length,
+        Some(FinishReason::ContentFilter) => FinishReason::ContentFilter,
+        _ if saw_tool_calls => FinishReason::ToolCalls,
+        Some(other) => other,
+        None => FinishReason::Stop,
+    }
+}
+
 impl FinishReason {
     /// Maps an OpenAI-style `finish_reason` string.
     #[must_use]
@@ -42,7 +60,7 @@ impl FinishReason {
             "stop" | "end_turn" | "eos" => Self::Stop,
             "length" | "max_tokens" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
-            "content_filter" | "safety" => Self::ContentFilter,
+            "content_filter" | "safety" | "refusal" => Self::ContentFilter,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -63,9 +81,10 @@ pub enum StreamPart {
     ///
     /// `name` is the provider wire name; resolve it with
     /// [`ChatRequest::resolve_tool`] / [`ToolNameMap::resolve`]. `arguments`
-    /// is the parsed JSON object; if the model produced invalid JSON it is a
-    /// [`Value::String`] holding the raw text so the engine can return a
-    /// tool-error result instead of executing. `provider_state` carries opaque
+    /// is the parsed JSON object. Invalid JSON, a non-object value, or an
+    /// empty buffer cut off by the output limit is a [`Value::String`] holding
+    /// the raw text so the engine can return a tool-error result instead of
+    /// executing. `provider_state` carries opaque
     /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`).
     ToolCall {
         provider_call_id: String,

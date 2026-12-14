@@ -19,8 +19,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema, system_text,
-    tool_result,
+    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema,
+    parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -28,7 +28,9 @@ use crate::http::{
     byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
-use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+use crate::traits::{
+    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+};
 
 /// Anthropic API version header value.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -647,10 +649,20 @@ enum ActiveBlock {
     Ignored,
 }
 
+/// A `tool_use` block held until `message_stop`, when `stop_reason` is known.
+struct PendingAnthropicTool {
+    id: String,
+    name: String,
+    json_buf: String,
+    initial_input: Option<Value>,
+    provider_state: Option<Value>,
+}
+
 struct AnthropicSseDecoder {
     secret: Option<SecretKey>,
     blocks: HashMap<usize, ActiveBlock>,
     thinking_blocks: Vec<Value>,
+    pending_tools: Vec<PendingAnthropicTool>,
     emitted_tool_calls: bool,
     tool_call_count: usize,
     base_input_tokens: u64,
@@ -668,6 +680,7 @@ impl AnthropicSseDecoder {
             secret,
             blocks: HashMap::new(),
             thinking_blocks: Vec::new(),
+            pending_tools: Vec::new(),
             emitted_tool_calls: false,
             tool_call_count: 0,
             base_input_tokens: 0,
@@ -718,6 +731,60 @@ impl AnthropicSseDecoder {
             "tool_use" => FinishReason::ToolCalls,
             "refusal" => FinishReason::ContentFilter,
             other => FinishReason::Other(other.to_owned()),
+        }
+    }
+
+    /// Holds a finished or still-open `tool_use` block until `stop_reason` is known.
+    ///
+    /// `content_block_stop` always arrives before `message_delta`, so parsing
+    /// arguments at block stop cannot tell a completed `{}` from a `max_tokens` cutoff.
+    fn queue_tool_use(
+        &mut self,
+        id: String,
+        name: String,
+        json_buf: String,
+        initial_input: Option<Value>,
+    ) {
+        let pending_thinking = std::mem::take(&mut self.thinking_blocks);
+        let provider_state = if pending_thinking.is_empty() {
+            None
+        } else {
+            Some(json!({ "thinking_blocks": pending_thinking }))
+        };
+        self.pending_tools.push(PendingAnthropicTool {
+            id,
+            name,
+            json_buf,
+            initial_input,
+            provider_state,
+        });
+    }
+
+    fn emit_pending_tools(&mut self, out: &mut VecDeque<StreamPart>) {
+        let truncated = matches!(self.stop_reason, Some(FinishReason::Length));
+        for tool in self.pending_tools.drain(..) {
+            let arguments = if !tool.json_buf.trim().is_empty() {
+                parse_tool_arguments(&tool.json_buf, truncated)
+            } else if let Some(input) = tool.initial_input {
+                match input {
+                    Value::Object(_) => input,
+                    other => Value::String(other.to_string()),
+                }
+            } else {
+                parse_tool_arguments("", truncated)
+            };
+            let provider_call_id = if tool.id.is_empty() {
+                next_synthetic_call_id()
+            } else {
+                tool.id
+            };
+            self.emitted_tool_calls = true;
+            out.push_back(StreamPart::ToolCall {
+                provider_call_id,
+                name: tool.name,
+                arguments,
+                provider_state: tool.provider_state,
+            });
         }
     }
 }
@@ -924,34 +991,7 @@ impl SseDecoder for AnthropicSseDecoder {
                             name,
                             json_buf,
                             initial_input,
-                        } => {
-                            let arguments = if !json_buf.trim().is_empty() {
-                                serde_json::from_str::<Value>(&json_buf)
-                                    .unwrap_or(Value::String(json_buf))
-                            } else if let Some(input) = initial_input {
-                                input
-                            } else {
-                                json!({})
-                            };
-                            let pending_thinking = std::mem::take(&mut self.thinking_blocks);
-                            let provider_state = if pending_thinking.is_empty() {
-                                None
-                            } else {
-                                Some(json!({ "thinking_blocks": pending_thinking }))
-                            };
-                            let provider_call_id = if id.is_empty() {
-                                next_synthetic_call_id()
-                            } else {
-                                id
-                            };
-                            self.emitted_tool_calls = true;
-                            out.push_back(StreamPart::ToolCall {
-                                provider_call_id,
-                                name,
-                                arguments,
-                                provider_state,
-                            });
-                        }
+                        } => self.queue_tool_use(id, name, json_buf, initial_input),
                         ActiveBlock::Text | ActiveBlock::Ignored => {}
                     }
                 }
@@ -973,14 +1013,25 @@ impl SseDecoder for AnthropicSseDecoder {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
+                let mut open_indexes: Vec<usize> = self.blocks.keys().copied().collect();
+                open_indexes.sort_unstable();
+                for index in open_indexes {
+                    if let Some(ActiveBlock::ToolUse {
+                        id,
+                        name,
+                        json_buf,
+                        initial_input,
+                    }) = self.blocks.remove(&index)
+                    {
+                        self.queue_tool_use(id, name, json_buf, initial_input);
+                    }
+                }
+                self.emit_pending_tools(out);
                 if self.saw_usage {
                     out.push_back(StreamPart::Usage(self.current_usage()));
                 }
-                let reason = if self.emitted_tool_calls {
-                    FinishReason::ToolCalls
-                } else {
-                    self.stop_reason.take().unwrap_or(FinishReason::Stop)
-                };
+                let reason =
+                    finish_reason_for_turn(self.stop_reason.take(), self.emitted_tool_calls);
                 out.push_back(StreamPart::Finish(reason));
                 return Ok(crate::http::Flow::Done);
             }

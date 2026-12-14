@@ -85,6 +85,27 @@ pub(crate) fn tool_result(record: &ToolCallRecord) -> (String, bool) {
     }
 }
 
+/// Parses streamed tool-call argument text.
+///
+/// A JSON object is returned as-is. Empty text is an empty object only when
+/// the turn was not cut off by the output limit; a truncated empty buffer
+/// stays a raw string so it cannot be executed as `{}`. Invalid JSON and any
+/// non-object value are returned as [`Value::String`] holding the raw text.
+pub(crate) fn parse_tool_arguments(raw: &str, truncated: bool) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if truncated {
+            Value::String(String::new())
+        } else {
+            json!({})
+        };
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => Value::String(raw.to_owned()),
+    }
+}
+
 /// Tool-call arguments as a JSON object (non-objects are wrapped/replaced).
 pub(crate) fn args_object(args: &Value) -> Value {
     match args {

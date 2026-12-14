@@ -26,7 +26,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload, attachment_text,
-    call_id, inline_image, next_synthetic_call_id, object_schema, system_text, tool_result,
+    call_id, inline_image, next_synthetic_call_id, object_schema, parse_tool_arguments,
+    system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -35,7 +36,9 @@ use crate::http::{
 };
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
-use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+use crate::traits::{
+    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+};
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
@@ -725,7 +728,7 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
-    fn drain_into(&mut self, out: &mut VecDeque<StreamPart>) -> bool {
+    fn drain_into(&mut self, out: &mut VecDeque<StreamPart>, truncated: bool) -> bool {
         let mut emitted = false;
         for call in self.calls.drain(..) {
             if call.name.is_empty() && call.args.is_empty() {
@@ -736,11 +739,7 @@ impl ToolCallAccumulator {
             } else {
                 call.id
             };
-            let arguments = if call.args.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str::<Value>(&call.args).unwrap_or(Value::String(call.args))
-            };
+            let arguments = parse_tool_arguments(&call.args, truncated);
             out.push_back(StreamPart::ToolCall {
                 provider_call_id,
                 name: call.name,
@@ -802,15 +801,12 @@ impl OpenAiSseDecoder {
             self.emit_think_segments(tail, out);
         }
 
-        let had_tools = self.tool_calls.drain_into(out);
+        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        let had_tools = self.tool_calls.drain_into(out, truncated);
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));
         }
-        let reason = if had_tools {
-            FinishReason::ToolCalls
-        } else {
-            self.finish_reason.take().unwrap_or(FinishReason::Stop)
-        };
+        let reason = finish_reason_for_turn(self.finish_reason.take(), had_tools);
         out.push_back(StreamPart::Finish(reason));
     }
 }

@@ -30,9 +30,9 @@ use shale_core::{
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, LocalRuntimeTarget,
-    MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker, UpdateStatus, build_provider,
-    coalesce_stream, detect_and_import_external_config, detect_local_servers,
+    ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, FinishReason,
+    LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker, UpdateStatus,
+    build_provider, coalesce_stream, detect_and_import_external_config, detect_local_servers,
     discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
     find_provider_preset_by_url, read_api_key_from_env,
 };
@@ -77,6 +77,17 @@ const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
 /// Maximum character budget for formatted local knowledge citations injected into system context.
 const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+
+/// Shown when a tool call is cut off by the output token limit and is not run.
+const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the token limit before the tool call finished. The tool was not executed.";
+
+/// Shown when tool arguments are not a JSON object and the call is not run.
+const INVALID_TOOL_ARGUMENTS_REASON: &str =
+    "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
+
+/// Shown when a content filter aborted the turn before tool calls can be trusted.
+const FILTERED_TOOL_CALL_REASON: &str =
+    "The model output was stopped by a content filter. The tool was not executed.";
 
 /// Per-probe timeout for concurrent local runtime discovery.
 const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_200);
@@ -3208,6 +3219,7 @@ fn spawn_assistant_stream(
             let mut round_reasoning = String::new();
             let mut pending_calls: Vec<(String, String, Value, Option<Value>)> = Vec::new();
             let mut round_usage: Option<TokenUsage> = None;
+            let mut round_finish: Option<FinishReason> = None;
 
             if round > 0
                 && !assistant_msg.content.is_empty()
@@ -3347,6 +3359,7 @@ fn spawn_assistant_stream(
                         if let Some(u) = summary.usage {
                             round_usage = Some(u);
                         }
+                        round_finish = Some(summary.finish_reason);
                     }
                     Err(ProviderError::Cancelled) => {
                         finalize_cancelled(
@@ -3401,6 +3414,51 @@ fn spawn_assistant_stream(
                     &persist_lock,
                 )
                 .await;
+                return;
+            }
+
+            // Length and content-filter stops must not run pending tool calls,
+            // even when a prefix happens to be a valid JSON object.
+            let blocked_reason = match round_finish {
+                Some(FinishReason::Length) if !pending_calls.is_empty() => {
+                    Some(TRUNCATED_TOOL_CALL_REASON)
+                }
+                Some(FinishReason::ContentFilter) if !pending_calls.is_empty() => {
+                    Some(FILTERED_TOOL_CALL_REASON)
+                }
+                _ => None,
+            };
+            if let Some(reason) = blocked_reason {
+                for (provider_call_id, wire_name, arguments, _) in pending_calls {
+                    let (server_id, tool_name) = match chat_req.resolve_tool(&wire_name) {
+                        Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
+                        None => ("unknown".to_owned(), wire_name),
+                    };
+                    let _refused = record_refused_tool_call(
+                        &state,
+                        &mut assistant_msg,
+                        provider_call_id,
+                        server_id,
+                        tool_name,
+                        arguments,
+                        reason,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                }
+                assistant_msg.usage = total_usage;
+                let emitted = persist_and_emit_stream_error(
+                    &state,
+                    &mut assistant_msg,
+                    reason.to_owned(),
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+                if emitted {
+                    state.emit_cost_summary().await;
+                }
                 return;
             }
 
@@ -3478,6 +3536,27 @@ fn spawn_assistant_stream(
             for (provider_call_id, wire_name, arguments, _provider_state) in pending_calls {
                 if cancel.is_cancelled() {
                     break;
+                }
+
+                if !arguments.is_object() {
+                    let (server_id, tool_name) = match chat_req.resolve_tool(&wire_name) {
+                        Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
+                        None => ("unknown".to_owned(), wire_name),
+                    };
+                    let refused = record_refused_tool_call(
+                        &state,
+                        &mut assistant_msg,
+                        provider_call_id,
+                        server_id,
+                        tool_name,
+                        arguments,
+                        INVALID_TOOL_ARGUMENTS_REASON,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    round_records.push(refused);
+                    continue;
                 }
 
                 let Some(tool_ref) = chat_req.resolve_tool(&wire_name) else {
@@ -3666,6 +3745,48 @@ fn spawn_assistant_stream(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn record_refused_tool_call(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    provider_call_id: String,
+    server_id: String,
+    tool_name: String,
+    arguments: Value,
+    reason: &str,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) -> ToolCallRecord {
+    let mut record = ToolCallRecord::pending(server_id, tool_name, arguments);
+    record.provider_call_id = Some(provider_call_id);
+    record.approval = ToolApprovalState::Denied {
+        reason: reason.to_owned(),
+    };
+    record.output = Some(ToolCallOutput {
+        content: reason.to_owned(),
+        is_error: true,
+        structured_content: None,
+    });
+    record.finished_at = Some(Utc::now());
+    assistant_msg.tool_calls.push(record.clone());
+    persist_tool_calls(
+        state,
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        &assistant_msg.tool_calls,
+        suppress_events,
+        persist_lock,
+    )
+    .await;
+    state.record_tool_call_and_emit(
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        record.clone(),
+        false,
+    );
+    record
+}
+
 async fn persist_tool_calls(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -3773,11 +3894,11 @@ async fn persist_and_emit_stream_error(
     error: String,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
-) {
+) -> bool {
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
-        return;
+        return false;
     }
 
     assistant_msg.status = MessageStatus::Error(error.clone());
@@ -3785,7 +3906,7 @@ async fn persist_and_emit_stream_error(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
-            return;
+            return false;
         }
         let store = Arc::clone(&state.store);
         let snap = assistant_msg.clone();
@@ -3795,7 +3916,7 @@ async fn persist_and_emit_stream_error(
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
-                return;
+                return false;
             }
             Ok(Err(err)) => {
                 state.report_persistence_error("Failed to persist stream error state", err);
@@ -3816,7 +3937,7 @@ async fn persist_and_emit_stream_error(
             message_id,
             error,
         },
-    );
+    )
 }
 
 fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
