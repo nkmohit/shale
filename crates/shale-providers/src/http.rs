@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{ProviderError, from_reqwest, redact, status_error};
+use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::sse::{SseEvent, SseParser};
 use crate::traits::{PartStream, StreamPart};
 
@@ -429,6 +430,145 @@ pub(crate) fn validate_base_url(
     })
 }
 
+/// Whether outbound requests may traverse a proxy.
+///
+/// `Direct` installs `.no_proxy()` so connect-time DNS validation sees the
+/// target. `System` keeps reqwest's env proxy and preflights targets the
+/// snapshot says would be proxied. `Explicit` is the hermetic test path: an
+/// injected proxy, with every domain target validated before connect.
+#[derive(Clone)]
+pub(crate) enum ProxyMode {
+    Direct,
+    System(SystemProxySnapshot),
+    Explicit(reqwest::Proxy),
+}
+
+impl ProxyMode {
+    pub(crate) fn direct() -> Self {
+        Self::Direct
+    }
+
+    pub(crate) fn system() -> Self {
+        Self::System(SystemProxySnapshot::from_env())
+    }
+
+    /// Parses `raw` as a proxy URL for every scheme.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] when `raw` is not a usable
+    /// proxy URL. The value is omitted from the error because it may embed
+    /// credentials.
+    pub(crate) fn explicit(raw: &str) -> Result<Self, ProviderError> {
+        let proxy = reqwest::Proxy::all(raw)
+            .map_err(|_| ProviderError::InvalidConfig("proxy URL is not valid".to_owned()))?;
+        Ok(Self::Explicit(proxy))
+    }
+}
+
+/// Reqwest client plus the guard that validates proxied target hostnames.
+///
+/// Requests are sent through [`HardenedClient::get`] / [`HardenedClient::post`]
+/// and [`HardenedRequest::send`], which always preflight. The inner client is
+/// not exposed, so a caller cannot `get(url).send()` on a raw reqwest client
+/// and skip the check.
+#[derive(Clone)]
+pub(crate) struct HardenedClient {
+    client: reqwest::Client,
+    guard: DnsProxyGuard,
+    /// Bounds proxied target DNS. Total request timeout when the client has
+    /// one, otherwise the connect timeout.
+    dns_timeout: Duration,
+}
+
+impl std::fmt::Debug for HardenedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HardenedClient")
+            .field("guard", &self.guard)
+            .field("dns_timeout", &self.dns_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure while building or sending a [`HardenedRequest`].
+#[derive(Debug)]
+pub(crate) enum HttpSendError {
+    /// Target DNS was rejected or timed out before a socket was opened.
+    Preflight(PreflightError),
+    /// The request could not be built or the transport failed.
+    Transport(reqwest::Error),
+}
+
+/// Request builder that preflights the target before `send`.
+pub(crate) struct HardenedRequest {
+    client: HardenedClient,
+    builder: reqwest::RequestBuilder,
+}
+
+impl HardenedRequest {
+    pub(crate) fn headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
+        self.builder = self.builder.headers(headers);
+        self
+    }
+
+    pub(crate) fn header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.builder = self.builder.header(name, value);
+        self
+    }
+
+    pub(crate) fn json<T: serde::Serialize + ?Sized>(mut self, body: &T) -> Self {
+        self.builder = self.builder.json(body);
+        self
+    }
+
+    /// Builds the request, validates a proxied target, then sends it.
+    ///
+    /// # Errors
+    /// Returns [`HttpSendError::Preflight`] when DNS policy rejects the target
+    /// or the lookup exceeds the client timeout, and
+    /// [`HttpSendError::Transport`] when reqwest fails.
+    pub(crate) async fn send(self) -> Result<reqwest::Response, HttpSendError> {
+        let request = self.builder.build().map_err(HttpSendError::Transport)?;
+        self.client.execute(request).await
+    }
+}
+
+impl HardenedClient {
+    /// Starts a GET that preflights on [`HardenedRequest::send`].
+    pub(crate) fn get(&self, url: impl reqwest::IntoUrl) -> HardenedRequest {
+        HardenedRequest {
+            client: self.clone(),
+            builder: self.client.get(url),
+        }
+    }
+
+    /// Starts a POST that preflights on [`HardenedRequest::send`].
+    pub(crate) fn post(&self, url: impl reqwest::IntoUrl) -> HardenedRequest {
+        HardenedRequest {
+            client: self.clone(),
+            builder: self.client.post(url),
+        }
+    }
+
+    /// Validates `url` when a proxy would resolve it instead of this client.
+    ///
+    /// # Errors
+    /// Returns the validating resolver's error. Direct connections return `Ok`
+    /// and stay pinned by connect-time DNS.
+    pub(crate) async fn preflight(&self, url: &Url) -> Result<(), PreflightError> {
+        self.guard.preflight(url, self.dns_timeout).await
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, HttpSendError> {
+        self.preflight(request.url())
+            .await
+            .map_err(HttpSendError::Preflight)?;
+        self.client
+            .execute(request)
+            .await
+            .map_err(HttpSendError::Transport)
+    }
+}
+
 /// Builds a hardened `reqwest` client: connect timeout, connect-time DNS
 /// validation ([`ValidatingDnsResolver`]), no redirects, no compression (keeps
 /// SSE unbuffered), optional proxy bypass.
@@ -437,40 +577,93 @@ pub(crate) fn build_client(
     total_timeout: Option<Duration>,
     connect_timeout: Duration,
     policy: DnsPolicy,
-) -> Result<reqwest::Client, ProviderError> {
-    build_client_with_resolver(
-        bypass_proxy,
-        total_timeout,
-        connect_timeout,
-        policy,
-        Arc::new(SystemDnsResolver),
-    )
+) -> Result<HardenedClient, ProviderError> {
+    let mode = if bypass_proxy {
+        ProxyMode::direct()
+    } else {
+        ProxyMode::system()
+    };
+    build_hardened_client(mode, total_timeout, connect_timeout, policy, None)
 }
 
-/// Builds a hardened `reqwest` client backed by a custom inner DNS resolver
-/// wrapped in [`ValidatingDnsResolver`].
-pub(crate) fn build_client_with_resolver(
+/// Builds the streaming and metadata clients for one provider endpoint.
+///
+/// Custom resolvers without an explicit proxy are direct (`.no_proxy()`). That
+/// keeps connect-time DNS tests hermetic when `HTTPS_PROXY` is set in the
+/// environment. Production clients (`resolver == None`) still honor a system
+/// proxy for public endpoints and preflight the target hostname first.
+pub(crate) fn build_provider_clients(
     bypass_proxy: bool,
+    explicit_proxy: Option<&str>,
+    policy: DnsPolicy,
+    resolver: Option<Arc<dyn Resolve>>,
+) -> Result<(HardenedClient, HardenedClient), ProviderError> {
+    let mode = if let Some(raw) = explicit_proxy {
+        ProxyMode::explicit(raw)?
+    } else if bypass_proxy || resolver.is_some() {
+        ProxyMode::direct()
+    } else {
+        ProxyMode::system()
+    };
+    let stream = build_hardened_client(
+        mode.clone(),
+        None,
+        CONNECT_TIMEOUT,
+        policy,
+        resolver.as_ref().map(Arc::clone),
+    )?;
+    let meta = build_hardened_client(
+        mode,
+        Some(METADATA_TIMEOUT),
+        CONNECT_TIMEOUT,
+        policy,
+        resolver,
+    )?;
+    Ok((stream, meta))
+}
+
+/// Builds a hardened client with an explicit [`ProxyMode`].
+pub(crate) fn build_hardened_client(
+    mode: ProxyMode,
     total_timeout: Option<Duration>,
     connect_timeout: Duration,
     policy: DnsPolicy,
-    resolver: Arc<dyn Resolve>,
-) -> Result<reqwest::Client, ProviderError> {
+    resolver: Option<Arc<dyn Resolve>>,
+) -> Result<HardenedClient, ProviderError> {
+    let inner: Arc<dyn Resolve> = match resolver {
+        Some(resolver) => resolver,
+        None => Arc::new(SystemDnsResolver),
+    };
+    let validating = Arc::new(ValidatingDnsResolver::with_resolver(inner, policy));
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(ValidatingDnsResolver::with_resolver(
-            resolver, policy,
-        )))
+        .dns_resolver(Arc::clone(&validating))
         .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
-    if let Some(t) = total_timeout {
-        builder = builder.timeout(t);
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
     }
-    if bypass_proxy {
-        builder = builder.no_proxy();
-    }
-    builder.build().map_err(|e| {
-        ProviderError::InvalidConfig(format!("failed to build HTTP client: {}", e.without_url()))
+    let check = match &mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+            ProxyCheck::Never
+        }
+        ProxyMode::System(snapshot) => ProxyCheck::System(snapshot.clone()),
+        ProxyMode::Explicit(proxy) => {
+            builder = builder.proxy(proxy.clone());
+            ProxyCheck::Always
+        }
+    };
+    let client = builder.build().map_err(|err| {
+        ProviderError::InvalidConfig(format!(
+            "failed to build HTTP client: {}",
+            err.without_url()
+        ))
+    })?;
+    Ok(HardenedClient {
+        client,
+        guard: DnsProxyGuard::new(validating, check),
+        dns_timeout: total_timeout.unwrap_or(connect_timeout),
     })
 }
 
@@ -880,7 +1073,7 @@ pub(crate) async fn send_request<F>(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, ProviderError>
 where
-    F: Fn() -> reqwest::RequestBuilder,
+    F: Fn() -> HardenedRequest,
 {
     let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
     let mut attempt: u32 = 0;
@@ -889,7 +1082,15 @@ where
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            r = fut => r.map_err(|e| from_reqwest(e, ctx.label, ctx.secret))?,
+            result = fut => match result {
+                Ok(resp) => resp,
+                Err(HttpSendError::Preflight(err)) => {
+                    return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
+                }
+                Err(HttpSendError::Transport(err)) => {
+                    return Err(from_reqwest(err, ctx.label, ctx.secret));
+                }
+            },
         };
         let status = resp.status();
         if status.is_success() {
@@ -947,7 +1148,7 @@ pub(crate) async fn get_json<F>(
     ctx: &ReqCtx<'_>,
 ) -> Result<serde_json::Value, ProviderError>
 where
-    F: Fn() -> reqwest::RequestBuilder,
+    F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
     let resp = send_request(make, ctx, &cancel).await?;
@@ -1570,5 +1771,110 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    struct FixedResolver {
+        addrs: Vec<SocketAddr>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Resolve for FixedResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let addrs = self.addrs.clone();
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+        }
+    }
+
+    #[tokio::test]
+    async fn system_snapshot_preflights_proxied_targets_and_direct_does_not() {
+        use std::sync::atomic::Ordering;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver = Arc::new(FixedResolver {
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)),
+                0,
+            )],
+            calls: Arc::clone(&calls),
+        });
+        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
+            "",
+            "http://127.0.0.1:9",
+            "",
+            "",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(1),
+            DnsPolicy::PublicOnly,
+            Some(resolver),
+        )
+        .expect("client");
+        let url = Url::parse("https://rebind.example.com/v1").expect("url");
+        let err = client.preflight(&url).await.expect_err("metadata IP");
+        assert!(
+            err.to_string().contains("blocked by SSRF policy"),
+            "unexpected preflight error: {err}"
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+
+        let quiet = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let direct = build_hardened_client(
+            ProxyMode::direct(),
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(1),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                )],
+                calls: Arc::clone(&quiet),
+            })),
+        )
+        .expect("direct client");
+        direct
+            .preflight(&url)
+            .await
+            .expect("direct skips preflight");
+        assert_eq!(quiet.load(Ordering::SeqCst), 0);
+    }
+
+    struct HangResolver;
+
+    impl Resolve for HangResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            Box::pin(async { std::future::pending().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_uses_the_client_timeout_when_dns_stalls() {
+        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
+            "",
+            "http://127.0.0.1:9",
+            "",
+            "",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_millis(40)),
+            Duration::from_millis(40),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(HangResolver)),
+        )
+        .expect("client");
+        let url = Url::parse("https://rebind.example.com/v1").expect("url");
+        let started = tokio::time::Instant::now();
+        let err = client.preflight(&url).await.expect_err("stalled DNS");
+        assert!(
+            matches!(err, crate::proxy_dns::PreflightError::TimedOut { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

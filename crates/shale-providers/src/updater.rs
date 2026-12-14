@@ -31,7 +31,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::http::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip};
+use crate::http::{
+    DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client, is_blocked_ip,
+    is_loopback_ip, is_private_ip,
+};
 
 /// Default GitHub Releases API endpoint for Shale stable releases.
 pub const DEFAULT_GITHUB_RELEASE_URL: &str =
@@ -1048,7 +1051,7 @@ pub struct UpdateChecker {
     allow_loopback_assets: bool,
     include_prereleases: bool,
     target: String,
-    client: reqwest::Client,
+    client: HardenedClient,
 }
 
 impl UpdateChecker {
@@ -1072,12 +1075,15 @@ impl UpdateChecker {
     /// Returns [`UpdateError::InvalidUrl`] if `endpoint` fails validation or
     /// [`UpdateError::Network`] if the HTTP client fails to initialize.
     pub fn with_endpoint(endpoint: impl Into<String>) -> Result<Self, UpdateError> {
-        Self::build(endpoint.into(), None)
+        Self::build(endpoint.into(), None, None)
     }
 
     /// Creates an [`UpdateChecker`] targeting a custom release endpoint backed
-    /// by a custom inner DNS resolver wrapped in [`ValidatingDnsResolver`]
+    /// by a custom inner DNS resolver wrapped in [`crate::http::ValidatingDnsResolver`]
     /// (primarily for testing).
+    ///
+    /// Proxies are disabled so connect-time DNS validation always sees the
+    /// target host, even when `HTTPS_PROXY` is set in the environment.
     ///
     /// # Errors
     /// Returns [`UpdateError::InvalidUrl`] if `endpoint` fails validation or
@@ -1086,31 +1092,59 @@ impl UpdateChecker {
         endpoint: impl Into<String>,
         resolver: Arc<dyn Resolve>,
     ) -> Result<Self, UpdateError> {
-        Self::build(endpoint.into(), Some(resolver))
+        Self::build(endpoint.into(), Some(resolver), None)
     }
 
-    fn build(raw: String, resolver: Option<Arc<dyn Resolve>>) -> Result<Self, UpdateError> {
+    /// Like [`Self::with_endpoint_and_resolver`], but sends every request
+    /// through `proxy` after validating the target hostname.
+    ///
+    /// `proxy` is not included in errors because it may embed credentials.
+    ///
+    /// # Errors
+    /// Returns [`UpdateError::InvalidUrl`] if `endpoint` or `proxy` is invalid,
+    /// or [`UpdateError::Network`] if the HTTP client fails to initialize.
+    pub fn with_endpoint_resolver_and_proxy(
+        endpoint: impl Into<String>,
+        resolver: Arc<dyn Resolve>,
+        proxy: &str,
+    ) -> Result<Self, UpdateError> {
+        Self::build(endpoint.into(), Some(resolver), Some(proxy))
+    }
+
+    fn build(
+        raw: String,
+        resolver: Option<Arc<dyn Resolve>>,
+        explicit_proxy: Option<&str>,
+    ) -> Result<Self, UpdateError> {
         let validated = validate_endpoint_url(&raw, true)?;
         let dns_policy = if validated.is_loopback {
             DnsPolicy::LoopbackOnly
         } else {
             DnsPolicy::PublicOnly
         };
-        let validating_resolver = match resolver {
-            Some(inner) => ValidatingDnsResolver::with_resolver(inner, dns_policy),
-            None => ValidatingDnsResolver::new(dns_policy),
+        let mode = if let Some(raw_proxy) = explicit_proxy {
+            ProxyMode::explicit(raw_proxy)
+                .map_err(|_| UpdateError::InvalidUrl("proxy URL is not valid".to_owned()))?
+        } else if validated.is_loopback || resolver.is_some() {
+            // Custom resolvers are the connect-time test path. Bypass ambient
+            // proxies so the validating resolver is actually invoked.
+            ProxyMode::direct()
+        } else {
+            ProxyMode::system()
         };
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(UPDATE_CHECK_TIMEOUT)
-            .timeout(UPDATE_CHECK_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(validating_resolver))
-            .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
-        if validated.is_loopback {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().map_err(|e| {
-            UpdateError::Network(format!("failed to build HTTP client: {}", e.without_url()))
+        let client = build_hardened_client(
+            mode,
+            Some(UPDATE_CHECK_TIMEOUT),
+            UPDATE_CHECK_TIMEOUT,
+            dns_policy,
+            resolver,
+        )
+        .map_err(|err| {
+            let message = match err {
+                crate::error::ProviderError::InvalidConfig(message) => message,
+                other => other.to_string(),
+            };
+            UpdateError::Network(message)
         })?;
 
         Ok(Self {
@@ -1256,16 +1290,21 @@ impl UpdateChecker {
         for hop in 0..=max_redirects {
             visited.push(current.clone());
 
+            Url::parse(&current)
+                .map_err(|err| UpdateError::InvalidUrl(format!("invalid request URL: {err}")))?;
             let mut req = self.client.get(&current);
             if github_api {
                 req = req
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28");
             }
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| UpdateError::Network(format_reqwest_error(e)))?;
+            // `send` preflights this hop, including each followed redirect.
+            let mut resp = req.send().await.map_err(|err| match err {
+                HttpSendError::Preflight(preflight) => UpdateError::Network(preflight.to_string()),
+                HttpSendError::Transport(transport) => {
+                    UpdateError::Network(format_reqwest_error(transport))
+                }
+            })?;
 
             let status = resp.status();
             if is_redirect_status(status) && max_redirects > 0 {
