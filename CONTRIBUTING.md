@@ -4,7 +4,9 @@ Thank you for your interest in contributing to **Shale** (`nkmohit/shale`), a GP
 
 ## Prerequisites & Local Setup
 
-Shale targets **Rust 1.88+** (Rust edition `2024`). Install Rust via [rustup](https://rustup.rs/).
+Shale requires **Rust 1.100.0+** (edition `2024`). Install Rust via [rustup](https://rustup.rs/). `rust-toolchain.toml` pins **1.100.1** for local development and CI, and rustup selects that pin automatically in this repository.
+
+That minimum is load-bearing. Cargo 1.98 and older cannot resolve the pinned `gpui-kit` revision: `gpui-component-macros` sets `default-features = false` on an inherited dependency, which edition 2024 rejects until Rust 1.99. Rust 1.99 resolves the manifest but still cannot compile `gpui-macros`, which calls `str::trim_prefix` (stabilized in 1.100.0). `cargo +1.100.0 check --workspace --locked` is the first release that succeeds. CI checks that MSRV explicitly; everything else builds with the 1.100.1 pin.
 
 ### macOS
 
