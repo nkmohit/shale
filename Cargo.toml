@@ -64,6 +64,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.22"
+flate2 = "1"
 
 # Testing & screenshot tooling
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -74,7 +75,7 @@ debug = 0
 
 [profile.release]
 lto = "fat"
-strip = true
+strip = "symbols"
 codegen-units = 1
-opt-level = "z"
+opt-level = 3
 panic = "abort"
