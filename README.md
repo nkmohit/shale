@@ -122,7 +122,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 - **Deny-by-Default MCP Client**: Connect Model Context Protocol servers over stdio (with `.env_clear()` subprocess isolation and bounded stderr draining) or Streamable HTTP. Every tool call starts `Pending` and executes only after explicit user approval.
 - **6 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
 - **Pure-Rust Core & Desktop Engines**: Built-in zero-JS engines for **LaTeX Math** (`math.rs`), **Mermaid Diagrams** (`mermaid.rs`), **Structured Myers Diffs** (`diff.rs`), **Prompt Template Library** (`prompts.rs` with `{{clipboard}}`, `{{selection}}`, `{{date}}`, `{{model}}`), **Context-Window & Spend Budgeting / Branch Compaction** (`context_budget.rs`), and **Cross-Platform Global Hotkeys + Wayland XDG GlobalShortcuts Portal** (`hotkey.rs`).
-- **OS Keychain Secret Isolation**: API keys and MCP environment/header secrets are stored via the OS keychain (`SecretKey` zeroes its full backing buffer with `write_volatile` on drop and redacts to `[REDACTED]` in logs) and never enter SQLite or atomic `0600` exports.
+- **OS Keychain Secret Isolation**: API keys and MCP environment/header secrets are stored via the OS keychain (`SecretKey` zeroes its full backing buffer with `write_volatile` on drop and redacts to `[REDACTED]` in logs) and never enter SQLite or atomic `0600` exports. On Linux the keychain is the D-Bus Secret Service; without that daemon, keys stay in a volatile in-memory store and are discarded on exit.
 
 ---
 
@@ -170,7 +170,7 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 ### Prerequisites
 
 - Rust 1.88+ (`edition = "2024"`)
-- **Linux**: `clang`, `mold`, `libsqlite3-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`, Vulkan drivers (`mesa-vulkan-drivers`), and `Inter` / `JetBrains Mono` fonts.
+- **Linux**: `clang`, `mold`, `libsqlite3-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`, Vulkan drivers (`mesa-vulkan-drivers`), and `Inter` / `JetBrains Mono` fonts. Persistent API keys require a D-Bus **Secret Service** daemon (GNOME Keyring or KWallet) on the session bus. Headless, minimal, and window-manager-only setups without that daemon fall back to a volatile in-memory store: keys are discarded when Shale exits and are never written to disk.
 - **macOS**: Xcode Command Line Tools (Metal rendering built in).
 - **Windows**: Visual Studio C++ Build Tools (DirectX/WGPU rendering).
 
