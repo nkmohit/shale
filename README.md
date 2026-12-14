@@ -169,7 +169,7 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ### Prerequisites
 
-- Rust 1.88+ (`edition = "2024"`)
+- Rust 1.100.0+ (`edition = "2024"`). `rust-toolchain.toml` pins 1.100.1 for development and CI.
 - **Linux**: `clang`, `mold`, `libsqlite3-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`, Vulkan drivers (`mesa-vulkan-drivers`), and `Inter` / `JetBrains Mono` fonts. Persistent API keys require a D-Bus **Secret Service** daemon (GNOME Keyring or KWallet) on the session bus. Headless, minimal, and window-manager-only setups without that daemon fall back to a volatile in-memory store: keys are discarded when Shale exits and are never written to disk.
 - **macOS**: Xcode Command Line Tools (Metal rendering built in).
 - **Windows**: Visual Studio C++ Build Tools (DirectX/WGPU rendering).

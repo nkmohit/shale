@@ -1,0 +1,7 @@
+# Known-good compiler for local development and CI.
+# The workspace MSRV (Cargo.toml rust-version) is 1.100.0, the first release
+# that can both resolve the pinned gpui-kit and compile gpui-macros.
+# 1.100.1 includes the 1.100.0 iterator-inference regression fix.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
