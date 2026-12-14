@@ -200,8 +200,8 @@ cargo build --release -p shale-app --locked
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --exclude shale-ui --locked
-cargo test -p shale-ui --lib --test ui_interactions --locked
+cargo test --workspace --exclude shale-ui --no-fail-fast --locked
+cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked
 ```
 
 ---

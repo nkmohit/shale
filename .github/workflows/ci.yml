@@ -5,6 +5,13 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    # Nightly full 3-OS matrix once the repository is public. Schedule events run
+    # only on the default branch. While the repo is private, every job skips
+    # schedule runs: macOS is 10x and Windows is 2x, and a nightly 3-OS matrix
+    # would exceed the 2,000 minute cap. Use workflow_dispatch with full_matrix
+    # for an on-demand 3-OS run while private.
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       full_matrix:
@@ -28,6 +35,7 @@ env:
 jobs:
   fmt-and-clippy:
     name: Format & Clippy
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,13 +75,16 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
     strategy:
       fail-fast: false
       matrix:
         # While the repository is private, run ubuntu-latest only on pushes/PRs to avoid
-        # 10x macOS and 2x Windows Actions minute multipliers. Automatically expand to the
-        # full 3-OS matrix on pushes to main once public, or on manual workflow_dispatch.
-        os: ${{ fromJSON(((!github.event.repository.private && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        # 10x macOS and 2x Windows Actions minute multipliers. Expand to the full 3-OS
+        # matrix on public pushes to main, on the nightly schedule only when the repo
+        # is public, and on manual workflow_dispatch with full_matrix (including while
+        # private).
+        os: ${{ fromJSON(((!github.event.repository.private && (github.event_name == 'push' || github.event_name == 'schedule')) || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -110,10 +121,19 @@ jobs:
           shared-key: test-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Cargo without `--no-fail-fast` stops at the first failing test binary, and the
+      # job shell is `bash -e`, so a second command in this step would never run.
+      # shale-ui stays excluded here: `render_screenshots` is `harness = false` and
+      # needs xvfb/lavapipe (see the render-screenshots job). Its lib and interaction
+      # tests are a separate step so a workspace failure cannot skip them, but they
+      # do not run when this step was skipped or the job was cancelled.
       - name: Run workspace tests
-        run: |
-          cargo test --workspace --exclude shale-ui --locked
-          cargo test -p shale-ui --lib --test ui_interactions --locked
+        id: workspace-tests
+        run: cargo test --workspace --exclude shale-ui --no-fail-fast --locked
+
+      - name: Run shale-ui tests
+        if: ${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}
+        run: cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked
 
   msrv:
     name: MSRV
@@ -220,3 +240,66 @@ jobs:
             export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           fi
           xvfb-run -a cargo run --release -p shale-bench --locked -- ci --fail-on-budget
+
+  render-screenshots:
+    name: Headless render_screenshots (xvfb/lavapipe)
+    if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Install Linux build, GPUI, and headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libzstd-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            xvfb
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: render-screenshots
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run render_screenshots under xvfb and lavapipe
+        run: |
+          set -euo pipefail
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            for icd in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json
+            do
+              if [ -f "$icd" ]; then
+                export VK_ICD_FILENAMES="$icd"
+                break
+              fi
+            done
+          fi
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            echo "::error::lavapipe Vulkan ICD not found (install mesa-vulkan-drivers)"
+            exit 1
+          fi
+          case "${VK_ICD_FILENAMES}" in
+            *lvp_icd*|*lavapipe*) ;;
+            *)
+              echo "::error::VK_ICD_FILENAMES must select lavapipe, got ${VK_ICD_FILENAMES}"
+              exit 1
+              ;;
+          esac
+          echo "Using lavapipe ICD ${VK_ICD_FILENAMES}"
+          xvfb-run -a cargo test -p shale-ui --test render_screenshots --locked
