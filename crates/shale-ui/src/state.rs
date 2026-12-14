@@ -12,12 +12,12 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, AssistantPreset, Attachment,
     AttachmentKind, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
-    CostSummary, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary,
-    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
-    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model,
+    CostSummary, DEFAULT_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, DiscoveredRuntimeSummary,
+    ExportFormat, Folder, FolderId, ImportSummary, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
+    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
+    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -309,7 +309,7 @@ impl Default for QuickAskState {
             prompt: String::new(),
             response: String::new(),
             provider: ProviderKind::OpenAi,
-            model_id: "gpt-4.1-mini".into(),
+            model_id: DEFAULT_QUICK_ASK_MODEL_ID.into(),
             is_streaming: false,
             latency: None,
         }
@@ -490,7 +490,7 @@ impl Default for ShaleUiState {
             active_tree: None,
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
-            active_model_id: "claude-sonnet-4-20250514".into(),
+            active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
@@ -1704,7 +1704,7 @@ pub fn demo_showcase_state() -> ShaleUiState {
         active_conv_id,
         Some(u1_id),
         ProviderKind::OpenAi,
-        "gpt-4.1",
+        "gpt-6.2-sol",
         "You can render rows with `uniform_list`, but variable-height Markdown blocks will clip unless heights are precomputed.",
         MessageStatus::Complete,
     );
@@ -1738,7 +1738,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_conv_id,
         Some(u1_id),
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         rich_markdown,
         MessageStatus::Complete,
     );
@@ -1762,7 +1762,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_conv_id,
         Some(u1_id),
         ProviderKind::Google,
-        "gemini-2.5-pro",
+        "gemini-4-hydrogen",
         "Another option is pre-rendering Markdown paragraphs into cached text runs on a background worker and indexing block heights in a B-tree.",
         MessageStatus::Complete,
     );
@@ -1800,7 +1800,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_conv_id,
         Some(u2_id),
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         "Waiting for approval on `filesystem/read_file` to inspect `crates/shale-core/Cargo.toml` and verify zero network or disk I/O.",
         MessageStatus::Streaming,
     );
@@ -1894,7 +1894,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         ),
         make_summary(
             ConversationId::new(),
-            "Ollama Llama 3.3 70B Quantization Bench",
+            "Ollama Qwen 4 Quantization Bench",
             None,
             false,
             Duration::hours(26),
@@ -1952,16 +1952,20 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let mut arena_cols = vec![
         ArenaColumn::new(
             ProviderKind::Anthropic,
-            "claude-sonnet-4-20250514",
+            "claude-sonnet-5-5",
             ModelParams::default(),
         ),
-        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-6.2-sol", ModelParams::default()),
         ArenaColumn::new(
             ProviderKind::Google,
-            "gemini-2.5-pro",
+            "gemini-4-hydrogen",
             ModelParams::default(),
         ),
-        ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Ollama,
+            "qwen4:35b-a3b",
+            ModelParams::default(),
+        ),
     ];
 
     arena_cols[0].content = "Use a single `mpsc` channel from GPUI to Tokio, coalescing SSE deltas on an **8 ms** tick:\n\n```rust\nwhile let Some(c) = rx.next() {\n    buf.push_str(&c);\n    if elapsed >= frame_8ms {\n        emit(take(&mut buf));\n    }\n}\n```\n\nThis bounds UI redraws to 120 Hz and avoids per-token layout thrash.".into();
@@ -1975,7 +1979,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     arena_cols[0].latency = Some(ResponseLatency::from_metrics(184, 3_620, 312));
     arena_cols[0].cost_usd = estimate_cost_for_model(
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         &arena_cols[0].usage.unwrap_or_default(),
     );
 
@@ -1990,7 +1994,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     arena_cols[1].latency = Some(ResponseLatency::from_metrics(246, 3_110, 288));
     arena_cols[1].cost_usd = estimate_cost_for_model(
         ProviderKind::OpenAi,
-        "gpt-4.1",
+        "gpt-6.2-sol",
         &arena_cols[1].usage.unwrap_or_default(),
     );
 
@@ -2005,7 +2009,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     arena_cols[2].latency = Some(ResponseLatency::from_metrics(312, 4_290, 355));
     arena_cols[2].cost_usd = estimate_cost_for_model(
         ProviderKind::Google,
-        "gemini-2.5-pro",
+        "gemini-4-hydrogen",
         &arena_cols[2].usage.unwrap_or_default(),
     );
 
@@ -2033,7 +2037,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let cost_summary = CostSummary::from_breakdowns(vec![
         ModelCostBreakdown {
             provider_kind: ProviderKind::Anthropic,
-            model_id: "claude-sonnet-4-20250514".into(),
+            model_id: "claude-sonnet-5-5".into(),
             request_count: 68,
             usage: TokenUsage {
                 input_tokens: 412_000,
@@ -2045,7 +2049,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
         ModelCostBreakdown {
             provider_kind: ProviderKind::OpenAi,
-            model_id: "gpt-4.1".into(),
+            model_id: "gpt-6.2-sol".into(),
             request_count: 52,
             usage: TokenUsage {
                 input_tokens: 328_000,
@@ -2057,7 +2061,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
         ModelCostBreakdown {
             provider_kind: ProviderKind::Google,
-            model_id: "gemini-2.5-pro".into(),
+            model_id: "gemini-4-hydrogen".into(),
             request_count: 29,
             usage: TokenUsage {
                 input_tokens: 264_000,
@@ -2069,7 +2073,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
         ModelCostBreakdown {
             provider_kind: ProviderKind::OpenAi,
-            model_id: "o4-mini".into(),
+            model_id: "gpt-6-luna".into(),
             request_count: 19,
             usage: TokenUsage {
                 input_tokens: 112_000,
@@ -2081,7 +2085,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
         ModelCostBreakdown {
             provider_kind: ProviderKind::Ollama,
-            model_id: "llama3.3:70b".into(),
+            model_id: "qwen4:35b-a3b".into(),
             request_count: 41,
             usage: TokenUsage {
                 input_tokens: 294_000,
@@ -2174,7 +2178,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
         provider: ProviderKind::OpenAi,
-        model_id: "gpt-4.1-mini".into(),
+        model_id: "gpt-6-luna".into(),
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
     };
@@ -2252,7 +2256,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         folders: vec![rust_folder],
         active_tree: Some(tree),
         active_provider: ProviderKind::Anthropic,
-        active_model_id: "claude-sonnet-4-20250514".into(),
+        active_model_id: DEFAULT_MODEL_ID.into(),
         model_params: ModelParams {
             temperature: Some(0.4),
             top_p: Some(0.95),
@@ -2347,7 +2351,7 @@ pub fn benchmark_10k_state() -> ShaleUiState {
                 conv_id,
                 parent,
                 ProviderKind::Anthropic,
-                "claude-sonnet-4-20250514",
+                "claude-sonnet-5-5",
                 content,
                 MessageStatus::Complete,
             )

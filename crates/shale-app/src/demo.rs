@@ -37,7 +37,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         conv_id,
         Some(u1),
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         "### Architecture Overview\n\n\
          Split TCP chunks can bisect multi-byte UTF-8 sequences (such as emojis or CJK glyphs), so the parser must buffer raw bytes until a line delimiter (`\\n`, `\\r\\n`, or `\\r`) is observed:\n\n\
          - **Byte-level framing**: accumulate into `Vec<u8>` and decode UTF-8 only on complete lines.\n\
@@ -87,7 +87,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         conv_id,
         Some(u2),
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         "Run a local `axum` loopback SSE server emitting deterministic chunks at `80 tok/s` per stream (`320 tok/s` aggregate) and assert zero dropped tokens with `< 2 ms` per-flush CPU overhead.",
         MessageStatus::Complete,
     );
@@ -114,7 +114,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         conv_id,
         Some(u2_alt),
         ProviderKind::OpenAi,
-        "gpt-4.1",
+        "gpt-6.2-sol",
         "With `PRAGMA journal_mode = WAL`, `porter unicode61` tokenization, and sanitized FTS5 queries ranked by `bm25()`, 100k-message search stays well under `50 ms` p50 while `INSERT`/`UPDATE`/`DELETE` triggers keep the index consistent.",
         MessageStatus::Complete,
     );
@@ -148,7 +148,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         local_id,
         Some(lu1),
         ProviderKind::Ollama,
-        "qwen2.5-coder:14b",
+        "qwen4:35b-a3b",
         "`Q4_K_M` uses ~9 GB VRAM and runs ~1.7x faster with minimal coding quality loss; `Q8_0` uses ~15.7 GB and preserves near-FP16 precision when context windows exceed 16k tokens.",
         MessageStatus::Complete,
     );

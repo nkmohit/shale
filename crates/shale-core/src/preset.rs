@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ids::PresetId;
-use crate::provider::{ModelParams, ProviderKind, ReasoningEffort};
+use crate::provider::{
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, ModelParams, ProviderKind, ReasoningEffort,
+};
 
 /// Reusable assistant profile binding a system prompt, default model/parameters,
 /// enabled MCP servers, and optional quick-switch hotkey slot (`1..=9`).
@@ -54,7 +56,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a principal Rust and systems software engineer. Prefer idiomatic, safe, zero-cost abstractions, cite exact complexity and memory implications, avoid unnecessary allocations, and write compiling, well-typed code."
                 .into(),
             default_provider: Some(ProviderKind::Anthropic),
-            default_model: Some("claude-sonnet-4-20250514".into()),
+            default_model: Some("claude-sonnet-5-5".into()),
             default_params: ModelParams {
                 temperature: Some(0.2),
                 reasoning_effort: Some(ReasoningEffort::Medium),
@@ -72,7 +74,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a meticulous senior code reviewer. Prioritize bugs, race conditions, security vulnerabilities, error handling gaps, and API design issues over stylistic nitpicks. Provide concrete, minimal fixes."
                 .into(),
             default_provider: Some(ProviderKind::OpenAi),
-            default_model: Some("gpt-4.1".into()),
+            default_model: Some(DEFAULT_OPENAI_MODEL_ID.into()),
             default_params: ModelParams {
                 temperature: Some(0.1),
                 ..ModelParams::default()
@@ -105,7 +107,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable."
                 .into(),
             default_provider: Some(ProviderKind::Ollama),
-            default_model: Some("qwen2.5-coder:14b".into()),
+            default_model: Some(DEFAULT_LOCAL_MODEL_ID.into()),
             default_params: ModelParams {
                 temperature: Some(0.5),
                 ..ModelParams::default()

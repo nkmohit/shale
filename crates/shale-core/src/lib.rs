@@ -76,8 +76,9 @@ pub use prompts::{
     discover_template_variables, is_builtin_variable, parse_slash_invocation, render_template_with,
 };
 pub use provider::{
-    ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort,
-    ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
+    DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
+    DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
+    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
     default_model_pricing, estimate_cost_for_model,
 };
 pub use theme::{
