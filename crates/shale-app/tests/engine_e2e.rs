@@ -2301,6 +2301,203 @@ async fn length_truncated_tool_call_is_not_executed() {
     mock_task.abort();
 }
 
+/// A content-filter stop must not execute a tool call, even when its arguments
+/// are a complete JSON object.
+#[tokio::test]
+async fn content_filter_tool_call_is_not_executed() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind content-filter mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+    let mock_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                let body = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                let wire_name = req_json
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| "write_file".to_owned());
+                let arguments = serde_json::json!({"path": "notes.txt"}).to_string();
+                let chunk1 = serde_json::json!({
+                    "id": "chatcmpl-filter",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_filter",
+                                "type": "function",
+                                "function": { "name": wire_name, "arguments": arguments }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                let chunk2 = serde_json::json!({
+                    "id": "chatcmpl-filter",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "content_filter" }],
+                    "usage": { "prompt_tokens": 4, "completion_tokens": 9 }
+                });
+                let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let call_log = tmp.path().join("tools-call.log");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: logging_stdio_mcp_config("mock-fs", &call_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Write notes.txt.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let message_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested { .. } => {
+            panic!("content-filtered tool call must not be sent for approval")
+        }
+        CoreEvent::StreamFinished { .. } => {
+            panic!("content-filtered tool turn must not finish as a successful generation")
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("persistence or engine error: {title}: {message}"),
+        CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error,
+        } if conversation_id == conv_id => {
+            assert!(
+                error.contains("content filter"),
+                "user must learn the turn was filtered, got {error}"
+            );
+            Some(message_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(!call_log.exists(), "MCP tools/call must not run");
+
+    let persisted = store.get_message(message_id).unwrap();
+    match &persisted.status {
+        MessageStatus::Error(err) => assert!(err.contains("content filter"), "{err}"),
+        other => panic!("expected persisted error status, got {other:?}"),
+    }
+    assert_eq!(persisted.tool_calls.len(), 1);
+    assert_eq!(
+        persisted.tool_calls[0].arguments,
+        serde_json::json!({"path": "notes.txt"})
+    );
+    let output = persisted.tool_calls[0]
+        .output
+        .as_ref()
+        .expect("error result");
+    assert!(output.is_error);
+    assert!(output.content.contains("content filter"));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
 /// A normal `tool_calls` finish with non-object arguments must not execute the
 /// tool. The error result is sent back so the model can repair the call.
 #[tokio::test]
