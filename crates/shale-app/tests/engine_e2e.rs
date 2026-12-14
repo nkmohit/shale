@@ -2237,15 +2237,7 @@ async fn length_truncated_tool_call_is_not_executed() {
             level: NotificationLevel::Error,
             title,
             message,
-        } => {
-            // Persisting MessageStatus::Error is issue #148. That failure
-            // must not hide the stream error this test is waiting for.
-            if message.contains("MessageStatus::Error") {
-                None
-            } else {
-                panic!("persistence or engine error: {title}: {message}")
-            }
-        }
+        } => panic!("persistence or engine error: {title}: {message}"),
         CoreEvent::StreamError {
             conversation_id,
             message_id,
@@ -2272,11 +2264,26 @@ async fn length_truncated_tool_call_is_not_executed() {
         "MCP tools/call must not run for a truncated tool call"
     );
 
+    recv_until(&mut rx, Duration::from_secs(2), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
     let persisted = store.get_message(message_id).unwrap();
-    assert!(
-        !matches!(persisted.status, MessageStatus::Complete),
-        "a truncated tool turn must not be stored as complete, got {:?}",
-        persisted.status
+    match &persisted.status {
+        MessageStatus::Error(err) => {
+            assert!(
+                err.contains("token limit"),
+                "persisted error should explain the cutoff, got {err}"
+            );
+        }
+        other => panic!("expected persisted error status, got {other:?}"),
+    }
+    assert_eq!(
+        persisted.usage.map(|usage| usage.output_tokens),
+        Some(40),
+        "truncated tool turns must keep the provider usage"
     );
     assert_eq!(persisted.tool_calls.len(), 1);
     let call = &persisted.tool_calls[0];
@@ -2289,6 +2296,201 @@ async fn length_truncated_tool_call_is_not_executed() {
         call.approval,
         shale_core::ToolApprovalState::Denied { .. }
     ));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+/// A normal `tool_calls` finish with non-object arguments must not execute the
+/// tool. The error result is sent back so the model can repair the call.
+#[tokio::test]
+async fn invalid_tool_arguments_are_refused_and_the_loop_continues() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind invalid-args mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+    let mock_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                let body = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                let wire_name = req_json
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| "write_file".to_owned());
+                let sse = if n == 0 {
+                    let chunk1 = serde_json::json!({
+                        "id": "chatcmpl-bad",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_bad",
+                                    "type": "function",
+                                    "function": { "name": wire_name, "arguments": "{\"path\":" }
+                                }]
+                            },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let chunk2 = serde_json::json!({
+                        "id": "chatcmpl-bad",
+                        "object": "chat.completion.chunk",
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                    });
+                    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                } else {
+                    let chunk = serde_json::json!({
+                        "id": "chatcmpl-repair",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": "I could not complete that tool call." },
+                            "finish_reason": "stop"
+                        }]
+                    });
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let call_log = tmp.path().join("tools-call.log");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: logging_stdio_mcp_config("mock-fs", &call_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Write notes.txt.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let message_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested { .. } => {
+            panic!("incomplete tool arguments must not be sent for approval")
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => {
+            panic!("repair round should finish, got stream error: {error}")
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("persistence or engine error: {title}: {message}"),
+        _ => None,
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert!(!call_log.exists(), "MCP tools/call must not run");
+    let persisted = store.get_message(message_id).unwrap();
+    assert!(persisted.content.contains("could not complete"));
+    assert_eq!(persisted.tool_calls.len(), 1);
+    let output = persisted.tool_calls[0]
+        .output
+        .as_ref()
+        .expect("error result");
+    assert!(output.is_error);
+    assert!(output.content.contains("not a JSON object"));
 
     handle.shutdown();
     mock_task.abort();

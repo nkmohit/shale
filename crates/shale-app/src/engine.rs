@@ -85,6 +85,10 @@ const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the to
 const INVALID_TOOL_ARGUMENTS_REASON: &str =
     "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
 
+/// Shown when a content filter aborted the turn before tool calls can be trusted.
+const FILTERED_TOOL_CALL_REASON: &str =
+    "The model output was stopped by a content filter. The tool was not executed.";
+
 /// Per-probe timeout for concurrent local runtime discovery.
 const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_200);
 
@@ -3413,10 +3417,18 @@ fn spawn_assistant_stream(
                 return;
             }
 
-            // A length finish means the output limit cut the turn off. Pending
-            // tool calls are incomplete even when a prefix happens to parse, so
-            // they are recorded as errors and never sent to MCP.
-            if matches!(round_finish, Some(FinishReason::Length)) && !pending_calls.is_empty() {
+            // Length and content-filter stops must not run pending tool calls,
+            // even when a prefix happens to be a valid JSON object.
+            let blocked_reason = match round_finish {
+                Some(FinishReason::Length) if !pending_calls.is_empty() => {
+                    Some(TRUNCATED_TOOL_CALL_REASON)
+                }
+                Some(FinishReason::ContentFilter) if !pending_calls.is_empty() => {
+                    Some(FILTERED_TOOL_CALL_REASON)
+                }
+                _ => None,
+            };
+            if let Some(reason) = blocked_reason {
                 for (provider_call_id, wire_name, arguments, _) in pending_calls {
                     let (server_id, tool_name) = match chat_req.resolve_tool(&wire_name) {
                         Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
@@ -3429,20 +3441,24 @@ fn spawn_assistant_stream(
                         server_id,
                         tool_name,
                         arguments,
-                        TRUNCATED_TOOL_CALL_REASON,
+                        reason,
                         &suppress_events,
                         &persist_lock,
                     )
                     .await;
                 }
-                persist_and_emit_stream_error(
+                assistant_msg.usage = total_usage;
+                let emitted = persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
-                    TRUNCATED_TOOL_CALL_REASON.to_owned(),
+                    reason.to_owned(),
                     &suppress_events,
                     &persist_lock,
                 )
                 .await;
+                if emitted {
+                    state.emit_cost_summary().await;
+                }
                 return;
             }
 
@@ -3878,11 +3894,11 @@ async fn persist_and_emit_stream_error(
     error: String,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
-) {
+) -> bool {
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
-        return;
+        return false;
     }
 
     assistant_msg.status = MessageStatus::Error(error.clone());
@@ -3890,7 +3906,7 @@ async fn persist_and_emit_stream_error(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
-            return;
+            return false;
         }
         let store = Arc::clone(&state.store);
         let snap = assistant_msg.clone();
@@ -3900,7 +3916,7 @@ async fn persist_and_emit_stream_error(
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
-                return;
+                return false;
             }
             Ok(Err(err)) => {
                 state.report_persistence_error("Failed to persist stream error state", err);
@@ -3921,7 +3937,7 @@ async fn persist_and_emit_stream_error(
             message_id,
             error,
         },
-    );
+    )
 }
 
 fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

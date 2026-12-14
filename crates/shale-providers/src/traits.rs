@@ -36,20 +36,19 @@ pub enum FinishReason {
 
 /// Chooses the turn finish reason when tool-call deltas may also be present.
 ///
-/// A length / max-tokens stop means the output was cut off. That reason must
-/// survive tool-call fragments so callers do not treat a truncated argument
-/// stream as a successful tool-call turn.
+/// A length stop means the output was cut off, and a content-filter stop means
+/// the provider aborted the turn. Either reason must survive tool-call
+/// fragments so callers do not execute those calls.
 pub(crate) fn finish_reason_for_turn(
     reported: Option<FinishReason>,
     saw_tool_calls: bool,
 ) -> FinishReason {
-    if matches!(reported, Some(FinishReason::Length)) {
-        return FinishReason::Length;
-    }
-    if saw_tool_calls {
-        FinishReason::ToolCalls
-    } else {
-        reported.unwrap_or(FinishReason::Stop)
+    match reported {
+        Some(FinishReason::Length) => FinishReason::Length,
+        Some(FinishReason::ContentFilter) => FinishReason::ContentFilter,
+        _ if saw_tool_calls => FinishReason::ToolCalls,
+        Some(other) => other,
+        None => FinishReason::Stop,
     }
 }
 
@@ -61,7 +60,7 @@ impl FinishReason {
             "stop" | "end_turn" | "eos" => Self::Stop,
             "length" | "max_tokens" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
-            "content_filter" | "safety" => Self::ContentFilter,
+            "content_filter" | "safety" | "refusal" => Self::ContentFilter,
             other => Self::Other(other.to_owned()),
         }
     }

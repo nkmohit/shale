@@ -1212,6 +1212,13 @@ struct GeminiUsageMetadata {
     cached_content_token_count: Option<u64>,
 }
 
+struct PendingGeminiCall {
+    name: String,
+    args: Option<Value>,
+    id: Option<String>,
+    thought_signature: Option<String>,
+}
+
 fn gemini_tool_arguments(args: Option<Value>, truncated: bool) -> Value {
     match args {
         Some(Value::Object(map)) => Value::Object(map),
@@ -1228,6 +1235,9 @@ struct GeminiSseDecoder {
     finish_reason: Option<FinishReason>,
     saw_tool_calls: bool,
     tool_call_count: usize,
+    /// Function calls held until `finishReason` is known, including when it
+    /// arrives in a later SSE chunk.
+    buffered_calls: Vec<PendingGeminiCall>,
 }
 
 impl GeminiSseDecoder {
@@ -1238,6 +1248,32 @@ impl GeminiSseDecoder {
             finish_reason: None,
             saw_tool_calls: false,
             tool_call_count: 0,
+            buffered_calls: Vec::new(),
+        }
+    }
+
+    fn flush_buffered_calls(&mut self, out: &mut VecDeque<StreamPart>) {
+        if self.finish_reason.is_none() {
+            return;
+        }
+        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        for call in self.buffered_calls.drain(..) {
+            let arguments = gemini_tool_arguments(call.args, truncated);
+            let provider_call_id = call
+                .id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(next_synthetic_call_id);
+            let provider_state = call
+                .thought_signature
+                .filter(|s| !s.is_empty())
+                .map(|sig| json!({ "thoughtSignature": sig }));
+            self.saw_tool_calls = true;
+            out.push_back(StreamPart::ToolCall {
+                provider_call_id,
+                name: call.name,
+                arguments,
+                provider_state,
+            });
         }
     }
 }
@@ -1312,7 +1348,6 @@ impl SseDecoder for GeminiSseDecoder {
         }
 
         if let Some(cand) = chunk.candidates.into_iter().next() {
-            let truncated = matches!(cand.finish_reason.as_deref(), Some("MAX_TOKENS"));
             if let Some(content) = cand.content {
                 for part in content.parts {
                     if let Some(text) = part.text
@@ -1331,28 +1366,20 @@ impl SseDecoder for GeminiSseDecoder {
                                 "Google Gemini: tool calls per turn exceed limit of {MAX_TOOL_CALLS_PER_TURN}"
                             )));
                         }
-                        let arguments = gemini_tool_arguments(fc.args, truncated);
-                        let arg_bytes =
-                            serde_json::to_vec(&arguments).map_or(usize::MAX, |v| v.len());
-                        if arg_bytes > MAX_TOOL_CALL_ARG_BYTES {
-                            return Err(ProviderError::Protocol(format!(
-                                "Google Gemini: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
-                            )));
+                        if let Some(args) = &fc.args {
+                            let arg_bytes =
+                                serde_json::to_vec(args).map_or(usize::MAX, |v| v.len());
+                            if arg_bytes > MAX_TOOL_CALL_ARG_BYTES {
+                                return Err(ProviderError::Protocol(format!(
+                                    "Google Gemini: tool call arguments exceed limit of {MAX_TOOL_CALL_ARG_BYTES} bytes"
+                                )));
+                            }
                         }
-                        let provider_call_id = fc
-                            .id
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(next_synthetic_call_id);
-                        let provider_state = part
-                            .thought_signature
-                            .filter(|s| !s.is_empty())
-                            .map(|sig| json!({ "thoughtSignature": sig }));
-                        self.saw_tool_calls = true;
-                        out.push_back(StreamPart::ToolCall {
-                            provider_call_id,
+                        self.buffered_calls.push(PendingGeminiCall {
                             name: fc.name,
-                            arguments,
-                            provider_state,
+                            args: fc.args,
+                            id: fc.id,
+                            thought_signature: part.thought_signature,
                         });
                     }
                 }
@@ -1373,6 +1400,7 @@ impl SseDecoder for GeminiSseDecoder {
                     other => self.finish_reason = Some(FinishReason::Other(other.to_owned())),
                 }
             }
+            self.flush_buffered_calls(out);
         }
 
         Ok(crate::http::Flow::Continue)
@@ -1384,6 +1412,7 @@ impl SseDecoder for GeminiSseDecoder {
                 "Google Gemini: stream ended without finishReason".into(),
             ));
         }
+        self.flush_buffered_calls(out);
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));
         }

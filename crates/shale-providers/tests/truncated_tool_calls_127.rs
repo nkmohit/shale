@@ -239,3 +239,116 @@ async fn gemini_max_tokens_without_args_is_not_an_empty_object() {
     assert_eq!(got.calls.len(), 1);
     assert_eq!(got.calls[0].1, Value::String(String::new()));
 }
+
+#[tokio::test]
+async fn anthropic_empty_tool_input_cut_off_by_max_tokens_is_not_an_object() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_empty\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":8}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), Value::String(String::new()))]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_unclosed_tool_use_is_emitted_at_message_stop() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_open\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"notes.txt\\\"\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":12}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.calls.len(), 1);
+    assert!(
+        got.calls[0].1.is_string(),
+        "unclosed tool_use must not be dropped, got {}",
+        got.calls[0].1
+    );
+    assert_ne!(got.calls[0].1, json!({}));
+}
+
+#[tokio::test]
+async fn gemini_max_tokens_in_a_later_chunk_does_not_coerce_missing_args() {
+    let app = Router::new().route(
+        "/v1beta/models/{model_action}",
+        post(|| async {
+            sse_response(concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"write_file\"}}]}}]}\n\n",
+                "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Google,
+        format!("{base}/v1beta"),
+        "gemini-2.5-pro",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), Value::String(String::new()))]
+    );
+}
+
+#[tokio::test]
+async fn content_filter_with_tool_fragments_is_not_a_tool_call_finish() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            sse_response(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_filt\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(ProviderKind::OpenAi, format!("{base}/v1"), "gpt-4.1").await;
+
+    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(got.calls.len(), 1);
+    assert_eq!(got.calls[0].1, json!({"path": "notes.txt"}));
+}
