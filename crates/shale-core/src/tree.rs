@@ -176,8 +176,15 @@ impl fmt::Debug for Attachment {
 }
 
 /// Lifecycle state of a message node.
+///
+/// Adjacently tagged so [`MessageStatus::Error`] can be stored. An internally
+/// tagged enum cannot serialize a newtype variant that contains a string
+/// (`cannot serialize tagged newtype variant`). Unit variants stay
+/// `{"status":"<name>"}`, which is the shape already written for pending,
+/// streaming, complete, and cancelled rows, so those rows load without a
+/// migration. `Error` is `{"status":"error","message":"<text>"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
     Streaming,
