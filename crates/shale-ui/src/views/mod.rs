@@ -1,5 +1,6 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
+mod approval_args;
 mod arena;
 mod composer;
 mod empty_state;
@@ -13,6 +14,7 @@ pub mod thread;
 mod titlebar;
 mod toast;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -85,6 +87,8 @@ pub struct ShaleRootView {
     pub(crate) new_preset_prompt_input: Entity<TextareaState>,
     pub(crate) new_mcp_name_input: Entity<InputState>,
     pub(crate) new_mcp_cmd_input: Entity<InputState>,
+    /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
+    approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -614,6 +618,7 @@ impl ShaleRootView {
             new_preset_prompt_input,
             new_mcp_name_input,
             new_mcp_cmd_input,
+            approval_preview_cache: RefCell::default(),
             _subscriptions: subscriptions,
         }
     }

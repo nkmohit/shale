@@ -11,9 +11,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, Overflow,
-    ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement, Styled as _, Window,
-    canvas, div, point, prelude::*, px,
+    App, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, Overflow, ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement,
+    Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
@@ -26,6 +26,7 @@ use crate::theme::{
     provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::approval_args;
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -1161,8 +1162,6 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
-    let pretty_args =
-        serde_json::to_string_pretty(&tc.arguments).unwrap_or_else(|_| tc.arguments.to_string());
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => {
@@ -1218,6 +1217,39 @@ fn render_tool_call_card(
     let view_deny = view.clone();
     let view_allow = view.clone();
     let view_output = view.clone();
+    let view_args = view.clone();
+    let view_copy = view.clone();
+    let args_preview = {
+        let root = view.read(cx);
+        let args_expanded = root.state.expanded_tool_args.contains(&tc.id);
+        approval_args::cached_preview(
+            &root.approval_preview_cache,
+            tc.id,
+            &tc.arguments,
+            args_expanded,
+        )
+    };
+    let args_truncated = args_preview.truncated();
+    let size_label = args_preview.size_label();
+    let truncation_label = args_preview.truncation_label();
+    let hidden_label = args_preview.hidden_scalar_label();
+    let show_expander = args_preview.show_expander();
+    let expander_label = args_preview.expander_label();
+    let mut args_aria = size_label.clone();
+    if let Some(note) = &hidden_label {
+        args_aria.push(' ');
+        args_aria.push_str(note);
+    }
+    if let Some(note) = &truncation_label {
+        args_aria.push(' ');
+        args_aria.push_str(note);
+    }
+    args_aria.push(' ');
+    args_aria.push_str(&args_preview.visible_text);
+    let args_lines = args_preview.lines;
+    let show_copy = !args_preview.nesting_truncated;
+    let server_label = approval_args::visible_label(&tc.server_id);
+    let tool_label = approval_args::visible_label(&tc.tool_name);
     let server_id_allow = tc.server_id.clone();
     let tool_name_allow = tc.tool_name.clone();
     let scoped_key_allow = tc.scoped_tool_key();
@@ -1262,29 +1294,146 @@ fn render_tool_call_card(
                                 .text_size(px(12.))
                                 .text_color(p.muted_foreground)
                                 .whitespace_nowrap()
-                                .child(tc.server_id.clone()),
+                                .child(server_label),
                         )
                         .child(div().text_size(px(12.)).text_color(p.tertiary).child("/"))
-                        .child(
+                        .child({
+                            let tool_name_id: gpui_kit::ElementId = if is_primary_pending {
+                                "mcp-tool-name".into()
+                            } else {
+                                ("mcp-tool-name", row_ix * 16 + tc_idx).into()
+                            };
                             div()
+                                .id(tool_name_id)
+                                .test_support()
+                                .aria_label(tool_label.clone())
                                 .text_size(px(12.5))
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .truncate()
-                                .child(tc.tool_name.clone()),
-                        ),
+                                .child(tool_label)
+                        }),
                 )
                 .child(state_tag),
         )
-        .child(
-            // Syntax-colored pretty JSON arguments inset (horizontally scrollable)
-            div()
+        .child({
+            let args_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-json-args".into()
+            } else {
+                ("mcp-json-args", row_ix * 16 + tc_idx).into()
+            };
+            let hidden_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-hidden-revealed".into()
+            } else {
+                ("mcp-args-hidden-revealed", row_ix * 16 + tc_idx).into()
+            };
+            let truncated_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-truncated".into()
+            } else {
+                ("mcp-args-truncated", row_ix * 16 + tc_idx).into()
+            };
+            let expand_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-expand".into()
+            } else {
+                ("mcp-args-expand", row_ix * 16 + tc_idx).into()
+            };
+            let copy_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-copy".into()
+            } else {
+                ("mcp-args-copy", row_ix * 16 + tc_idx).into()
+            };
+            let mut block = v_flex()
+                .w_full()
+                .min_w_0()
                 .px(px(10.))
                 .pt(px(8.))
                 .pb(px(10.))
-                .child(render_syntax_json_box(&pretty_args, p, mono.clone())),
-        )
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(if args_truncated {
+                            p.warning
+                        } else {
+                            p.muted_foreground
+                        })
+                        .whitespace_normal()
+                        .child(size_label),
+                );
+            if let Some(note) = hidden_label.clone() {
+                block = block.child(approval_note(hidden_id, note, p, mono.clone()));
+            }
+            block = block.child(render_syntax_json_box(
+                &args_lines,
+                args_id,
+                args_aria,
+                p,
+                mono.clone(),
+            ));
+            if let Some(note) = truncation_label.clone() {
+                block = block.child(approval_note(truncated_id, note, p, mono.clone()));
+            }
+            if show_copy || show_expander {
+                block = block.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .items_center()
+                        .when(show_copy, |row| {
+                            row.child(
+                                Button::new(copy_id)
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .label("Copy arguments")
+                                    .accessibility_label("Copy tool arguments")
+                                    .on_click(move |_, _, cx| {
+                                        view_copy.update(cx, |this, cx| {
+                                            let Some(text) =
+                                                copy_tool_arguments(&this.state, tc_id)
+                                            else {
+                                                return;
+                                            };
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        });
+                                    }),
+                            )
+                        })
+                        .when(show_expander, |row| {
+                            row.child(
+                                Button::new(expand_id)
+                                    .ghost()
+                                    .small()
+                                    .label(expander_label)
+                                    .accessibility_label(if args_truncated {
+                                        "Show hidden tool arguments"
+                                    } else {
+                                        "Show fewer tool arguments"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        view_args.update(cx, |this, cx| {
+                                            if !this.state.expanded_tool_args.remove(&tc_id) {
+                                                this.state.expanded_tool_args.insert(tc_id);
+                                            }
+                                            this.scroller.update(cx, |s, cx| {
+                                                s.remeasure_items(row_ix..row_ix + 1, cx);
+                                            });
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        }),
+                );
+            }
+            block
+        })
         .when(is_pending, |this| {
             this.child(
                 h_flex()
@@ -1298,7 +1447,11 @@ fn render_tool_call_card(
                         Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
                             .small()
                             .checked(always_allow)
-                            .label(format!("Always allow {}/{}", tc.server_id, tc.tool_name))
+                            .label(format!(
+                                "Always allow {}/{}",
+                                approval_args::visible_label(&tc.server_id),
+                                approval_args::visible_label(&tc.tool_name),
+                            ))
                             .on_change(move |checked, _, cx| {
                                 let key = scoped_key_allow.clone();
                                 let srv = server_id_allow.clone();
@@ -1506,16 +1659,67 @@ pub fn code_block_copy_actions(
         )
 }
 
-/// Renders pretty-printed JSON with clean Shale syntax colors and horizontal scroll support.
+/// Warning line for a partial argument preview or a revealed hidden scalar.
+fn approval_note(
+    id: impl Into<gpui_kit::ElementId>,
+    text: impl Into<SharedString>,
+    p: ShalePalette,
+    mono: SharedString,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .bg(p.warning.opacity(0.12))
+        .border_1()
+        .border_color(p.warning.opacity(0.45))
+        .text_size(px(11.5))
+        .font_family(mono)
+        .text_color(p.warning)
+        .whitespace_normal()
+        .child(text.into())
+}
+
+/// Copies the original tool arguments, the payload the gate will run.
+fn copy_tool_arguments(
+    state: &crate::state::ShaleUiState,
+    id: shale_core::ToolCallId,
+) -> Option<String> {
+    let arguments = state.active_messages().into_iter().find_map(|message| {
+        message
+            .tool_calls
+            .iter()
+            .find(|call| call.id == id)
+            .map(|call| call.arguments.clone())
+    })?;
+    if approval_args::arguments_too_deep(&arguments) {
+        return None;
+    }
+    serde_json::to_string_pretty(&arguments).ok()
+}
+
+/// Renders typed argument spans that soft-wrap inside the card.
+///
+/// Rows come from [`approval_args::preview_tool_arguments`]. Each row is one
+/// text run, so a trailing comma stays next to its value. The box does not
+/// scroll horizontally: a scroller would hide the tail of a padded command.
 fn render_syntax_json_box(
-    json_text: &str,
+    lines: &[approval_args::ArgLine],
+    id: impl Into<gpui_kit::ElementId>,
+    aria_label: impl Into<SharedString>,
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
     let mut box_el = v_flex()
-        .id("mcp-json-args-scroll")
+        .id(id)
+        .test_support()
+        .aria_label(aria_label)
         .w_full()
-        .overflow_x_scroll()
+        .min_w_0()
         .px(px(12.))
         .py(px(8.))
         .rounded(px(6.))
@@ -1524,80 +1728,42 @@ fn render_syntax_json_box(
         .border_color(p.border_subtle)
         .font_family(mono)
         .text_size(px(12.))
-        .line_height(px(17.));
+        .line_height(px(17.))
+        .text_color(p.syntax_punct);
 
-    for line in json_text.trim().lines() {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line.trim_start();
-
-        let line_el = if let Some(rest) = trimmed.strip_prefix('"')
-            && let Some(colon_idx) = rest.find("\":")
-        {
-            let key = &trimmed[..colon_idx + 2];
-            let after_colon = &trimmed[colon_idx + 3..];
-            let val_trimmed = after_colon.trim_start();
-            let (val_core, trailing_comma) = match val_trimmed.strip_suffix(',') {
-                Some(core) => (core, ","),
-                None => (val_trimmed, ""),
-            };
-            let val_color = if val_core.starts_with('"') {
-                p.syntax_string
-            } else if val_core.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-                || val_core == "true"
-                || val_core == "false"
-                || val_core == "null"
-            {
-                p.syntax_number
-            } else {
-                p.foreground
-            };
-
-            h_flex()
-                .w_full()
-                .items_center()
-                .whitespace_nowrap()
-                .child(div().whitespace_nowrap().child(indent.to_owned()))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(p.syntax_key)
-                        .child(key.to_owned()),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(p.syntax_punct)
-                        .child(": "),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(val_color)
-                        .child(val_core.to_owned()),
-                )
-                .when(!trailing_comma.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_color(p.syntax_punct)
-                            .child(trailing_comma),
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .whitespace_nowrap()
-                .text_color(p.syntax_punct)
-                .child(line.to_owned())
-                .into_any_element()
-        };
-
-        box_el = box_el.child(line_el);
+    for line in lines {
+        box_el = box_el.child(render_arg_line(line, p));
     }
 
     box_el
+}
+
+fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoElement {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for span in &line.spans {
+        let start = text.len();
+        text.push_str(&span.text);
+        let end = text.len();
+        if start == end {
+            continue;
+        }
+        let color = match span.kind {
+            approval_args::ArgSpanKind::Whitespace | approval_args::ArgSpanKind::Punct => {
+                p.syntax_punct
+            }
+            approval_args::ArgSpanKind::Key => p.syntax_key,
+            approval_args::ArgSpanKind::String => p.syntax_string,
+            approval_args::ArgSpanKind::Literal => p.syntax_number,
+            approval_args::ArgSpanKind::Chip | approval_args::ArgSpanKind::Omission => p.warning,
+        };
+        highlights.push((start..end, HighlightStyle::from(color)));
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .whitespace_normal()
+        .child(StyledText::new(text).with_highlights(highlights))
 }
 
 /// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
