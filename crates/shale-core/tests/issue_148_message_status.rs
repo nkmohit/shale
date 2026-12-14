@@ -1,0 +1,56 @@
+//! Regression for issue #148: `MessageStatus::Error` must serialize, and rows
+//! written before that fix (unit variants only) must still deserialize.
+
+use shale_core::MessageStatus;
+
+#[test]
+fn every_message_status_variant_round_trips_through_json() {
+    let cases = [
+        MessageStatus::Pending,
+        MessageStatus::Streaming,
+        MessageStatus::Complete,
+        MessageStatus::Cancelled,
+        MessageStatus::Error("authentication failed: Anthropic: API key is not configured".into()),
+        MessageStatus::Error(String::new()),
+        MessageStatus::Error("say \"hi\"\nline".into()),
+    ];
+
+    for status in cases {
+        let json = serde_json::to_string(&status)
+            .unwrap_or_else(|err| panic!("failed to serialize {status:?}: {err}"));
+        let back: MessageStatus = serde_json::from_str(&json)
+            .unwrap_or_else(|err| panic!("failed to deserialize {json}: {err}"));
+        assert_eq!(back, status, "round trip via {json}");
+    }
+
+    assert_eq!(
+        serde_json::to_value(MessageStatus::Error("boom".into())).unwrap(),
+        serde_json::json!({"status": "error", "message": "boom"})
+    );
+    for (status, name) in [
+        (MessageStatus::Pending, "pending"),
+        (MessageStatus::Streaming, "streaming"),
+        (MessageStatus::Complete, "complete"),
+        (MessageStatus::Cancelled, "cancelled"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({"status": name})
+        );
+    }
+}
+
+#[test]
+fn legacy_unit_status_json_still_deserializes() {
+    let legacy = [
+        (r#"{"status":"pending"}"#, MessageStatus::Pending),
+        (r#"{"status":"streaming"}"#, MessageStatus::Streaming),
+        (r#"{"status":"complete"}"#, MessageStatus::Complete),
+        (r#"{"status":"cancelled"}"#, MessageStatus::Cancelled),
+    ];
+    for (json, expected) in legacy {
+        let parsed: MessageStatus = serde_json::from_str(json)
+            .unwrap_or_else(|err| panic!("legacy status {json} failed to load: {err}"));
+        assert_eq!(parsed, expected);
+    }
+}

@@ -1942,3 +1942,138 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
     handle.shutdown();
     mock.shutdown().await;
 }
+
+/// Issue #148: a failed generation must persist `MessageStatus::Error` (and the
+/// reason) instead of leaving a ghost `streaming` row that bootstrap then
+/// rewrites to `cancelled`.
+#[tokio::test]
+async fn failed_generation_persists_error_status_across_reload() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Missing key".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Hello without a key".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let (message_id, error) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("failed generation was not persisted: {message}");
+        }
+        CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error,
+        } if conversation_id == conv_id => Some((message_id, error)),
+        _ => None,
+    })
+    .await;
+    assert!(
+        error.contains("API key is not configured"),
+        "expected a missing-key failure, got {error}"
+    );
+
+    let persisted = store.get_message(message_id).unwrap();
+    assert_eq!(persisted.status, MessageStatus::Error(error.clone()));
+    assert!(persisted.content.is_empty());
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Arena column with no API key".into(),
+            targets: vec![ArenaTarget {
+                provider_id: None,
+                provider_kind: ProviderKind::Anthropic,
+                model_id: "claude-sonnet-4".into(),
+                params: ModelParams::default(),
+            }],
+        })
+        .unwrap();
+    let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("initial arena session was not persisted: {message}");
+        }
+        _ => None,
+    })
+    .await;
+    let arena_status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("failed arena column was not persisted: {message}");
+        }
+        CoreEvent::ArenaColumnFinished {
+            session_id: sid,
+            column_index: 0,
+            status,
+            ..
+        } if sid == session_id => Some(status),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(&arena_status, MessageStatus::Error(msg) if msg.contains("API key is not configured")),
+        "expected arena auth error, got {arena_status:?}"
+    );
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert_eq!(saved.columns[0].status, arena_status);
+
+    handle.shutdown();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: conv_id,
+        })
+        .unwrap();
+    let tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        tree.get(message_id)
+            .expect("failed message reloaded")
+            .status,
+        MessageStatus::Error(error)
+    );
+    assert_eq!(
+        store.load_arena_session(session_id).unwrap().columns[0].status,
+        arena_status
+    );
+
+    handle.shutdown();
+}
