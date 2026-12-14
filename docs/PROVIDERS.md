@@ -125,11 +125,11 @@ For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets
 Shale separates provider metadata from secrets at the type-system level:
 
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
-2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, and `linux-native` features):
+2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, `async-secret-service`, `async-io`, and `crypto-rust`):
    - **macOS**: macOS Keychain
    - **Windows**: Windows Credential Manager
-   - **Linux**: Linux kernel keyutils
-   - **Headless / Tests**: `MemorySecretStore` (in-memory, never written to disk)
+   - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
+   - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.

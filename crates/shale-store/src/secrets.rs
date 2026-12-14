@@ -1,6 +1,13 @@
 //! [`SecretStore`] implementations: an in-memory store for tests and headless
 //! environments, and an OS keychain store behind the `system-keyring` feature.
 //!
+//! On Linux, `KeyringSecretStore` uses the D-Bus Secret Service (GNOME Keyring
+//! or KWallet) through `keyring`'s `async-secret-service` feature. A Secret
+//! Service daemon must be running on the session bus. When the startup probe
+//! cannot reach one, callers fall back to [`MemorySecretStore`]. That store is
+//! volatile: entries are discarded when the process exits and are never written
+//! to disk.
+//!
 //! These stores are synchronous and may block on OS IPC (Secret Service, Keychain
 //! Services, Credential Manager). Call them from blocking worker threads, never
 //! from a UI thread or async executor thread.
@@ -105,7 +112,7 @@ impl SecretStore for MemorySecretStore {
 }
 
 /// OS keychain-backed [`SecretStore`] (macOS Keychain, Windows Credential
-/// Manager, Linux kernel keyutils).
+/// Manager, Linux D-Bus Secret Service).
 #[cfg(feature = "system-keyring")]
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {
@@ -202,7 +209,7 @@ pub fn default_secret_store() -> StoreResult<Arc<dyn SecretStore>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretBackendStatus {
     /// OS-managed persistent keychain (macOS Keychain, Windows Credential
-    /// Manager, or Linux Secret Service / kernel keyutils).
+    /// Manager, or Linux D-Bus Secret Service).
     Keychain,
     /// Volatile process-local in-memory fallback whose entries vanish on exit.
     VolatileMemory {
