@@ -33,7 +33,9 @@ use crate::http::{
     send_request, sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
-use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+use crate::traits::{
+    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+};
 
 const MAX_MODEL_PAGES: usize = 20;
 
@@ -1210,6 +1212,16 @@ struct GeminiUsageMetadata {
     cached_content_token_count: Option<u64>,
 }
 
+fn gemini_tool_arguments(args: Option<Value>, truncated: bool) -> Value {
+    match args {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(Value::String(raw)) => Value::String(raw),
+        Some(other) => Value::String(other.to_string()),
+        None if truncated => Value::String(String::new()),
+        None => json!({}),
+    }
+}
+
 struct GeminiSseDecoder {
     secret: Option<SecretKey>,
     last_usage: Option<TokenUsage>,
@@ -1300,6 +1312,7 @@ impl SseDecoder for GeminiSseDecoder {
         }
 
         if let Some(cand) = chunk.candidates.into_iter().next() {
+            let truncated = matches!(cand.finish_reason.as_deref(), Some("MAX_TOKENS"));
             if let Some(content) = cand.content {
                 for part in content.parts {
                     if let Some(text) = part.text
@@ -1318,7 +1331,7 @@ impl SseDecoder for GeminiSseDecoder {
                                 "Google Gemini: tool calls per turn exceed limit of {MAX_TOOL_CALLS_PER_TURN}"
                             )));
                         }
-                        let arguments = fc.args.unwrap_or_else(|| json!({}));
+                        let arguments = gemini_tool_arguments(fc.args, truncated);
                         let arg_bytes =
                             serde_json::to_vec(&arguments).map_or(usize::MAX, |v| v.len());
                         if arg_bytes > MAX_TOOL_CALL_ARG_BYTES {
@@ -1374,11 +1387,7 @@ impl SseDecoder for GeminiSseDecoder {
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));
         }
-        let reason = if self.saw_tool_calls {
-            FinishReason::ToolCalls
-        } else {
-            self.finish_reason.take().unwrap_or(FinishReason::Stop)
-        };
+        let reason = finish_reason_for_turn(self.finish_reason.take(), self.saw_tool_calls);
         out.push_back(StreamPart::Finish(reason));
         Ok(())
     }

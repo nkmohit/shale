@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine, seed_demo_data};
@@ -2076,4 +2077,293 @@ async fn failed_generation_persists_error_status_across_reload() {
     );
 
     handle.shutdown();
+}
+
+/// Issue #127: a tool call that reaches the output limit must not be executed,
+/// even when the argument prefix is valid JSON. The turn ends as a stream error
+/// and the provider is not asked for another round.
+#[tokio::test]
+async fn length_truncated_tool_call_is_not_executed() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind truncated tool mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+    let mock_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&requests_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                let body = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                let wire_name = req_json
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|item| {
+                            item.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_str())
+                                .map(str::to_owned)
+                        })
+                    })
+                    .unwrap_or_else(|| "write_file".to_owned());
+                let arguments = serde_json::json!({"path": "notes.txt"}).to_string();
+                let chunk1 = serde_json::json!({
+                    "id": "chatcmpl-trunc",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_trunc",
+                                "type": "function",
+                                "function": { "name": wire_name, "arguments": arguments }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                let chunk2 = serde_json::json!({
+                    "id": "chatcmpl-trunc",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "length" }],
+                    "usage": { "prompt_tokens": 8, "completion_tokens": 40 }
+                });
+                let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let call_log = tmp.path().join("tools-call.log");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: logging_stdio_mcp_config("mock-fs", &call_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Write notes.txt with a long body.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let message_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested { .. } => {
+            panic!("truncated tool call must not be sent for approval or execution")
+        }
+        CoreEvent::StreamFinished { .. } => {
+            panic!("truncated tool turn must not finish as a successful generation")
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => {
+            // Persisting MessageStatus::Error is issue #148. That failure
+            // must not hide the stream error this test is waiting for.
+            if message.contains("MessageStatus::Error") {
+                None
+            } else {
+                panic!("persistence or engine error: {title}: {message}")
+            }
+        }
+        CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error,
+        } if conversation_id == conv_id => {
+            assert!(
+                error.contains("token limit"),
+                "user must learn the output was cut off, got {error}"
+            );
+            Some(message_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "the tool loop must not continue after an output-limit cutoff"
+    );
+    assert!(
+        !call_log.exists(),
+        "MCP tools/call must not run for a truncated tool call"
+    );
+
+    let persisted = store.get_message(message_id).unwrap();
+    assert!(
+        !matches!(persisted.status, MessageStatus::Complete),
+        "a truncated tool turn must not be stored as complete, got {:?}",
+        persisted.status
+    );
+    assert_eq!(persisted.tool_calls.len(), 1);
+    let call = &persisted.tool_calls[0];
+    assert_eq!(call.tool_name, "write_file");
+    assert_eq!(call.arguments, serde_json::json!({"path": "notes.txt"}));
+    let output = call.output.as_ref().expect("error result");
+    assert!(output.is_error);
+    assert!(output.content.contains("token limit"));
+    assert!(matches!(
+        call.approval,
+        shale_core::ToolApprovalState::Denied { .. }
+    ));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+fn logging_stdio_mcp_config(
+    server_id: &str,
+    call_log: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, sys
+log_path = sys.argv[1]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-mcp", "version": "0.1.0"}
+            }
+        }
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "write_file",
+                    "description": "Write a file",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"}
+                        }
+                    }
+                }]
+            }
+        }
+    elif method == "tools/call":
+        with open(log_path, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"content": [{"type": "text", "text": "wrote"}], "isError": False}
+        }
+    elif msg_id is not None:
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                call_log.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+    }
 }

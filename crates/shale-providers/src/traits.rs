@@ -34,6 +34,25 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// Chooses the turn finish reason when tool-call deltas may also be present.
+///
+/// A length / max-tokens stop means the output was cut off. That reason must
+/// survive tool-call fragments so callers do not treat a truncated argument
+/// stream as a successful tool-call turn.
+pub(crate) fn finish_reason_for_turn(
+    reported: Option<FinishReason>,
+    saw_tool_calls: bool,
+) -> FinishReason {
+    if matches!(reported, Some(FinishReason::Length)) {
+        return FinishReason::Length;
+    }
+    if saw_tool_calls {
+        FinishReason::ToolCalls
+    } else {
+        reported.unwrap_or(FinishReason::Stop)
+    }
+}
+
 impl FinishReason {
     /// Maps an OpenAI-style `finish_reason` string.
     #[must_use]
@@ -63,9 +82,10 @@ pub enum StreamPart {
     ///
     /// `name` is the provider wire name; resolve it with
     /// [`ChatRequest::resolve_tool`] / [`ToolNameMap::resolve`]. `arguments`
-    /// is the parsed JSON object; if the model produced invalid JSON it is a
-    /// [`Value::String`] holding the raw text so the engine can return a
-    /// tool-error result instead of executing. `provider_state` carries opaque
+    /// is the parsed JSON object. Invalid JSON, a non-object value, or an
+    /// empty buffer cut off by the output limit is a [`Value::String`] holding
+    /// the raw text so the engine can return a tool-error result instead of
+    /// executing. `provider_state` carries opaque
     /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`).
     ToolCall {
         provider_call_id: String,

@@ -19,8 +19,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema, system_text,
-    tool_result,
+    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema,
+    parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -29,7 +29,9 @@ use crate::http::{
     send_request, sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
-use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+use crate::traits::{
+    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+};
 
 /// Anthropic API version header value.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -948,13 +950,16 @@ impl SseDecoder for AnthropicSseDecoder {
                             json_buf,
                             initial_input,
                         } => {
+                            let truncated = matches!(self.stop_reason, Some(FinishReason::Length));
                             let arguments = if !json_buf.trim().is_empty() {
-                                serde_json::from_str::<Value>(&json_buf)
-                                    .unwrap_or(Value::String(json_buf))
+                                parse_tool_arguments(&json_buf, truncated)
                             } else if let Some(input) = initial_input {
-                                input
+                                match input {
+                                    Value::Object(_) => input,
+                                    other => Value::String(other.to_string()),
+                                }
                             } else {
-                                json!({})
+                                parse_tool_arguments("", truncated)
                             };
                             let pending_thinking = std::mem::take(&mut self.thinking_blocks);
                             let provider_state = if pending_thinking.is_empty() {
@@ -999,11 +1004,8 @@ impl SseDecoder for AnthropicSseDecoder {
                 if self.saw_usage {
                     out.push_back(StreamPart::Usage(self.current_usage()));
                 }
-                let reason = if self.emitted_tool_calls {
-                    FinishReason::ToolCalls
-                } else {
-                    self.stop_reason.take().unwrap_or(FinishReason::Stop)
-                };
+                let reason =
+                    finish_reason_for_turn(self.stop_reason.take(), self.emitted_tool_calls);
                 out.push_back(StreamPart::Finish(reason));
                 return Ok(crate::http::Flow::Done);
             }
