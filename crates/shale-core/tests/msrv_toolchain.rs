@@ -145,20 +145,15 @@ fn assert_resolved(label: &str, steps: &[(String, Option<String>)], expected: &s
 
 fn resolved_toolchain(action_ref: &str, explicit: Option<&str>) -> String {
     let sha_pin = action_ref.len() == 40 && action_ref.chars().all(|ch| ch.is_ascii_hexdigit());
-    if sha_pin {
-        explicit.unwrap_or_else(|| {
+    assert!(
+        sha_pin,
+        "dtolnay/rust-toolchain@{action_ref} must be a 40-character commit SHA with an explicit toolchain input"
+    );
+    explicit
+        .unwrap_or_else(|| {
             panic!("SHA-pinned dtolnay/rust-toolchain@{action_ref} must set with: toolchain")
         })
-    } else if let Some(explicit) = explicit {
-        assert_eq!(
-            explicit, action_ref,
-            "toolchain input {explicit} does not match dtolnay/rust-toolchain@{action_ref}"
-        );
-        explicit
-    } else {
-        action_ref
-    }
-    .to_string()
+        .to_string()
 }
 
 fn toolchain_steps(workflow: &str) -> Vec<(String, Option<String>)> {
