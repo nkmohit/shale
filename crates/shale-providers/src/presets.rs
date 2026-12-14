@@ -2000,7 +2000,12 @@ pub async fn discover_local_runtimes_at(
     } else {
         timeout.min(MAX_LOCAL_DISCOVERY_TIMEOUT)
     };
-    let client = build_client(true, Some(bounded), bounded)?;
+    let client = build_client(
+        true,
+        Some(bounded),
+        bounded,
+        crate::http::DnsPolicy::LoopbackOnly,
+    )?;
 
     let futures = validated_targets
         .into_iter()
