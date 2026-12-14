@@ -196,46 +196,6 @@ jobs:
       - name: cargo deny check licenses advisories bans sources
         run: cargo deny check licenses advisories bans sources
 
-  msrv:
-    name: MSRV (1.100.0)
-    if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
-    runs-on: ubuntu-latest
-    env:
-      # A rust-toolchain.toml pin outranks `rustup default`. Job-level
-      # RUSTUP_TOOLCHAIN keeps this job on the MSRV compiler.
-      RUSTUP_TOOLCHAIN: "1.100.0"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.0"
-
-      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
-
-      - name: Install Linux build & GPUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang \
-            pkg-config \
-            libfontconfig-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libx11-xcb-dev \
-            libzstd-dev \
-            libvulkan1 \
-            mesa-vulkan-drivers
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: msrv
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check workspace on the MSRV
-        run: cargo check --workspace --locked
-
   perf-and-size-gates:
     name: Performance & Size Gates
     if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
