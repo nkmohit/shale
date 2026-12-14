@@ -68,6 +68,16 @@
           Value="1"
           KeyPath="yes" />
       </Component>
+      <Component Id="ShaleThirdPartyLicenses" Guid="4A1FBC07-2CFD-46C8-BDFE-ACCC9FFD3A9E">
+        <File Id="ThirdPartyLicensesFile" Source="$(var.ThirdPartyLicensesPath)" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Shale\Shale"
+          Name="thirdPartyLicenses"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <Component Id="ShaleStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="D18E9A74-B6E9-4B4E-A0A4-782D69A9C5D3">

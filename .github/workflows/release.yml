@@ -22,9 +22,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  third-party-licenses:
+    name: Third-party licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Generate THIRD_PARTY_LICENSES
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/supply-chain-bin" dist/notices
+          bash packaging/scripts/install-pinned-crate-tool.sh cargo-about "${RUNNER_TEMP}/supply-chain-bin"
+          export PATH="${RUNNER_TEMP}/supply-chain-bin:${PATH}"
+          cargo about generate --locked --workspace --fail \
+            -o dist/notices/THIRD_PARTY_LICENSES \
+            packaging/licenses/about.hbs
+          test -s dist/notices/THIRD_PARTY_LICENSES
+
+      - name: Upload THIRD_PARTY_LICENSES
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: third-party-licenses
+          path: dist/notices/THIRD_PARTY_LICENSES
+          if-no-files-found: error
+
   build-macos:
     name: macOS (${{ matrix.target }})
-    needs: [verify-tag-version]
+    needs: [verify-tag-version, third-party-licenses]
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -33,14 +61,14 @@ jobs:
           - target: aarch64-apple-darwin
           - target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.target }}
 
@@ -64,12 +92,28 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "bundle_version=${BUNDLE_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Check macOS signing plan
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash packaging/scripts/release_guards.sh macos-plan
+
       - name: Build release binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           RUST_TARGET: ${{ matrix.target }}
           RUSTFLAGS: "-C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target "${RUST_TARGET}"
+
+      - name: Download THIRD_PARTY_LICENSES
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: third-party-licenses
+          path: dist/notices
 
       - name: Assemble Shale.app bundle
         env:
@@ -80,6 +124,9 @@ jobs:
           set -euo pipefail
           APP_DIR="dist/Shale.app"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          test -s dist/notices/THIRD_PARTY_LICENSES
+          cp LICENSE "${APP_DIR}/Contents/Resources/LICENSE"
+          cp dist/notices/THIRD_PARTY_LICENSES "${APP_DIR}/Contents/Resources/THIRD_PARTY_LICENSES"
           cp "target/${RUST_TARGET}/release/shale" "${APP_DIR}/Contents/MacOS/shale"
           chmod +x "${APP_DIR}/Contents/MacOS/shale"
 
@@ -212,7 +259,7 @@ jobs:
           fi
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-macos-${{ matrix.target }}
           path: dist/artifacts/*
@@ -220,17 +267,17 @@ jobs:
 
   build-linux:
     name: Linux (x86_64-unknown-linux-gnu)
-    needs: [verify-tag-version]
+    needs: [verify-tag-version, third-party-licenses]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
           targets: x86_64-unknown-linux-gnu
 
-      - uses: rui314/setup-mold@v1
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - name: Install Linux build & GPUI dependencies
         run: |
@@ -249,7 +296,7 @@ jobs:
             desktop-file-utils \
             file
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-x86_64-unknown-linux-gnu
 
@@ -275,6 +322,12 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target x86_64-unknown-linux-gnu
 
+      - name: Download THIRD_PARTY_LICENSES
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: third-party-licenses
+          path: dist/notices
+
       - name: Package tarball and AppImage
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -290,18 +343,21 @@ jobs:
           cp "${BIN}" "${STAGE}/shale"
           chmod +x "${STAGE}/shale"
           cp LICENSE "${STAGE}/LICENSE"
+          test -s dist/notices/THIRD_PARTY_LICENSES
+          cp dist/notices/THIRD_PARTY_LICENSES "${STAGE}/THIRD_PARTY_LICENSES"
           cp packaging/linux/shale.desktop "${STAGE}/shale.desktop"
 
           tar -C dist -czf "dist/artifacts/shale-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             "shale-${VERSION}-x86_64-unknown-linux-gnu"
 
-          bash packaging/linux/build-appimage.sh \
+          THIRD_PARTY_LICENSES="${PWD}/dist/notices/THIRD_PARTY_LICENSES" \
+            bash packaging/linux/build-appimage.sh \
             "${BIN}" \
             "dist/artifacts/shale-${VERSION}-x86_64.AppImage" \
             "${VERSION}"
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-linux-x86_64
           path: dist/artifacts/*
@@ -309,17 +365,17 @@ jobs:
 
   build-windows:
     name: Windows (x86_64-pc-windows-msvc)
-    needs: [verify-tag-version]
+    needs: [verify-tag-version, third-party-licenses]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-x86_64-pc-windows-msvc
 
@@ -344,6 +400,13 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "msi_version=${MSI_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Check Windows signing plan
+        shell: bash
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: bash packaging/scripts/release_guards.sh windows-plan
+
       - name: Build release binary
         shell: bash
         env:
@@ -359,7 +422,7 @@ jobs:
             throw "Expected generated icon at dist/shale.ico"
           }
 
-      - name: Sign shale.exe (optional Authenticode credentials)
+      - name: Sign shale.exe
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
@@ -399,6 +462,12 @@ jobs:
             Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Download THIRD_PARTY_LICENSES
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: third-party-licenses
+          path: dist/notices
+
       - name: Package ZIP archive
         shell: pwsh
         env:
@@ -410,6 +479,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, "dist/artifacts" | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/shale.exe" "$stage/shale.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
+          if (-not (Test-Path "dist/notices/THIRD_PARTY_LICENSES")) { throw "THIRD_PARTY_LICENSES missing" }
+          Copy-Item "dist/notices/THIRD_PARTY_LICENSES" "$stage/THIRD_PARTY_LICENSES"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/artifacts/shale-$version-x86_64-pc-windows-msvc.zip" -Force
 
       - name: Build MSI installer via WiX Toolset
@@ -433,11 +504,12 @@ jobs:
             -d Version="$msiVersion" `
             -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
             -d LicensePath="LICENSE" `
+            -d ThirdPartyLicensesPath="dist/notices/THIRD_PARTY_LICENSES" `
             -d IconPath="dist/shale.ico" `
             -o "dist/artifacts/shale-$version-x86_64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
 
-      - name: Sign MSI installer (optional Authenticode credentials)
+      - name: Sign MSI installer
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -480,7 +552,7 @@ jobs:
           }
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-windows-x86_64
           path: dist/artifacts/*
@@ -494,7 +566,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: echo "Workspace version assertion runs only for v* tags."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: startsWith(github.ref, 'refs/tags/v')
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -508,18 +580,19 @@ jobs:
 
   test:
     name: Test
+    needs: [verify-tag-version]
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
 
       - name: Setup mold linker
-        uses: rui314/setup-mold@v1
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - name: Install Linux build & GPUI dependencies
         run: |
@@ -536,7 +609,7 @@ jobs:
             libvulkan1 \
             mesa-vulkan-drivers
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-test
 
@@ -547,15 +620,16 @@ jobs:
 
   perf-gate:
     name: Performance gate
+    needs: [verify-tag-version]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
 
-      - uses: rui314/setup-mold@v1
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - name: Install Linux build, GPUI & headless Vulkan dependencies
         run: |
@@ -573,7 +647,7 @@ jobs:
             mesa-vulkan-drivers \
             xvfb
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-perf-gate
 
@@ -624,11 +698,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+      - name: Download platform release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
@@ -649,7 +724,7 @@ jobs:
             --output-dir release-assets
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
