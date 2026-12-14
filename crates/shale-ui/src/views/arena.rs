@@ -14,12 +14,13 @@ use gpui_kit::{
     ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, Window, div, prelude::*, px,
 };
+use shale_core::diff::{DiffLine, build_side_by_side, compute_line_diff};
 use shale_core::{
     AppCommand, ArenaColumn, MAX_ARENA_COLUMNS, MessageStatus, ModelParams, NotificationLevel,
     ProviderKind,
 };
 
-use crate::state::AppMode;
+use crate::state::{AppMode, compute_arena_badges, short_model_label};
 use crate::theme::{ShalePalette, format_number, format_usd, provider_dot, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
@@ -39,11 +40,12 @@ impl ShaleRootView {
             240.0
         };
         let sync_scroll = self.state.arena_sync_scroll;
+        let diff_mode = self.state.arena_diff_mode;
         let session = self.state.arena_session.clone();
         let col_count = session.as_ref().map_or(4, |s| s.columns.len().max(1));
         let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
         let compact_col = col_w < 240.0;
-        let compact_topbar = vw < 1140.0;
+        let compact_topbar = vw < 1180.0;
 
         let winner_summary = session.as_ref().and_then(|s| {
             let idx = s.winner?;
@@ -164,6 +166,22 @@ impl ShaleRootView {
                         },
                     )
                     .child(
+                        Button::new("arena-diff-toggle")
+                            .outline()
+                            .xsmall()
+                            .selected(diff_mode)
+                            .disabled(col_count < 2)
+                            .label(if compact_topbar {
+                                "Diff"
+                            } else {
+                                "Diff vs Winner"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.arena_diff_mode = !this.state.arena_diff_mode;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("arena-sync-scroll")
                             .ghost()
                             .xsmall()
@@ -209,19 +227,13 @@ impl ShaleRootView {
                     ),
             );
 
-        // Determine fastest TTFT and cheapest cost across columns for green highlights
-        let min_ttft = session.as_ref().and_then(|s| {
-            s.columns
-                .iter()
-                .filter_map(|c| c.latency.map(|l| l.ttft_ms))
-                .min()
-        });
-        let min_cost = session.as_ref().and_then(|s| {
-            s.columns
-                .iter()
-                .filter_map(|c| c.cost_usd)
-                .min_by(|a, b| a.total_cmp(b))
-        });
+        let badges = session
+            .as_ref()
+            .map(compute_arena_badges)
+            .unwrap_or_default();
+        let any_column_has_badges = badges
+            .iter()
+            .any(|b| b.fastest_ttft || b.lowest_cost || b.highest_tps);
 
         let mut cols_row = div()
             .flex()
@@ -240,6 +252,22 @@ impl ShaleRootView {
         if let Some(sess) = session {
             let sess_id = sess.id;
             let winner = sess.winner;
+            let baseline_idx = winner
+                .unwrap_or(0)
+                .min(sess.columns.len().saturating_sub(1));
+            let baseline_content = sess
+                .columns
+                .get(baseline_idx)
+                .map(|c| c.content.clone())
+                .unwrap_or_default();
+            let baseline_label = sess
+                .columns
+                .get(baseline_idx)
+                .map(|c| {
+                    let s = short_model_label(&c.model_id);
+                    s.strip_suffix("-20250514").unwrap_or(&s).to_owned()
+                })
+                .unwrap_or_else(|| "Winner".into());
             let md_style = build_markdown_style(p);
             let bq_style = build_blockquote_style(p);
 
@@ -249,12 +277,10 @@ impl ShaleRootView {
                     col.status,
                     MessageStatus::Pending | MessageStatus::Streaming
                 );
-                let is_fastest_ttft =
-                    min_ttft.is_some() && col.latency.map(|l| l.ttft_ms) == min_ttft;
-                let is_cheapest = min_cost.is_some()
-                    && col
-                        .cost_usd
-                        .is_some_and(|c| min_cost.is_some_and(|m| (c - m).abs() < 1e-9));
+                let col_badges = badges.get(idx).copied().unwrap_or_default();
+                let is_fastest_ttft = col_badges.fastest_ttft;
+                let is_cheapest = col_badges.lowest_cost;
+                let is_highest_tps = col_badges.highest_tps;
 
                 let status_badge = match &col.status {
                     MessageStatus::Streaming | MessageStatus::Pending => h_flex()
@@ -405,8 +431,101 @@ impl ShaleRootView {
                                     .child(status_badge),
                             ),
                     )
+                    .when(any_column_has_badges, |this| {
+                        let mut strip = h_flex()
+                            .h(px(26.))
+                            .px(px(10.))
+                            .gap(px(5.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .bg(p.background.opacity(0.6))
+                            .items_center()
+                            .overflow_hidden()
+                            .flex_shrink_0();
+                        if is_fastest_ttft {
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!("arena-badge-fastest-{idx}")))
+                                    .test_support()
+                                    .aria_label("Fastest TTFT")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.success.opacity(0.14))
+                                    .border_1()
+                                    .border_color(p.success.opacity(0.40))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .text_color(p.success)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child("Fastest TTFT"),
+                            );
+                        }
+                        if is_cheapest {
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!("arena-badge-cheapest-{idx}")))
+                                    .test_support()
+                                    .aria_label("Lowest Cost")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.success.opacity(0.14))
+                                    .border_1()
+                                    .border_color(p.success.opacity(0.40))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .text_color(p.success)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child("Lowest Cost"),
+                            );
+                        }
+                        if is_highest_tps {
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!("arena-badge-tps-{idx}")))
+                                    .test_support()
+                                    .aria_label("Highest tok/s")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.primary.opacity(0.14))
+                                    .border_1()
+                                    .border_color(p.primary.opacity(0.40))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child("Highest tok/s"),
+                            );
+                        }
+                        if !is_fastest_ttft && !is_cheapest && !is_highest_tps && is_winner {
+                            strip = strip.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.primary.opacity(0.12))
+                                    .border_1()
+                                    .border_color(p.primary.opacity(0.35))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .whitespace_nowrap()
+                                    .child("Selected Winner"),
+                            );
+                        }
+                        this.child(strip)
+                    })
                     .child(
-                        // Scrollable Markdown body with subtle bottom fade
+                        // Scrollable Markdown body (or Myers Diff vs Winner) with subtle bottom fade
                         div()
                             .id(("arena-col-scroll-wrap", idx))
                             .relative()
@@ -427,14 +546,80 @@ impl ShaleRootView {
                                         this.sync_arena_scroll_from(idx);
                                         cx.notify();
                                     }))
-                                    .child(
+                                    .child(if diff_mode && sess.columns.len() >= 2 {
+                                        if idx == baseline_idx {
+                                            v_flex()
+                                                .id(SharedString::from(format!(
+                                                    "arena-diff-baseline-{idx}"
+                                                )))
+                                                .test_support()
+                                                .aria_label("Diff baseline column")
+                                                .w_full()
+                                                .gap(px(10.))
+                                                .child(
+                                                    h_flex()
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .rounded(px(6.))
+                                                        .bg(p.primary.opacity(0.10))
+                                                        .border_1()
+                                                        .border_color(p.primary.opacity(0.32))
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .font_family(mono.clone())
+                                                                .text_color(p.primary)
+                                                                .child(if is_winner {
+                                                                    "Baseline · Winner"
+                                                                } else {
+                                                                    "Baseline"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_family(mono.clone())
+                                                                .text_color(p.muted_foreground)
+                                                                .child(format!(
+                                                                    "{} lines",
+                                                                    col.content.lines().count()
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    TextView::markdown(md_id, col.content.clone())
+                                                        .style(md_style.clone())
+                                                        .blockquote_style(bq_style.clone())
+                                                        .selectable(true)
+                                                        .stream_fade(is_streaming)
+                                                        .code_block_actions(
+                                                            code_block_copy_actions,
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            render_arena_myers_diff(
+                                                idx,
+                                                &baseline_content,
+                                                &baseline_label,
+                                                &col.content,
+                                                p,
+                                                mono.clone(),
+                                            )
+                                            .into_any_element()
+                                        }
+                                    } else {
                                         TextView::markdown(md_id, col.content.clone())
                                             .style(md_style.clone())
                                             .blockquote_style(bq_style.clone())
                                             .selectable(true)
                                             .stream_fade(is_streaming)
-                                            .code_block_actions(code_block_copy_actions),
-                                    ),
+                                            .code_block_actions(code_block_copy_actions)
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
@@ -483,7 +668,11 @@ impl ShaleRootView {
                                 div()
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .text_color(p.muted_foreground)
+                                    .text_color(if is_highest_tps {
+                                        p.primary
+                                    } else {
+                                        p.muted_foreground
+                                    })
                                     .child(tps_str),
                             )
                             .when(!compact_col, |this| {
@@ -649,4 +838,148 @@ impl ShaleRootView {
             .child(div().flex_1().min_h_0().w_full().p(px(12.)).child(cols_row))
             .child(arena_composer)
     }
+}
+
+/// Renders a crisp Myers line diff comparing an Arena column against the winner baseline.
+fn render_arena_myers_diff(
+    col_idx: usize,
+    baseline: &str,
+    baseline_label: &str,
+    candidate: &str,
+    p: ShalePalette,
+    mono: SharedString,
+) -> impl IntoElement {
+    let diff = compute_line_diff(baseline, candidate);
+    let aligned_rows = build_side_by_side(&diff.lines);
+    let added = diff.stats.added;
+    let removed = diff.stats.removed;
+    let unchanged = diff.stats.equal;
+
+    let mut rows = v_flex()
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden();
+
+    for (line_idx, line) in diff.lines.iter().take(240).enumerate() {
+        let (gutter, line_no, text, row_bg, accent, text_color) = match line {
+            DiffLine::Added { new_line, content } => (
+                "+",
+                format!("{new_line:>3}"),
+                content.as_str(),
+                p.success.opacity(0.13),
+                Some(p.success),
+                p.foreground,
+            ),
+            DiffLine::Removed { old_line, content } => (
+                "-",
+                format!("{old_line:>3}"),
+                content.as_str(),
+                p.danger.opacity(0.13),
+                Some(p.danger),
+                p.muted_foreground,
+            ),
+            DiffLine::Equal {
+                new_line, content, ..
+            } => (
+                " ",
+                format!("{new_line:>3}"),
+                content.as_str(),
+                p.background,
+                None,
+                p.muted_foreground,
+            ),
+        };
+
+        rows =
+            rows.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "arena-diff-line-{col_idx}-{line_idx}"
+                    )))
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .gap(px(6.))
+                    .bg(row_bg)
+                    .when_some(accent, |this, color| this.border_l_2().border_color(color))
+                    .items_start()
+                    .font_family(mono.clone())
+                    .font_features(tabular_mono_features())
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .text_right()
+                            .text_color(p.tertiary)
+                            .flex_shrink_0()
+                            .child(line_no),
+                    )
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent.unwrap_or(p.tertiary))
+                            .flex_shrink_0()
+                            .child(gutter),
+                    )
+                    .child(div().flex_1().min_w_0().text_color(text_color).child(
+                        if text.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            text.to_owned()
+                        },
+                    )),
+            );
+    }
+
+    v_flex()
+        .id(SharedString::from(format!("arena-diff-view-{col_idx}")))
+        .test_support()
+        .aria_label(format!(
+            "Myers diff vs {baseline_label}: +{added} -{removed} ({} aligned rows)",
+            aligned_rows.len()
+        ))
+        .w_full()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(div().text_color(p.success).child(format!("+{added}")))
+                        .child(div().text_color(p.danger).child(format!("-{removed}")))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.tertiary)
+                                .child(format!("={unchanged}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_family(mono)
+                        .text_color(p.tertiary)
+                        .truncate()
+                        .child(format!("vs {baseline_label}")),
+                ),
+        )
+        .child(rows)
 }

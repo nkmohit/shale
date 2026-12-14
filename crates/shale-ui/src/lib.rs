@@ -12,10 +12,12 @@ pub mod views;
 
 pub use actions::register_keybindings;
 pub use state::{
-    AppMode, BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,
-    KnowledgeCitation, KnowledgeFolder, PendingSend, PerfMetrics, ProviderPreset, QuickAskState,
-    SendMode, SettingsTab, ShaleUiState, SlashCommand, ToastMessage, benchmark_10k_state,
-    demo_showcase_state, filtered_slash_commands, strip_markdown_plain, word_count,
+    AppMode, ArenaColumnBadges, BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback,
+    CoreEventEffect, KnowledgeCitation, KnowledgeFolder, PendingSend, PerfMetrics, ProviderPreset,
+    QuickAskState, SendMode, SettingsTab, ShaleUiState, SlashCommand, ToastMessage,
+    benchmark_10k_state, compute_arena_badges, demo_math_mermaid_state, demo_showcase_state,
+    filtered_slash_commands, sanitized_export_filename, short_preset_label, strip_markdown_plain,
+    word_count,
 };
 pub use theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme,

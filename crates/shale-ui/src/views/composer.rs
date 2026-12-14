@@ -11,7 +11,9 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div, prelude::*, px, rgba,
 };
 
-use crate::state::{AppMode, SendMode, filtered_slash_commands};
+use shale_core::AppCommand;
+
+use crate::state::{SendMode, filtered_slash_commands, short_preset_label};
 use crate::theme::{
     ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot, tabular_mono_features,
@@ -36,15 +38,15 @@ impl ShaleRootView {
             .focus_handle(cx)
             .is_focused(window);
         let center_w = self.estimated_center_width(window);
-        let compact_toolbar = center_w < 600.0;
-        let ultra_compact_toolbar = center_w < 520.0;
+        let compact_toolbar = center_w < 640.0;
+        let ultra_compact_toolbar = center_w < 540.0;
 
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
         let preset_name = self
             .state
             .active_preset()
-            .map(|pr| pr.name.clone())
+            .map(|pr| short_preset_label(&pr.name))
             .unwrap_or_else(|| "General".into());
         let preset_slot = (!compact_toolbar)
             .then(|| {
@@ -62,6 +64,13 @@ impl ShaleRootView {
             .flatten();
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_enabled = self.state.mcp_enabled_in_composer;
+        let rag_enabled = self.state.knowledge_rag_enabled;
+        let enabled_folder_count = self
+            .state
+            .knowledge_folders
+            .iter()
+            .filter(|f| f.enabled)
+            .count();
         let attachments = self.state.composer_attachments.clone();
         let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
@@ -271,7 +280,8 @@ impl ShaleRootView {
         if !attachments.is_empty() || !knowledge_folders.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
-                let enabled = folder.enabled;
+                let enabled = folder.enabled && rag_enabled;
+                let folder_id = folder.id.clone();
                 let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
                 chip_row =
                     chip_row.child(
@@ -301,6 +311,11 @@ impl ShaleRootView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
                                     f.enabled = !f.enabled;
+                                    let next = f.enabled;
+                                    this.emit_command(AppCommand::ToggleKnowledgeFolder {
+                                        folder_id: folder_id.clone(),
+                                        enabled: next,
+                                    });
                                 }
                                 cx.notify();
                             }))
@@ -431,6 +446,7 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.cycle_model();
+                                        this.persist_preferences();
                                         cx.notify();
                                     }))
                                     .child(provider_dot(provider, cx))
@@ -445,7 +461,7 @@ impl ShaleRootView {
                                             } else if compact_toolbar {
                                                 118.
                                             } else {
-                                                150.
+                                                148.
                                             }))
                                             .truncate()
                                             .child(model_label),
@@ -459,6 +475,8 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-preset-pill")
+                                    .test_support()
+                                    .aria_label(format!("Preset: {preset_name}"))
                                     .cursor_pointer()
                                     .h(px(26.))
                                     .px(px(8.))
@@ -479,8 +497,7 @@ impl ShaleRootView {
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
-                                            .max_w(px(if compact_toolbar { 84. } else { 132. }))
-                                            .truncate()
+                                            .whitespace_nowrap()
                                             .child(preset_name),
                                     )
                                     .when_some(preset_slot, |this, slot| {
@@ -519,7 +536,7 @@ impl ShaleRootView {
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -574,28 +591,100 @@ impl ShaleRootView {
                                                 "Off".into()
                                             }),
                                     ),
-                            ),
+                            )
+                            .when(!self.state.knowledge_folders.is_empty(), |this| {
+                                let active_rag = rag_enabled && enabled_folder_count > 0;
+                                this.child(
+                                    div()
+                                        .id("composer-knowledge-toggle")
+                                        .test_support()
+                                        .aria_label(if active_rag {
+                                            format!(
+                                                "Knowledge RAG enabled ({enabled_folder_count})"
+                                            )
+                                        } else {
+                                            "Knowledge RAG disabled".into()
+                                        })
+                                        .cursor_pointer()
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(if active_rag {
+                                            p.primary.opacity(0.35)
+                                        } else {
+                                            p.border_subtle
+                                        })
+                                        .when(active_rag, |el| el.bg(p.primary.opacity(0.10)))
+                                        .hover(|s| s.bg(p.sidebar_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_knowledge_rag(cx);
+                                        }))
+                                        .child(Icon::new(IconName::FolderOpen).xsmall().text_color(
+                                            if active_rag {
+                                                p.primary
+                                            } else {
+                                                p.muted_foreground
+                                            },
+                                        ))
+                                        .when(!ultra_compact_toolbar, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if active_rag {
+                                                        p.primary
+                                                    } else {
+                                                        p.muted_foreground
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .child("RAG"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .h(px(16.))
+                                                .min_w(px(18.))
+                                                .px(px(5.))
+                                                .rounded_full()
+                                                .bg(if active_rag {
+                                                    p.primary.opacity(0.20)
+                                                } else {
+                                                    p.elevated
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.))
+                                                .font_family(mono.clone())
+                                                .font_features(tabular_mono_features())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if active_rag {
+                                                    p.primary
+                                                } else {
+                                                    p.muted_foreground
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(if active_rag {
+                                                    format!("{enabled_folder_count}")
+                                                } else {
+                                                    "Off".into()
+                                                }),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
-                        // Right controls: Arena launch, token estimate, Send/Stop button
+                        // Right controls: token estimate + Send/Stop button
                         h_flex()
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
-                            .child({
-                                let mut btn = Button::new("composer-arena-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::LayoutDashboard)
-                                    .tooltip("Compare in 4-model Arena")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_mode(AppMode::Arena, window, cx);
-                                    }));
-                                if !ultra_compact_toolbar {
-                                    btn = btn.label("Arena");
-                                }
-                                btn
-                            })
                             .when(tok_est > 0, |this| {
                                 let label = format!("~{} tok", format_number(tok_est as u64));
                                 this.child(
@@ -667,14 +756,12 @@ impl ShaleRootView {
 
         let send_hint = match self.state.send_mode {
             SendMode::EnterSends => format!(
-                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
-                platform_shortcut("⌘.", "Ctrl+."),
+                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  {} shortcuts",
                 platform_shortcut("⌘/", "Ctrl+/"),
             ),
             SendMode::ModEnterSends => format!(
-                "{} send  ·  ↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
+                "{} send  ·  ↵ newline  ·  / commands  ·  {} shortcuts",
                 platform_shortcut("⌘↵", "Ctrl+↵"),
-                platform_shortcut("⌘.", "Ctrl+."),
                 platform_shortcut("⌘/", "Ctrl+/"),
             ),
         };
@@ -682,11 +769,13 @@ impl ShaleRootView {
         v_flex()
             .w_full()
             .px(px(24.))
-            .pt(px(4.))
+            .pt(px(10.))
             .pb(px(12.))
             .gap(px(5.))
             .flex_shrink_0()
             .bg(p.background)
+            .border_t_1()
+            .border_color(p.border_subtle)
             .when_some(slash_menu, |this, menu| this.child(menu))
             .child(card)
             .child(

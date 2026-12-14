@@ -6,13 +6,14 @@ mod empty_state;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
+pub mod rich_blocks;
 mod settings;
 mod sidebar;
 pub mod thread;
 mod titlebar;
 mod toast;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
@@ -26,9 +27,10 @@ use gpui_kit::{
     prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, MAX_ARENA_COLUMNS,
-    MessageId, ModelParams, NotificationLevel, ProviderKind, ShaleThemeTokens, ThemeAppearance,
-    ToolApprovalState, ToolCallId,
+    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, Folder, MAX_ARENA_COLUMNS,
+    McpServerConfig, McpTransport, MessageId, ModelParams, NotificationLevel, PresetId,
+    ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
+    ToolCallId,
 };
 
 use crate::actions::{
@@ -59,6 +61,8 @@ pub struct ShaleRootView {
     arena_last_offsets: Vec<f32>,
     arena_sync_in_progress: bool,
     pub(crate) sidebar_search_input: Entity<InputState>,
+    pub(crate) new_folder_input: Entity<InputState>,
+    pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
@@ -69,8 +73,18 @@ pub struct ShaleRootView {
     pub(crate) max_tokens_input: Entity<InputState>,
     pub(crate) temp_slider: Entity<SliderState>,
     pub(crate) top_p_slider: Entity<SliderState>,
-    pub(crate) provider_key_inputs: HashMap<ProviderKind, Entity<InputState>>,
-    pub(crate) provider_url_inputs: HashMap<ProviderKind, Entity<InputState>>,
+    pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
+    pub(crate) provider_url_inputs: HashMap<ProviderId, Entity<InputState>>,
+    pub(crate) knowledge_folder_input: Entity<InputState>,
+    pub(crate) import_path_input: Entity<InputState>,
+    pub(crate) external_config_path_input: Entity<InputState>,
+    pub(crate) export_path_input: Entity<InputState>,
+    pub(crate) monthly_budget_input: Entity<InputState>,
+    pub(crate) new_preset_name_input: Entity<InputState>,
+    pub(crate) new_preset_desc_input: Entity<InputState>,
+    pub(crate) new_preset_prompt_input: Entity<TextareaState>,
+    pub(crate) new_mcp_name_input: Entity<InputState>,
+    pub(crate) new_mcp_cmd_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -208,7 +222,7 @@ impl ShaleRootView {
                     .placeholder("Enter API key (stored in OS keychain)")
                     .masked(true)
             });
-            provider_key_inputs.insert(cfg.kind, key_input);
+            provider_key_inputs.insert(cfg.id, key_input);
 
             let url_default = cfg.base_url.clone();
             let url_input = cx.new(|cx| {
@@ -216,8 +230,56 @@ impl ShaleRootView {
                     .placeholder(cfg.kind.default_base_url())
                     .default_value(url_default)
             });
-            provider_url_inputs.insert(cfg.kind, url_input);
+            provider_url_inputs.insert(cfg.id, url_input);
         }
+
+        let new_folder_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Folder name...")
+                .clean_on_escape()
+        });
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New title...")
+                .clean_on_escape()
+        });
+        let knowledge_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
+        let import_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
+            )
+        });
+        let external_config_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/claude_desktop_config.json or mcp.json")
+        });
+        let export_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional custom path (blank = safe Downloads/<title>.md)")
+        });
+        let budget_str = format!("{:.2}", state.monthly_budget_usd);
+        let monthly_budget_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("25.00")
+                .default_value(budget_str)
+        });
+        let new_preset_name_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)"));
+        let new_preset_desc_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Short description of this persona"));
+        let new_preset_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("System prompt instructions...")
+                .auto_grow(2, 5)
+                .soft_wrap(true)
+        });
+        let new_mcp_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. sqlite)"));
+        let new_mcp_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Command or URL (e.g. npx -y @modelcontextprotocol/server-memory)")
+        });
 
         let mut subscriptions = Vec::new();
 
@@ -371,38 +433,103 @@ impl ShaleRootView {
             },
         ));
 
-        // Max tokens sync
+        // Max tokens sync & persistence (only persists when value actually changes)
         subscriptions.push(cx.subscribe_in(
             &max_tokens_input,
             window,
             |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Ok(parsed) = state.read(cx).value().trim().parse::<u32>() {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    if let Ok(parsed) = state.read(cx).value().trim().parse::<u32>()
+                        && this.state.model_params.max_tokens != Some(parsed)
+                    {
                         this.state.model_params.max_tokens = Some(parsed);
+                        this.persist_preferences();
                     }
                     cx.notify();
                 }
             },
         ));
 
-        // Temperature slider sync
-        subscriptions.push(cx.subscribe(
-            &temp_slider,
-            |this, _, event: &SliderEvent, cx| match event {
-                SliderEvent::Change(val) | SliderEvent::Release(val) => {
-                    this.state.model_params.temperature = Some(val.end());
+        // Monthly budget sync & persistence
+        subscriptions.push(cx.subscribe_in(
+            &monthly_budget_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    if let Ok(parsed) = state.read(cx).value().trim().parse::<f64>()
+                        && parsed.is_finite()
+                        && parsed >= 0.0
+                        && (this.state.monthly_budget_usd - parsed).abs() > 1e-6
+                    {
+                        this.state.monthly_budget_usd = parsed;
+                        this.persist_preferences();
+                    }
                     cx.notify();
                 }
             },
         ));
 
-        // Top-p slider sync
+        // Sidebar new folder Enter-to-create
+        subscriptions.push(cx.subscribe_in(
+            &new_folder_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_new_folder(window, cx);
+                }
+            },
+        ));
+
+        // Sidebar inline rename Enter-to-save
+        subscriptions.push(cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_rename(window, cx);
+                }
+            },
+        ));
+
+        // Knowledge folder Enter-to-add
+        subscriptions.push(cx.subscribe_in(
+            &knowledge_folder_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_add_knowledge_folder(window, cx);
+                }
+            },
+        ));
+
+        // Temperature slider sync & persist on release
+        subscriptions.push(cx.subscribe(
+            &temp_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.state.model_params.temperature = Some(val.end());
+                    cx.notify();
+                }
+                SliderEvent::Release(val) => {
+                    this.state.model_params.temperature = Some(val.end());
+                    this.persist_preferences();
+                    cx.notify();
+                }
+            },
+        ));
+
+        // Top-p slider sync & persist on release
         subscriptions.push(
             cx.subscribe(
                 &top_p_slider,
                 |this, _, event: &SliderEvent, cx| match event {
-                    SliderEvent::Change(val) | SliderEvent::Release(val) => {
+                    SliderEvent::Change(val) => {
                         this.state.model_params.top_p = Some(val.end());
+                        cx.notify();
+                    }
+                    SliderEvent::Release(val) => {
+                        this.state.model_params.top_p = Some(val.end());
+                        this.persist_preferences();
                         cx.notify();
                     }
                 },
@@ -463,6 +590,8 @@ impl ShaleRootView {
             arena_last_offsets,
             arena_sync_in_progress: false,
             sidebar_search_input,
+            new_folder_input,
+            rename_input,
             composer_input,
             arena_composer_input,
             quick_ask_input,
@@ -475,6 +604,16 @@ impl ShaleRootView {
             top_p_slider,
             provider_key_inputs,
             provider_url_inputs,
+            knowledge_folder_input,
+            import_path_input,
+            external_config_path_input,
+            export_path_input,
+            monthly_budget_input,
+            new_preset_name_input,
+            new_preset_desc_input,
+            new_preset_prompt_input,
+            new_mcp_name_input,
+            new_mcp_cmd_input,
             _subscriptions: subscriptions,
         }
     }
@@ -520,6 +659,35 @@ impl ShaleRootView {
         if let Some(theme) = effect.imported_theme {
             apply_shale_theme_with_scale(&theme, self.state.ui_font_scale, cx);
         }
+        if let Some((theme_name, is_dark, scale)) = effect.apply_preferences_theme {
+            if let Some(matched) = builtin_all_themes()
+                .into_iter()
+                .chain(self.state.custom_themes.iter().cloned())
+                .find(|t| t.name == theme_name)
+            {
+                apply_shale_theme_with_scale(&matched, scale, cx);
+            } else if is_dark {
+                apply_shale_dark(cx);
+                apply_ui_font_scale(scale, cx);
+            } else {
+                apply_shale_light(cx);
+                apply_ui_font_scale(scale, cx);
+            }
+        }
+        if let Some(mode) = effect.sync_send_mode {
+            let submit_on_enter = mode == SendMode::EnterSends;
+            self.composer_input
+                .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
+            self.arena_composer_input
+                .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
+        }
+        if let Some(budget) = effect.sync_monthly_budget {
+            let formatted = format!("{budget:.2}");
+            if self.monthly_budget_input.read(cx).value().as_ref() != formatted.as_str() {
+                self.monthly_budget_input
+                    .update(cx, |s, cx| s.set_value(formatted, window, cx));
+            }
+        }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
         }
@@ -555,6 +723,13 @@ impl ShaleRootView {
             });
         }
         cx.notify();
+    }
+
+    /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
+    pub(crate) fn persist_preferences(&self) {
+        self.emit_command(AppCommand::SavePreferences {
+            preferences: self.state.to_preferences(),
+        });
     }
 
     /// Returns whether the Inspector is effectively collapsed for the current window width.
@@ -595,6 +770,7 @@ impl ShaleRootView {
             self.state.inspector_collapsed = true;
             self.state.inspector_user_pinned_open = false;
         }
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -629,6 +805,7 @@ impl ShaleRootView {
         self.state.is_dark = tokens.appearance == ThemeAppearance::Dark;
         self.state.active_theme_name = tokens.name.clone();
         apply_shale_theme_with_scale(&tokens, self.state.ui_font_scale, cx);
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -657,6 +834,7 @@ impl ShaleRootView {
     pub fn set_ui_font_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
         self.state.set_ui_font_px(px_size);
         apply_ui_font_scale(self.state.ui_font_scale, cx);
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -668,6 +846,14 @@ impl ShaleRootView {
             .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
         self.arena_composer_input
             .update(cx, |s, cx| s.set_submit_on_enter(submit_on_enter, cx));
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Toggles local Knowledge Base RAG retrieval on/off for outgoing messages and persists it.
+    pub(crate) fn toggle_knowledge_rag(&mut self, cx: &mut Context<Self>) {
+        self.state.knowledge_rag_enabled = !self.state.knowledge_rag_enabled;
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -680,6 +866,7 @@ impl ShaleRootView {
     ) {
         self.state.apply_preset(preset);
         self.sync_model_param_widgets(window, cx);
+        self.persist_preferences();
     }
 
     /// Synchronizes `temp_slider`, `top_p_slider`, and `max_tokens_input` with `state.model_params`.
@@ -701,81 +888,393 @@ impl ShaleRootView {
             .update(cx, |input, cx| input.set_value(max_tok, window, cx));
     }
 
-    /// Synchronizes `provider_url_inputs` from `state.providers` after SQLite load (#29).
+    /// Synchronizes `provider_key_inputs` and `provider_url_inputs` by [`ProviderId`] so multiple
+    /// `OpenAiCompatible` provider instances coexist cleanly without clobbering each other.
     pub(crate) fn sync_provider_url_widgets(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_ids: HashSet<ProviderId> = self.state.providers.iter().map(|c| c.id).collect();
+        self.provider_key_inputs
+            .retain(|id, _| active_ids.contains(id));
+        self.provider_url_inputs
+            .retain(|id, _| active_ids.contains(id));
+
         for cfg in &self.state.providers {
-            if let Some(url_input) = self.provider_url_inputs.get(&cfg.kind) {
+            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Enter API key (stored in OS keychain)")
+                        .masked(true)
+                })
+            });
+
+            if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
                 let target_url = cfg.base_url.clone();
                 if url_input.read(cx).value().as_ref() != target_url.as_str() {
                     url_input.update(cx, |input, cx| {
                         input.set_value(target_url, window, cx);
                     });
                 }
+            } else {
+                let target_url = cfg.base_url.clone();
+                let placeholder = cfg.kind.default_base_url();
+                let url_input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(target_url)
+                });
+                self.provider_url_inputs.insert(cfg.id, url_input);
             }
         }
     }
 
-    /// Applies one of the quick-add OpenAI-compatible provider presets (Groq/DeepSeek/Together/Mistral).
+    /// Installs a curated provider preset by emitting [`AppCommand::InstallProviderPreset`]
+    /// and ensuring an independent [`ProviderId`]-keyed provider card exists immediately.
     pub(crate) fn apply_provider_preset(
         &mut self,
         preset: ProviderPreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = ProviderKind::OpenAiCompatible;
-        if let Some(url_input) = self.provider_url_inputs.get(&kind) {
-            url_input.update(cx, |s, cx| {
-                s.set_value(preset.base_url, window, cx);
-            });
+        let account = format!("provider:{}", preset.id);
+        let already_installed = self
+            .state
+            .providers
+            .iter()
+            .any(|c| c.base_url == preset.base_url || c.keychain_account == account);
+        if !already_installed {
+            self.state.providers.insert(
+                0,
+                ProviderConfig {
+                    id: ProviderId::new(),
+                    kind: ProviderKind::OpenAiCompatible,
+                    display_name: preset.name.into(),
+                    base_url: preset.base_url.into(),
+                    enabled: true,
+                    keychain_account: account,
+                },
+            );
+            self.sync_provider_url_widgets(window, cx);
         }
-        if let Some(cfg) = self.state.providers.iter_mut().find(|c| c.kind == kind) {
-            cfg.base_url = preset.base_url.into();
-            let updated = cfg.clone();
-            self.emit_command(AppCommand::SaveProviderConfig { config: updated });
-        }
+        self.emit_command(AppCommand::InstallProviderPreset {
+            preset_id: preset.id.into(),
+        });
         self.state.push_notification(
             NotificationLevel::Success,
-            format!("{} preset applied", preset.name),
-            format!("Base URL set to {}", preset.base_url),
+            format!("{} preset installed", preset.name),
+            format!("Endpoint ready at {}", preset.base_url),
         );
         cx.notify();
     }
 
-    /// Toggles MCP tools on/off for outgoing turns and persists server enabled states (#29).
+    /// Triggers concurrent loopback probing for Ollama, LM Studio, vLLM, llama.cpp, and peers.
+    pub(crate) fn trigger_local_runtime_discovery(&mut self, cx: &mut Context<Self>) {
+        self.state.local_discovery_in_progress = true;
+        self.emit_command(AppCommand::DiscoverLocalRuntimes);
+        cx.notify();
+    }
+
+    /// Creates a new sidebar folder from `new_folder_input` via [`AppCommand::CreateFolder`].
+    pub(crate) fn submit_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_folder_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        self.new_folder_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.state.creating_folder = false;
+        let next_order = self
+            .state
+            .folders
+            .iter()
+            .map(|f| f.sort_order)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        self.state
+            .folders
+            .push(Folder::new(name.clone(), next_order));
+        self.emit_command(AppCommand::CreateFolder { name });
+        cx.notify();
+    }
+
+    /// Commits an inline rename for either a sidebar folder or conversation.
+    pub(crate) fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_title = self.rename_input.read(cx).value().trim().to_owned();
+        if new_title.is_empty() {
+            self.state.renaming_folder_id = None;
+            self.state.renaming_conversation_id = None;
+            cx.notify();
+            return;
+        }
+        self.rename_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(folder_id) = self.state.renaming_folder_id.take() {
+            if let Some(folder) = self.state.folders.iter_mut().find(|f| f.id == folder_id) {
+                folder.name = new_title.clone();
+            }
+            self.emit_command(AppCommand::RenameFolder {
+                folder_id,
+                name: new_title,
+            });
+        } else if let Some(conversation_id) = self.state.renaming_conversation_id.take() {
+            if let Some(conv) = self
+                .state
+                .conversations
+                .iter_mut()
+                .find(|c| c.id == conversation_id)
+            {
+                conv.title = new_title.clone();
+            }
+            if let Some(tree) = &mut self.state.active_tree
+                && tree.conversation().id == conversation_id
+            {
+                tree.conversation_mut().title = new_title.clone();
+            }
+            self.state.active_thread_menu_id = None;
+            self.emit_command(AppCommand::RenameConversation {
+                conversation_id,
+                title: new_title,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::AddKnowledgeFolder`] for the path typed in `knowledge_folder_input`.
+    pub(crate) fn submit_add_knowledge_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self
+            .knowledge_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if path.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Folder path required",
+                "Enter a local directory path to index for RAG.",
+            );
+            cx.notify();
+            return;
+        }
+        self.knowledge_folder_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.emit_command(AppCommand::AddKnowledgeFolder { path: path.clone() });
+        self.state.push_notification(
+            NotificationLevel::Info,
+            "Indexing knowledge folder",
+            format!("Queued {path} for local hybrid indexing."),
+        );
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::ImportAuto`] for universal 8-format chat archive migration.
+    pub(crate) fn submit_import_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source_path = self.import_path_input.read(cx).value().trim().to_owned();
+        if source_path.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Import path required",
+                "Enter the path to a ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Shale JSON, Markdown, or JSONL export.",
+            );
+            cx.notify();
+            return;
+        }
+        self.import_path_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.emit_command(AppCommand::ImportAuto { source_path });
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::ImportExternalConfig`] for Claude Desktop / Cursor / VS Code / Zed / Continue configs.
+    pub(crate) fn submit_import_external_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source_path = self
+            .external_config_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if source_path.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Config path required",
+                "Enter the path to a Claude Desktop, Cursor, VS Code, Zed, or Continue JSON config.",
+            );
+            cx.notify();
+            return;
+        }
+        self.external_config_path_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        cx.notify();
+    }
+
+    /// Saves a new custom [`AssistantPreset`] via [`AppCommand::SavePreset`].
+    pub(crate) fn submit_save_custom_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .new_preset_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Preset name required",
+                "Enter a name for the custom preset.",
+            );
+            cx.notify();
+            return;
+        }
+        let desc = self
+            .new_preset_desc_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let prompt = self
+            .new_preset_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let preset = AssistantPreset {
+            id: PresetId::new(),
+            name: name.clone(),
+            description: if desc.is_empty() {
+                "Custom assistant persona".into()
+            } else {
+                desc
+            },
+            icon: "bot".into(),
+            system_prompt: prompt,
+            default_provider: Some(self.state.active_provider),
+            default_model: Some(self.state.active_model_id.clone()),
+            default_params: self.state.model_params.clone(),
+            enabled_mcp_servers: Vec::new(),
+            hotkey_slot: None,
+        };
+        self.new_preset_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_desc_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_prompt_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.state.presets.push(preset.clone());
+        self.emit_command(AppCommand::SavePreset { preset });
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Preset saved",
+            format!("Saved preset \"{name}\"."),
+        );
+        cx.notify();
+    }
+
+    /// Adds a new MCP server from `new_mcp_name_input` + `new_mcp_cmd_input` via [`AppCommand::SaveMcpServer`].
+    pub(crate) fn submit_add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_mcp_name_input.read(cx).value().trim().to_owned();
+        let raw_target = self.new_mcp_cmd_input.read(cx).value().trim().to_owned();
+        if name.is_empty() || raw_target.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "MCP details required",
+                "Enter both a server name and stdio command or HTTP URL.",
+            );
+            cx.notify();
+            return;
+        }
+        let id = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>();
+        let transport = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+            McpTransport::Http {
+                url: raw_target,
+                headers: BTreeMap::new(),
+            }
+        } else {
+            let mut parts = raw_target.split_whitespace();
+            let command = parts.next().unwrap_or("").to_owned();
+            let args: Vec<String> = parts.map(str::to_owned).collect();
+            McpTransport::Stdio {
+                command,
+                args,
+                env: BTreeMap::new(),
+            }
+        };
+        let config = McpServerConfig {
+            id,
+            name: name.clone(),
+            transport,
+            enabled: true,
+        };
+        self.new_mcp_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_cmd_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.state
+            .mcp_servers
+            .push((config.clone(), shale_core::McpServerStatus::Disconnected));
+        self.emit_command(AppCommand::SaveMcpServer { config });
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "MCP server added",
+            format!("Saved MCP server \"{name}\"."),
+        );
+        cx.notify();
+    }
+
+    /// Toggles MCP tools on/off for outgoing turns using secret-isolated [`AppCommand::SetMcpServerEnabled`].
     pub(crate) fn toggle_composer_mcp(&mut self, cx: &mut Context<Self>) {
         let next_enabled = !self.state.mcp_enabled_in_composer;
         self.state.mcp_enabled_in_composer = next_enabled;
 
         if !next_enabled {
             self.state.mcp_previously_enabled_servers.clear();
-            let mut to_save = Vec::new();
+            let mut to_toggle = Vec::new();
             for (cfg, _) in &mut self.state.mcp_servers {
                 if cfg.enabled {
                     self.state
                         .mcp_previously_enabled_servers
                         .insert(cfg.id.clone());
                     cfg.enabled = false;
-                    to_save.push(cfg.clone());
+                    to_toggle.push(cfg.id.clone());
                 }
             }
-            for config in to_save {
-                self.emit_command(AppCommand::SaveMcpServer { config });
+            for server_id in to_toggle {
+                self.emit_command(AppCommand::SetMcpServerEnabled {
+                    server_id,
+                    enabled: false,
+                });
             }
         } else {
             let restore_all = self.state.mcp_previously_enabled_servers.is_empty();
-            let mut to_save = Vec::new();
+            let mut to_toggle = Vec::new();
             for (cfg, _) in &mut self.state.mcp_servers {
                 if restore_all || self.state.mcp_previously_enabled_servers.contains(&cfg.id) {
                     cfg.enabled = true;
-                    to_save.push(cfg.clone());
+                    to_toggle.push(cfg.id.clone());
                 }
             }
-            for config in to_save {
-                self.emit_command(AppCommand::SaveMcpServer { config });
+            for server_id in to_toggle {
+                self.emit_command(AppCommand::SetMcpServerEnabled {
+                    server_id,
+                    enabled: true,
+                });
             }
         }
         cx.notify();
@@ -1291,16 +1790,96 @@ impl ShaleRootView {
         self.arena_scroll_handles.get(column_index)
     }
 
-    /// Returns the masked API-key [`InputState`] entity for a provider in Settings.
+    /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
     #[must_use]
     pub fn provider_key_input(&self, kind: ProviderKind) -> Option<&Entity<InputState>> {
-        self.provider_key_inputs.get(&kind)
+        let pid = self.state.providers.iter().find(|c| c.kind == kind)?.id;
+        self.provider_key_inputs.get(&pid)
     }
 
-    /// Returns the Base URL [`InputState`] entity for a provider in Settings.
+    /// Returns the Base URL [`InputState`] entity for the first provider matching `kind`.
     #[must_use]
     pub fn provider_url_input(&self, kind: ProviderKind) -> Option<&Entity<InputState>> {
-        self.provider_url_inputs.get(&kind)
+        let pid = self.state.providers.iter().find(|c| c.kind == kind)?.id;
+        self.provider_url_inputs.get(&pid)
+    }
+
+    /// Returns the masked API-key [`InputState`] entity for a specific [`ProviderId`].
+    #[must_use]
+    pub fn provider_key_input_by_id(&self, id: ProviderId) -> Option<&Entity<InputState>> {
+        self.provider_key_inputs.get(&id)
+    }
+
+    /// Returns the Base URL [`InputState`] entity for a specific [`ProviderId`].
+    #[must_use]
+    pub fn provider_url_input_by_id(&self, id: ProviderId) -> Option<&Entity<InputState>> {
+        self.provider_url_inputs.get(&id)
+    }
+
+    /// Returns the Sidebar `+ Folder` [`InputState`] entity.
+    #[must_use]
+    pub fn new_folder_input(&self) -> &Entity<InputState> {
+        &self.new_folder_input
+    }
+
+    /// Returns the Sidebar inline rename [`InputState`] entity.
+    #[must_use]
+    pub fn rename_input(&self) -> &Entity<InputState> {
+        &self.rename_input
+    }
+
+    /// Returns the Knowledge Base add-folder [`InputState`] entity.
+    #[must_use]
+    pub fn knowledge_folder_input(&self) -> &Entity<InputState> {
+        &self.knowledge_folder_input
+    }
+
+    /// Returns the Universal Auto-Import path [`InputState`] entity.
+    #[must_use]
+    pub fn import_path_input(&self) -> &Entity<InputState> {
+        &self.import_path_input
+    }
+
+    /// Returns the External IDE/App Config path [`InputState`] entity.
+    #[must_use]
+    pub fn external_config_path_input(&self) -> &Entity<InputState> {
+        &self.external_config_path_input
+    }
+
+    /// Returns the custom export path [`InputState`] entity.
+    #[must_use]
+    pub fn export_path_input(&self) -> &Entity<InputState> {
+        &self.export_path_input
+    }
+
+    /// Returns the monthly USD budget [`InputState`] entity.
+    #[must_use]
+    pub fn monthly_budget_input(&self) -> &Entity<InputState> {
+        &self.monthly_budget_input
+    }
+
+    /// Returns the custom preset name [`InputState`] entity.
+    #[must_use]
+    pub fn new_preset_name_input(&self) -> &Entity<InputState> {
+        &self.new_preset_name_input
+    }
+
+    /// Returns the custom preset prompt [`TextareaState`] entity.
+    #[must_use]
+    pub fn new_preset_prompt_input(&self) -> &Entity<TextareaState> {
+        &self.new_preset_prompt_input
+    }
+
+    /// Returns the new MCP server name [`InputState`] entity.
+    #[must_use]
+    pub fn new_mcp_name_input(&self) -> &Entity<InputState> {
+        &self.new_mcp_name_input
+    }
+
+    /// Returns the new MCP server command/URL [`InputState`] entity.
+    #[must_use]
+    pub fn new_mcp_cmd_input(&self) -> &Entity<InputState> {
+        &self.new_mcp_cmd_input
     }
 
     /// Returns the Inspector temperature [`SliderState`] entity.
@@ -1624,6 +2203,7 @@ impl ShaleRootView {
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
             self.sync_model_param_widgets(window, cx);
             self.emit_command(AppCommand::SelectPreset { preset_id });
+            self.persist_preferences();
             cx.notify();
         }
     }
@@ -1794,6 +2374,7 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                this.persist_preferences();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
@@ -1805,6 +2386,7 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &TogglePerfChip, _, cx| {
                 this.state.show_perf_chip = !this.state.show_perf_chip;
+                this.persist_preferences();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
@@ -1812,6 +2394,10 @@ impl Render for ShaleRootView {
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
                 this.state.slash_menu_open = false;
+                this.state.creating_folder = false;
+                this.state.renaming_folder_id = None;
+                this.state.renaming_conversation_id = None;
+                this.state.active_thread_menu_id = None;
                 if this.state.in_chat_find_open {
                     this.state.in_chat_find_open = false;
                     this.state.highlighted_message_id = None;

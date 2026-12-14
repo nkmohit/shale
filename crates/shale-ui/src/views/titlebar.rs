@@ -87,6 +87,7 @@ impl ShaleRootView {
                     .tooltip("Toggle sidebar")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                        this.persist_preferences();
                         cx.notify();
                     })),
             )
@@ -105,6 +106,8 @@ impl ShaleRootView {
 
         let center_switcher = h_flex()
             .id("mode-switcher")
+            .test_support()
+            .aria_label("Workspace mode switcher")
             .h(px(26.))
             .p(px(2.))
             .gap(px(2.))
@@ -115,9 +118,7 @@ impl ShaleRootView {
             .items_center()
             .flex_shrink_0()
             .child(mode_btn(AppMode::Chat, "mode-chat", cx))
-            .child(mode_btn(AppMode::Arena, "mode-arena", cx))
-            .child(mode_btn(AppMode::QuickAsk, "mode-quick-ask", cx))
-            .child(mode_btn(AppMode::Settings, "mode-settings", cx));
+            .child(mode_btn(AppMode::Arena, "mode-arena", cx));
 
         let right_cluster = h_flex()
             .gap(px(6.))
@@ -143,6 +144,7 @@ impl ShaleRootView {
                     .whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.cycle_model();
+                        this.persist_preferences();
                         cx.notify();
                     }))
                     .child(provider_dot(provider, cx))
@@ -188,6 +190,25 @@ impl ShaleRootView {
                         .child(format!("{:.0} fps", perf.fps)),
                 )
             })
+            .child(
+                Button::new("titlebar-quick-ask")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::SquareTerminal)
+                    .accessibility_label("Open Quick Ask")
+                    .tooltip(format!(
+                        "Quick Ask ({})",
+                        crate::theme::platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = if this.state.mode == AppMode::QuickAsk {
+                            AppMode::Chat
+                        } else {
+                            AppMode::QuickAsk
+                        };
+                        this.set_mode(next, window, cx);
+                    })),
+            )
             .when(!ultra_compact, |this| {
                 this.child(
                     Button::new("toggle-shortcuts")

@@ -1129,6 +1129,7 @@ impl ShaleRootView {
             }
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+                self.persist_preferences();
             }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
@@ -1137,6 +1138,7 @@ impl ShaleRootView {
             }
             PaletteAction::SelectModel(provider, model_id) => {
                 self.state.select_model(provider, model_id);
+                self.persist_preferences();
             }
             PaletteAction::SelectPreset(preset_id) => {
                 if let Some(preset) = self

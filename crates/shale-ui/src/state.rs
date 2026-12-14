@@ -10,13 +10,14 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
-    AppCommand, ArenaColumn, ArenaSession, AssistantPreset, Attachment, AttachmentKind,
-    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostSummary,
-    DiscoveredRuntimeSummary, Folder, FolderId, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
-    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
-    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, AssistantPreset, Attachment,
+    AttachmentKind, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
+    CostSummary, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary,
+    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -111,7 +112,7 @@ pub struct ProviderPreset {
     pub tagline: &'static str,
 }
 
-/// Curated fast OpenAI-compatible provider presets.
+/// Curated OpenAI-compatible provider presets matching `shale-providers::presets`.
 pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "groq",
@@ -141,6 +142,34 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         default_model: "mistral-large-latest",
         tagline: "European frontier & Codestral",
     },
+    ProviderPreset {
+        id: "perplexity",
+        name: "Perplexity",
+        base_url: "https://api.perplexity.ai",
+        default_model: "sonar-pro",
+        tagline: "Live search-grounded Sonar models",
+    },
+    ProviderPreset {
+        id: "xai",
+        name: "xAI Grok",
+        base_url: "https://api.x.ai/v1",
+        default_model: "grok-3",
+        tagline: "Grok reasoning & real-time context",
+    },
+    ProviderPreset {
+        id: "cerebras",
+        name: "Cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        default_model: "llama-3.3-70b",
+        tagline: "Wafer-scale high-tok/s inference",
+    },
+    ProviderPreset {
+        id: "fireworks",
+        name: "Fireworks AI",
+        base_url: "https://api.fireworks.ai/inference/v1",
+        default_model: "accounts/fireworks/models/deepseek-r1",
+        tagline: "Fast open-weights & function calling",
+    },
 ];
 
 /// Local knowledge folder attached to the workspace for citation-backed answers.
@@ -150,6 +179,7 @@ pub struct KnowledgeFolder {
     pub name: String,
     pub path: String,
     pub indexed_files: usize,
+    pub chunk_count: usize,
     pub enabled: bool,
 }
 
@@ -160,6 +190,14 @@ pub struct KnowledgeCitation {
     pub path: String,
     pub line: usize,
     pub excerpt: String,
+}
+
+/// Auto-computed semantic winner badges for a single Arena comparison column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArenaColumnBadges {
+    pub fastest_ttft: bool,
+    pub lowest_cost: bool,
+    pub highest_tps: bool,
 }
 
 /// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
@@ -295,6 +333,9 @@ pub struct CoreEventEffect {
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
+    pub apply_preferences_theme: Option<(String, bool, f32)>,
+    pub sync_send_mode: Option<SendMode>,
+    pub sync_monthly_budget: Option<f64>,
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
@@ -340,19 +381,28 @@ pub struct ShaleUiState {
     pub auto_title_conversations: bool,
     pub show_timestamps: bool,
     pub update_check_status: Option<String>,
+    pub update_check_result: Option<UpdateCheckStatus>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
     pub collapsed_folders: HashSet<FolderId>,
+    pub creating_folder: bool,
+    pub renaming_folder_id: Option<FolderId>,
+    pub active_thread_menu_id: Option<ConversationId>,
+    pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
+    pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
+    pub local_discovery_in_progress: bool,
+    pub last_import_summary: Option<ImportSummary>,
+    pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
@@ -372,6 +422,7 @@ pub struct ShaleUiState {
     pub composer_attachments: Vec<Attachment>,
     pub arena_session: Option<ArenaSession>,
     pub arena_sync_scroll: bool,
+    pub arena_diff_mode: bool,
     pub quick_ask: QuickAskState,
     pub cost_summary: CostSummary,
     pub cost_period_days: Option<u32>,
@@ -426,19 +477,28 @@ impl Default for ShaleUiState {
             auto_title_conversations: true,
             show_timestamps: true,
             update_check_status: None,
+            update_check_result: None,
             conversations: Vec::new(),
             folders: Vec::new(),
             collapsed_folders: HashSet::new(),
+            creating_folder: false,
+            renaming_folder_id: None,
+            active_thread_menu_id: None,
+            renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: "claude-sonnet-4-20250514".into(),
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
+            models_by_provider_id: HashMap::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
+            local_discovery_in_progress: false,
+            last_import_summary: None,
+            last_external_config_import: None,
             presets,
             active_preset_id,
             mcp_servers: Vec::new(),
@@ -458,6 +518,7 @@ impl Default for ShaleUiState {
             composer_attachments: Vec::new(),
             arena_session: None,
             arena_sync_scroll: true,
+            arena_diff_mode: false,
             quick_ask: QuickAskState::default(),
             cost_summary: CostSummary::default(),
             cost_period_days: Some(30),
@@ -880,15 +941,32 @@ impl ShaleUiState {
                 self.search_elapsed_ms = elapsed_ms;
             }
             CoreEvent::ModelsUpdated {
-                provider_id: _,
+                provider_id,
                 provider,
                 models,
             } => {
                 if provider == ProviderKind::Ollama {
                     self.local_ollama_detected = !models.is_empty();
                 }
-                self.models.retain(|m| m.provider_kind != provider);
-                self.models.extend(models);
+                if let Some(pid) = provider_id {
+                    self.models_by_provider_id.insert(pid, models.clone());
+                }
+                if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
+                    for model in models {
+                        if let Some(existing) = self
+                            .models
+                            .iter_mut()
+                            .find(|m| m.provider_kind == provider && m.id == model.id)
+                        {
+                            *existing = model;
+                        } else {
+                            self.models.push(model);
+                        }
+                    }
+                } else {
+                    self.models.retain(|m| m.provider_kind != provider);
+                    self.models.extend(models);
+                }
             }
             CoreEvent::ProvidersUpdated {
                 providers,
@@ -911,7 +989,7 @@ impl ShaleUiState {
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
                 self.send_mode = preferences.send_mode;
-                self.active_theme_name = preferences.active_theme_name;
+                self.active_theme_name = preferences.active_theme_name.clone();
                 self.is_dark = preferences.is_dark;
                 self.ui_font_scale = preferences.ui_font_scale;
                 self.compact_density = preferences.compact_density;
@@ -929,6 +1007,13 @@ impl ShaleUiState {
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
+                effect.apply_preferences_theme = Some((
+                    self.active_theme_name.clone(),
+                    self.is_dark,
+                    self.ui_font_scale,
+                ));
+                effect.sync_send_mode = Some(self.send_mode);
+                effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_model_params = true;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
@@ -939,13 +1024,33 @@ impl ShaleUiState {
                         name: f.name,
                         path: f.root_path,
                         indexed_files: usize::try_from(f.doc_count).unwrap_or(usize::MAX),
+                        chunk_count: usize::try_from(f.chunk_count).unwrap_or(usize::MAX),
                         enabled: f.enabled,
                     })
                     .collect();
             }
-            CoreEvent::KnowledgeFolderIndexed { .. } => {}
+            CoreEvent::KnowledgeFolderIndexed {
+                folder_id,
+                files_indexed,
+                chunks_indexed,
+                elapsed_ms,
+            } => {
+                if let Some(folder) = self
+                    .knowledge_folders
+                    .iter_mut()
+                    .find(|f| f.id == folder_id)
+                {
+                    folder.indexed_files = files_indexed;
+                    folder.chunk_count = chunks_indexed;
+                }
+                self.push_notification(
+                    NotificationLevel::Success,
+                    "Knowledge folder indexed",
+                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms"),
+                );
+            }
             CoreEvent::KnowledgeCitationsLoaded {
-                conversation_id: _,
+                conversation_id,
                 message_id,
                 citations,
             } => {
@@ -959,8 +1064,18 @@ impl ShaleUiState {
                     })
                     .collect();
                 self.message_citations.insert(message_id, mapped);
+                if let Some(tree) = &self.active_tree
+                    && tree.conversation().id == conversation_id
+                    && let Some(ix) = tree
+                        .current_active_path()
+                        .iter()
+                        .position(|m| m.id == message_id)
+                {
+                    effect.remeasure_row = Some(ix);
+                }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
+                self.update_check_result = Some(status.clone());
                 self.update_check_status = Some(match status {
                     UpdateCheckStatus::UpToDate { current_version } => format!(
                         "You are up to date (Shale v{current_version} · SHA-256 verified release channel)."
@@ -976,6 +1091,7 @@ impl ShaleUiState {
                 });
             }
             CoreEvent::LocalRuntimesDiscovered { runtimes } => {
+                self.local_discovery_in_progress = false;
                 if runtimes
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama)
@@ -984,7 +1100,17 @@ impl ShaleUiState {
                 }
                 self.discovered_runtimes = runtimes;
             }
-            CoreEvent::ExternalConfigImported { .. } | CoreEvent::ImportCompleted { .. } => {}
+            CoreEvent::ExternalConfigImported {
+                source_app,
+                mcp_servers_imported,
+                providers_imported,
+            } => {
+                self.last_external_config_import =
+                    Some((source_app, mcp_servers_imported, providers_imported));
+            }
+            CoreEvent::ImportCompleted { summary } => {
+                self.last_import_summary = Some(summary);
+            }
             CoreEvent::CostSummaryUpdated { summary } => {
                 self.cost_summary = summary;
             }
@@ -1245,6 +1371,162 @@ impl ShaleUiState {
     #[must_use]
     pub fn active_knowledge_folder(&self) -> Option<&KnowledgeFolder> {
         self.knowledge_folders.iter().find(|f| f.enabled)
+    }
+
+    /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
+    #[must_use]
+    pub fn to_preferences(&self) -> AppPreferences {
+        let mut always_allow: Vec<String> = self
+            .always_allow_tools
+            .iter()
+            .filter(|k| parse_scoped_tool_key(k).is_some())
+            .cloned()
+            .collect();
+        always_allow.sort();
+
+        let mut prefs = AppPreferences {
+            send_mode: self.send_mode,
+            active_theme_name: self.active_theme_name.clone(),
+            is_dark: self.is_dark,
+            ui_font_scale: self.ui_font_scale,
+            compact_density: self.compact_density,
+            show_perf_chip: self.show_perf_chip,
+            sidebar_collapsed: self.sidebar_collapsed,
+            inspector_collapsed: self.inspector_collapsed,
+            monthly_budget_usd: self.monthly_budget_usd,
+            knowledge_rag_enabled: self.knowledge_rag_enabled,
+            always_allow_tools: always_allow,
+            active_provider_id: self.active_provider_id,
+            active_provider: self.active_provider,
+            active_model_id: self.active_model_id.clone(),
+            model_params: self.model_params.clone(),
+        };
+        prefs.sanitize();
+        prefs
+    }
+
+    /// Returns `true` when `cfg` is ready for requests (local or has an API key configured).
+    ///
+    /// Multiple `OpenAiCompatible` provider instances track key configuration independently
+    /// by [`ProviderId`] via `configured_provider_ids`.
+    #[must_use]
+    pub fn is_provider_configured(&self, cfg: &ProviderConfig) -> bool {
+        if cfg.kind.is_local() {
+            return true;
+        }
+        if self.configured_provider_ids.contains(&cfg.id) {
+            return true;
+        }
+        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Returns the number of catalog models associated with a specific provider instance.
+    #[must_use]
+    pub fn provider_model_count(&self, cfg: &ProviderConfig) -> usize {
+        if let Some(list) = self.models_by_provider_id.get(&cfg.id) {
+            return list.len();
+        }
+        self.models
+            .iter()
+            .filter(|m| m.provider_kind == cfg.kind)
+            .count()
+    }
+}
+
+/// Computes automatic semantic winner badges (`Fastest TTFT`, `Lowest Cost`, `Highest tok/s`)
+/// across all columns of an [`ArenaSession`].
+#[must_use]
+pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
+    let min_ttft = session
+        .columns
+        .iter()
+        .filter_map(|c| c.latency.map(|l| l.ttft_ms))
+        .min();
+    let min_cost = session
+        .columns
+        .iter()
+        .filter_map(|c| c.cost_usd)
+        .filter(|c| c.is_finite())
+        .min_by(|a, b| a.total_cmp(b));
+    let max_tps = session
+        .columns
+        .iter()
+        .filter_map(|c| c.latency.map(|l| l.tokens_per_sec))
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .max_by(|a, b| a.total_cmp(b));
+
+    session
+        .columns
+        .iter()
+        .map(|col| ArenaColumnBadges {
+            fastest_ttft: min_ttft.is_some() && col.latency.map(|l| l.ttft_ms) == min_ttft,
+            lowest_cost: min_cost.is_some_and(|m| {
+                col.cost_usd
+                    .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
+            }),
+            highest_tps: max_tps.is_some_and(|m| {
+                col.latency.is_some_and(|l| {
+                    l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
+                })
+            }),
+        })
+        .collect()
+}
+
+/// Derives a safe, path-traversal-free export filename from a conversation title.
+///
+/// Always produces a descriptive slug (never bare `"conversation.md"` / `"conversation.json"`).
+#[must_use]
+pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
+    let ext = match format {
+        ExportFormat::Markdown => "md",
+        ExportFormat::Json => "json",
+    };
+    let mut slug = String::with_capacity(64);
+    let mut last_dash = false;
+    for ch in title.trim().chars() {
+        if slug.len() >= 56 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let stem = if trimmed.is_empty() || trimmed == "conversation" {
+        "shale-thread"
+    } else {
+        trimmed
+    };
+    format!("{stem}.{ext}")
+}
+
+/// Shortens verbose preset titles into crisp, un-truncated labels for the sticky composer pill.
+#[must_use]
+pub fn short_preset_label(name: &str) -> String {
+    let trimmed = name.trim();
+    match trimmed {
+        "General Assistant" | "General" => "General".into(),
+        "Rust & Systems Engineer" => "Systems".into(),
+        "Code Reviewer" => "Reviewer".into(),
+        "Technical Writer" => "Writer".into(),
+        "Research Analyst" => "Research".into(),
+        other if other.chars().count() <= 14 => other.to_owned(),
+        other => {
+            if let Some(first_word) = other.split_whitespace().next()
+                && first_word.chars().count() >= 4
+                && first_word.chars().count() <= 14
+            {
+                first_word.to_owned()
+            } else {
+                let prefix: String = other.chars().take(12).collect();
+                format!("{prefix}…")
+            }
+        }
     }
 }
 
@@ -1918,6 +2200,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         name: "docs".into(),
         path: "./docs".into(),
         indexed_files: 24,
+        chunk_count: 148,
         enabled: true,
     }];
 
@@ -2089,4 +2372,86 @@ pub fn benchmark_10k_state() -> ShaleUiState {
         active_tree: Some(tree),
         ..Default::default()
     }
+}
+
+/// Builds a rich conversation fixture showcasing native GPUI LaTeX display math cards
+/// and native GPUI Mermaid vector diagrams (`flowchart TD` and `sequenceDiagram`).
+#[must_use]
+pub fn demo_math_mermaid_state() -> ShaleUiState {
+    let mut state = demo_showcase_state();
+    let now = Utc::now();
+
+    let mut conv = Conversation::new("Scaled Dot-Product Attention & Pipeline");
+    conv.pinned = true;
+    conv.created_at = now - Duration::minutes(12);
+    conv.updated_at = now - Duration::seconds(10);
+    let conv_id = conv.id;
+
+    let mut tree = ConversationTree::new(conv);
+
+    let mut u1 = Message::user(
+        conv_id,
+        None,
+        "Show the scaled dot-product attention equation and a Mermaid architecture flowchart for Shale's hybrid local RAG retrieval pipeline.",
+    );
+    u1.created_at = now - Duration::minutes(11);
+    let u1_id = tree.insert_message(u1).unwrap_or_else(|_| MessageId::new());
+
+    let rich_reply = r#"Here is the scaled dot-product attention formulation with key dimension $d_k$ and softmax normalization:
+
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^T}{\sqrt{d_k}}\right) V
+$$
+
+For hybrid local RAG retrieval, reciprocal rank fusion combines BM25 rank $r_1$ and cosine rank $r_2$:
+
+$$
+\text{RRF}(d) = \sum_{i=1}^{n} \frac{1}{k + r_i(d)}
+$$
+
+End-to-end local retrieval runs entirely off the UI thread:
+
+```mermaid
+flowchart LR
+    Prompt([User Prompt]) --> Hybrid{Hybrid Search}
+    Hybrid -->|BM25| FTS[SQLite FTS5]
+    Hybrid -->|Cosine| Vec[Chunk Vectors]
+    FTS --> RRF[RRF Ranker]
+    Vec --> RRF
+    RRF --> Cite([Cited Context])
+```"#;
+
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        rich_reply,
+        MessageStatus::Complete,
+    );
+    a1.created_at = now - Duration::minutes(10);
+    a1.usage = Some(TokenUsage {
+        input_tokens: 920,
+        output_tokens: 410,
+        reasoning_tokens: 0,
+        cached_tokens: 480,
+    });
+    a1.latency = Some(ResponseLatency::from_metrics(152, 4_180, 410));
+    let _ = tree.insert_message(a1);
+
+    let summary = ConversationSummary {
+        id: conv_id,
+        title: "Scaled Dot-Product Attention & Pipeline".into(),
+        folder_id: None,
+        pinned: true,
+        preset_id: state.active_preset_id,
+        created_at: now - Duration::minutes(12),
+        updated_at: now - Duration::seconds(10),
+        message_count: 2,
+        preview: Some("Attention(Q,K,V) equation + Hybrid RAG Mermaid flowchart".into()),
+    };
+    state.conversations.insert(0, summary);
+    state.active_tree = Some(tree);
+    state.composer_attachments.clear();
+    state
 }
