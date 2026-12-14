@@ -59,30 +59,61 @@ fn workspace_msrv_and_pinned_toolchain_can_build_gpui_kit() {
         "rust-toolchain.toml should install rustfmt and clippy for local checks"
     );
 
-    let pin_ref = format!("dtolnay/rust-toolchain@{channel}");
-    let msrv_ref = format!("dtolnay/rust-toolchain@{msrv_raw}");
     for (name, workflow) in [("ci.yml", &ci), ("release.yml", &release)] {
         assert!(
             !workflow.contains("dtolnay/rust-toolchain@stable"),
             "{name} still floats on the stable toolchain"
         );
         assert!(
-            workflow.contains(&pin_ref),
-            "{name} does not install the pinned toolchain {channel}"
+            !workflow.contains("toolchain: stable") && !workflow.contains("toolchain: \"stable\""),
+            "{name} still installs the floating stable compiler"
         );
     }
 
-    assert!(ci.contains("name: MSRV"), "ci.yml is missing the MSRV job");
+    let mut saw_pin = false;
+    for (job, body) in workflow_jobs(&ci) {
+        let steps = toolchain_steps(body);
+        if steps.is_empty() {
+            continue;
+        }
+        let expected = if job == "msrv" {
+            msrv_raw.as_str()
+        } else {
+            saw_pin = true;
+            channel.as_str()
+        };
+        assert_resolved(&format!("ci.yml job {job}"), &steps, expected);
+    }
     assert!(
-        ci.contains(&msrv_ref),
-        "MSRV job does not install rust-version {msrv_raw}"
+        saw_pin,
+        "ci.yml never installs the pinned toolchain {channel}"
+    );
+    assert_resolved("release.yml", &toolchain_steps(&release), channel.as_str());
+
+    let msrv_job = workflow_job(&ci, "msrv");
+    let perf_job = workflow_job(&ci, "perf-and-size-gates");
+    let private_gate = "if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}";
+    assert!(
+        msrv_job.contains(private_gate),
+        "MSRV job must use the same private-repo gate as perf-and-size-gates"
     );
     assert!(
-        ci.contains(&format!("RUSTUP_TOOLCHAIN: \"{msrv_raw}\"")),
-        "MSRV job must set RUSTUP_TOOLCHAIN so rust-toolchain.toml cannot override it"
+        perf_job.contains(private_gate),
+        "perf-and-size-gates lost its private-repo gate"
+    );
+
+    let env_at = msrv_job.find("\n    env:\n").expect("MSRV job env");
+    let steps_at = msrv_job.find("\n    steps:\n").expect("MSRV job steps");
+    assert!(
+        env_at < steps_at,
+        "RUSTUP_TOOLCHAIN must be set on jobs.msrv.env, before steps, so rust-cache uses the MSRV"
     );
     assert!(
-        ci.contains("cargo check --workspace --locked"),
+        msrv_job[env_at..steps_at].contains(&format!("RUSTUP_TOOLCHAIN: \"{msrv_raw}\"")),
+        "MSRV job env must pin RUSTUP_TOOLCHAIN to {msrv_raw}"
+    );
+    assert!(
+        msrv_job.contains("cargo check --workspace --locked"),
         "MSRV job must check the workspace on the minimum compiler"
     );
 
@@ -96,6 +127,113 @@ fn workspace_msrv_and_pinned_toolchain_can_build_gpui_kit() {
             "{name} does not mention the pinned {channel} toolchain"
         );
     }
+}
+
+fn assert_resolved(label: &str, steps: &[(String, Option<String>)], expected: &str) {
+    assert!(
+        !steps.is_empty(),
+        "{label} does not install a Rust toolchain"
+    );
+    for (action_ref, explicit) in steps {
+        let resolved = resolved_toolchain(action_ref, explicit.as_deref());
+        assert_eq!(
+            resolved, expected,
+            "{label} resolved rust-toolchain@{action_ref} to {resolved}"
+        );
+    }
+}
+
+fn resolved_toolchain(action_ref: &str, explicit: Option<&str>) -> String {
+    let sha_pin = action_ref.len() == 40 && action_ref.chars().all(|ch| ch.is_ascii_hexdigit());
+    if sha_pin {
+        explicit.unwrap_or_else(|| {
+            panic!("SHA-pinned dtolnay/rust-toolchain@{action_ref} must set with: toolchain")
+        })
+    } else if let Some(explicit) = explicit {
+        assert_eq!(
+            explicit, action_ref,
+            "toolchain input {explicit} does not match dtolnay/rust-toolchain@{action_ref}"
+        );
+        explicit
+    } else {
+        action_ref
+    }
+    .to_string()
+}
+
+fn toolchain_steps(workflow: &str) -> Vec<(String, Option<String>)> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut steps = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(rest) = line.trim().strip_prefix("- uses: dtolnay/rust-toolchain@") else {
+            continue;
+        };
+        let action_ref = rest.split_whitespace().next().unwrap_or(rest).to_string();
+        let indent = leading_spaces(line);
+        let mut explicit = None;
+        for next in lines.iter().skip(idx + 1) {
+            if next.trim().is_empty() {
+                continue;
+            }
+            if leading_spaces(next) <= indent {
+                break;
+            }
+            if let Some(value) = next.trim().strip_prefix("toolchain:") {
+                explicit = Some(unquote(value.trim()));
+            }
+        }
+        steps.push((action_ref, explicit));
+    }
+    steps
+}
+
+fn workflow_jobs(workflow: &str) -> Vec<(&str, &str)> {
+    let jobs_at = workflow.find("\njobs:\n").expect("workflow jobs");
+    let rest = &workflow[jobs_at + "\njobs:\n".len()..];
+    let mut starts = Vec::new();
+    let mut cursor = 0;
+    for line in rest.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        let header = bare.trim();
+        let key = header.trim_end_matches(':');
+        let is_job = bare.starts_with("  ")
+            && !bare.starts_with("   ")
+            && header.ends_with(':')
+            && !key.is_empty()
+            && key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+        if is_job {
+            starts.push(cursor);
+        }
+        cursor += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(idx, start)| {
+            let end = starts.get(idx + 1).copied().unwrap_or(rest.len());
+            let header = rest[*start..end].lines().next().unwrap_or("");
+            let key = header.trim().trim_end_matches(':');
+            (key, &rest[*start..end])
+        })
+        .collect()
+}
+
+fn workflow_job<'a>(workflow: &'a str, key: &str) -> &'a str {
+    workflow_jobs(workflow)
+        .into_iter()
+        .find(|(job, _)| *job == key)
+        .unwrap_or_else(|| panic!("missing job {key}"))
+        .1
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.chars().take_while(|ch| *ch == ' ').count()
+}
+
+fn unquote(value: &str) -> String {
+    value.trim_matches('"').trim_matches('\'').to_string()
 }
 
 fn workspace_root() -> PathBuf {
