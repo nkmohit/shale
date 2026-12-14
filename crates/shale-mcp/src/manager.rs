@@ -185,11 +185,19 @@ struct DiscardOnDrop<'a> {
     gate: &'a ApprovalGate,
     id: ToolCallId,
     armed: bool,
+    /// Set only while `tools/call` is on the wire. A drop in that window must
+    /// not look like a user denial.
+    started: bool,
 }
 
 impl Drop for DiscardOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        if self.started {
+            self.gate.note_cancelled_after_start(self.id);
+        } else {
             self.gate.discard(self.id);
         }
     }
@@ -763,6 +771,17 @@ impl McpManager {
         self.inner.gate.cancel_all_pending(reason)
     }
 
+    /// Takes the audit record for a `tools/call` that was dropped after it
+    /// started. `None` when the call was still waiting for approval.
+    ///
+    /// The record is [`shale_core::ToolApprovalState::Cancelled`], not
+    /// `Denied`, and its output is
+    /// [`shale_core::CANCELLED_AFTER_START_MESSAGE`].
+    #[must_use]
+    pub fn take_cancelled_after_start(&self, tool_call_id: ToolCallId) -> Option<ToolCallRecord> {
+        self.inner.gate.take_cancelled_after_start(tool_call_id)
+    }
+
     /// Denies every still-pending call scoped to `conversation_id`, leaving
     /// pending calls in all other conversations untouched.
     pub fn cancel_pending_for_conversation(
@@ -783,7 +802,10 @@ impl McpManager {
     ///   any auto-approved tool schema has not changed, runs `tools/call` with
     ///   `timeout` (clamped to 10 minutes), and returns the completed record.
     ///
-    /// Dropping the returned future discards the call.
+    /// Dropping the future before `tools/call` is sent discards the call.
+    /// Dropping it after dispatch sends `notifications/cancelled` with reason
+    /// `"user cancelled"` and stores a cancelled-after-start record for
+    /// [`Self::take_cancelled_after_start`]. That record is not `Denied`.
     pub async fn await_and_execute(
         &self,
         tool_call_id: ToolCallId,
@@ -795,6 +817,7 @@ impl McpManager {
             gate,
             id: tool_call_id,
             armed: true,
+            started: false,
         };
         match receiver.await {
             Ok(Decision::Approved) => {}
@@ -819,9 +842,11 @@ impl McpManager {
                     self.inner.bump();
                     error_output("tool call aborted: tool input schema changed after auto-approval")
                 } else {
+                    guard.started = true;
                     let (out, health) = client
                         .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
                         .await;
+                    guard.started = false;
                     self.record_health(&record.server_id, health).await;
                     out
                 }

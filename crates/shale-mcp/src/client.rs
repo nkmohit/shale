@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shale_core::{McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput};
+use shale_core::{
+    McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
+};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::{McpError, McpResult};
@@ -42,6 +44,47 @@ fn is_valid_tool_name(name: &str) -> bool {
         && name.len() <= MAX_TOOL_NAME_BYTES
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)
+}
+
+/// Sends `notifications/cancelled` if dropped while still armed.
+///
+/// Used so abandoning an in-flight JSON-RPC request (Stop drops the
+/// `tools/call` future) tells the server to stop. The guard is disarmed when
+/// the request completes or times out, so those paths keep their own reason.
+struct CancelNotifyOnDrop {
+    transport: Arc<dyn Transport>,
+    id: u64,
+    reason: &'static str,
+    armed: bool,
+}
+
+impl CancelNotifyOnDrop {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelNotifyOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let transport = Arc::clone(&self.transport);
+        let id = self.id;
+        let reason = self.reason;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let _task = handle.spawn(async move {
+            let params = json!({"requestId": id, "reason": reason});
+            let _ = tokio::time::timeout(
+                CANCEL_NOTIFY_TIMEOUT,
+                transport.notify("notifications/cancelled", Some(params)),
+            )
+            .await;
+        });
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -256,6 +299,11 @@ impl McpClient {
     }
 
     /// Sends one request without session recovery.
+    ///
+    /// Dropping this future while a cancellable request is in flight sends
+    /// `notifications/cancelled` with reason [`USER_CANCELLED_REASON`]. A
+    /// timeout still sends reason `"timeout"` and does not also emit the
+    /// user-cancel notification.
     async fn request_once(
         &self,
         method: &str,
@@ -264,9 +312,23 @@ impl McpClient {
         cancellable: bool,
     ) -> McpResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut cancel_on_drop = cancellable.then(|| CancelNotifyOnDrop {
+            transport: Arc::clone(&self.transport),
+            id,
+            reason: USER_CANCELLED_REASON,
+            armed: true,
+        });
         match tokio::time::timeout(timeout, self.transport.request(id, method, params)).await {
-            Ok(result) => result,
+            Ok(result) => {
+                if let Some(guard) = cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
+                result
+            }
             Err(_) => {
+                if let Some(guard) = cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
                 if cancellable {
                     let params = json!({"requestId": id, "reason": "timeout"});
                     let _ = tokio::time::timeout(

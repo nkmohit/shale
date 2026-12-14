@@ -262,14 +262,89 @@ async fn timeout_sends_notifications_cancelled_and_returns_error_output() {
     assert!(out.is_error);
     assert!(out.content.contains("timed out"), "got: {}", out.content);
 
-    // Server observed `notifications/cancelled` and aborted its sleep task.
+    // Server observed `notifications/cancelled` for the timeout and aborted its sleep.
+    // A dropped in-flight call must not also emit reason "user cancelled".
     assert!(
         eventually(Duration::from_secs(5), || {
-            fx.log_contains("notification notifications/cancelled")
+            fx.log_contains("notification notifications/cancelled timeout")
                 && fx.log_contains("sleep aborted after cancellation")
+                && !fx.log_contains("notification notifications/cancelled user cancelled")
         })
         .await,
-        "cancellation not observed by server: {:?}",
+        "timeout cancellation not observed by server: {:?}",
+        fx.log_lines()
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_in_flight_tool_call_notifies_server_and_records_cancelled_after_start() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("fs", "sleep", json!({"ms": 5000})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("tools/call sleep")
+        })
+        .await,
+        "tool call did not start: {:?}",
+        fx.log_lines()
+    );
+
+    task.abort();
+    let joined = task.await;
+    assert!(
+        joined
+            .expect_err("in-flight call must be aborted")
+            .is_cancelled(),
+        "drop path did not abort the executing call"
+    );
+
+    assert!(
+        manager.gate().get(id).is_none(),
+        "in-flight call must leave the active gate"
+    );
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("cancelled-after-start record");
+    assert!(
+        !matches!(recorded.approval, ToolApprovalState::Denied { .. }),
+        "executed call was recorded as Denied: {:?}",
+        recorded.approval
+    );
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+    let out = recorded.output.expect("output");
+    assert!(out.is_error);
+    assert_eq!(out.content, "cancelled after start; may have side effects");
+    assert!(recorded.finished_at.is_some());
+    assert!(manager.take_cancelled_after_start(id).is_none());
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("notification notifications/cancelled user cancelled")
+                && fx.log_contains("sleep aborted after cancellation")
+                && !fx.log_contains("notification notifications/cancelled timeout")
+        })
+        .await,
+        "user cancellation not observed by server: {:?}",
         fx.log_lines()
     );
 

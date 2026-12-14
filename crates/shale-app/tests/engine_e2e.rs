@@ -14,7 +14,7 @@ use shale_bench::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, CoreEvent, ExportFormat, MessageStatus, ModelParams,
-    NotificationLevel, ProviderConfig, ProviderKind, SecretKey,
+    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
 };
 use shale_store::{MemorySecretStore, Store};
 use tokio::sync::mpsc;
@@ -1102,6 +1102,117 @@ for raw in sys.stdin:
     }
 }
 
+/// Stdio server whose `echo_tool` blocks until `notifications/cancelled` and
+/// records that notification. `started_flag` is created once `tools/call` is
+/// on the wire so a test can Stop only after execution has begun.
+fn mock_stdio_slow_mcp_config(
+    server_id: &str,
+    started_flag: &std::path::Path,
+    cancel_log: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, sys, threading, time
+
+started_flag = sys.argv[1]
+cancel_log = sys.argv[2]
+out_lock = threading.Lock()
+cancel_lock = threading.Lock()
+cancelled_ids = set()
+
+def send(obj):
+    line = json.dumps(obj) + "\n"
+    with out_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+def run_call(msg_id):
+    with open(started_flag, "w", encoding="utf-8") as fh:
+        fh.write("started\n")
+        fh.flush()
+    key = str(msg_id)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        with cancel_lock:
+            if key in cancelled_ids:
+                return
+        time.sleep(0.02)
+    send({
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "result": {
+            "content": [{"type": "text", "text": "should-not-finish"}],
+            "isError": False,
+        },
+    })
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    msg_id = msg.get("id", None)
+    if method == "initialize" and msg_id is not None:
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-slow-mcp", "version": "0.1.0"},
+            },
+        })
+    elif method == "tools/list" and msg_id is not None:
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "echo_tool",
+                    "description": "Blocks until cancelled",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"msg": {"type": "string"}},
+                    },
+                }]
+            },
+        })
+    elif method == "tools/call" and msg_id is not None:
+        threading.Thread(target=run_call, args=(msg_id,), daemon=True).start()
+    elif method == "notifications/cancelled":
+        params = msg.get("params") or {}
+        reason = str(params.get("reason") or "")
+        request_id = params.get("requestId")
+        with open(cancel_log, "a", encoding="utf-8") as fh:
+            fh.write("notifications/cancelled " + reason + "\n")
+            fh.flush()
+        if request_id is not None:
+            with cancel_lock:
+                cancelled_ids.add(str(request_id))
+    elif msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                started_flag.display().to_string(),
+                cancel_log.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+    }
+}
+
 #[tokio::test]
 async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists() {
     let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
@@ -1576,6 +1687,155 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
     assert_eq!(
         store.get_message(first_msg_id).unwrap().status,
         MessageStatus::Cancelled
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denied() {
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let started_flag = tmp.path().join("tool-started");
+    let cancel_log = tmp.path().join("cancel-log");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Run the slow tool.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let (msg_id, tool_call_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id,
+            message_id,
+            tool_call,
+        } if conversation_id == conv_id => Some((message_id, tool_call.id)),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id: msg_id,
+            tool_call_id,
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if started_flag.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("tools/call was not dispatched");
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: Some(msg_id),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == conv_id && message_id == msg_id => {
+            assert_eq!(status, MessageStatus::Cancelled);
+            Some(())
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let persisted = store.get_message(msg_id).unwrap();
+    assert_eq!(persisted.status, MessageStatus::Cancelled);
+    let tool_call = persisted
+        .tool_calls
+        .iter()
+        .find(|tc| tc.id == tool_call_id)
+        .expect("persisted tool call");
+    assert!(
+        !matches!(tool_call.approval, ToolApprovalState::Denied { .. }),
+        "SQLite stored an in-flight stop as Denied: {:?}",
+        tool_call.approval
+    );
+    assert_eq!(
+        tool_call.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+    let output = tool_call.output.as_ref().expect("tool output");
+    assert!(output.is_error);
+    assert_eq!(
+        output.content,
+        "cancelled after start; may have side effects"
+    );
+
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&cancel_log)
+                && text.contains("notifications/cancelled user cancelled")
+            {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server never observed notifications/cancelled");
+    assert!(
+        !observed.contains("notifications/cancelled timeout"),
+        "stop sent a timeout cancellation: {observed}"
     );
 
     handle.shutdown();

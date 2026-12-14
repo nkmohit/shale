@@ -1200,6 +1200,18 @@ fn render_tool_call_card(
                         .child("Denied"),
                 )
         }
+        ToolApprovalState::Cancelled { .. } => {
+            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
+                .outline()
+                .small()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child("Cancelled"),
+                )
+        }
     };
 
     let approve_id: gpui_kit::ElementId = if is_primary_pending {

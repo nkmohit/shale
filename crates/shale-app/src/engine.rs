@@ -3627,18 +3627,28 @@ fn spawn_assistant_stream(
 
                         let completed = tokio::select! {
                             _ = cancel.cancelled() => {
-                                let _ = state.mcp.deny(tc_id, "generation stopped");
-                                let mut cancelled_rec = assistant_msg.tool_calls[idx].clone();
-                                cancelled_rec.approval = ToolApprovalState::Denied {
-                                    reason: "generation stopped".into(),
-                                };
-                                cancelled_rec.output = Some(ToolCallOutput {
-                                    content: "Generation stopped by user.".into(),
-                                    is_error: true,
-                                    structured_content: None,
-                                });
-                                cancelled_rec.finished_at = Some(Utc::now());
-                                cancelled_rec
+                                // Dropping `await_and_execute` already ran. If
+                                // `tools/call` was in flight, that drop notified
+                                // the server and stashed a Cancelled record.
+                                // Rewriting it as Denied would hide side effects.
+                                if let Some(cancelled_rec) =
+                                    state.mcp.take_cancelled_after_start(tc_id)
+                                {
+                                    cancelled_rec
+                                } else {
+                                    let _ = state.mcp.deny(tc_id, "generation stopped");
+                                    let mut cancelled_rec = assistant_msg.tool_calls[idx].clone();
+                                    cancelled_rec.approval = ToolApprovalState::Denied {
+                                        reason: "generation stopped".into(),
+                                    };
+                                    cancelled_rec.output = Some(ToolCallOutput {
+                                        content: "Generation stopped by user.".into(),
+                                        is_error: true,
+                                        structured_content: None,
+                                    });
+                                    cancelled_rec.finished_at = Some(Utc::now());
+                                    cancelled_rec
+                                }
                             }
                             res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
                                 match res {

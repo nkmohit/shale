@@ -162,14 +162,17 @@ impl Server {
                 _ => self.fail(id, -32601, "Method not found"),
             },
             (Some(method), None) => {
-                self.log(&format!("notification {method}"));
-                if method == "notifications/cancelled"
-                    && let Some(request_id) = params.get("requestId")
-                {
-                    self.cancelled
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(request_id.to_string().trim_matches('"').to_owned());
+                if method == "notifications/cancelled" {
+                    let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
+                    self.log(&format!("notification {method} {reason}"));
+                    if let Some(request_id) = params.get("requestId") {
+                        self.cancelled
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(request_id.to_string().trim_matches('"').to_owned());
+                    }
+                } else {
+                    self.log(&format!("notification {method}"));
                 }
                 if method == "notifications/initialized" {
                     // Server → client traffic the client must answer.
