@@ -16,6 +16,13 @@ const WORKSPACE_CMD: &str = "cargo test --workspace --exclude shale-ui --no-fail
 const UI_CMD: &str = "cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked";
 const SCREENSHOT_CMD: &str =
     "xvfb-run -a cargo test -p shale-ui --test render_screenshots --locked";
+const UI_STEP_IF: &str = "${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}";
+/// Skip every ordinary job when a private repo's nightly schedule fires.
+const PRIVATE_SCHEDULE_SKIP: &str =
+    "${{ github.event_name != 'schedule' || !github.event.repository.private }}";
+/// Same gate as `perf-and-size-gates`: public events, or a manual full matrix.
+const PRIVATE_HEAVY_JOB_IF: &str = "${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}";
+const PUBLIC_SCHEDULE_MATRIX: &str = "!github.event.repository.private && (github.event_name == 'push' || github.event_name == 'schedule')";
 
 /// Package test binaries in `cargo test --workspace` name order.
 /// `shale-app` sorts before `shale-bench`, so a `bench_suite` failure hid every
@@ -36,17 +43,19 @@ const MASKED_AFTER_BENCH: &[&str] = &[
     "shale-store",
     "shale-ui-lib",
     "shale-ui-ui_interactions",
-    "render_screenshots",
 ];
 
 struct Step {
     name: String,
+    id: Option<String>,
     if_expr: Option<String>,
     run: String,
 }
 
 struct Workflow {
+    fmt_job: String,
     test_job: String,
+    perf_job: String,
     steps: Vec<Step>,
     render_job: String,
     crons: Vec<String>,
@@ -56,6 +65,7 @@ struct Workflow {
 fn failing_bench_suite_does_not_mask_the_rest_of_ci() {
     let historical = vec![Step {
         name: "Run workspace tests".to_string(),
+        id: None,
         if_expr: None,
         run: "\
 cargo test --workspace --exclude shale-ui --locked
@@ -75,11 +85,16 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
             "historical fixture ran {binary}; the masking model is wrong"
         );
     }
+    assert!(
+        !historical_ran.iter().any(|ran| ran == "render_screenshots"),
+        "historical fixture ran render_screenshots; the masking model is wrong"
+    );
 
     let workflow = parse_workflow(&read_ci_workflow());
     let workspace = step(&workflow, "Run workspace tests");
     let ui = step(&workflow, "Run shale-ui tests");
     assert_eq!(workspace.run.trim(), WORKSPACE_CMD);
+    assert_eq!(workspace.id.as_deref(), Some("workspace-tests"));
     assert!(
         workspace.if_expr.is_none(),
         "workspace step must stay a normal failure, got {:?}",
@@ -87,10 +102,14 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
     );
     assert_eq!(cargo_test_commands(&workspace.run).len(), 1);
     assert_eq!(ui.run.trim(), UI_CMD);
+    assert_eq!(ui.if_expr.as_deref(), Some(UI_STEP_IF));
     assert!(
-        ui.if_expr.as_deref().is_some_and(is_always),
-        "shale-ui step must be `if: always()` so bash -e cannot skip it, got {:?}",
-        ui.if_expr
+        ui_follows_workspace(UI_STEP_IF, true),
+        "a failed workspace step must still run shale-ui"
+    );
+    assert!(
+        !ui_follows_workspace(UI_STEP_IF, false),
+        "a skipped or cancelled workspace step must not run shale-ui"
     );
     assert_eq!(cargo_test_commands(&ui.run).len(), 1);
     assert!(
@@ -137,9 +156,25 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
             .any(|line| line.trim().starts_with("needs:")),
         "render_screenshots must not wait on the test job"
     );
-    assert!(
-        !workflow.render_job.contains("repository.private"),
-        "render_screenshots must run on private-repo pull requests"
+    assert_eq!(
+        job_level_if(&workflow.render_job),
+        Some(PRIVATE_HEAVY_JOB_IF),
+        "render_screenshots must use the same private-repo gate as perf-and-size-gates"
+    );
+    assert_eq!(
+        job_level_if(&workflow.perf_job),
+        Some(PRIVATE_HEAVY_JOB_IF),
+        "perf-and-size-gates private-repo gate drifted"
+    );
+    assert_eq!(
+        job_level_if(&workflow.test_job),
+        Some(PRIVATE_SCHEDULE_SKIP),
+        "private nightly schedule must not run the test job"
+    );
+    assert_eq!(
+        job_level_if(&workflow.fmt_job),
+        Some(PRIVATE_SCHEDULE_SKIP),
+        "private nightly schedule must not run format and clippy"
     );
 
     assert!(
@@ -153,8 +188,12 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
         .find(|line| line.contains("fromJSON("))
         .unwrap_or_else(|| panic!("test job is missing its matrix os expression"));
     assert!(
-        matrix.contains("github.event_name == 'schedule'"),
-        "nightly schedule must select the full OS matrix: {matrix}"
+        matrix.contains(PUBLIC_SCHEDULE_MATRIX),
+        "nightly 3-OS expansion must require a public repo: {matrix}"
+    );
+    assert!(
+        !matrix.contains("|| github.event_name == 'schedule' ||"),
+        "ungated schedule expansion would bill macOS and Windows while private: {matrix}"
     );
     assert!(
         matrix.contains("[\"ubuntu-latest\", \"macos-latest\", \"windows-latest\"]"),
@@ -173,12 +212,16 @@ fn read_ci_workflow() -> String {
 
 fn parse_workflow(yaml: &str) -> Workflow {
     let jobs = split_jobs(yaml);
+    let fmt_job = job_body(&jobs, "fmt-and-clippy");
     let test_job = job_body(&jobs, "test");
+    let perf_job = job_body(&jobs, "perf-and-size-gates");
     let render_job = job_body(&jobs, "render-screenshots");
     let header = yaml.split("\njobs:").next().unwrap_or(yaml);
     Workflow {
         steps: parse_steps(test_job),
+        fmt_job: fmt_job.to_string(),
         test_job: test_job.to_string(),
+        perf_job: perf_job.to_string(),
         render_job: render_job.to_string(),
         crons: schedule_crons(header),
     }
@@ -271,6 +314,7 @@ fn is_job_level_key(line: &str) -> bool {
 
 fn parse_step(block: &[String]) -> Step {
     let mut name = String::new();
+    let mut id = None;
     let mut if_expr = None;
     let mut run = String::new();
     let mut index = 0;
@@ -278,6 +322,8 @@ fn parse_step(block: &[String]) -> Step {
         let trimmed = block[index].trim();
         if let Some(value) = trimmed.strip_prefix("name:") {
             name = unquote(value.trim()).to_string();
+        } else if let Some(value) = trimmed.strip_prefix("id:") {
+            id = Some(unquote(value.trim()).to_string());
         } else if let Some(value) = trimmed.strip_prefix("if:") {
             if_expr = Some(value.trim().to_string());
         } else if let Some(value) = trimmed.strip_prefix("run:") {
@@ -308,7 +354,22 @@ fn parse_step(block: &[String]) -> Step {
         }
         index += 1;
     }
-    Step { name, if_expr, run }
+    Step {
+        name,
+        id,
+        if_expr,
+        run,
+    }
+}
+
+fn job_level_if(job: &str) -> Option<&str> {
+    job.lines().find_map(|line| {
+        let rest = line.strip_prefix("    if:")?;
+        if rest.starts_with(" if:") {
+            return None;
+        }
+        Some(rest.trim())
+    })
 }
 
 fn schedule_crons(header: &str) -> Vec<String> {
@@ -363,9 +424,13 @@ fn render_job_runs_independently(job: &str) -> bool {
 fn execute(steps: &[Step], failing: &[&str]) -> Vec<String> {
     let mut ran = Vec::new();
     let mut prior_step_failed = false;
+    let mut workspace_ran = false;
     for step in steps {
-        if !step_runs(step.if_expr.as_deref(), prior_step_failed) {
+        if !step_runs(step, prior_step_failed, workspace_ran) {
             continue;
+        }
+        if step.id.as_deref() == Some("workspace-tests") {
+            workspace_ran = true;
         }
         let mut step_failed = false;
         for cmd in cargo_test_commands(&step.run) {
@@ -392,11 +457,21 @@ fn execute(steps: &[Step], failing: &[&str]) -> Vec<String> {
     ran
 }
 
-fn step_runs(if_expr: Option<&str>, prior_step_failed: bool) -> bool {
-    match if_expr {
+fn step_runs(step: &Step, prior_step_failed: bool, workspace_ran: bool) -> bool {
+    match step.if_expr.as_deref() {
+        Some(expr) if continues_after_workspace_failure(expr) => workspace_ran,
         Some(expr) if is_always(expr) => true,
         Some(_) | None => !prior_step_failed,
     }
+}
+
+fn continues_after_workspace_failure(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.contains("!cancelled()") && compact.contains("steps.workspace-tests.outcome!='skipped'")
+}
+
+fn ui_follows_workspace(expr: &str, workspace_ran: bool) -> bool {
+    continues_after_workspace_failure(expr) && workspace_ran
 }
 
 fn cargo_test_commands(script: &str) -> Vec<String> {

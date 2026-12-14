@@ -6,9 +6,11 @@ on:
       - main
   pull_request:
   schedule:
-    # Nightly full 3-OS test matrix. Schedule events run only on the default branch.
-    # While the repo is private this is the automatic macOS/Windows coverage;
-    # pushes and pull requests stay on ubuntu-latest to avoid Actions minute multipliers.
+    # Nightly full 3-OS matrix once the repository is public. Schedule events run
+    # only on the default branch. While the repo is private, every job skips
+    # schedule runs: macOS is 10x and Windows is 2x, and a nightly 3-OS matrix
+    # would exceed the 2,000 minute cap. Use workflow_dispatch with full_matrix
+    # for an on-demand 3-OS run while private.
     - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
@@ -33,6 +35,7 @@ env:
 jobs:
   fmt-and-clippy:
     name: Format & Clippy
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,14 +75,16 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
     strategy:
       fail-fast: false
       matrix:
         # While the repository is private, run ubuntu-latest only on pushes/PRs to avoid
         # 10x macOS and 2x Windows Actions minute multipliers. Expand to the full 3-OS
-        # matrix on public pushes to main, on the nightly schedule, and on manual
-        # workflow_dispatch with full_matrix.
-        os: ${{ fromJSON(((!github.event.repository.private && github.event_name == 'push') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        # matrix on public pushes to main, on the nightly schedule only when the repo
+        # is public, and on manual workflow_dispatch with full_matrix (including while
+        # private).
+        os: ${{ fromJSON(((!github.event.repository.private && (github.event_name == 'push' || github.event_name == 'schedule')) || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -120,12 +125,14 @@ jobs:
       # job shell is `bash -e`, so a second command in this step would never run.
       # shale-ui stays excluded here: `render_screenshots` is `harness = false` and
       # needs xvfb/lavapipe (see the render-screenshots job). Its lib and interaction
-      # tests are a separate step with `if: always()` so a workspace failure cannot skip them.
+      # tests are a separate step so a workspace failure cannot skip them, but they
+      # do not run when this step was skipped or the job was cancelled.
       - name: Run workspace tests
+        id: workspace-tests
         run: cargo test --workspace --exclude shale-ui --no-fail-fast --locked
 
       - name: Run shale-ui tests
-        if: always()
+        if: ${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}
         run: cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked
 
   msrv:
@@ -236,6 +243,7 @@ jobs:
 
   render-screenshots:
     name: Headless render_screenshots (xvfb/lavapipe)
+    if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
