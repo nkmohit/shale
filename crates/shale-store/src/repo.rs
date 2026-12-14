@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use shale_core::mcp::REDACTED_PLACEHOLDER;
 use shale_core::{
     ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreError, CostSummary, Folder, FolderId,
@@ -404,12 +405,76 @@ pub fn mcp_header_account(server_id: &str, key: &str) -> String {
     format!("mcp:{server_id}:header:{key}")
 }
 
-/// Splits a transport into a secret-free copy (values blanked) and the
-/// `(account, value)` pairs to place in the secret store.
+/// Keychain account holding any stripped query string for an HTTP MCP server URL.
+#[must_use]
+pub fn mcp_url_query_account(server_id: &str) -> String {
+    format!("mcp:{server_id}:url:query")
+}
+
+/// Validates an HTTP MCP server URL and separates any query string into a secret
+/// value so SQLite never stores raw query tokens, fragments, or embedded userinfo.
+fn validate_and_strip_mcp_http_url(raw: &str) -> StoreResult<(String, Option<String>)> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StoreError::Core(CoreError::InvalidMcpConfig(
+            "HTTP MCP URL must not contain control characters".into(),
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::Core(CoreError::InvalidMcpConfig(
+            "HTTP MCP URL must not be empty".into(),
+        )));
+    }
+
+    // Fragments are never sent over HTTP; drop any `#...` portion so it is never stored.
+    let before_fragment = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(before, _)| before);
+    let (before_query, query_opt) = match before_fragment.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (before_fragment, None),
+    };
+
+    // Inspect the authority segment (between `://` or `//` and the first `/`) for
+    // embedded `userinfo@` credentials and reject them outright.
+    let authority_rest = if let Some(pos) = before_query.find("://")
+        && !before_query[..pos].contains('/')
+    {
+        &before_query[pos + 3..]
+    } else if let Some(stripped) = before_query.strip_prefix("//") {
+        stripped
+    } else {
+        before_query
+    };
+    let authority = authority_rest
+        .split_once('/')
+        .map_or(authority_rest, |(auth, _)| auth);
+    if authority.contains('@') {
+        return Err(StoreError::Core(CoreError::InvalidMcpConfig(
+            "HTTP MCP URL must not embed userinfo credentials".into(),
+        )));
+    }
+
+    match query_opt {
+        Some(q) if !q.is_empty() => {
+            let redacted_url = format!("{before_query}?{REDACTED_PLACEHOLDER}");
+            if q == REDACTED_PLACEHOLDER {
+                // Round-tripped redacted URL from UI: preserve existing query secret if present.
+                Ok((redacted_url, Some(String::new())))
+            } else {
+                Ok((redacted_url, Some(q.to_owned())))
+            }
+        }
+        _ => Ok((before_query.to_owned(), None)),
+    }
+}
+
+/// Splits a transport into a secret-free copy (values blanked, HTTP query tokens
+/// redacted) and the `(account, value)` pairs to place in the secret store.
 fn strip_transport(
     server_id: &str,
     transport: &McpTransport,
-) -> (McpTransport, Vec<(String, String)>) {
+) -> StoreResult<(McpTransport, Vec<(String, String)>)> {
     match transport {
         McpTransport::Stdio { command, args, env } => {
             let mut secrets = Vec::with_capacity(env.len());
@@ -418,39 +483,54 @@ fn strip_transport(
                 secrets.push((mcp_env_account(server_id, k), v.clone()));
                 blanked.insert(k.clone(), String::new());
             }
-            (
+            Ok((
                 McpTransport::Stdio {
                     command: command.clone(),
                     args: args.clone(),
                     env: blanked,
                 },
                 secrets,
-            )
+            ))
         }
         McpTransport::Http { url, headers } => {
-            let mut secrets = Vec::with_capacity(headers.len());
+            let (safe_url, query_secret) = validate_and_strip_mcp_http_url(url)?;
+            let mut secrets =
+                Vec::with_capacity(headers.len() + usize::from(query_secret.is_some()));
             let mut blanked = BTreeMap::new();
             for (k, v) in headers {
                 secrets.push((mcp_header_account(server_id, k), v.clone()));
                 blanked.insert(k.clone(), String::new());
             }
-            (
+            if let Some(query_val) = query_secret {
+                secrets.push((mcp_url_query_account(server_id), query_val));
+            }
+            Ok((
                 McpTransport::Http {
-                    url: url.clone(),
+                    url: safe_url,
                     headers: blanked,
                 },
                 secrets,
-            )
+            ))
         }
     }
 }
 
 fn transport_accounts(server_id: &str, transport: &McpTransport) -> Vec<String> {
-    strip_transport(server_id, transport)
-        .1
-        .into_iter()
-        .map(|(account, _)| account)
-        .collect()
+    match transport {
+        McpTransport::Stdio { env, .. } => {
+            env.keys().map(|k| mcp_env_account(server_id, k)).collect()
+        }
+        McpTransport::Http { url, headers } => {
+            let mut accounts: Vec<String> = headers
+                .keys()
+                .map(|k| mcp_header_account(server_id, k))
+                .collect();
+            if url.contains('?') {
+                accounts.push(mcp_url_query_account(server_id));
+            }
+            accounts
+        }
+    }
 }
 
 enum SecretOp {
@@ -1164,9 +1244,18 @@ impl Store {
                     *v = fetch(mcp_env_account(&id, k))?;
                 }
             }
-            McpTransport::Http { headers, .. } => {
+            McpTransport::Http { url, headers } => {
                 for (k, v) in headers.iter_mut() {
                     *v = fetch(mcp_header_account(&id, k))?;
+                }
+                let redacted_suffix = format!("?{REDACTED_PLACEHOLDER}");
+                if let Some(base) = url.strip_suffix(&redacted_suffix) {
+                    let query = fetch(mcp_url_query_account(&id))?;
+                    if !query.is_empty() {
+                        *url = format!("{base}?{query}");
+                    } else {
+                        *url = base.to_owned();
+                    }
                 }
             }
         }
@@ -1178,14 +1267,20 @@ impl Store {
         })
     }
 
-    /// Inserts or updates an MCP server. Secret values go to the secret store;
-    /// SQLite receives only the secret-free transport.
+    /// Inserts or updates an MCP server. Secret values (env values, HTTP header
+    /// values, and HTTP URL query strings) go exclusively to the secret store;
+    /// SQLite receives only the secret-free, redacted transport.
+    ///
+    /// Existing keychain secrets for retained keys are preserved when an update
+    /// carries empty redacted placeholder values (e.g. round-tripped from
+    /// [`McpServerConfig::redacted_for_ui`]); removing a key or deleting the
+    /// server deletes its corresponding secret-store entry.
     ///
     /// Executes the SQLite upsert inside a `BEGIN IMMEDIATE` transaction before
     /// mutating secrets, and rolls back both SQLite and secret-store mutations
     /// if either side fails so the two stores cannot diverge.
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
-        let (stripped, secrets) = strip_transport(&server.id, &server.transport);
+        let (stripped, secrets) = strip_transport(&server.id, &server.transport)?;
         let transport_json = serde_json::to_string(&stripped)?;
 
         self.with_conn(|conn| {
@@ -1227,7 +1322,10 @@ impl Store {
             for (account, value) in secrets {
                 kept.push(account.clone());
                 if value.is_empty() {
-                    ops.push(SecretOp::Delete(account));
+                    if !previous_accounts.contains(&account) {
+                        // Brand-new key with empty value: ensure no stale secret exists.
+                        ops.push(SecretOp::Delete(account));
+                    }
                 } else {
                     ops.push(SecretOp::Set(account, SecretKey::new(value)));
                 }
@@ -1243,6 +1341,19 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Toggles an MCP server's `enabled` flag without touching or round-tripping
+    /// any stored credentials, returning the rehydrated server config.
+    pub fn set_mcp_server_enabled(&self, id: &str, enabled: bool) -> StoreResult<McpServerConfig> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE mcp_servers SET enabled = ?2 WHERE id = ?1",
+                params![id, enabled],
+            )?;
+            expect_one(n, "mcp server", id)
+        })?;
+        self.get_mcp_server(id)
     }
 
     /// Deletes an MCP server and its secrets. Returns `false` if absent.

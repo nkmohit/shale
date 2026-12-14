@@ -57,6 +57,10 @@ pub enum CoreError {
     #[error("invalid provider configuration: {0}")]
     InvalidProviderConfig(String),
 
+    /// Invalid MCP server configuration.
+    #[error("invalid MCP configuration: {0}")]
+    InvalidMcpConfig(String),
+
     /// Secret storage backend is unavailable or failed.
     #[error("secret store unavailable: {0}")]
     SecretStoreUnavailable(String),

@@ -40,7 +40,9 @@ pub use diff::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, ArenaTarget, ConversationSummary, CoreEvent, ExportFormat, NotificationLevel,
+    AppCommand, AppPreferences, ArenaTarget, ConversationSummary, CoreEvent,
+    DiscoveredRuntimeSummary, ExportFormat, ImportSummary, KnowledgeCitation,
+    KnowledgeFolderSummary, NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
@@ -117,6 +119,7 @@ mod tests {
         assert_eq!(secret.expose(), "sk-live-super-secret-value-9999");
 
         let cmd = AppCommand::SaveApiKey {
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             account: "provider:openai".into(),
             api_key: secret,
@@ -722,5 +725,42 @@ mod tests {
 
         let cyc_err = ConversationTree::from_messages(conv, vec![root, c1, c2]).unwrap_err();
         assert!(matches!(cyc_err, CoreError::CycleDetected(_)));
+    }
+
+    #[test]
+    fn app_preferences_defaults_serde_and_sanitization_reject_bare_tools() {
+        // Forward-compatible partial JSON deserialization fills missing fields with defaults.
+        let mut prefs: AppPreferences = serde_json::from_str(
+            r#"{
+                "send_mode": "mod_enter_sends",
+                "ui_font_scale": 99.0,
+                "monthly_budget_usd": -5.0,
+                "always_allow_tools": [
+                    "read_file",
+                    "fs::read_file",
+                    "fs::read_file",
+                    "a::b::c",
+                    "::empty_server",
+                    "git::status"
+                ]
+            }"#,
+        )
+        .expect("deserialize partial AppPreferences");
+        assert_eq!(prefs.send_mode, SendMode::ModEnterSends);
+        assert_eq!(prefs.active_theme_name, "Shale Dark");
+        assert!(prefs.knowledge_rag_enabled);
+
+        prefs.sanitize();
+        assert!((prefs.ui_font_scale - 1.5).abs() < 1e-6);
+        assert!((prefs.monthly_budget_usd - 0.0).abs() < 1e-6);
+        assert_eq!(
+            prefs.always_allow_tools,
+            vec!["fs::read_file".to_owned(), "git::status".to_owned()]
+        );
+
+        let roundtrip_json = serde_json::to_string(&prefs).expect("serialize AppPreferences");
+        let roundtrip: AppPreferences =
+            serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip");
+        assert_eq!(prefs, roundtrip);
     }
 }

@@ -547,9 +547,11 @@ impl ShaleRootView {
                 parent_id,
                 content: pending.content,
                 attachments: pending.attachments,
+                provider_id: pending.provider_id,
                 provider: pending.provider,
                 model_id: pending.model_id,
                 params: pending.params,
+                use_knowledge: pending.use_knowledge,
             });
         }
         cx.notify();
@@ -861,9 +863,11 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content: prompt,
                 attachments: Vec::new(),
+                provider_id: None,
                 provider,
                 model_id,
                 params: self.state.model_params.clone(),
+                use_knowledge: false,
             });
             self.emit_command(AppCommand::CreateConversation {
                 title: Some(title),
@@ -1395,6 +1399,9 @@ impl ShaleRootView {
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
+        let use_knowledge = self.state.knowledge_rag_enabled
+            && self.state.knowledge_folders.iter().any(|f| f.enabled);
+
         if let Some(target_id) = self.state.editing_message_id.take()
             && let Some(tree) = &mut self.state.active_tree
         {
@@ -1410,9 +1417,11 @@ impl ShaleRootView {
                 target_message_id: target_id,
                 new_content: content,
                 attachments,
+                provider_id: self.state.active_provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
+                use_knowledge,
             });
             cx.notify();
             return;
@@ -1428,9 +1437,11 @@ impl ShaleRootView {
                 parent_id,
                 content,
                 attachments,
+                provider_id: self.state.active_provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
+                use_knowledge,
             });
         } else {
             let title = if self.state.auto_title_conversations {
@@ -1441,9 +1452,11 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content,
                 attachments,
+                provider_id: self.state.active_provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
+                use_knowledge,
             });
             self.emit_command(AppCommand::CreateConversation {
                 title,
@@ -1466,6 +1479,7 @@ impl ShaleRootView {
             sess.columns
                 .iter()
                 .map(|c| ArenaTarget {
+                    provider_id: None,
                     provider_kind: c.provider_kind,
                     model_id: c.model_id.clone(),
                     params: c.params.clone(),
@@ -1474,21 +1488,25 @@ impl ShaleRootView {
         } else {
             vec![
                 ArenaTarget {
+                    provider_id: None,
                     provider_kind: ProviderKind::Anthropic,
                     model_id: "claude-sonnet-4-20250514".into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
+                    provider_id: None,
                     provider_kind: ProviderKind::OpenAi,
                     model_id: "gpt-4.1".into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
+                    provider_id: None,
                     provider_kind: ProviderKind::Google,
                     model_id: "gemini-2.5-pro".into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
+                    provider_id: None,
                     provider_kind: ProviderKind::Ollama,
                     model_id: "llama3.3:70b".into(),
                     params: ModelParams::default(),

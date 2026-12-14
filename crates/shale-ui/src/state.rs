@@ -8,28 +8,21 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use serde_json::json;
+use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, AssistantPreset, Attachment, AttachmentKind,
     Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostSummary,
-    Folder, FolderId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message,
-    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model,
+    DiscoveredRuntimeSummary, Folder, FolderId, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
+    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
+    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
 };
+
+pub use shale_core::SendMode;
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
-
-/// Composer keyboard send preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SendMode {
-    /// `Enter` sends, `Shift+Enter` inserts a newline.
-    #[default]
-    EnterSends,
-    /// `Cmd/Ctrl+Enter` sends, `Enter` inserts a newline.
-    ModEnterSends,
-}
 
 /// Built-in inline slash command surfaced in the Composer `/` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +146,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
 /// Local knowledge folder attached to the workspace for citation-backed answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeFolder {
+    pub id: String,
     pub name: String,
     pub path: String,
     pub indexed_files: usize,
@@ -173,9 +167,11 @@ pub struct KnowledgeCitation {
 pub struct PendingSend {
     pub content: String,
     pub attachments: Vec<Attachment>,
+    pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
     pub params: ModelParams,
+    pub use_knowledge: bool,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -348,12 +344,15 @@ pub struct ShaleUiState {
     pub folders: Vec<Folder>,
     pub collapsed_folders: HashSet<FolderId>,
     pub active_tree: Option<ConversationTree>,
+    pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
+    pub configured_provider_ids: Vec<ProviderId>,
+    pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
@@ -364,6 +363,7 @@ pub struct ShaleUiState {
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
     pub expanded_sources: HashSet<MessageId>,
+    pub knowledge_rag_enabled: bool,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     pub copied_message_id: Option<MessageId>,
@@ -430,12 +430,15 @@ impl Default for ShaleUiState {
             folders: Vec::new(),
             collapsed_folders: HashSet::new(),
             active_tree: None,
+            active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: "claude-sonnet-4-20250514".into(),
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
+            configured_provider_ids: Vec::new(),
+            discovered_runtimes: Vec::new(),
             presets,
             active_preset_id,
             mcp_servers: Vec::new(),
@@ -446,6 +449,7 @@ impl Default for ShaleUiState {
             expanded_reasoning: HashSet::new(),
             expanded_tool_outputs: HashSet::new(),
             expanded_sources: HashSet::new(),
+            knowledge_rag_enabled: true,
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
             copied_message_id: None,
@@ -819,7 +823,9 @@ impl ShaleUiState {
                 message_id,
                 mut tool_call,
             } => {
-                let auto_allow = self.always_allow_tools.contains(&tool_call.tool_name);
+                let auto_allow = self
+                    .always_allow_tools
+                    .contains(&tool_call.scoped_tool_key());
                 if auto_allow {
                     tool_call.approval = shale_core::ToolApprovalState::Approved;
                     effect.auto_approve_tool_call =
@@ -873,7 +879,11 @@ impl ShaleUiState {
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
             }
-            CoreEvent::ModelsUpdated { provider, models } => {
+            CoreEvent::ModelsUpdated {
+                provider_id: _,
+                provider,
+                models,
+            } => {
                 if provider == ProviderKind::Ollama {
                     self.local_ollama_detected = !models.is_empty();
                 }
@@ -883,9 +893,11 @@ impl ShaleUiState {
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,
+                configured_provider_ids,
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
+                self.configured_provider_ids = configured_provider_ids;
                 effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
@@ -896,6 +908,83 @@ impl ShaleUiState {
                 self.active_preset_id = active_preset_id;
                 effect.sync_model_params = true;
             }
+            CoreEvent::PreferencesLoaded { mut preferences } => {
+                preferences.sanitize();
+                self.send_mode = preferences.send_mode;
+                self.active_theme_name = preferences.active_theme_name;
+                self.is_dark = preferences.is_dark;
+                self.ui_font_scale = preferences.ui_font_scale;
+                self.compact_density = preferences.compact_density;
+                self.show_perf_chip = preferences.show_perf_chip;
+                self.sidebar_collapsed = preferences.sidebar_collapsed;
+                self.inspector_collapsed = preferences.inspector_collapsed;
+                self.monthly_budget_usd = preferences.monthly_budget_usd;
+                self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
+                self.always_allow_tools = preferences
+                    .always_allow_tools
+                    .into_iter()
+                    .filter(|k| parse_scoped_tool_key(k).is_some())
+                    .collect();
+                self.active_provider_id = preferences.active_provider_id;
+                self.active_provider = preferences.active_provider;
+                self.active_model_id = preferences.active_model_id;
+                self.model_params = preferences.model_params;
+                effect.sync_model_params = true;
+            }
+            CoreEvent::KnowledgeFoldersUpdated { folders } => {
+                self.knowledge_folders = folders
+                    .into_iter()
+                    .map(|f| KnowledgeFolder {
+                        id: f.id,
+                        name: f.name,
+                        path: f.root_path,
+                        indexed_files: usize::try_from(f.doc_count).unwrap_or(usize::MAX),
+                        enabled: f.enabled,
+                    })
+                    .collect();
+            }
+            CoreEvent::KnowledgeFolderIndexed { .. } => {}
+            CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: _,
+                message_id,
+                citations,
+            } => {
+                let mapped: Vec<KnowledgeCitation> = citations
+                    .into_iter()
+                    .map(|c| KnowledgeCitation {
+                        index: c.citation_index,
+                        path: c.relative_path,
+                        line: c.start_line,
+                        excerpt: c.excerpt,
+                    })
+                    .collect();
+                self.message_citations.insert(message_id, mapped);
+            }
+            CoreEvent::UpdateCheckCompleted { status } => {
+                self.update_check_status = Some(match status {
+                    UpdateCheckStatus::UpToDate { current_version } => format!(
+                        "You are up to date (Shale v{current_version} · SHA-256 verified release channel)."
+                    ),
+                    UpdateCheckStatus::UpdateAvailable {
+                        latest_version,
+                        tag,
+                        ..
+                    } => format!("Update available: Shale v{latest_version} ({tag})."),
+                    UpdateCheckStatus::Error { message } => {
+                        format!("Update check failed: {message}")
+                    }
+                });
+            }
+            CoreEvent::LocalRuntimesDiscovered { runtimes } => {
+                if runtimes
+                    .iter()
+                    .any(|r| r.online && r.kind == ProviderKind::Ollama)
+                {
+                    self.local_ollama_detected = true;
+                }
+                self.discovered_runtimes = runtimes;
+            }
+            CoreEvent::ExternalConfigImported { .. } | CoreEvent::ImportCompleted { .. } => {}
             CoreEvent::CostSummaryUpdated { summary } => {
                 self.cost_summary = summary;
             }
@@ -1825,6 +1914,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     );
 
     let knowledge_folders = vec![KnowledgeFolder {
+        id: "demo-docs".into(),
         name: "docs".into(),
         path: "./docs".into(),
         indexed_files: 24,

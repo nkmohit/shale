@@ -8,8 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostSummary, SearchHit};
 use crate::arena::ArenaSession;
-use crate::ids::{ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ToolCallId};
-use crate::mcp::{McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord};
+use crate::ids::{
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+};
+use crate::mcp::{
+    McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
+};
 use crate::preset::AssistantPreset;
 use crate::provider::{
     ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency, SecretKey, TokenUsage,
@@ -35,6 +39,180 @@ pub enum NotificationLevel {
     Error,
 }
 
+/// Composer keyboard send preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    /// `Enter` sends, `Shift+Enter` inserts a newline.
+    #[default]
+    EnterSends,
+    /// `Cmd/Ctrl+Enter` sends, `Enter` inserts a newline.
+    ModEnterSends,
+}
+
+/// Versioned, forward-compatible user preferences persisted across restarts
+/// under `ui.preferences.v1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPreferences {
+    pub send_mode: SendMode,
+    pub active_theme_name: String,
+    pub is_dark: bool,
+    pub ui_font_scale: f32,
+    pub compact_density: bool,
+    pub show_perf_chip: bool,
+    pub sidebar_collapsed: bool,
+    pub inspector_collapsed: bool,
+    pub monthly_budget_usd: f64,
+    pub knowledge_rag_enabled: bool,
+    /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
+    /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
+    pub always_allow_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider_id: Option<ProviderId>,
+    pub active_provider: ProviderKind,
+    pub active_model_id: String,
+    pub model_params: ModelParams,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            send_mode: SendMode::EnterSends,
+            active_theme_name: "Shale Dark".into(),
+            is_dark: true,
+            ui_font_scale: 1.0,
+            compact_density: false,
+            show_perf_chip: true,
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            monthly_budget_usd: 25.0,
+            knowledge_rag_enabled: true,
+            always_allow_tools: Vec::new(),
+            active_provider_id: None,
+            active_provider: ProviderKind::Anthropic,
+            active_model_id: "claude-sonnet-4-20250514".into(),
+            model_params: ModelParams::default(),
+        }
+    }
+}
+
+impl AppPreferences {
+    /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
+    /// entries from [`Self::always_allow_tools`].
+    pub fn sanitize(&mut self) {
+        if !self.ui_font_scale.is_finite() {
+            self.ui_font_scale = 1.0;
+        } else {
+            self.ui_font_scale = self.ui_font_scale.clamp(0.75, 1.5);
+        }
+
+        if !self.monthly_budget_usd.is_finite() || self.monthly_budget_usd < 0.0 {
+            self.monthly_budget_usd = 0.0;
+        }
+
+        if self.active_theme_name.trim().is_empty() {
+            self.active_theme_name = if self.is_dark {
+                "Shale Dark".into()
+            } else {
+                "Shale Light".into()
+            };
+        }
+
+        let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
+        for raw in std::mem::take(&mut self.always_allow_tools) {
+            let trimmed = raw.trim();
+            if parse_scoped_tool_key(trimmed).is_some()
+                && !deduped.iter().any(|existing| existing == trimmed)
+            {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        self.always_allow_tools = deduped;
+    }
+}
+
+/// Summary of a registered local knowledge folder surfaced to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeFolderSummary {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub enabled: bool,
+    pub doc_count: u64,
+    pub chunk_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_indexed_at: Option<DateTime<Utc>>,
+}
+
+/// Single retrieved knowledge passage citation attached to an assistant turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeCitation {
+    /// 1-indexed citation number (`[1]`, `[2]`, …).
+    pub citation_index: usize,
+    /// Owning knowledge folder identifier.
+    pub folder_id: String,
+    /// Forward-slash-normalized path relative to the knowledge folder root.
+    pub relative_path: String,
+    /// 1-indexed inclusive starting line number.
+    pub start_line: usize,
+    /// 1-indexed inclusive ending line number.
+    pub end_line: usize,
+    /// Retrieved passage text corresponding to `start_line..=end_line`.
+    pub excerpt: String,
+    /// Combined hybrid retrieval score (higher is more relevant).
+    pub score: f32,
+}
+
+/// Outcome of a manual opt-in release update check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateCheckStatus {
+    UpToDate {
+        current_version: String,
+    },
+    UpdateAvailable {
+        current_version: String,
+        latest_version: String,
+        tag: String,
+        release_url: String,
+        release_notes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Summary of a local loopback inference runtime discovered on the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredRuntimeSummary {
+    pub preset_id: String,
+    pub display_name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub online: bool,
+    pub models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_server: Option<String>,
+}
+
+/// Summary of a universal chat history import run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub format: String,
+    pub conversations_imported: u64,
+    pub messages_imported: u64,
+    pub skipped: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// Lightweight conversation list item rendered in the sidebar without loading
 /// full message bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,9 +232,35 @@ pub struct ConversationSummary {
 /// Model target specification for one column of an arena comparison request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
     pub provider_kind: ProviderKind,
     pub model_id: String,
     pub params: ModelParams,
+}
+
+impl ArenaTarget {
+    /// Creates a target routed by [`ProviderKind`] (falling back to the default config for that kind).
+    #[must_use]
+    pub fn new(
+        provider_kind: ProviderKind,
+        model_id: impl Into<String>,
+        params: ModelParams,
+    ) -> Self {
+        Self {
+            provider_id: None,
+            provider_kind,
+            model_id: model_id.into(),
+            params,
+        }
+    }
+
+    /// Pins this arena target to a specific [`ProviderId`] instance.
+    #[must_use]
+    pub const fn with_provider_id(mut self, provider_id: ProviderId) -> Self {
+        self.provider_id = Some(provider_id);
+        self
+    }
 }
 
 /// Commands emitted by the UI thread and handled asynchronously off-thread.
@@ -68,9 +272,11 @@ pub enum AppCommand {
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
         params: ModelParams,
+        use_knowledge: bool,
     },
     /// Edits an existing message non-destructively on a new branch and streams a response.
     EditAndBranch {
@@ -78,17 +284,21 @@ pub enum AppCommand {
         target_message_id: MessageId,
         new_content: String,
         attachments: Vec<Attachment>,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
         params: ModelParams,
+        use_knowledge: bool,
     },
     /// Regenerates an assistant turn as a new sibling branch under the same user prompt.
     Regenerate {
         conversation_id: ConversationId,
         assistant_message_id: MessageId,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
         params: ModelParams,
+        use_knowledge: bool,
     },
     /// Cancels an active generation stream.
     StopGeneration {
@@ -134,6 +344,17 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         pinned: bool,
     },
+    /// Creates a sidebar folder.
+    CreateFolder { name: String },
+    /// Renames a sidebar folder.
+    RenameFolder { folder_id: FolderId, name: String },
+    /// Deletes a sidebar folder, leaving its conversations unfiled.
+    DeleteFolder { folder_id: FolderId },
+    /// Moves a conversation into a folder (or `None` to unfile it).
+    MoveConversationToFolder {
+        conversation_id: ConversationId,
+        folder_id: Option<FolderId>,
+    },
     /// Moves to a sibling branch relative to `message_id` (`-1` previous, `+1` next).
     SwitchBranch {
         conversation_id: ConversationId,
@@ -164,18 +385,33 @@ pub enum AppCommand {
         tool_call_id: ToolCallId,
         reason: String,
     },
+    /// Grants or revokes server-scoped `Always allow` permission for `(server_id, tool_name)`.
+    SetToolAlwaysAllow {
+        server_id: String,
+        tool_name: String,
+        allowed: bool,
+    },
     /// Fetches the latest available models from a provider.
-    RefreshModels { provider: ProviderKind },
+    RefreshModels {
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    },
     /// Persists updated provider configuration metadata (never contains API keys).
     SaveProviderConfig { config: ProviderConfig },
+    /// Deletes a configured provider entry by ID (leaves OS keychain untouched).
+    DeleteProviderConfig { provider_id: ProviderId },
+    /// Installs a built-in provider preset (e.g. `"groq"`, `"deepseek"`, `"together"`).
+    InstallProviderPreset { preset_id: String },
     /// Stores an API key in the OS keychain (`SecretKey` redacts itself in Debug/Display).
     SaveApiKey {
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         account: String,
         api_key: SecretKey,
     },
     /// Removes an API key from the OS keychain.
     DeleteApiKey {
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         account: String,
     },
@@ -187,12 +423,34 @@ pub enum AppCommand {
     },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
+    /// Auto-detects and imports any supported 8-format chat archive.
+    ImportAuto { source_path: String },
+    /// Imports MCP servers and/or provider configs from an external app/IDE JSON file.
+    ImportExternalConfig { source_path: String },
+    /// Concurrently probes local loopback inference runtimes (Ollama, LM Studio, vLLM, etc.).
+    DiscoverLocalRuntimes,
+    /// Registers and indexes a local folder into the offline knowledge base.
+    AddKnowledgeFolder { path: String },
+    /// Removes a registered knowledge folder and its indexed chunks.
+    RemoveKnowledgeFolder { folder_id: String },
+    /// Enables or disables a knowledge folder for RAG retrieval.
+    ToggleKnowledgeFolder { folder_id: String, enabled: bool },
+    /// Incrementally re-indexes an existing knowledge folder.
+    ReindexKnowledgeFolder { folder_id: String },
+    /// Runs an explicit, manual opt-in check for newer Shale releases.
+    CheckForUpdates,
+    /// Persists user workspace preferences under `ui.preferences.v1`.
+    SavePreferences { preferences: AppPreferences },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
     SavePreset { preset: AssistantPreset },
+    /// Deletes an assistant preset by ID.
+    DeletePreset { preset_id: PresetId },
     /// Saves or updates an MCP server definition.
     SaveMcpServer { config: McpServerConfig },
+    /// Toggles an MCP server's enabled state without round-tripping credentials.
+    SetMcpServerEnabled { server_id: String, enabled: bool },
     /// Removes an MCP server definition.
     DeleteMcpServer { server_id: String },
     /// Parses and imports a Zed theme JSON document.
@@ -277,6 +535,9 @@ pub enum CoreEvent {
         tool_call: ToolCallRecord,
     },
     /// MCP server connection states and discovered tool schemas updated.
+    ///
+    /// Server configs are always passed through [`McpServerConfig::redacted_for_ui`]
+    /// so plaintext credentials never cross into UI state.
     McpServersUpdated {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
@@ -289,19 +550,56 @@ pub enum CoreEvent {
     },
     /// Available model catalog updated for a provider.
     ModelsUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         models: Vec<ModelInfo>,
     },
-    /// Configured providers and which providers have a saved keychain credential.
+    /// Configured providers and which providers have a saved keychain or env credential.
     ProvidersUpdated {
         providers: Vec<ProviderConfig>,
         configured_keys: Vec<ProviderKind>,
+        #[serde(default)]
+        configured_provider_ids: Vec<ProviderId>,
     },
     /// Assistant presets updated.
     PresetsUpdated {
         presets: Vec<AssistantPreset>,
         active_preset_id: Option<PresetId>,
     },
+    /// Persisted user preferences loaded or updated.
+    PreferencesLoaded { preferences: AppPreferences },
+    /// Registered local knowledge folders list updated.
+    KnowledgeFoldersUpdated {
+        folders: Vec<KnowledgeFolderSummary>,
+    },
+    /// A knowledge folder finished incremental indexing.
+    KnowledgeFolderIndexed {
+        folder_id: String,
+        files_indexed: usize,
+        chunks_indexed: usize,
+        elapsed_ms: u64,
+    },
+    /// Retrieved local knowledge citations attached to an assistant message.
+    KnowledgeCitationsLoaded {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        citations: Vec<KnowledgeCitation>,
+    },
+    /// Manual opt-in release update check completed.
+    UpdateCheckCompleted { status: UpdateCheckStatus },
+    /// Local loopback inference runtimes discovered.
+    LocalRuntimesDiscovered {
+        runtimes: Vec<DiscoveredRuntimeSummary>,
+    },
+    /// External app/IDE configuration imported cleanly with secret isolation.
+    ExternalConfigImported {
+        source_app: String,
+        mcp_servers_imported: usize,
+        providers_imported: usize,
+    },
+    /// Universal chat migration import completed.
+    ImportCompleted { summary: ImportSummary },
     /// Refreshed cost and token analytics summary.
     CostSummaryUpdated { summary: CostSummary },
     /// Successfully parsed Zed themes ready to apply in the UI.

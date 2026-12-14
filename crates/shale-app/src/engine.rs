@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,28 +17,35 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use futures::StreamExt as _;
 use serde_json::Value;
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    AppCommand, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, AssistantPreset,
-    Attachment, Conversation, ConversationId, ConversationTree, CoreEvent, ExportFormat,
-    MAX_ARENA_COLUMNS, McpServerConfig, Message, MessageId, MessageStatus, ModelInfo, ModelParams,
-    NotificationLevel, PresetId, ProviderConfig, ProviderKind, ResponseLatency, SecretKey,
-    SecretStore, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord,
-    builtin_model_catalog, import_zed_theme_json,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
+    AssistantPreset, Attachment, Conversation, ConversationId, ConversationTree, CoreEvent,
+    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary, KnowledgeCitation,
+    KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport, Message, MessageId,
+    MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId,
+    ProviderKind, ResponseLatency, Role, SecretKey, SecretStore, TokenUsage, ToolApprovalState,
+    ToolCallOutput, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
+    import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, ProviderError,
-    build_provider, coalesce_stream, detect_local_servers,
+    ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, LocalRuntimeTarget,
+    MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker, UpdateStatus, build_provider,
+    coalesce_stream, detect_and_import_external_config, detect_local_servers,
+    discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
+    find_provider_preset_by_url, read_api_key_from_env,
 };
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
 use shale_store::{
-    MemorySecretStore, Store, default_secret_store, export_conversation_json,
-    export_conversation_markdown,
+    ImportOptions, MemorySecretStore, Store, default_secret_store, export_conversation_json,
+    export_conversation_markdown, format_cited_context, write_private_file_atomic,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::cli::APP_VERSION;
 use crate::rss::sample_process_rss_bytes;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
@@ -61,6 +69,18 @@ const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 /// Key in `app_settings` storing user-imported Zed themes.
 const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 
+/// Key in `app_settings` storing versioned user workspace preferences.
+const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+
+/// Maximum number of knowledge passages retrieved per RAG-enabled turn.
+const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
+
+/// Maximum character budget for formatted local knowledge citations injected into system context.
+const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+
+/// Per-probe timeout for concurrent local runtime discovery.
+const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 /// Runtime tuning knobs for [`ShaleEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -74,6 +94,13 @@ pub struct EngineConfig {
     pub coalesce_window: Duration,
     /// Interval for sampling process RSS off the UI thread.
     pub rss_poll_interval: Duration,
+    /// Optional release endpoint override (used in tests against local loopback mock servers).
+    /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
+    pub update_endpoint_override: Option<String>,
+    /// Optional custom local runtime discovery targets (used in tests against loopback servers).
+    pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
+    /// Optional default export directory override for bare relative export filenames.
+    pub export_dir_override: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -84,7 +111,33 @@ impl Default for EngineConfig {
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             coalesce_window: DEFAULT_COALESCE_WINDOW,
             rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
+            update_endpoint_override: None,
+            local_discovery_targets: None,
+            export_dir_override: None,
         }
+    }
+}
+
+impl EngineConfig {
+    /// Sets a custom release API endpoint for manual `CheckForUpdates` commands.
+    #[must_use]
+    pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets custom loopback targets for `DiscoverLocalRuntimes` commands.
+    #[must_use]
+    pub fn with_local_discovery_targets(mut self, targets: Vec<LocalRuntimeTarget>) -> Self {
+        self.local_discovery_targets = Some(targets);
+        self
+    }
+
+    /// Sets an explicit base directory used when resolving relative export filenames.
+    #[must_use]
+    pub fn with_export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.export_dir_override = Some(dir.into());
+        self
     }
 }
 
@@ -171,9 +224,12 @@ impl Drop for EngineHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LaneKey {
     Conversation(ConversationId),
+    Folders,
     Providers,
     Secrets,
     Presets,
+    Preferences,
+    Knowledge,
     Mcp,
     Themes,
     Arena,
@@ -403,6 +459,8 @@ struct EngineState {
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
+    model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    saved_always_allow: Mutex<Vec<String>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -479,6 +537,8 @@ impl ShaleEngine {
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             model_catalog: Mutex::new(initial_model_catalog_map()),
+            model_catalog_by_provider: Mutex::new(HashMap::new()),
+            saved_always_allow: Mutex::new(Vec::new()),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 
@@ -1054,9 +1114,20 @@ impl EngineState {
 
     fn cached_pricing(
         &self,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<shale_core::ModelPricing> {
+        if let Some(pid) = provider_id
+            && let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
+                map.get(&pid)?
+                    .iter()
+                    .find(|m| m.id == model_id)
+                    .and_then(|m| m.pricing)
+            })
+        {
+            return Some(pricing);
+        }
         self.model_catalog.lock().ok().and_then(|map| {
             map.get(&provider)?
                 .iter()
@@ -1103,25 +1174,26 @@ impl EngineState {
         match tokio::task::spawn_blocking(move || {
             let providers = store.list_provider_configs()?;
             let mut configured_keys = Vec::new();
+            let mut configured_provider_ids = Vec::new();
             for cfg in &providers {
                 let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
-                let has_env = cfg
-                    .kind
-                    .env_var_name()
-                    .and_then(|var| std::env::var(var).ok())
-                    .is_some_and(|val| !val.trim().is_empty());
-                if (has_keychain || has_env) && !configured_keys.contains(&cfg.kind) {
-                    configured_keys.push(cfg.kind);
+                let has_env = resolve_env_api_key(cfg).is_some();
+                if has_keychain || has_env {
+                    configured_provider_ids.push(cfg.id);
+                    if !configured_keys.contains(&cfg.kind) {
+                        configured_keys.push(cfg.kind);
+                    }
                 }
             }
-            Ok::<_, shale_store::StoreError>((providers, configured_keys))
+            Ok::<_, shale_store::StoreError>((providers, configured_keys, configured_provider_ids))
         })
         .await
         {
-            Ok(Ok((providers, configured_keys))) => {
+            Ok(Ok((providers, configured_keys, configured_provider_ids))) => {
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys,
+                    configured_provider_ids,
                 });
             }
             Ok(Err(err)) => {
@@ -1167,6 +1239,29 @@ impl EngineState {
         }
     }
 
+    async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.list_knowledge_folders()).await {
+            Ok(Ok(folders)) => {
+                let summaries = folders
+                    .into_iter()
+                    .map(knowledge_folder_to_summary)
+                    .collect();
+                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Knowledge Base Error",
+                    format!("Failed to load knowledge folders: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading knowledge folders");
+            }
+        }
+    }
+
     async fn emit_cost_summary(self: &Arc<Self>) {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || store.compute_cost_summary()).await {
@@ -1189,32 +1284,58 @@ impl EngineState {
         });
     }
 
-    /// Loads the matching [`ProviderConfig`] and its [`SecretKey`] off-thread.
+    /// Re-applies persisted server-scoped `Always allow` keys onto connected MCP
+    /// servers, binding each grant to the live tool's `input_schema`.
+    fn sync_saved_always_allow_to_mcp(&self) {
+        let desired: Vec<String> = self
+            .saved_always_allow
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        for key in &desired {
+            if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+                let _ = self.mcp.set_always_allow(server_id, tool_name, true);
+            }
+        }
+    }
+
+    /// Loads the matching [`ProviderConfig`] (by explicit `provider_id` when given,
+    /// falling back to `provider_kind`) and its [`SecretKey`] off-thread.
     async fn resolve_provider_client(
         self: &Arc<Self>,
+        provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
     ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
         let store = Arc::clone(&self.store);
         let secrets = Arc::clone(&self.secrets);
         let (cfg, key) = tokio::task::spawn_blocking(move || {
             let configs = store.list_provider_configs()?;
-            let matching: Vec<ProviderConfig> = configs
-                .into_iter()
-                .filter(|c| c.kind == provider_kind)
-                .collect();
-            let cfg = matching
-                .iter()
-                .rev()
-                .find(|c| c.enabled && !c.base_url.trim().is_empty())
-                .or_else(|| {
-                    matching
-                        .iter()
-                        .rev()
-                        .find(|c| !c.base_url.trim().is_empty())
-                })
-                .or_else(|| matching.last())
-                .cloned()
-                .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+            let cfg = if let Some(pid) = provider_id {
+                configs.into_iter().find(|c| c.id == pid).ok_or_else(|| {
+                    shale_store::StoreError::NotFound {
+                        entity: "provider",
+                        id: pid.to_string(),
+                    }
+                })?
+            } else {
+                let matching: Vec<ProviderConfig> = configs
+                    .into_iter()
+                    .filter(|c| c.kind == provider_kind)
+                    .collect();
+                matching
+                    .iter()
+                    .rev()
+                    .find(|c| c.enabled && !c.base_url.trim().is_empty())
+                    .or_else(|| {
+                        matching
+                            .iter()
+                            .rev()
+                            .find(|c| !c.base_url.trim().is_empty())
+                    })
+                    .or_else(|| matching.last())
+                    .cloned()
+                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind))
+            };
 
             let mut key = secrets
                 .get(&cfg.keychain_account)
@@ -1222,12 +1343,8 @@ impl EngineState {
                 .flatten()
                 .filter(|k| !k.is_empty());
 
-            if key.is_none()
-                && let Some(env_var) = provider_kind.env_var_name()
-                && let Ok(raw) = std::env::var(env_var)
-                && !raw.trim().is_empty()
-            {
-                key = Some(SecretKey::new(raw));
+            if key.is_none() {
+                key = resolve_env_api_key(&cfg);
             }
             Ok::<_, shale_store::StoreError>((cfg, key))
         })
@@ -1237,6 +1354,53 @@ impl EngineState {
 
         let client = build_provider(&cfg, key).map_err(|e| e.to_string())?;
         Ok((cfg, client))
+    }
+}
+
+fn resolve_preset_for_config(cfg: &ProviderConfig) -> Option<shale_providers::ProviderPreset> {
+    if let Some(slug) = cfg.keychain_account.strip_prefix("provider:")
+        && let Some(preset) = find_provider_preset(slug)
+    {
+        return Some(preset);
+    }
+    find_provider_preset_by_url(&cfg.base_url).or_else(|| find_provider_preset(&cfg.display_name))
+}
+
+fn resolve_env_api_key(cfg: &ProviderConfig) -> Option<SecretKey> {
+    if let Some(env_var) = cfg.kind.env_var_name()
+        && let Some(key) = read_api_key_from_env(env_var)
+    {
+        return Some(key);
+    }
+    if let Some(preset) = resolve_preset_for_config(cfg)
+        && let Some(key) = preset.read_env_api_key()
+    {
+        return Some(key);
+    }
+    None
+}
+
+fn knowledge_folder_to_summary(f: shale_store::KnowledgeFolder) -> KnowledgeFolderSummary {
+    KnowledgeFolderSummary {
+        id: f.id,
+        name: f.name,
+        root_path: f.root_path,
+        enabled: f.enabled,
+        doc_count: f.doc_count,
+        chunk_count: f.chunk_count,
+        last_indexed_at: f.last_indexed_at,
+    }
+}
+
+fn cited_passage_to_citation(p: shale_store::CitedPassage) -> KnowledgeCitation {
+    KnowledgeCitation {
+        citation_index: p.citation_index,
+        folder_id: p.folder_id,
+        relative_path: p.relative_path,
+        start_line: p.start_line,
+        end_line: p.end_line,
+        excerpt: p.excerpt,
+        score: p.score,
     }
 }
 
@@ -1356,8 +1520,34 @@ async fn bootstrap(state: &Arc<EngineState>) {
         }
     }
 
-    // 2. Emit initial conversations (plus the first persisted tree if non-empty),
-    // presets, providers, built-in model catalog, and cost summary.
+    // 2. Load and emit persisted user preferences (`ui.preferences.v1`).
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+    })
+    .await
+    {
+        Ok(Ok(opt_prefs)) => {
+            let mut prefs = opt_prefs.unwrap_or_default();
+            prefs.sanitize();
+            if let Ok(mut saved) = state.saved_always_allow.lock() {
+                saved.clone_from(&prefs.always_allow_tools);
+            }
+            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to load AppPreferences during bootstrap; using defaults");
+            state.emit(CoreEvent::PreferencesLoaded {
+                preferences: AppPreferences::default(),
+            });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "blocking task panicked while loading AppPreferences");
+        }
+    }
+
+    // 3. Emit initial conversations (plus the first persisted tree if non-empty),
+    // presets, providers, knowledge folders, built-in model catalog, and cost summary.
     if let Some(first_conv_id) = state.emit_conversations_loaded().await {
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.load_tree(first_conv_id)).await {
@@ -1380,6 +1570,7 @@ async fn bootstrap(state: &Arc<EngineState>) {
     }
     state.emit_presets_updated().await;
     state.emit_providers_updated().await;
+    state.emit_knowledge_folders_updated().await;
 
     let initial_models: Vec<(ProviderKind, Vec<ModelInfo>)> = state
         .model_catalog
@@ -1387,10 +1578,14 @@ async fn bootstrap(state: &Arc<EngineState>) {
         .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
         .unwrap_or_default();
     for (provider, models) in initial_models {
-        state.emit(CoreEvent::ModelsUpdated { provider, models });
+        state.emit(CoreEvent::ModelsUpdated {
+            provider_id: None,
+            provider,
+            models,
+        });
     }
 
-    // 3. Spawn live MCP status/tool watcher, then register and connect persisted MCP servers.
+    // 4. Spawn live MCP status/tool watcher, then register and connect persisted MCP servers.
     {
         let watch_state = Arc::clone(state);
         let mut mcp_rx = watch_state.mcp.subscribe_changes();
@@ -1423,6 +1618,7 @@ async fn bootstrap(state: &Arc<EngineState>) {
                 for (server_id, err) in errors {
                     tracing::warn!(server_id = %server_id, error = %err, "MCP server failed to connect");
                 }
+                mcp_state.sync_saved_always_allow_to_mcp();
                 mcp_state.emit_mcp_snapshot();
             });
         }
@@ -1434,10 +1630,10 @@ async fn bootstrap(state: &Arc<EngineState>) {
         }
     }
 
-    // 4. Emit persisted cost analytics.
+    // 5. Emit persisted cost analytics.
     state.emit_cost_summary().await;
 
-    // 5. Emit any saved imported Zed themes.
+    // 6. Emit any saved imported Zed themes.
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(IMPORTED_THEMES_SETTING_KEY)
@@ -1456,7 +1652,8 @@ async fn bootstrap(state: &Arc<EngineState>) {
         }
     }
 
-    // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // Note: UpdateChecker is strictly manual/opt-in and is NEVER invoked during bootstrap.
     if state.config.auto_detect_local {
         let detect_state = Arc::clone(state);
         tokio::spawn(async move {
@@ -1472,6 +1669,7 @@ async fn bootstrap(state: &Arc<EngineState>) {
                     cat.insert(probe.kind, probe.models.clone());
                 }
                 detect_state.emit(CoreEvent::ModelsUpdated {
+                    provider_id: None,
                     provider: probe.kind,
                     models: probe.models.clone(),
                 });
@@ -1492,9 +1690,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             parent_id,
             content,
             attachments,
+            provider_id,
             provider,
             model_id,
             params,
+            use_knowledge,
         } => {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
@@ -1504,9 +1704,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     parent_id,
                     content,
                     attachments,
+                    provider_id,
                     provider,
                     model_id,
                     params,
+                    use_knowledge,
                 )
                 .await;
             });
@@ -1516,9 +1718,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             target_message_id,
             new_content,
             attachments,
+            provider_id,
             provider,
             model_id,
             params,
+            use_knowledge,
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
@@ -1529,9 +1733,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     target_message_id,
                     new_content,
                     attachments,
+                    provider_id,
                     provider,
                     model_id,
                     params,
+                    use_knowledge,
                 )
                 .await;
             });
@@ -1539,9 +1745,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::Regenerate {
             conversation_id,
             assistant_message_id,
+            provider_id,
             provider,
             model_id,
             params,
+            use_knowledge,
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
@@ -1550,9 +1758,11 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     &s,
                     conversation_id,
                     assistant_message_id,
+                    provider_id,
                     provider,
                     model_id,
                     params,
+                    use_knowledge,
                 )
                 .await;
             });
@@ -1643,6 +1853,33 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_pin_conversation(&s, conversation_id, pinned).await;
             });
         }
+        AppCommand::CreateFolder { name } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_create_folder(&s, name).await;
+            });
+        }
+        AppCommand::RenameFolder { folder_id, name } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_rename_folder(&s, folder_id, name).await;
+            });
+        }
+        AppCommand::DeleteFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_delete_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::MoveConversationToFolder {
+            conversation_id,
+            folder_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_move_conversation_to_folder(&s, conversation_id, folder_id).await;
+            });
+        }
         AppCommand::SwitchBranch {
             conversation_id,
             message_id,
@@ -1708,21 +1945,43 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 );
             }
         },
-        AppCommand::RefreshModels { provider } => {
+        AppCommand::SetToolAlwaysAllow {
+            server_id,
+            tool_name,
+            allowed,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+            });
+        }
+        AppCommand::RefreshModels {
+            provider_id,
+            provider,
+        } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                match s.resolve_provider_client(provider).await {
-                    Ok((_, client)) => match client.list_models().await {
+                match s.resolve_provider_client(provider_id, provider).await {
+                    Ok((cfg, client)) => match client.list_models().await {
                         Ok(models) => {
-                            if let Ok(mut cat) = s.model_catalog.lock() {
-                                cat.insert(provider, models.clone());
+                            if let Ok(mut by_id) = s.model_catalog_by_provider.lock() {
+                                by_id.insert(cfg.id, models.clone());
                             }
-                            s.emit(CoreEvent::ModelsUpdated { provider, models });
+                            if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
+                                && let Ok(mut cat) = s.model_catalog.lock()
+                            {
+                                cat.insert(cfg.kind, models.clone());
+                            }
+                            s.emit(CoreEvent::ModelsUpdated {
+                                provider_id: Some(cfg.id),
+                                provider: cfg.kind,
+                                models,
+                            });
                         }
                         Err(err) => {
                             s.notify(
                                 NotificationLevel::Warning,
-                                format!("{} Model Refresh Failed", provider.display_name()),
+                                format!("{} Model Refresh Failed", cfg.display_name),
                                 err.to_string(),
                             );
                         }
@@ -1743,20 +2002,37 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_save_provider_config(&s, config).await;
             });
         }
+        AppCommand::DeleteProviderConfig { provider_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_delete_provider_config(&s, provider_id).await;
+            });
+        }
+        AppCommand::InstallProviderPreset { preset_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_install_provider_preset(&s, preset_id).await;
+            });
+        }
         AppCommand::SaveApiKey {
+            provider_id,
             provider,
             account,
             api_key,
         } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Secrets, async move {
-                handle_save_api_key(&s, provider, account, api_key).await;
+                handle_save_api_key(&s, provider_id, provider, account, api_key).await;
             });
         }
-        AppCommand::DeleteApiKey { provider, account } => {
+        AppCommand::DeleteApiKey {
+            provider_id,
+            provider,
+            account,
+        } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Secrets, async move {
-                handle_delete_api_key(&s, provider, account).await;
+                handle_delete_api_key(&s, provider_id, provider, account).await;
             });
         }
         AppCommand::ExportConversation {
@@ -1775,6 +2051,60 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_import_chatgpt(&s, source_path).await;
             });
         }
+        AppCommand::ImportAuto { source_path } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_import_auto(&s, source_path).await;
+            });
+        }
+        AppCommand::ImportExternalConfig { source_path } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_import_external_config(&s, source_path).await;
+            });
+        }
+        AppCommand::DiscoverLocalRuntimes => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_discover_local_runtimes(&s).await;
+            });
+        }
+        AppCommand::AddKnowledgeFolder { path } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_add_knowledge_folder(&s, path).await;
+            });
+        }
+        AppCommand::RemoveKnowledgeFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_remove_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::ToggleKnowledgeFolder { folder_id, enabled } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_toggle_knowledge_folder(&s, folder_id, enabled).await;
+            });
+        }
+        AppCommand::ReindexKnowledgeFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_reindex_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::CheckForUpdates => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_check_for_updates(&s).await;
+            });
+        }
+        AppCommand::SavePreferences { preferences } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_save_preferences(&s, preferences).await;
+            });
+        }
         AppCommand::SelectPreset { preset_id } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Presets, async move {
@@ -1787,10 +2117,22 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_save_preset(&s, preset).await;
             });
         }
+        AppCommand::DeletePreset { preset_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_delete_preset(&s, preset_id).await;
+            });
+        }
         AppCommand::SaveMcpServer { config } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
                 handle_save_mcp_server(&s, config).await;
+            });
+        }
+        AppCommand::SetMcpServerEnabled { server_id, enabled } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_set_mcp_server_enabled(&s, server_id, enabled).await;
             });
         }
         AppCommand::DeleteMcpServer { server_id } => {
@@ -2098,8 +2440,17 @@ async fn handle_save_provider_config(state: &Arc<EngineState>, mut config: Provi
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let existing = store.list_provider_configs()?;
+        // Only coalesce onto a seeded singleton default row when the caller passed
+        // a freshly generated ProviderId with the built-in default display name and
+        // default keychain account; distinct presets/custom instances preserve their ID.
         if !existing.iter().any(|c| c.id == config.id)
-            && let Some(matched) = existing.iter().find(|c| c.kind == config.kind)
+            && config.display_name == config.kind.display_name()
+            && config.keychain_account == config.kind.default_keychain_account()
+            && let Some(matched) = existing.iter().find(|c| {
+                c.kind == config.kind
+                    && c.display_name == config.kind.display_name()
+                    && c.keychain_account == config.kind.default_keychain_account()
+            })
         {
             config.id = matched.id;
         }
@@ -2123,21 +2474,27 @@ async fn handle_save_provider_config(state: &Arc<EngineState>, mut config: Provi
 
 async fn handle_save_api_key(
     state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
     provider: ProviderKind,
     account: String,
     api_key: SecretKey,
 ) {
+    let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
-    match tokio::task::spawn_blocking(move || secrets.set(&account, &api_key)).await {
-        Ok(Ok(())) => {
+    match tokio::task::spawn_blocking(move || {
+        let (resolved_account, label) =
+            resolve_api_key_target(&store, provider_id, provider, account);
+        secrets.set(&resolved_account, &api_key)?;
+        Ok::<_, shale_core::CoreError>(label)
+    })
+    .await
+    {
+        Ok(Ok(label)) => {
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Success,
                 "API Key Saved",
-                format!(
-                    "Stored credential for {} in secret store.",
-                    provider.display_name()
-                ),
+                format!("Stored credential for {label} in secret store."),
             );
         }
         Ok(Err(err)) => {
@@ -2154,18 +2511,28 @@ async fn handle_save_api_key(
     }
 }
 
-async fn handle_delete_api_key(state: &Arc<EngineState>, provider: ProviderKind, account: String) {
+async fn handle_delete_api_key(
+    state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    account: String,
+) {
+    let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
-    match tokio::task::spawn_blocking(move || secrets.delete(&account)).await {
-        Ok(Ok(())) => {
+    match tokio::task::spawn_blocking(move || {
+        let (resolved_account, label) =
+            resolve_api_key_target(&store, provider_id, provider, account);
+        secrets.delete(&resolved_account)?;
+        Ok::<_, shale_core::CoreError>(label)
+    })
+    .await
+    {
+        Ok(Ok(label)) => {
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Info,
                 "API Key Removed",
-                format!(
-                    "Removed credential for {} from secret store.",
-                    provider.display_name()
-                ),
+                format!("Removed credential for {label} from secret store."),
             );
         }
         Ok(Err(err)) => {
@@ -2177,6 +2544,31 @@ async fn handle_delete_api_key(state: &Arc<EngineState>, provider: ProviderKind,
         }
         Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
     }
+}
+
+fn resolve_api_key_target(
+    store: &Store,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    account: String,
+) -> (String, String) {
+    if let Some(pid) = provider_id
+        && let Ok(configs) = store.list_provider_configs()
+        && let Some(cfg) = configs.into_iter().find(|c| c.id == pid)
+    {
+        let acct = if account.trim().is_empty() {
+            cfg.keychain_account
+        } else {
+            account
+        };
+        return (acct, cfg.display_name);
+    }
+    let acct = if account.trim().is_empty() {
+        provider.default_keychain_account().to_owned()
+    } else {
+        account
+    };
+    (acct, provider.display_name().to_owned())
 }
 
 async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -2199,6 +2591,7 @@ async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
     match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
         Ok(Ok(_)) => {
             state.mcp.remove_server(&server_id).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
         }
         Ok(Err(err)) => {
@@ -2293,9 +2686,11 @@ async fn handle_send_message(
     parent_id: Option<MessageId>,
     content: String,
     attachments: Vec<Attachment>,
+    provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
     params: ModelParams,
+    use_knowledge: bool,
 ) {
     state
         .cancel_and_drain_conversation_stream(
@@ -2405,9 +2800,11 @@ async fn handle_send_message(
         conversation_id,
         assistant_msg,
         history,
+        provider_id,
         provider,
         model_id,
         params,
+        use_knowledge,
     );
 
     if conversations_changed {
@@ -2422,9 +2819,11 @@ async fn handle_edit_and_branch(
     target_message_id: MessageId,
     new_content: String,
     attachments: Vec<Attachment>,
+    provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
     params: ModelParams,
+    use_knowledge: bool,
 ) {
     state
         .cancel_and_drain_conversation_stream(
@@ -2493,19 +2892,24 @@ async fn handle_edit_and_branch(
         conversation_id,
         assistant_msg,
         history,
+        provider_id,
         provider,
         model_id,
         params,
+        use_knowledge,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_regenerate(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     assistant_message_id: MessageId,
+    provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
     params: ModelParams,
+    use_knowledge: bool,
 ) {
     state
         .cancel_and_drain_conversation_stream(
@@ -2578,20 +2982,25 @@ async fn handle_regenerate(
         conversation_id,
         assistant_msg,
         history,
+        provider_id,
         provider,
         model_id,
         params,
+        use_knowledge,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_assistant_stream(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
     mut assistant_msg: Message,
     mut history: Vec<Message>,
+    provider_id: Option<ProviderId>,
     provider_kind: ProviderKind,
     model_id: String,
-    params: ModelParams,
+    mut params: ModelParams,
+    use_knowledge: bool,
 ) {
     let message_id = assistant_msg.id;
     let cancel = state.shutdown.child_token();
@@ -2635,8 +3044,11 @@ fn spawn_assistant_stream(
             return;
         }
 
-        let client = match state.resolve_provider_client(provider_kind).await {
-            Ok((_, c)) => c,
+        let (resolved_cfg, client) = match state
+            .resolve_provider_client(provider_id, provider_kind)
+            .await
+        {
+            Ok(pair) => pair,
             Err(err) => {
                 if cancel.is_cancelled() {
                     finalize_cancelled(
@@ -2663,6 +3075,63 @@ fn spawn_assistant_stream(
             }
         };
 
+        // Optional offline Local Knowledge RAG retrieval: search enabled folders,
+        // inject prompt-injection-hardened `<retrieved_document>` citations into
+        // the system prompt, and emit `KnowledgeCitationsLoaded`.
+        if use_knowledge
+            && let Some(query_text) = history
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map(|m| m.content.clone())
+            && !query_text.trim().is_empty()
+        {
+            let store = Arc::clone(&state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.query_knowledge(None, &query_text, DEFAULT_KNOWLEDGE_TOP_K)
+            })
+            .await
+            {
+                Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
+                    let cited_block =
+                        format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
+                    if !cited_block.is_empty() {
+                        match &mut params.system_prompt {
+                            Some(existing) if !existing.trim().is_empty() => {
+                                existing.push_str("\n\n");
+                                existing.push_str(&cited_block);
+                            }
+                            _ => {
+                                params.system_prompt = Some(cited_block);
+                            }
+                        }
+                    }
+                    if !suppress_events.load(Ordering::SeqCst)
+                        && !state.is_conversation_deleted(conversation_id)
+                    {
+                        let citations: Vec<KnowledgeCitation> = search_res
+                            .passages
+                            .into_iter()
+                            .map(cited_passage_to_citation)
+                            .collect();
+                        state.emit(CoreEvent::KnowledgeCitationsLoaded {
+                            conversation_id,
+                            message_id,
+                            citations,
+                        });
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "local knowledge RAG query failed; continuing without citations");
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "local knowledge RAG query task panicked");
+                }
+            }
+        }
+
+        let effective_provider_id = Some(resolved_cfg.id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -2731,7 +3200,7 @@ fn spawn_assistant_stream(
 
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
-                .with_pricing(state.cached_pricing(provider_kind, &model_id))
+                .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
                 .with_started_at(round_started);
             let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
@@ -3051,6 +3520,14 @@ fn spawn_assistant_stream(
                     .request_approval_for_conversation(conversation_id, record.clone())
                 {
                     Ok(tc_id) => {
+                        let auto_approved = state
+                            .mcp
+                            .gate()
+                            .get(tc_id)
+                            .is_some_and(|r| r.approval == ToolApprovalState::Approved);
+                        if auto_approved {
+                            record.approval = ToolApprovalState::Approved;
+                        }
                         let idx = assistant_msg.tool_calls.len();
                         assistant_msg.tool_calls.push(record.clone());
                         persist_tool_calls(
@@ -3062,7 +3539,12 @@ fn spawn_assistant_stream(
                             &persist_lock,
                         )
                         .await;
-                        state.record_tool_call_and_emit(conversation_id, message_id, record, true);
+                        state.record_tool_call_and_emit(
+                            conversation_id,
+                            message_id,
+                            record,
+                            !auto_approved,
+                        );
 
                         let completed = tokio::select! {
                             _ = cancel.cancelled() => {
@@ -3447,8 +3929,11 @@ async fn run_arena_column(
         return;
     }
 
-    let client = match state.resolve_provider_client(target.provider_kind).await {
-        Ok((_, c)) => c,
+    let (resolved_cfg, client) = match state
+        .resolve_provider_client(target.provider_id, target.provider_kind)
+        .await
+    {
+        Ok(pair) => pair,
         Err(err) => {
             let status = if cancel.is_cancelled() {
                 MessageStatus::Cancelled
@@ -3529,7 +4014,11 @@ async fn run_arena_column(
 
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(target.provider_kind, &target.model_id))
+        .with_pricing(state.cached_pricing(
+            Some(resolved_cfg.id),
+            target.provider_kind,
+            &target.model_id,
+        ))
         .with_started_at(started);
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
@@ -3828,9 +4317,11 @@ async fn handle_promote_quick_ask(
                     conv_id,
                     assistant_msg,
                     history,
+                    None,
                     provider,
                     model_id,
                     params,
+                    false,
                 );
             } else {
                 state.notify(
@@ -3855,34 +4346,122 @@ async fn handle_export_conversation(
 ) {
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
-    let dest = PathBuf::from(&destination_path);
+    let export_dir_override = state.config.export_dir_override.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut tree = store.load_tree(conversation_id)?;
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        let resolved = resolve_export_path(
+            &destination_path,
+            &tree.conversation().title,
+            format,
+            export_dir_override.as_deref(),
+        )?;
         let payload = match format {
             ExportFormat::Markdown => export_conversation_markdown(&tree),
             ExportFormat::Json => export_conversation_json(&tree)?,
         };
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, payload)?;
-        Ok::<_, shale_store::StoreError>(())
+        write_private_file_atomic(&resolved, payload.as_bytes())?;
+        Ok::<_, shale_store::StoreError>(resolved)
     })
     .await;
 
     match res {
-        Ok(Ok(())) => {
+        Ok(Ok(resolved)) => {
             state.notify(
                 NotificationLevel::Success,
                 "Export Complete",
-                format!("Exported conversation to {destination_path}"),
+                format!("Exported conversation to {}", resolved.display()),
             );
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "export task panicked"),
+    }
+}
+
+fn default_export_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    dirs::download_dir()
+        .or_else(dirs::document_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn sanitize_export_filename(title: &str, format: ExportFormat) -> String {
+    let ext = match format {
+        ExportFormat::Markdown => "md",
+        ExportFormat::Json => "json",
+    };
+    let mut slug = String::with_capacity(64);
+    let mut last_dash = false;
+    for ch in title.trim().chars() {
+        if slug.len() >= 60 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let stem = if trimmed.is_empty() {
+        "conversation"
+    } else {
+        trimmed
+    };
+    format!("{stem}.{ext}")
+}
+
+fn resolve_export_path(
+    raw_destination: &str,
+    conversation_title: &str,
+    format: ExportFormat,
+    override_dir: Option<&Path>,
+) -> shale_store::StoreResult<PathBuf> {
+    if raw_destination.contains('\0') {
+        return Err(shale_store::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export path must not contain NUL bytes",
+        )));
+    }
+    let trimmed = raw_destination.trim();
+    if trimmed.is_empty() {
+        let dir = default_export_dir(override_dir);
+        return Ok(dir.join(sanitize_export_filename(conversation_title, format)));
+    }
+
+    let raw = PathBuf::from(trimmed);
+    if raw.is_absolute() {
+        return Ok(raw);
+    }
+
+    // Resolve relative paths into a guaranteed-writable user directory (never a
+    // potentially read-only packaged bundle CWD like `/`), rejecting `..` traversal.
+    let mut safe_rel = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => safe_rel.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(shale_store::StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "relative export path must not contain parent directory traversal (`..`)",
+                )));
+            }
+        }
+    }
+
+    let base = default_export_dir(override_dir);
+    if safe_rel.as_os_str().is_empty() {
+        Ok(base.join(sanitize_export_filename(conversation_title, format)))
+    } else {
+        Ok(base.join(safe_rel))
     }
 }
 
@@ -3927,6 +4506,664 @@ async fn handle_import_chatgpt(state: &Arc<EngineState>, source_path: String) {
     }
 }
 
+async fn handle_import_auto(state: &Arc<EngineState>, source_path: String) {
+    let store = Arc::clone(&state.store);
+    let path = PathBuf::from(&source_path);
+    let res = tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(shale_store::StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to import symlink path: {}", path.display()),
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => return Err(shale_store::StoreError::Io(err)),
+        }
+        store.import_auto_path(&path, ImportOptions::default())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => {
+            let summary_text = report.summary();
+            let summary = ImportSummary {
+                format: report.format.display_name().to_owned(),
+                conversations_imported: report.conversations_imported,
+                messages_imported: report.messages_imported,
+                skipped: report.skipped,
+                warnings: report.warnings,
+            };
+            state.emit_conversations_loaded().await;
+            state.emit_cost_summary().await;
+            state.emit(CoreEvent::ImportCompleted { summary });
+            state.notify(NotificationLevel::Success, "Import Complete", summary_text);
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "import_auto task panicked"),
+    }
+}
+
+async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
+    let discovered = match &state.config.local_discovery_targets {
+        Some(targets) => {
+            match discover_local_runtimes_at(targets, DEFAULT_LOCAL_DISCOVERY_TIMEOUT).await {
+                Ok(list) => list,
+                Err(err) => {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        "Local Runtime Discovery Failed",
+                        err.to_string(),
+                    );
+                    state.emit(CoreEvent::LocalRuntimesDiscovered {
+                        runtimes: Vec::new(),
+                    });
+                    return;
+                }
+            }
+        }
+        None => discover_local_runtimes(DEFAULT_LOCAL_DISCOVERY_TIMEOUT).await,
+    };
+
+    let summaries: Vec<DiscoveredRuntimeSummary> = discovered
+        .into_iter()
+        .map(|rt| DiscoveredRuntimeSummary {
+            preset_id: rt.preset_id,
+            display_name: rt.display_name,
+            kind: rt.kind,
+            base_url: rt.base_url,
+            online: rt.online,
+            models: rt.models,
+            detected_server: rt.detected_server,
+        })
+        .collect();
+
+    for rt in &summaries {
+        if rt.online && !rt.models.is_empty() {
+            if let Ok(mut cat) = state.model_catalog.lock() {
+                cat.insert(rt.kind, rt.models.clone());
+            }
+            state.emit(CoreEvent::ModelsUpdated {
+                provider_id: None,
+                provider: rt.kind,
+                models: rt.models.clone(),
+            });
+        }
+    }
+
+    let count = summaries.len();
+    state.emit(CoreEvent::LocalRuntimesDiscovered {
+        runtimes: summaries,
+    });
+    state.notify(
+        NotificationLevel::Info,
+        "Local Runtime Scan Complete",
+        if count == 0 {
+            "No local inference runtimes detected on localhost.".to_owned()
+        } else {
+            format!(
+                "Detected {count} local inference runtime{}.",
+                if count == 1 { "" } else { "s" }
+            )
+        },
+    );
+}
+
+async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
+    let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let path_hint = source_path.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&source_path);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(shale_store::StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to read symlink config: {}", path.display()),
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(shale_store::StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("external config path is not a regular file: {}", path.display()),
+            )));
+        }
+
+        let file = std::fs::File::open(&path)?;
+        let mut buf = Vec::new();
+        let limit = (MAX_CONFIG_IMPORT_BYTES as u64).saturating_add(1);
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > MAX_CONFIG_IMPORT_BYTES {
+            return Err(shale_store::StoreError::Import(format!(
+                "external config file exceeds maximum allowed size of {MAX_CONFIG_IMPORT_BYTES} bytes"
+            )));
+        }
+        let json_str = String::from_utf8(buf).map_err(|_| {
+            shale_store::StoreError::Import("external config file is not valid UTF-8".into())
+        })?;
+
+        let imported = detect_and_import_external_config(Some(&path_hint), &json_str)
+            .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
+
+        let source_app = imported.source.display_name().to_owned();
+        let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
+
+        for srv in imported.mcp_servers {
+            let mut full_cfg = srv.to_mcp_server_config();
+            // Merge extracted secret env/headers transiently ONLY to hand them to
+            // `Store::upsert_mcp_server`, which writes all values exclusively into
+            // `SecretStore` and strips every secret from SQLite `transport_json`.
+            match &mut full_cfg.transport {
+                McpTransport::Stdio { env, .. } => {
+                    for (k, secret) in &srv.secret_env_vars {
+                        env.insert(k.clone(), secret.expose().to_owned());
+                    }
+                }
+                McpTransport::Http { headers, .. } => {
+                    for (k, secret) in &srv.secret_headers {
+                        headers.insert(k.clone(), secret.expose().to_owned());
+                    }
+                }
+            }
+            store.upsert_mcp_server(&full_cfg)?;
+            let rehydrated = store.get_mcp_server(&full_cfg.id)?;
+            rehydrated_servers.push(rehydrated);
+        }
+
+        let mut providers_imported = 0usize;
+        if !imported.provider_models.is_empty() {
+            let mut existing = store.list_provider_configs()?;
+            for pm in imported.provider_models {
+                let Some(mut pcfg) = pm.to_provider_config() else {
+                    continue;
+                };
+                if let Some(ref api_key) = pm.api_key
+                    && !api_key.is_empty()
+                {
+                    secrets.set(&pcfg.keychain_account, api_key)?;
+                }
+                if let Some(matched) = existing.iter().find(|c| {
+                    c.kind == pcfg.kind
+                        && c.base_url == pcfg.base_url
+                        && c.keychain_account == pcfg.keychain_account
+                }) {
+                    pcfg.id = matched.id;
+                } else {
+                    existing.push(pcfg.clone());
+                }
+                store.upsert_provider_config(&pcfg)?;
+                providers_imported += 1;
+            }
+        }
+
+        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
+            let mcp_servers_imported = rehydrated_servers.len();
+            for srv in rehydrated_servers {
+                state.mcp.upsert_server(srv).await;
+            }
+            if mcp_servers_imported > 0 {
+                state.emit_mcp_snapshot();
+            }
+            if providers_imported > 0 {
+                state.emit_providers_updated().await;
+            }
+            state.emit(CoreEvent::ExternalConfigImported {
+                source_app: source_app.clone(),
+                mcp_servers_imported,
+                providers_imported,
+            });
+            state.notify(
+                NotificationLevel::Success,
+                format!("Imported {source_app} Config"),
+                format!(
+                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                    if mcp_servers_imported == 1 { "" } else { "s" },
+                    if providers_imported == 1 { "" } else { "s" },
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "External Config Import Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "import_external_config task panicked"),
+    }
+}
+
+async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(shale_store::StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "knowledge folder path must not be empty",
+            )));
+        }
+        let canonical = std::fs::canonicalize(trimmed)?;
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let folder = match store
+            .list_knowledge_folders()?
+            .into_iter()
+            .find(|f| f.root_path == canonical_str)
+        {
+            Some(existing) => existing,
+            None => store.add_knowledge_folder("", &canonical)?,
+        };
+        let stats = store.index_knowledge_folder(&folder.id)?;
+        Ok::<_, shale_store::StoreError>((folder, stats))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((folder, stats))) => {
+            state.emit(CoreEvent::KnowledgeFolderIndexed {
+                folder_id: folder.id,
+                files_indexed: stats.files_indexed,
+                chunks_indexed: stats.chunks_written,
+                elapsed_ms: stats.elapsed_ms,
+            });
+            state.emit_knowledge_folders_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "Knowledge Folder Indexed",
+                format!(
+                    "Indexed {} ({} files, {} chunks in {} ms).",
+                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Knowledge Folder Error",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "add_knowledge_folder panicked"),
+    }
+}
+
+async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&folder_id)).await {
+        Ok(Ok(_)) => {
+            state.emit_knowledge_folders_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Knowledge Folder Error",
+                format!("Could not remove folder: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "remove_knowledge_folder panicked"),
+    }
+}
+
+async fn handle_toggle_knowledge_folder(
+    state: &Arc<EngineState>,
+    folder_id: String,
+    enabled: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.toggle_knowledge_folder(&folder_id, enabled))
+        .await
+    {
+        Ok(Ok(())) => {
+            state.emit_knowledge_folders_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Knowledge Folder Error",
+                format!("Could not update folder state: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "toggle_knowledge_folder panicked"),
+    }
+}
+
+async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
+    let store = Arc::clone(&state.store);
+    let fid = folder_id.clone();
+    match tokio::task::spawn_blocking(move || store.index_knowledge_folder(&fid)).await {
+        Ok(Ok(stats)) => {
+            state.emit(CoreEvent::KnowledgeFolderIndexed {
+                folder_id,
+                files_indexed: stats.files_indexed,
+                chunks_indexed: stats.chunks_written,
+                elapsed_ms: stats.elapsed_ms,
+            });
+            state.emit_knowledge_folders_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Reindex Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "reindex_knowledge_folder panicked"),
+    }
+}
+
+async fn handle_check_for_updates(state: &Arc<EngineState>) {
+    let checker_res = match &state.config.update_endpoint_override {
+        Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
+        None => UpdateChecker::new(),
+    };
+    let checker = match checker_res {
+        Ok(c) => c,
+        Err(err) => {
+            let message = err.to_string();
+            state.emit(CoreEvent::UpdateCheckCompleted {
+                status: UpdateCheckStatus::Error {
+                    message: message.clone(),
+                },
+            });
+            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+            return;
+        }
+    };
+
+    match checker.check_latest_release(APP_VERSION).await {
+        Ok(UpdateStatus::UpToDate) => {
+            state.emit(CoreEvent::UpdateCheckCompleted {
+                status: UpdateCheckStatus::UpToDate {
+                    current_version: APP_VERSION.to_owned(),
+                },
+            });
+            state.notify(
+                NotificationLevel::Success,
+                "Up to Date",
+                format!("Shale v{APP_VERSION} is the latest release."),
+            );
+        }
+        Ok(UpdateStatus::UpdateAvailable(info)) => {
+            let latest_version = info.version.to_string();
+            state.emit(CoreEvent::UpdateCheckCompleted {
+                status: UpdateCheckStatus::UpdateAvailable {
+                    current_version: APP_VERSION.to_owned(),
+                    latest_version: latest_version.clone(),
+                    tag: info.tag,
+                    release_url: info.release_url,
+                    release_notes: info.release_notes,
+                    asset_name: info.asset_name,
+                    asset_url: info.asset_url,
+                    expected_sha256: info.expected_sha256,
+                },
+            });
+            state.notify(
+                NotificationLevel::Info,
+                "Update Available",
+                format!("Shale v{latest_version} is available (installed: v{APP_VERSION})."),
+            );
+        }
+        Err(err) => {
+            let message = err.to_string();
+            state.emit(CoreEvent::UpdateCheckCompleted {
+                status: UpdateCheckStatus::Error {
+                    message: message.clone(),
+                },
+            });
+            state.notify(NotificationLevel::Warning, "Update Check Failed", message);
+        }
+    }
+}
+
+async fn handle_save_preferences(state: &Arc<EngineState>, mut preferences: AppPreferences) {
+    preferences.sanitize();
+    let store = Arc::clone(&state.store);
+    let to_save = preferences.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
+            state.emit(CoreEvent::PreferencesLoaded { preferences });
+        }
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist preferences", err);
+        }
+        Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
+    }
+}
+
+fn reconcile_mcp_always_allow_from_preferences(state: &EngineState, desired_keys: &[String]) {
+    let desired_set: HashSet<&str> = desired_keys.iter().map(String::as_str).collect();
+    if let Ok(mut saved) = state.saved_always_allow.lock() {
+        *saved = desired_keys.to_vec();
+    }
+    for active_key in state.mcp.always_allowed_canonical_keys() {
+        if !desired_set.contains(active_key.as_str())
+            && let Some((server_id, tool_name)) = parse_scoped_tool_key(&active_key)
+        {
+            state.mcp.revoke_always_allow(server_id, tool_name);
+        }
+    }
+    for key in desired_keys {
+        if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+            let _ = state.mcp.set_always_allow(server_id, tool_name, true);
+        }
+    }
+}
+
+async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
+    let changed = state
+        .saved_always_allow
+        .lock()
+        .map(|mut saved| {
+            let before = saved.len();
+            saved.retain(|key| parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid != server_id));
+            saved.len() != before
+        })
+        .unwrap_or(false);
+    if !changed {
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let sid = server_id.to_owned();
+    if let Ok(Ok(Some(prefs))) = tokio::task::spawn_blocking(move || {
+        let Some(mut prefs) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+        else {
+            return Ok::<_, shale_store::StoreError>(None);
+        };
+        let before = prefs.always_allow_tools.len();
+        prefs
+            .always_allow_tools
+            .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
+        if prefs.always_allow_tools.len() != before {
+            store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+            Ok(Some(prefs))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    {
+        state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+    }
+}
+
+async fn handle_set_tool_always_allow(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+) {
+    let canonical = scoped_tool_key(&server_id, &tool_name);
+    if parse_scoped_tool_key(&canonical).is_none() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Tool Scope",
+            "Always-allow permissions require a valid (server_id, tool_name) scope.",
+        );
+        return;
+    }
+
+    if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, allowed) {
+        state.notify(
+            NotificationLevel::Warning,
+            "Always-Allow Update Failed",
+            format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
+        );
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let key_clone = canonical.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut prefs = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+            .unwrap_or_default();
+        prefs.sanitize();
+        if allowed {
+            if !prefs.always_allow_tools.contains(&key_clone) {
+                prefs.always_allow_tools.push(key_clone);
+            }
+        } else {
+            prefs.always_allow_tools.retain(|k| k != &key_clone);
+        }
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+        Ok::<_, shale_store::StoreError>(prefs)
+    })
+    .await
+    {
+        Ok(Ok(prefs)) => {
+            if let Ok(mut saved) = state.saved_always_allow.lock() {
+                saved.clone_from(&prefs.always_allow_tools);
+            }
+            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+        }
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist always-allow preference", err);
+        }
+        Err(err) => tracing::error!(error = %err, "set_tool_always_allow panicked"),
+    }
+}
+
+async fn handle_create_folder(state: &Arc<EngineState>, name: String) {
+    let trimmed = name.trim().to_owned();
+    if trimmed.is_empty() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Folder Name",
+            "Folder name cannot be empty.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_folders()?;
+        let next_order = existing
+            .iter()
+            .map(|f| f.sort_order)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        let folder = Folder {
+            id: FolderId::new(),
+            name: trimmed,
+            sort_order: next_order,
+        };
+        store.create_folder(&folder)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Create Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "create_folder panicked"),
+    }
+}
+
+async fn handle_rename_folder(state: &Arc<EngineState>, folder_id: FolderId, name: String) {
+    let trimmed = name.trim().to_owned();
+    if trimmed.is_empty() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Folder Name",
+            "Folder name cannot be empty.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.rename_folder(folder_id, &trimmed)).await {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Rename Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "rename_folder panicked"),
+    }
+}
+
+async fn handle_delete_folder(state: &Arc<EngineState>, folder_id: FolderId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_folder(folder_id)).await {
+        Ok(Ok(_)) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete_folder panicked"),
+    }
+}
+
+async fn handle_move_conversation_to_folder(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    folder_id: Option<FolderId>,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.move_conversation_to_folder(conversation_id, folder_id)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Move Conversation Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "move_conversation_to_folder panicked"),
+    }
+}
+
 async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
@@ -3942,14 +5179,123 @@ async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     }
 }
 
+async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: PresetId) {
+    let store = Arc::clone(&state.store);
+    let target_str = preset_id.to_string();
+    match tokio::task::spawn_blocking(move || {
+        let deleted = store.delete_preset(preset_id)?;
+        if deleted
+            && store.get_setting(ACTIVE_PRESET_SETTING_KEY)?.as_deref() == Some(target_str.as_str())
+        {
+            store.delete_setting(ACTIVE_PRESET_SETTING_KEY)?;
+        }
+        Ok::<_, shale_store::StoreError>(deleted)
+    })
+    .await
+    {
+        Ok(Ok(_)) => state.emit_presets_updated().await,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Preset Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete preset panicked"),
+    }
+}
+
+async fn handle_delete_provider_config(state: &Arc<EngineState>, provider_id: ProviderId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_provider_config(provider_id)).await {
+        Ok(Ok(_)) => {
+            if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                by_id.remove(&provider_id);
+            }
+            state.emit_providers_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete provider config panicked"),
+    }
+}
+
+async fn handle_install_provider_preset(state: &Arc<EngineState>, preset_id: String) {
+    let Some(preset) = find_provider_preset(&preset_id) else {
+        state.notify(
+            NotificationLevel::Warning,
+            "Unknown Provider Preset",
+            format!("No built-in provider preset found for `{preset_id}`."),
+        );
+        return;
+    };
+
+    let mut cfg = preset.to_provider_config();
+    let preset_models = preset.default_models.clone();
+    let display_name = preset.display_name.clone();
+    let store = Arc::clone(&state.store);
+
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_provider_configs()?;
+        if let Some(matched) = existing
+            .iter()
+            .find(|c| c.kind == cfg.kind && c.keychain_account == cfg.keychain_account)
+        {
+            cfg.id = matched.id;
+        }
+        store.upsert_provider_config(&cfg)?;
+        Ok::<_, shale_store::StoreError>(cfg)
+    })
+    .await
+    {
+        Ok(Ok(saved_cfg)) => {
+            if !preset_models.is_empty() {
+                if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                    by_id.insert(saved_cfg.id, preset_models.clone());
+                }
+                state.emit(CoreEvent::ModelsUpdated {
+                    provider_id: Some(saved_cfg.id),
+                    provider: saved_cfg.kind,
+                    models: preset_models,
+                });
+            }
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "Provider Preset Installed",
+                format!("Installed {display_name} ({}).", saved_cfg.base_url),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Preset Install Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "install_provider_preset panicked"),
+    }
+}
+
 async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
     let store = Arc::clone(&state.store);
-    let cfg_for_store = config.clone();
-    match tokio::task::spawn_blocking(move || store.upsert_mcp_server(&cfg_for_store)).await {
-        Ok(Ok(())) => {
-            let server_id = config.id.clone();
-            let should_connect = config.enabled;
-            state.mcp.upsert_server(config).await;
+    let server_id = config.id.clone();
+    let cfg_for_store = config;
+    match tokio::task::spawn_blocking(move || {
+        store.upsert_mcp_server(&cfg_for_store)?;
+        store.get_mcp_server(&cfg_for_store.id)
+    })
+    .await
+    {
+        Ok(Ok(rehydrated)) => {
+            let should_connect = rehydrated.enabled;
+            state.mcp.upsert_server(rehydrated).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
 
             if should_connect {
@@ -3974,6 +5320,43 @@ async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfi
             );
         }
         Err(err) => tracing::error!(error = %err, "save mcp server panicked"),
+    }
+}
+
+async fn handle_set_mcp_server_enabled(state: &Arc<EngineState>, server_id: String, enabled: bool) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.set_mcp_server_enabled(&sid, enabled)).await {
+        Ok(Ok(rehydrated)) => {
+            if state.mcp.set_enabled(&server_id, enabled).await.is_err() {
+                state.mcp.upsert_server(rehydrated).await;
+            }
+            state.emit_mcp_snapshot();
+
+            if enabled {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    } else {
+                        s.sync_saved_always_allow_to_mcp();
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Toggle Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "set_mcp_server_enabled panicked"),
     }
 }
 
@@ -4047,5 +5430,80 @@ fn derive_conversation_title(content: &str) -> Option<String> {
         Some(format!("{head}..."))
     } else {
         Some(head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
+        // Match via `provider:<slug>` even when base_url is customized (e.g. proxy or loopback).
+        let groq_proxy = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "My Fast Gateway".into(),
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            enabled: true,
+            keychain_account: "provider:groq".into(),
+        };
+        let preset = resolve_preset_for_config(&groq_proxy).expect("match by keychain slug");
+        assert_eq!(preset.id, "groq");
+        assert_eq!(preset.api_key_env_hint, "GROQ_API_KEY");
+
+        // Match via base_url when keychain_account is custom.
+        let deepseek_by_url = ProviderConfig {
+            id: ProviderId::new(),
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Custom Label".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            enabled: true,
+            keychain_account: "custom:ds".into(),
+        };
+        let ds_preset = resolve_preset_for_config(&deepseek_by_url).expect("match by base_url");
+        assert_eq!(ds_preset.id, "deepseek");
+        assert_eq!(ds_preset.api_key_env_hint, "DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
+        let base = Path::new("/tmp/shale-exports-test");
+
+        let bare = resolve_export_path(
+            "conversation.md",
+            "My Chat",
+            ExportFormat::Markdown,
+            Some(base),
+        )
+        .expect("bare relative path resolves under base dir");
+        assert_eq!(bare, base.join("conversation.md"));
+
+        let synthesized = resolve_export_path(
+            "",
+            "Rust Async: Pin<T> & Unpin!",
+            ExportFormat::Json,
+            Some(base),
+        )
+        .expect("empty path synthesizes sanitized filename");
+        assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+
+        let abs = resolve_export_path(
+            "/tmp/custom-out.md",
+            "Ignored",
+            ExportFormat::Markdown,
+            Some(base),
+        )
+        .expect("absolute path preserved");
+        assert_eq!(abs, PathBuf::from("/tmp/custom-out.md"));
+
+        assert!(
+            resolve_export_path("../escape.md", "Title", ExportFormat::Markdown, Some(base))
+                .is_err()
+        );
+        assert!(
+            resolve_export_path("bad\0name.md", "Title", ExportFormat::Markdown, Some(base))
+                .is_err()
+        );
     }
 }

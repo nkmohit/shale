@@ -28,6 +28,7 @@ fn test_engine_config(stream_persist_interval: Duration) -> EngineConfig {
         max_tool_rounds: 5,
         coalesce_window: Duration::from_millis(8),
         rss_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
     }
 }
 
@@ -392,9 +393,11 @@ async fn mid_stream_conversation_switch_away_and_back_drops_zero_tokens() {
             parent_id: None,
             content: "Stream across switches".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send message");
 
@@ -580,9 +583,11 @@ async fn rapid_repeated_conversation_switching_under_continuous_stream_has_zero_
             parent_id: None,
             content: "Stream while switching rapidly".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send");
 
@@ -744,9 +749,11 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
             parent_id: None,
             content: "First prompt".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send 1");
 
@@ -779,9 +786,11 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
             parent_id: None,
             content: "Second prompt while first is streaming".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send 2");
 
@@ -847,9 +856,11 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
             target_message_id: u1_id,
             new_content: "Edited Branch B prompt".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("edit and branch");
 
@@ -905,9 +916,11 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
         .send(AppCommand::Regenerate {
             conversation_id: conv_id,
             assistant_message_id: m3_id,
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("regenerate");
 
@@ -1039,9 +1052,11 @@ async fn delete_conversation_mid_stream_drains_and_suppresses_post_delete_events
             parent_id: None,
             content: "Start streaming then delete me".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send");
 
@@ -1289,9 +1304,11 @@ async fn blocking_keychain_io_never_stalls_stop_generation_or_search() {
             parent_id: None,
             content: "Start slow stream".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send");
 
@@ -1310,6 +1327,7 @@ async fn blocking_keychain_io_never_stalls_stop_generation_or_search() {
     let entered_waiter = set_entered.notified();
     handle
         .send(AppCommand::SaveApiKey {
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             account: ProviderKind::OpenAiCompatible
                 .default_keychain_account()
@@ -1471,9 +1489,11 @@ async fn sqlite_persistence_errors_are_surfaced_instead_of_silently_swallowed() 
             parent_id: None,
             content: "Trigger stream persistence error".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .expect("send");
 
