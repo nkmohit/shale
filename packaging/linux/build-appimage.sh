@@ -13,6 +13,8 @@ set -euo pipefail
 #   APPIMAGETOOL_URL     Optional override download URL (requires explicit APPIMAGETOOL_SHA256).
 #   APPIMAGETOOL_SHA256  SHA-256 digest to verify the downloaded appimagetool binary
 #                        (defaults to the verified 1.9.1 release digest).
+#   THIRD_PARTY_LICENSES Path to the cargo-about notice file. Defaults to
+#                        THIRD_PARTY_LICENSES at the repository root.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -56,7 +58,59 @@ mkdir -p \
   "${APPDIR}/usr/lib" \
   "${APPDIR}/usr/share/applications" \
   "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+  "${APPDIR}/usr/share/licenses/bundled" \
   "${APPDIR}/usr/share/metainfo"
+
+NOTICES_FILE="${THIRD_PARTY_LICENSES:-${REPO_ROOT}/THIRD_PARTY_LICENSES}"
+if [ ! -s "${NOTICES_FILE}" ]; then
+  echo "error: THIRD_PARTY_LICENSES not found or empty at '${NOTICES_FILE}'" >&2
+  echo "hint: cargo about generate --locked --workspace --fail -o THIRD_PARTY_LICENSES packaging/licenses/about.hbs" >&2
+  exit 1
+fi
+if [ ! -s "${REPO_ROOT}/LICENSE" ]; then
+  echo "error: LICENSE not found at '${REPO_ROOT}/LICENSE'" >&2
+  exit 1
+fi
+install -m 0644 "${NOTICES_FILE}" "${APPDIR}/usr/share/licenses/THIRD_PARTY_LICENSES"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/LICENSE"
+
+# Copy the Debian/Ubuntu copyright file for a bundled shared library into
+# AppDir/usr/share/licenses/bundled. Fails the build when the notice is missing
+# so an AppImage cannot ship libxkbcommon (and the other bundled libs) without
+# their license text.
+copy_bundled_library_notice() {
+  local soname="$1"
+  local libpath="$2"
+  local dest_dir="$3"
+  local notice=""
+  local candidate real pkg
+
+  if ! command -v dpkg >/dev/null 2>&1; then
+    echo "error: bundled ${soname} requires dpkg to locate its copyright file" >&2
+    exit 1
+  fi
+
+  real="$(readlink -f "${libpath}" 2>/dev/null || true)"
+  for candidate in "${libpath}" "${real}"; do
+    if [ -z "${candidate}" ]; then
+      continue
+    fi
+    pkg="$(dpkg -S "${candidate}" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+    pkg="${pkg%%:*}"
+    if [ -n "${pkg}" ] && [ -s "/usr/share/doc/${pkg}/copyright" ]; then
+      notice="/usr/share/doc/${pkg}/copyright"
+      break
+    fi
+  done
+
+  if [ -z "${notice}" ]; then
+    echo "error: no license notice found for bundled library ${soname} (${libpath})" >&2
+    exit 1
+  fi
+
+  install -m 0644 "${notice}" "${dest_dir}/${soname}.copyright"
+  echo "Bundled license notice: ${soname} (${notice})"
+}
 
 install -m 0755 "${BINARY_PATH}" "${APPDIR}/usr/bin/shale"
 install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/shale.desktop"
@@ -112,6 +166,7 @@ if command -v ldd >/dev/null 2>&1; then
       if [[ "${soname}" == ${pattern} ]]; then
         cp -L "${libpath}" "${APPDIR}/usr/lib/${soname}"
         chmod 0644 "${APPDIR}/usr/lib/${soname}"
+        copy_bundled_library_notice "${soname}" "${libpath}" "${APPDIR}/usr/share/licenses/bundled"
         BUNDLED_COUNT=$((BUNDLED_COUNT + 1))
         echo "Bundled shared library: ${soname} (${libpath})"
         break

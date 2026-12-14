@@ -1,0 +1,26 @@
+Third-Party Licenses
+====================
+
+This notice lists crates linked into Shale and the license text that applies
+to each group. Shale itself is Apache-2.0; see the accompanying LICENSE file.
+
+Overview
+--------
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+License texts
+-------------
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}
+--------------------------------------------------------------------------------
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} <{{crate.repository}}>{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

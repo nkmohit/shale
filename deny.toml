@@ -1,0 +1,75 @@
+# Supply-chain policy for Shale.
+#
+# GPL, AGPL, and SSPL are rejected because cargo-deny denies every license that
+# is not listed in `licenses.allow`. That includes GPL-2.0, GPL-2.0-only,
+# GPL-2.0-or-later, GPL-3.0, GPL-3.0-only, GPL-3.0-or-later, AGPL-1.0,
+# AGPL-3.0, AGPL-3.0-only, AGPL-3.0-or-later, and SSPL-1.0. LGPL is also absent
+# from the allow list. MPL-2.0 stays allowed, matching CONTRIBUTING.md.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = [
+    # No patched chrono release exists. Moving call sites to jiff or time is a
+    # separate migration; this ignore is scoped to that advisory id.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no fixed release; jiff/time migration is out of scope for the supply-chain check.", expiry = "2027-06-14" },
+    # libsqlite3-sys 0.39 (rusqlite 0.41) bundles patched SQLite, but rusqlite
+    # 0.41 requires Rust 1.89, above this workspace's MSRV of 1.88.
+    { id = "RUSTSEC-2026-0459", reason = "Patched rusqlite 0.41 requires Rust 1.89, above the workspace MSRV of 1.88.", expiry = "2027-06-14" },
+]
+
+[licenses]
+# Dev-dependencies run in CI; copyleft is not allowed there either.
+include-dev = true
+include-build = true
+confidence-threshold = 0.8
+# Keep the permitted set stable even when a license is not in the graph yet.
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "Unlicense",
+    "0BSD",
+    "OpenSSL",
+    "CDLA-Permissive-2.0",
+    "NCSA",
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+# Path-only workspace crates are reported as wildcards. They are not semver
+# `*` requirements, so wildcard lint stays at the cargo-deny default.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/longbridge/gpui-kit"]

@@ -7,3 +7,4 @@
 *.profraw
 *.swp
 .env
+/THIRD_PARTY_LICENSES
