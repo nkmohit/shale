@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
-use crate::proxy_dns::{DnsProxyGuard, ProxyCheck, SystemProxySnapshot};
+use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEvent};
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -529,11 +529,12 @@ impl HttpTransport {
         })
     }
 
-    async fn ensure_target_resolved(&self) -> McpResult<()> {
-        self.guard
-            .preflight(&self.url)
-            .await
-            .map_err(McpError::Http)
+    async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
+        match self.guard.preflight(&self.url, timeout).await {
+            Ok(()) => Ok(()),
+            Err(PreflightError::TimedOut { .. }) => Err(McpError::Timeout(timeout)),
+            Err(err) => Err(McpError::Http(err.to_string())),
+        }
     }
 
     /// Current `Mcp-Session-Id`, if the server issued one.
@@ -606,7 +607,8 @@ impl HttpTransport {
         with_session: bool,
         timeout: Option<Duration>,
     ) -> McpResult<Response> {
-        self.ensure_target_resolved().await?;
+        self.ensure_target_resolved(timeout.unwrap_or(CONNECT_TIMEOUT))
+            .await?;
         let had_session = with_session && lock(&self.state).session_id.is_some();
         let response = self
             .post_builder(body, with_session, timeout)
@@ -861,7 +863,7 @@ impl Transport for HttpTransport {
         if session.is_none() {
             return;
         }
-        if let Err(err) = self.ensure_target_resolved().await {
+        if let Err(err) = self.ensure_target_resolved(DELETE_TIMEOUT).await {
             tracing::debug!(error = %err, "mcp session DELETE blocked by DNS policy");
             let _ = self
                 .events

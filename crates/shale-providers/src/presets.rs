@@ -24,7 +24,9 @@ use url::Url;
 
 use crate::catalog::local_model;
 use crate::error::ProviderError;
-use crate::http::{HostClass, build_client, join_url, read_body_capped, validate_base_url};
+use crate::http::{
+    HardenedClient, HostClass, build_client, join_url, read_body_capped, validate_base_url,
+};
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 
 /// Upper bound on any local discovery probe timeout so callers cannot hang.
@@ -2015,7 +2017,7 @@ pub async fn discover_local_runtimes_at(
 }
 
 async fn probe_runtime(
-    client: &reqwest::Client,
+    client: &HardenedClient,
     target: &LocalRuntimeTarget,
     base_url: String,
 ) -> Option<DiscoveredLocalRuntime> {
@@ -2027,7 +2029,7 @@ async fn probe_runtime(
 }
 
 async fn probe_ollama_runtime(
-    client: &reqwest::Client,
+    client: &HardenedClient,
     target: &LocalRuntimeTarget,
     base_url: String,
 ) -> Option<DiscoveredLocalRuntime> {
@@ -2054,7 +2056,7 @@ async fn probe_ollama_runtime(
 }
 
 async fn probe_openai_runtime(
-    client: &reqwest::Client,
+    client: &HardenedClient,
     target: &LocalRuntimeTarget,
     base_url: String,
 ) -> Option<DiscoveredLocalRuntime> {
@@ -2086,7 +2088,7 @@ async fn probe_openai_runtime(
 }
 
 async fn probe_koboldcpp_runtime(
-    client: &reqwest::Client,
+    client: &HardenedClient,
     target: &LocalRuntimeTarget,
     base_url: String,
 ) -> Option<DiscoveredLocalRuntime> {

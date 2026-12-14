@@ -32,8 +32,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::http::{
-    DnsPolicy, HardenedClient, ProxyMode, build_hardened_client, is_blocked_ip, is_loopback_ip,
-    is_private_ip,
+    DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client, is_blocked_ip,
+    is_loopback_ip, is_private_ip,
 };
 
 /// Default GitHub Releases API endpoint for Shale stable releases.
@@ -1290,22 +1290,21 @@ impl UpdateChecker {
         for hop in 0..=max_redirects {
             visited.push(current.clone());
 
-            let parsed = Url::parse(&current)
+            Url::parse(&current)
                 .map_err(|err| UpdateError::InvalidUrl(format!("invalid request URL: {err}")))?;
-            self.client
-                .preflight(&parsed)
-                .await
-                .map_err(UpdateError::Network)?;
             let mut req = self.client.get(&current);
             if github_api {
                 req = req
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28");
             }
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| UpdateError::Network(format_reqwest_error(e)))?;
+            // `send` preflights this hop, including each followed redirect.
+            let mut resp = req.send().await.map_err(|err| match err {
+                HttpSendError::Preflight(preflight) => UpdateError::Network(preflight.to_string()),
+                HttpSendError::Transport(transport) => {
+                    UpdateError::Network(format_reqwest_error(transport))
+                }
+            })?;
 
             let status = resp.status();
             if is_redirect_status(status) && max_redirects > 0 {

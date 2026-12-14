@@ -12,8 +12,8 @@ use shale_core::provider::{ModelInfo, ProviderKind};
 
 use crate::catalog::local_model;
 use crate::http::{
-    DnsPolicy, HostClass, MAX_JSON_BODY_BYTES, build_client, join_url, read_body_capped,
-    validate_base_url,
+    DnsPolicy, HardenedClient, HostClass, HttpSendError, MAX_JSON_BODY_BYTES, build_client,
+    join_url, read_body_capped, validate_base_url,
 };
 
 /// Default timeout for local server discovery probes.
@@ -79,6 +79,13 @@ pub async fn detect_local_servers_at(
     LocalDetectionReport { ollama, lm_studio }
 }
 
+fn probe_error(err: HttpSendError) -> String {
+    match err {
+        HttpSendError::Preflight(err) => err.to_string(),
+        HttpSendError::Transport(err) => err.without_url().to_string(),
+    }
+}
+
 fn offline(kind: ProviderKind, base_url: &str) -> LocalServerProbe {
     LocalServerProbe {
         kind,
@@ -99,7 +106,7 @@ fn is_valid_local_probe_base(kind: ProviderKind, base_url: &str) -> bool {
     )
 }
 
-async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> LocalServerProbe {
+async fn probe_ollama(client: &HardenedClient, base_url: &str) -> LocalServerProbe {
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     if !is_valid_local_probe_base(ProviderKind::Ollama, base_url) {
         tracing::debug!("ollama probe rejected non-local or blocked base URL");
@@ -112,8 +119,8 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> LocalServerPr
             tracing::debug!(status = %r.status(), "ollama probe returned non-2xx");
             return offline(ProviderKind::Ollama, root);
         }
-        Err(e) => {
-            tracing::debug!(error = %e.without_url(), "ollama offline");
+        Err(err) => {
+            tracing::debug!(error = %probe_error(err), "ollama offline");
             return offline(ProviderKind::Ollama, root);
         }
     };
@@ -131,7 +138,7 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> LocalServerPr
     }
 }
 
-async fn probe_lm_studio(client: &reqwest::Client, base_url: &str) -> LocalServerProbe {
+async fn probe_lm_studio(client: &HardenedClient, base_url: &str) -> LocalServerProbe {
     let normalized = base_url.trim_end_matches('/');
     if !is_valid_local_probe_base(ProviderKind::LmStudio, base_url) {
         tracing::debug!("lm studio probe rejected non-local or blocked base URL");
@@ -148,8 +155,8 @@ async fn probe_lm_studio(client: &reqwest::Client, base_url: &str) -> LocalServe
             tracing::debug!(status = %r.status(), "lm studio probe returned non-2xx");
             return offline(ProviderKind::LmStudio, normalized);
         }
-        Err(e) => {
-            tracing::debug!(error = %e.without_url(), "lm studio offline");
+        Err(err) => {
+            tracing::debug!(error = %probe_error(err), "lm studio offline");
             return offline(ProviderKind::LmStudio, normalized);
         }
     };

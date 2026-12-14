@@ -775,6 +775,88 @@ async fn proxied_clients_validate_target_dns_before_connecting() {
     upd_handle.abort();
 }
 
+#[tokio::test]
+async fn proxied_updater_preflights_each_redirect_hop_before_connect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect proxy");
+    let port = listener.local_addr().expect("proxy addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_task = Arc::clone(&accepts);
+    let proxy = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                    if buf.len() > 8192 {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let body = if head.contains("/SHA256SUMS.txt") {
+                    String::new()
+                } else {
+                    r#"{"tag_name":"v9.9.9","html_url":"https://github.com/nkmohit/shale/releases/tag/v9.9.9","body":"","draft":false,"prerelease":false,"assets":[{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:9/SHA256SUMS.txt"}]}"#.to_owned()
+                };
+                let response = if head.contains("/SHA256SUMS.txt") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/shale/SHA256SUMS.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let (resolver, calls) =
+        StaticResolver::pair(vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]);
+    let checker = UpdateChecker::with_endpoint_resolver_and_proxy(
+        "http://127.0.0.1:9/latest",
+        resolver,
+        &format!("http://127.0.0.1:{port}"),
+    )
+    .expect("construct proxied updater");
+    let err = checker
+        .check_latest_release("0.1.0")
+        .await
+        .expect_err("redirect hop must be blocked");
+    assert!(
+        matches!(err, UpdateError::Network(ref msg) if msg.contains("blocked by SSRF policy")),
+        "expected SSRF error on the redirect hop, got {err:?}"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "redirect hop was not resolved"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "blocked redirect hop opened another proxy connection"
+    );
+    proxy.abort();
+}
+
 // ---------------------------------------------------------------------------
 // 3. Issue #53: Gemini 3 fallback tool-result prompt-injection framing
 // ---------------------------------------------------------------------------

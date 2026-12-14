@@ -442,12 +442,8 @@ impl LlmProvider for AnthropicProvider {
                 ),
                 None => format!("{}?limit=1000", join_url(&self.base_url.url, "models")),
             };
-            let json = match get_json(
-                &self.meta_client,
-                || self.meta_client.get(&url).headers(headers.clone()),
-                &ctx,
-            )
-            .await
+            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+                .await
             {
                 Ok(v) => v,
                 Err(e) => {
@@ -516,7 +512,6 @@ impl LlmProvider for AnthropicProvider {
             let sent_top_p = body.get("top_p").is_some();
 
             match send_request(
-                &self.stream_client,
                 || {
                     self.stream_client
                         .post(&url)
@@ -589,13 +584,7 @@ impl LlmProvider for AnthropicProvider {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        match get_json(
-            &self.meta_client,
-            || self.meta_client.get(&url).headers(headers.clone()),
-            &ctx,
-        )
-        .await
-        {
+        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),

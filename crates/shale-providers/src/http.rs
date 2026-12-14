@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{ProviderError, from_reqwest, redact, status_error};
-use crate::proxy_dns::{DnsProxyGuard, ProxyCheck, SystemProxySnapshot};
+use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::sse::{SseEvent, SseParser};
 use crate::traits::{PartStream, StreamPart};
 
@@ -466,36 +466,106 @@ impl ProxyMode {
 }
 
 /// Reqwest client plus the guard that validates proxied target hostnames.
+///
+/// Requests are sent through [`HardenedClient::get`] / [`HardenedClient::post`]
+/// and [`HardenedRequest::send`], which always preflight. The inner client is
+/// not exposed, so a caller cannot `get(url).send()` on a raw reqwest client
+/// and skip the check.
 #[derive(Clone)]
 pub(crate) struct HardenedClient {
     client: reqwest::Client,
     guard: DnsProxyGuard,
+    /// Bounds proxied target DNS. Total request timeout when the client has
+    /// one, otherwise the connect timeout.
+    dns_timeout: Duration,
 }
 
 impl std::fmt::Debug for HardenedClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HardenedClient")
             .field("guard", &self.guard)
+            .field("dns_timeout", &self.dns_timeout)
             .finish_non_exhaustive()
     }
 }
 
-impl std::ops::Deref for HardenedClient {
-    type Target = reqwest::Client;
+/// Failure while building or sending a [`HardenedRequest`].
+#[derive(Debug)]
+pub(crate) enum HttpSendError {
+    /// Target DNS was rejected or timed out before a socket was opened.
+    Preflight(PreflightError),
+    /// The request could not be built or the transport failed.
+    Transport(reqwest::Error),
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.client
+/// Request builder that preflights the target before `send`.
+pub(crate) struct HardenedRequest {
+    client: HardenedClient,
+    builder: reqwest::RequestBuilder,
+}
+
+impl HardenedRequest {
+    pub(crate) fn headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
+        self.builder = self.builder.headers(headers);
+        self
+    }
+
+    pub(crate) fn header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.builder = self.builder.header(name, value);
+        self
+    }
+
+    pub(crate) fn json<T: serde::Serialize + ?Sized>(mut self, body: &T) -> Self {
+        self.builder = self.builder.json(body);
+        self
+    }
+
+    /// Builds the request, validates a proxied target, then sends it.
+    ///
+    /// # Errors
+    /// Returns [`HttpSendError::Preflight`] when DNS policy rejects the target
+    /// or the lookup exceeds the client timeout, and
+    /// [`HttpSendError::Transport`] when reqwest fails.
+    pub(crate) async fn send(self) -> Result<reqwest::Response, HttpSendError> {
+        let request = self.builder.build().map_err(HttpSendError::Transport)?;
+        self.client.execute(request).await
     }
 }
 
 impl HardenedClient {
+    /// Starts a GET that preflights on [`HardenedRequest::send`].
+    pub(crate) fn get(&self, url: impl reqwest::IntoUrl) -> HardenedRequest {
+        HardenedRequest {
+            client: self.clone(),
+            builder: self.client.get(url),
+        }
+    }
+
+    /// Starts a POST that preflights on [`HardenedRequest::send`].
+    pub(crate) fn post(&self, url: impl reqwest::IntoUrl) -> HardenedRequest {
+        HardenedRequest {
+            client: self.clone(),
+            builder: self.client.post(url),
+        }
+    }
+
     /// Validates `url` when a proxy would resolve it instead of this client.
     ///
     /// # Errors
-    /// Returns the validating resolver's error text. Direct connections return
-    /// `Ok` and stay pinned by connect-time DNS.
-    pub(crate) async fn preflight(&self, url: &Url) -> Result<(), String> {
-        self.guard.preflight(url).await
+    /// Returns the validating resolver's error. Direct connections return `Ok`
+    /// and stay pinned by connect-time DNS.
+    pub(crate) async fn preflight(&self, url: &Url) -> Result<(), PreflightError> {
+        self.guard.preflight(url, self.dns_timeout).await
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, HttpSendError> {
+        self.preflight(request.url())
+            .await
+            .map_err(HttpSendError::Preflight)?;
+        self.client
+            .execute(request)
+            .await
+            .map_err(HttpSendError::Transport)
     }
 }
 
@@ -593,6 +663,7 @@ pub(crate) fn build_hardened_client(
     Ok(HardenedClient {
         client,
         guard: DnsProxyGuard::new(validating, check),
+        dns_timeout: total_timeout.unwrap_or(connect_timeout),
     })
 }
 
@@ -997,33 +1068,29 @@ pub(crate) struct ReqCtx<'a> {
 /// otherwise applies bounded exponential backoff with jitter. Both error-body
 /// reads and retry sleeps respect `cancel`.
 pub(crate) async fn send_request<F>(
-    client: &HardenedClient,
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, ProviderError>
 where
-    F: Fn() -> reqwest::RequestBuilder,
+    F: Fn() -> HardenedRequest,
 {
     let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
     let mut attempt: u32 = 0;
     loop {
-        let request = make()
-            .build()
-            .map_err(|err| from_reqwest(err, ctx.label, ctx.secret))?;
-        let preflight = client.preflight(request.url());
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = preflight => result.map_err(|msg| {
-                ProviderError::Network(format!("{}: {msg}", ctx.label))
-            })?,
-        }
-        let fut = client.execute(request);
+        let fut = make().send();
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            r = fut => r.map_err(|e| from_reqwest(e, ctx.label, ctx.secret))?,
+            result = fut => match result {
+                Ok(resp) => resp,
+                Err(HttpSendError::Preflight(err)) => {
+                    return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
+                }
+                Err(HttpSendError::Transport(err)) => {
+                    return Err(from_reqwest(err, ctx.label, ctx.secret));
+                }
+            },
         };
         let status = resp.status();
         if status.is_success() {
@@ -1077,15 +1144,14 @@ where
 /// Performs a GET and strictly reads and parses a capped JSON body, with status
 /// mapping and network-error propagation.
 pub(crate) async fn get_json<F>(
-    client: &HardenedClient,
     make: F,
     ctx: &ReqCtx<'_>,
 ) -> Result<serde_json::Value, ProviderError>
 where
-    F: Fn() -> reqwest::RequestBuilder,
+    F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
-    let resp = send_request(client, make, ctx, &cancel).await?;
+    let resp = send_request(make, ctx, &cancel).await?;
     let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
     serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
@@ -1750,7 +1816,7 @@ mod tests {
         let url = Url::parse("https://rebind.example.com/v1").expect("url");
         let err = client.preflight(&url).await.expect_err("metadata IP");
         assert!(
-            err.contains("blocked by SSRF policy"),
+            err.to_string().contains("blocked by SSRF policy"),
             "unexpected preflight error: {err}"
         );
         assert!(calls.load(Ordering::SeqCst) >= 1);
@@ -1775,5 +1841,40 @@ mod tests {
             .await
             .expect("direct skips preflight");
         assert_eq!(quiet.load(Ordering::SeqCst), 0);
+    }
+
+    struct HangResolver;
+
+    impl Resolve for HangResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            Box::pin(async { std::future::pending().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_uses_the_client_timeout_when_dns_stalls() {
+        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
+            "",
+            "http://127.0.0.1:9",
+            "",
+            "",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_millis(40)),
+            Duration::from_millis(40),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(HangResolver)),
+        )
+        .expect("client");
+        let url = Url::parse("https://rebind.example.com/v1").expect("url");
+        let started = tokio::time::Instant::now();
+        let err = client.preflight(&url).await.expect_err("stalled DNS");
+        assert!(
+            matches!(err, crate::proxy_dns::PreflightError::TimedOut { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

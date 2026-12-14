@@ -415,7 +415,6 @@ impl LlmProvider for OpenAiProvider {
         if self.kind == ProviderKind::Ollama {
             let tags_url = join_url(&self.ollama_root(), "api/tags");
             if let Ok(json) = get_json(
-                &self.meta_client,
                 || self.meta_client.get(&tags_url).headers(headers.clone()),
                 &ctx,
             )
@@ -426,12 +425,7 @@ impl LlmProvider for OpenAiProvider {
         }
 
         let url = join_url(&self.api_base(), "models");
-        let json = get_json(
-            &self.meta_client,
-            || self.meta_client.get(&url).headers(headers.clone()),
-            &ctx,
-        )
-        .await?;
+        let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
         Ok(match self.kind {
             ProviderKind::OpenAi => parse_openai_models(&json),
             ProviderKind::OpenRouter => parse_openrouter_models(&json),
@@ -463,7 +457,6 @@ impl LlmProvider for OpenAiProvider {
             let sent_top_p = body.get("top_p").is_some();
 
             match send_request(
-                &self.stream_client,
                 || {
                     self.stream_client
                         .post(&url)
