@@ -234,6 +234,14 @@ fn mcp_approve_and_deny_emit_typed_commands(cx: &mut TestAppContext) {
 }
 
 fn pending_approval_state(arguments: serde_json::Value) -> shale_ui::ShaleUiState {
+    pending_approval_named("shell", "run_command", arguments)
+}
+
+fn pending_approval_named(
+    server_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> shale_ui::ShaleUiState {
     let mut state = shale_ui::ShaleUiState::default();
     let conv = Conversation::new("Tool approval");
     let conv_id = conv.id;
@@ -246,7 +254,7 @@ fn pending_approval_state(arguments: serde_json::Value) -> shale_ui::ShaleUiStat
         "Waiting for approval before running the tool.",
         MessageStatus::Complete,
     );
-    msg.tool_calls = vec![ToolCallRecord::pending("shell", "run_command", arguments)];
+    msg.tool_calls = vec![ToolCallRecord::pending(server_id, tool_name, arguments)];
     tree.insert_message(msg).expect("insert tool message");
     state.active_tree = Some(tree);
     state
@@ -299,12 +307,13 @@ fn approval_card_shows_padded_tail_and_bidi_chips(cx: &mut TestAppContext) {
         scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         window.render_frame(cx);
         let label = approval_args_label(window);
+        let flat: String = label.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(
-            label.contains(tail),
+            flat.contains(tail),
             "preview must keep the tail, got {label}"
         );
         assert!(
-            !label.contains(middle),
+            !flat.contains(middle),
             "omitted middle must not look like the full payload"
         );
         assert!(label.contains("more chars"));
@@ -320,6 +329,107 @@ fn approval_card_shows_padded_tail_and_bidi_chips(cx: &mut TestAppContext) {
         );
         assert!(expanded_flat.contains(tail));
         assert!(window.try_find("mcp-args-truncated").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn approval_card_review_regressions(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, pending_approval_state(json!({"a": 1, "b": "v"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let label = approval_args_label(window);
+        assert!(
+            label.contains("\"a\": 1,"),
+            "the comma stays on the value, got {label}"
+        );
+        assert!(window.try_find("mcp-args-copy").is_some());
+        window.click("mcp-args-copy", cx);
+    })
+    .unwrap();
+
+    let (handle, view, _) = mount_window(
+        cx,
+        pending_approval_state(json!({"a\":   b": "v", "items": ["foo\":   bar"]})),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let label = approval_args_label(window);
+        assert!(
+            label.contains("a\\\":   b"),
+            "spaces after an escaped quote in a key must survive, got {label}"
+        );
+        assert!(
+            label.contains("foo\\\":   bar"),
+            "spaces after an escaped quote in an array string must survive, got {label}"
+        );
+    })
+    .unwrap();
+
+    let (handle, view, _) = mount_window(
+        cx,
+        pending_approval_state(
+            json!({"note": "more chars not shown", "content": "hello\nworld\t!"}),
+        ),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let label = approval_args_label(window);
+        assert!(label.contains("more chars not shown"));
+        assert!(label.contains("hello\\nworld\\t!"));
+        assert!(
+            window.try_find("mcp-args-hidden-revealed").is_none(),
+            "ordinary newlines and tabs must not raise the hidden-scalar banner"
+        );
+        assert!(
+            window.try_find("mcp-args-truncated").is_none(),
+            "argument text must not be treated as the omission marker"
+        );
+    })
+    .unwrap();
+
+    let (handle, view, _) = mount_window(
+        cx,
+        pending_approval_state(json!({"content": format!("a{}b", '\r')})),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let label = approval_args_label(window);
+        assert!(label.contains("⟨U+000D⟩"));
+        assert!(window.try_find("mcp-args-hidden-revealed").is_some());
+    })
+    .unwrap();
+
+    let (handle, view, _) = mount_window(
+        cx,
+        pending_approval_named(
+            "shell",
+            &format!("run{}cmd", '\u{202E}'),
+            json!({"path": "a"}),
+        ),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let name = window
+            .find("mcp-tool-name")
+            .label()
+            .expect("tool name is exposed to the accessibility tree")
+            .to_string();
+        assert!(
+            name.contains("run⟨U+202E⟩cmd"),
+            "bidi in the tool name must be a chip, got {name}"
+        );
+        assert!(!name.contains('\u{202E}'));
     })
     .unwrap();
 }
