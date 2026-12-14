@@ -112,7 +112,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 ## Core Capabilities
 
 - **GPU-Native 120 FPS Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms frame-coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
-- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘5` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search (`⌘⇧F` / `Ctrl+Shift+F`), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
+- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘5` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
 - **Non-Destructive Branching & Visual Branch Map**: Edit any user prompt or regenerate any assistant response to create a sibling branch (`< 2/3 >`), inspect every fork in the right-hand Branch Tree Map, and switch branches in microseconds (`O(depth)`).
 - **4-Model Side-by-Side Arena with Live Winner Badges & Myers Diff**: Send a single prompt to up to 4 models simultaneously, compare TTFT, throughput, and estimated USD cost with live `Fastest TTFT`, `Highest tok/s`, and `Lowest Cost` badges, toggle line-level **Myers `Diff vs Winner`** across columns, sync scroll, and promote the winning response into a full chat thread.
 - **29 Provider Presets & 8 Local Runtime Auto-Discovery**: Native OpenAI, Anthropic, Google Gemini, OpenRouter, and OpenAI-compatible wire adapters plus **29 curated provider presets** (Groq, DeepSeek, Together AI, Mistral, Perplexity, xAI, Fireworks, Cerebras, SambaNova, Cohere, GitHub Models, Hugging Face, NVIDIA NIM, Hyperbolic, Nebius, SiliconFlow, Novita, LiteLLM, Azure OpenAI, Vercel AI Gateway, Cloudflare AI Gateway, and 8 local runtimes) with strict loopback auto-discovery for **Ollama, LM Studio, llama.cpp server, vLLM, Jan, LocalAI, MLX LM Server, and KoboldCpp** — supporting multi-instance installs, streaming reasoning replay, vision attachments, and connect-time DNS SSRF/redirect hardening.
@@ -132,7 +132,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 | --- | --- | --- |
 | Command Palette | `⌘K` | `Ctrl+K` |
 | Keyboard Cheat-Sheet | `⌘/` | `Ctrl+/` |
-| Global FTS5 Search | `⌘⇧F` | `Ctrl+Shift+F` |
+| Global FTS5 Search | No shortcut — sidebar search button or Command Palette | No shortcut — sidebar search button or Command Palette |
 | Find in Conversation | `⌘F` | `Ctrl+F` |
 | Quick Ask Mode | `⌘⇧Space` | `Ctrl+Shift+Space` |
 | 4-Model Arena Mode | `⌘⇧A` | `Ctrl+Shift+A` |
