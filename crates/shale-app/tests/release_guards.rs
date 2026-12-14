@@ -48,8 +48,38 @@ fn guard_script() -> PathBuf {
     repo_root().join("packaging/scripts/release_guards.sh")
 }
 
+fn resolve_bash_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
+        ] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return path;
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let lower = dir.to_string_lossy().to_ascii_lowercase();
+                if lower.contains(r"\windows\system32") || lower.contains(r"\windows\syswow64") {
+                    continue;
+                }
+                let candidate = dir.join("bash.exe");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("bash")
+}
+
 fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new("bash");
+    let mut cmd = Command::new(resolve_bash_program());
     cmd.arg(guard_script());
     cmd.args(args);
     cmd.env_remove("GITHUB_EVENT_NAME");
@@ -128,12 +158,13 @@ fn apple_sentinels() -> Vec<&'static str> {
         .collect()
 }
 
-fn jobs_section(workflow: &str) -> &str {
+fn jobs_section(workflow: &str) -> String {
+    let normalized = workflow.replace("\r\n", "\n");
     let marker = "\njobs:\n";
-    let start = workflow
+    let start = normalized
         .find(marker)
         .expect("release workflow missing jobs");
-    &workflow[start + 1..]
+    normalized[start + 1..].to_string()
 }
 
 fn is_job_header(line: &str) -> bool {
@@ -153,10 +184,11 @@ fn is_job_header(line: &str) -> bool {
 }
 
 fn job_block(workflow: &str, job: &str) -> String {
+    let section = jobs_section(workflow);
     let header = format!("  {job}:");
     let mut found = false;
     let mut block = Vec::new();
-    for line in jobs_section(workflow).lines() {
+    for line in section.lines() {
         if !found {
             if line == header {
                 found = true;

@@ -5666,13 +5666,13 @@ mod tests {
 
     #[test]
     fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
-        let base = Path::new("/tmp/shale-exports-test");
+        let base = std::env::temp_dir().join("shale-exports-test");
 
         let bare = resolve_export_path(
             "conversation.md",
             "My Chat",
             ExportFormat::Markdown,
-            Some(base),
+            Some(&base),
         )
         .expect("bare relative path resolves under base dir");
         assert_eq!(bare, base.join("conversation.md"));
@@ -5681,26 +5681,27 @@ mod tests {
             "",
             "Rust Async: Pin<T> & Unpin!",
             ExportFormat::Json,
-            Some(base),
+            Some(&base),
         )
         .expect("empty path synthesizes sanitized filename");
         assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
 
+        let abs_target = std::env::temp_dir().join("shale-export-abs.md");
         let abs = resolve_export_path(
-            "/tmp/custom-out.md",
+            &abs_target.to_string_lossy(),
             "Ignored",
             ExportFormat::Markdown,
-            Some(base),
+            Some(&base),
         )
         .expect("absolute path preserved");
-        assert_eq!(abs, PathBuf::from("/tmp/custom-out.md"));
+        assert_eq!(abs, abs_target);
 
         assert!(
-            resolve_export_path("../escape.md", "Title", ExportFormat::Markdown, Some(base))
+            resolve_export_path("../escape.md", "Title", ExportFormat::Markdown, Some(&base))
                 .is_err()
         );
         assert!(
-            resolve_export_path("bad\0name.md", "Title", ExportFormat::Markdown, Some(base))
+            resolve_export_path("bad\0name.md", "Title", ExportFormat::Markdown, Some(&base))
                 .is_err()
         );
     }

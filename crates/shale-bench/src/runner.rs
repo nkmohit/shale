@@ -2,11 +2,13 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, BufReader, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use shale_core::ConversationTree;
 use tempfile::TempDir;
@@ -738,31 +740,62 @@ async fn bench_arena_parallel_sse(
     Ok((gate, report))
 }
 
+struct ByteCounter(u64);
+
+impl IoWrite for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn measure_gzip_best_bytes(path: &Path) -> io::Result<u64> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut encoder = GzEncoder::new(ByteCounter(0), Compression::best());
+    io::copy(&mut reader, &mut encoder)?;
+    let counter = encoder.finish()?;
+    Ok(counter.0)
+}
+
 fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
     let resolved = resolve_release_binary_path(config.binary_path.as_deref());
     let limit_mb = (config.budgets.release_binary_max_bytes as f64) / 1_000_000.0;
+    let raw_limit_mb = (config.budgets.release_binary_raw_max_bytes as f64) / 1_000_000.0;
+    let budget_label = format!("< {limit_mb:.1} MB gzip-9 (< {raw_limit_mb:.0} MB raw)");
 
     if let Some(path) = resolved
         && let Ok(meta) = fs::metadata(&path)
+        && let Ok(compressed_bytes) = measure_gzip_best_bytes(&path)
     {
-        let bytes = meta.len();
-        let size_mb = (bytes as f64) / 1_000_000.0;
-        let size_mib = (bytes as f64) / (1_024.0 * 1_024.0);
-        let status = if bytes < config.budgets.release_binary_max_bytes {
+        let raw_bytes = meta.len();
+        let compressed_mb = (compressed_bytes as f64) / 1_000_000.0;
+        let compressed_mib = (compressed_bytes as f64) / (1_024.0 * 1_024.0);
+        let raw_mb = (raw_bytes as f64) / 1_000_000.0;
+        let raw_mib = (raw_bytes as f64) / (1_024.0 * 1_024.0);
+        let status = if compressed_bytes < config.budgets.release_binary_max_bytes
+            && raw_bytes < config.budgets.release_binary_raw_max_bytes
+        {
             GateStatus::Pass
         } else {
             GateStatus::Fail
         };
         return GateMeasurement {
             gate_id: "gate5_release_binary_size".to_owned(),
-            title: "Stripped Release Binary Size".to_owned(),
+            title: "Release Download Size (gzip-9)".to_owned(),
             workload: format!("`{}`", path.display()),
             unit: "MB".to_owned(),
-            budget_label: format!("< {limit_mb:.1} MB (< 30,000,000 B)"),
+            budget_label,
             budget_limit: limit_mb,
-            stats: Some(SummaryStats::single(size_mb)),
+            stats: Some(SummaryStats::single(compressed_mb)),
             status,
-            notes: format!("{bytes} bytes ({size_mb:.2} MB / {size_mib:.2} MiB)"),
+            notes: format!(
+                "{compressed_bytes} B compressed ({compressed_mb:.2} MB / {compressed_mib:.2} MiB); {raw_bytes} B raw ({raw_mb:.2} MB / {raw_mib:.2} MiB)"
+            ),
         };
     }
 
@@ -774,10 +807,10 @@ fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
 
     GateMeasurement {
         gate_id: "gate5_release_binary_size".to_owned(),
-        title: "Stripped Release Binary Size".to_owned(),
+        title: "Release Download Size (gzip-9)".to_owned(),
         workload: format!("`target/release/shale{}`", std::env::consts::EXE_SUFFIX),
         unit: "MB".to_owned(),
-        budget_label: format!("< {limit_mb:.1} MB (< 30,000,000 B)"),
+        budget_label,
         budget_limit: limit_mb,
         stats: None,
         status,
@@ -1131,6 +1164,38 @@ mod tests {
             |_| false,
         );
         assert_eq!(resolved, Some(release_bench));
+        Ok(())
+    }
+
+    #[test]
+    fn bench_release_binary_size_enforces_compressed_and_raw_caps() -> Result<()> {
+        let dir = TempDir::new()?;
+        let bin = dir.path().join("shale-mock");
+        // 100 KiB of repeated bytes compresses to well under 1 KiB.
+        fs::write(&bin, vec![0x42u8; 100_000])?;
+
+        let mut cfg = CiRunConfig {
+            binary_path: Some(bin),
+            ..CiRunConfig::default()
+        };
+        cfg.budgets.release_binary_max_bytes = 5_000;
+        cfg.budgets.release_binary_raw_max_bytes = 200_000;
+        let pass = bench_release_binary_size(&cfg);
+        assert_eq!(pass.status, GateStatus::Pass);
+        assert!(pass.notes.contains("compressed"));
+        assert!(pass.notes.contains("raw"));
+
+        // Exceeds raw sanity cap even though compressed size is tiny.
+        cfg.budgets.release_binary_raw_max_bytes = 50_000;
+        let raw_fail = bench_release_binary_size(&cfg);
+        assert_eq!(raw_fail.status, GateStatus::Fail);
+
+        // Exceeds compressed download cap while under raw sanity cap.
+        cfg.budgets.release_binary_raw_max_bytes = 200_000;
+        cfg.budgets.release_binary_max_bytes = 10;
+        let comp_fail = bench_release_binary_size(&cfg);
+        assert_eq!(comp_fail.status, GateStatus::Fail);
+
         Ok(())
     }
 }

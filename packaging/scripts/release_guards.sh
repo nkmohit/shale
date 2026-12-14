@@ -117,11 +117,26 @@ windows_plan() {
   printf 'signing=yes\n'
 }
 
+find_python() {
+  local candidate
+  for candidate in python3 python; do
+    if command -v "${candidate}" >/dev/null 2>&1 \
+      && "${candidate}" -c 'import sys; sys.exit(0)' >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  echo "error: python3/python not found in PATH" >&2
+  return 1
+}
+
 workspace_version_from_metadata() {
+  local py
+  py="$(find_python)"
   (
     cd "${REPO_ROOT}"
     cargo metadata --format-version 1 --no-deps --locked
-  ) | python3 -c '
+  ) | "${py}" -c '
 import json
 import sys
 
@@ -156,7 +171,7 @@ if len(app) != 1 or app[0].get("version") != versions[0]:
     sys.exit(1)
 
 sys.stdout.write(versions[0] + "\n")
-'
+' | tr -d '\r'
 }
 
 semver_ok() {

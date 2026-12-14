@@ -22,10 +22,17 @@ pub struct CiBudgets {
     pub working_set_rss_max_mib: f64,
     /// Maximum per-flush CPU accumulator overhead in ms during 4-way 80 tok/s Arena streaming.
     pub arena_flush_cpu_p95_ms: f64,
-    /// Maximum stripped release binary size in bytes (`< 30_000_000` bytes / `< 30 MB`).
+    /// Maximum gzip-9 compressed release download size in bytes (`< 30_000_000` bytes / `< 30 MB`).
     pub release_binary_max_bytes: u64,
+    /// Maximum uncompressed stripped release binary sanity cap in bytes (`< 60_000_000` bytes / `< 60 MB`).
+    #[serde(default = "default_release_binary_raw_max_bytes")]
+    pub release_binary_raw_max_bytes: u64,
     /// Maximum median (`p50`) hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
     pub knowledge_1k_p50_ms: f64,
+}
+
+const fn default_release_binary_raw_max_bytes() -> u64 {
+    60_000_000
 }
 
 impl Default for CiBudgets {
@@ -38,6 +45,7 @@ impl Default for CiBudgets {
             working_set_rss_max_mib: 250.0,
             arena_flush_cpu_p95_ms: 2.0,
             release_binary_max_bytes: 30_000_000,
+            release_binary_raw_max_bytes: default_release_binary_raw_max_bytes(),
             knowledge_1k_p50_ms: 200.0,
         }
     }

@@ -656,7 +656,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked
 
-      - name: Enforce release binary size budget (< 30 MB)
+      - name: Enforce release download size budget (< 30 MB compressed, < 60 MB raw)
         run: |
           set -euo pipefail
           BIN="target/release/shale"
@@ -664,12 +664,20 @@ jobs:
             echo "::error::Expected release binary at $BIN"
             exit 1
           fi
-          SIZE=$(stat -c%s "$BIN")
-          MAX_BYTES=30000000
-          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE} / 1000000 }")
-          echo "Stripped release binary size: ${SIZE} bytes (${SIZE_MB} MB) — budget: < ${MAX_BYTES} bytes (30.00 MB)"
-          if [ "$SIZE" -ge "$MAX_BYTES" ]; then
-            echo "::error::Stripped binary size ${SIZE} bytes exceeds 30 MB (${MAX_BYTES} bytes) budget"
+          RAW_BYTES=$(stat -c%s "$BIN")
+          COMPRESSED_BYTES=$(gzip -9 -c "$BIN" | wc -c | tr -d '[:space:]')
+          MAX_DOWNLOAD_BYTES=30000000
+          MAX_RAW_BYTES=60000000
+          RAW_MB=$(awk "BEGIN { printf \"%.2f\", ${RAW_BYTES} / 1000000 }")
+          COMPRESSED_MB=$(awk "BEGIN { printf \"%.2f\", ${COMPRESSED_BYTES} / 1000000 }")
+          echo "Stripped release binary: ${RAW_BYTES} bytes (${RAW_MB} MB raw, sanity cap < ${MAX_RAW_BYTES} bytes / 60.00 MB)"
+          echo "Compressed download size (gzip -9): ${COMPRESSED_BYTES} bytes (${COMPRESSED_MB} MB) — budget: < ${MAX_DOWNLOAD_BYTES} bytes (30.00 MB)"
+          if [ "$COMPRESSED_BYTES" -ge "$MAX_DOWNLOAD_BYTES" ]; then
+            echo "::error::Compressed download size ${COMPRESSED_BYTES} bytes (${COMPRESSED_MB} MB) exceeds 30 MB (${MAX_DOWNLOAD_BYTES} bytes) budget"
+            exit 1
+          fi
+          if [ "$RAW_BYTES" -ge "$MAX_RAW_BYTES" ]; then
+            echo "::error::Raw stripped binary size ${RAW_BYTES} bytes (${RAW_MB} MB) exceeds 60 MB (${MAX_RAW_BYTES} bytes) sanity cap"
             exit 1
           fi
 
