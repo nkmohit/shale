@@ -5,14 +5,17 @@
 //! ```text
 //!            approve()              await_and_execute()
 //! Pending ─────────────▶ Approved ───────────────────────▶ (executed, removed)
-//!    │ deny() / cancel
-//!    ▼
-//! Denied{reason} ───────────────────────────────────────▶ (never executed, removed)
+//!    │ deny() / cancel         │ drop while tools/call is in flight
+//!    ▼                         ▼
+//! Denied{reason}        Cancelled{reason} (server notified; may have side effects)
+//!    │                         │
+//!    └────────────── (removed; not re-decided) ──────────┘
 //! ```
 //!
-//! No other transition exists, so a call can never run without an explicit
-//! `Pending → Approved` transition for that exact id, and an id can never be
-//! decided twice. Server-provided annotations play no part in this module.
+//! A call can never run without an explicit `Pending → Approved` transition
+//! for that exact id, and an id can never be decided twice. Dropping an
+//! in-flight call does not rewrite it as `Denied`. Server-provided annotations
+//! play no part in this module.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,7 +25,8 @@ use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    ConversationId, McpToolSpec, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+    CANCELLED_AFTER_START_MESSAGE, ConversationId, McpToolSpec, ToolApprovalState, ToolCallId,
+    ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -134,6 +138,9 @@ struct AlwaysAllowEntry {
     expected_schema: Option<Value>,
 }
 
+/// Cap on cancelled-after-start records retained until the engine takes them.
+const MAX_CANCELLED_AFTER_START: usize = 64;
+
 struct Entry {
     record: ToolCallRecord,
     conversation_id: Option<ConversationId>,
@@ -147,6 +154,9 @@ struct Entry {
 struct GateState {
     entries: HashMap<ToolCallId, Entry>,
     always_allow: HashMap<ToolAllowKey, AlwaysAllowEntry>,
+    /// In-flight calls dropped after `tools/call` was sent. Held until the
+    /// engine takes them so Stop does not persist them as `Denied`.
+    cancelled_after_start: HashMap<ToolCallId, ToolCallRecord>,
 }
 
 /// Registry of tool calls awaiting or holding an approval decision, plus
@@ -168,6 +178,7 @@ impl fmt::Debug for ApprovalGate {
             .field("total_entries", &state.entries.len())
             .field("pending", &pending)
             .field("always_allow_count", &state.always_allow.len())
+            .field("cancelled_after_start", &state.cancelled_after_start.len())
             .finish()
     }
 }
@@ -641,9 +652,63 @@ impl ApprovalGate {
         self.finish(id, denied_output(&reason))
     }
 
-    /// Drops a call without producing output (caller cancelled).
+    /// Drops a call that has not been dispatched, without producing output.
     pub(crate) fn discard(&self, id: ToolCallId) {
         self.state().entries.remove(&id);
+    }
+
+    /// Removes a call that has not entered `tools/call`. An in-flight call is
+    /// left for [`Self::note_cancelled_after_start`].
+    pub(crate) fn discard_if_not_started(&self, id: ToolCallId) {
+        let mut state = self.state();
+        if state.entries.get(&id).is_some_and(|entry| !entry.executing) {
+            state.entries.remove(&id);
+        }
+    }
+
+    /// Drops cancelled-after-start records nobody took. Called on shutdown so
+    /// abandoned calls do not stay in memory for the process lifetime.
+    pub(crate) fn clear_cancelled_after_start(&self) {
+        self.state().cancelled_after_start.clear();
+    }
+
+    /// Records an in-flight call that was dropped after `tools/call` started.
+    ///
+    /// The record is `Cancelled`, not `Denied`: the server was asked to stop
+    /// and may already have applied side effects. The entry leaves the active
+    /// set and waits in [`Self::take_cancelled_after_start`].
+    pub(crate) fn note_cancelled_after_start(&self, id: ToolCallId) {
+        let mut state = self.state();
+        let Some(mut entry) = state.entries.remove(&id) else {
+            return;
+        };
+        if entry.record.approval != ToolApprovalState::Approved {
+            return;
+        }
+        entry.record.approval = ToolApprovalState::Cancelled {
+            reason: USER_CANCELLED_REASON.to_owned(),
+        };
+        entry.record.output = Some(ToolCallOutput {
+            content: CANCELLED_AFTER_START_MESSAGE.to_owned(),
+            is_error: true,
+            structured_content: None,
+        });
+        entry.record.finished_at = Some(Utc::now());
+        while state.cancelled_after_start.len() >= MAX_CANCELLED_AFTER_START {
+            let oldest = state
+                .cancelled_after_start
+                .iter()
+                .min_by_key(|(_, record)| record.finished_at)
+                .map(|(id, _)| *id);
+            let Some(oldest) = oldest else { break };
+            state.cancelled_after_start.remove(&oldest);
+        }
+        state.cancelled_after_start.insert(id, entry.record);
+    }
+
+    /// Removes and returns a call recorded by [`Self::note_cancelled_after_start`].
+    pub(crate) fn take_cancelled_after_start(&self, id: ToolCallId) -> Option<ToolCallRecord> {
+        self.state().cancelled_after_start.remove(&id)
     }
 }
 
@@ -753,6 +818,29 @@ mod tests {
             }
         );
         assert_eq!(gate.get(b).unwrap().approval, ToolApprovalState::Approved);
+    }
+
+    #[test]
+    fn cancelled_after_start_is_bounded_and_cleared() {
+        let gate = ApprovalGate::new();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CANCELLED_AFTER_START + 5 {
+            let id = gate.register(record()).unwrap();
+            gate.approve(id).unwrap();
+            gate.note_cancelled_after_start(id);
+            ids.push(id);
+        }
+        let kept = ids
+            .iter()
+            .filter(|id| gate.take_cancelled_after_start(**id).is_some())
+            .count();
+        assert_eq!(kept, MAX_CANCELLED_AFTER_START);
+
+        let id = gate.register(record()).unwrap();
+        gate.approve(id).unwrap();
+        gate.note_cancelled_after_start(id);
+        gate.clear_cancelled_after_start();
+        assert!(gate.take_cancelled_after_start(id).is_none());
     }
 
     #[test]

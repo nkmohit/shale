@@ -224,13 +224,28 @@ impl McpToolSpec {
     }
 }
 
+/// Reason on `notifications/cancelled` and on [`ToolApprovalState::Cancelled`]
+/// when the user stops a tool call that has already been dispatched.
+pub const USER_CANCELLED_REASON: &str = "user cancelled";
+
+/// Audit and model-facing output for a tool call cancelled after `tools/call`
+/// was sent. The server was asked to stop; side effects may already have happened.
+pub const CANCELLED_AFTER_START_MESSAGE: &str = "cancelled after start; may have side effects";
+
 /// User approval state for an MCP tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ToolApprovalState {
     Pending,
     Approved,
-    Denied { reason: String },
+    Denied {
+        reason: String,
+    },
+    /// Dispatched, then stopped by the user. Not a denial: the server was
+    /// notified and may already have applied side effects.
+    Cancelled {
+        reason: String,
+    },
 }
 
 /// Execution result returned by a tool invocation.
@@ -458,5 +473,24 @@ mod tests {
         assert_eq!(parse_scoped_tool_key("::read_file"), None);
         assert_eq!(parse_scoped_tool_key("fs::"), None);
         assert_eq!(parse_scoped_tool_key("a::b::read_file"), None);
+    }
+
+    #[test]
+    fn cancelled_approval_serializes_distinctly_from_denied() {
+        let cancelled = ToolApprovalState::Cancelled {
+            reason: USER_CANCELLED_REASON.to_owned(),
+        };
+        let json = serde_json::to_string(&cancelled).expect("serialize");
+        assert_eq!(json, r#"{"state":"cancelled","reason":"user cancelled"}"#);
+        let roundtrip: ToolApprovalState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, cancelled);
+        assert!(!matches!(roundtrip, ToolApprovalState::Denied { .. }));
+        assert_ne!(
+            serde_json::to_string(&ToolApprovalState::Denied {
+                reason: "generation stopped".into(),
+            })
+            .expect("serialize denied"),
+            json
+        );
     }
 }

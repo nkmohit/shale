@@ -262,18 +262,294 @@ async fn timeout_sends_notifications_cancelled_and_returns_error_output() {
     assert!(out.is_error);
     assert!(out.content.contains("timed out"), "got: {}", out.content);
 
-    // Server observed `notifications/cancelled` and aborted its sleep task.
+    // Server observed `notifications/cancelled` for the timeout and aborted its sleep.
+    // A dropped in-flight call must not also emit reason "user cancelled".
     assert!(
         eventually(Duration::from_secs(5), || {
-            fx.log_contains("notification notifications/cancelled")
+            fx.log_contains("notification notifications/cancelled timeout")
                 && fx.log_contains("sleep aborted after cancellation")
+                && !fx.log_contains("notification notifications/cancelled user cancelled")
         })
         .await,
-        "cancellation not observed by server: {:?}",
+        "timeout cancellation not observed by server: {:?}",
         fx.log_lines()
     );
 
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_in_flight_tool_call_notifies_server_and_records_cancelled_after_start() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("fs", "sleep", json!({"ms": 5000})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("tools/call sleep")
+        })
+        .await,
+        "tool call did not start: {:?}",
+        fx.log_lines()
+    );
+
+    task.abort();
+    let joined = task.await;
+    assert!(
+        joined
+            .expect_err("in-flight call must be aborted")
+            .is_cancelled(),
+        "drop path did not abort the executing call"
+    );
+
+    assert!(
+        manager.gate().get(id).is_none(),
+        "in-flight call must leave the active gate"
+    );
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("cancelled-after-start record");
+    assert!(
+        !matches!(recorded.approval, ToolApprovalState::Denied { .. }),
+        "executed call was recorded as Denied: {:?}",
+        recorded.approval
+    );
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+    let out = recorded.output.expect("output");
+    assert!(out.is_error);
+    assert_eq!(out.content, "cancelled after start; may have side effects");
+    assert!(recorded.finished_at.is_some());
+    assert!(manager.take_cancelled_after_start(id).is_none());
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("notification notifications/cancelled user cancelled")
+                && fx.log_contains("sleep aborted after cancellation")
+                && !fx.log_contains("notification notifications/cancelled timeout")
+        })
+        .await,
+        "user cancellation not observed by server: {:?}",
+        fx.log_lines()
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_in_flight_http_tool_call_cancels_with_integer_request_id() {
+    let fx = StdioFixture::new();
+    let http = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = McpManager::new();
+    manager
+        .upsert_server(http_config("http", &http.url(), BTreeMap::new()))
+        .await;
+    manager.connect("http").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending(
+            "http",
+            "sleep",
+            json!({"ms": 5000}),
+        ))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_contains("tools/call sleep id=")
+        })
+        .await,
+        "HTTP tools/call did not start: {:?}",
+        http.state.log_lines()
+    );
+    let call_id = http
+        .state
+        .log_lines()
+        .iter()
+        .find_map(|line| {
+            let rest = line.strip_prefix("tools/call sleep id=")?;
+            serde_json::from_str::<serde_json::Value>(rest)
+                .ok()
+                .and_then(|value| value.as_u64())
+        })
+        .expect("tools/call id must be a JSON integer");
+
+    task.abort();
+    assert!(
+        task.await
+            .expect_err("in-flight HTTP call must be aborted")
+            .is_cancelled()
+    );
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_lines().iter().any(|line| {
+                line.contains("notification notifications/cancelled")
+                    && line.contains("\"reason\":\"user cancelled\"")
+            })
+        })
+        .await,
+        "HTTP cancellation not observed: {:?}",
+        http.state.log_lines()
+    );
+    let params = http
+        .state
+        .log_lines()
+        .iter()
+        .find_map(|line| {
+            let json_at = line.find('{')?;
+            if !line.contains("notifications/cancelled") {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&line[json_at..]).ok()
+        })
+        .expect("cancellation params");
+    assert!(
+        params
+            .get("requestId")
+            .is_some_and(serde_json::Value::is_number),
+        "requestId must be a JSON number, got {params}"
+    );
+    assert_eq!(params["requestId"].as_u64(), Some(call_id));
+    assert_eq!(params["reason"].as_str(), Some("user cancelled"));
+
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("cancelled-after-start record");
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn drop_during_fatal_close_records_cancelled_not_denied() {
+    let fx = StdioFixture::new();
+    let http = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = McpManager::new();
+    manager
+        .upsert_server(http_config("http", &http.url(), BTreeMap::new()))
+        .await;
+    manager.connect("http").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("http", "unauthorized", json!({})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_contains("tools/call unauthorized")
+                && http.state.log_contains("DELETE hang")
+        })
+        .await,
+        "fatal close did not start: {:?}",
+        http.state.log_lines()
+    );
+
+    task.abort();
+    assert!(
+        task.await
+            .expect_err("drop during close must abort the call")
+            .is_cancelled()
+    );
+
+    assert!(
+        manager.gate().get(id).is_none(),
+        "the call must leave the active gate"
+    );
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("drop during close must stash Cancelled, not discard");
+    assert!(
+        !matches!(recorded.approval, ToolApprovalState::Denied { .. }),
+        "executed call was recorded as Denied: {:?}",
+        recorded.approval
+    );
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+    let out = recorded.output.expect("output");
+    assert!(out.is_error);
+    assert_eq!(out.content, "cancelled after start; may have side effects");
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_clears_untaken_cancelled_after_start_records() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("fs", "sleep", json!({"ms": 5000})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("tools/call sleep")
+        })
+        .await,
+        "tool call did not start: {:?}",
+        fx.log_lines()
+    );
+    task.abort();
+    let _ = task.await;
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("notification notifications/cancelled user cancelled")
+        })
+        .await,
+        "cancellation was not recorded before shutdown: {:?}",
+        fx.log_lines()
+    );
+
+    manager.shutdown().await;
+    assert!(
+        manager.take_cancelled_after_start(id).is_none(),
+        "shutdown must drop untaken cancelled-after-start records"
+    );
 }
 
 #[tokio::test]

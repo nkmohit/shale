@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use shale_core::ids::ToolCallId;
-use shale_core::mcp::{ToolApprovalState, ToolCallRecord};
+use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
 use shale_core::provider::ModelParams;
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
@@ -81,7 +81,10 @@ pub(crate) fn tool_result(record: &ToolCallRecord) -> (String, bool) {
             (format!("Tool call was denied by the user: {reason}"), true)
         }
         ToolApprovalState::Denied { .. } => ("Tool call was denied by the user.".into(), true),
-        _ => ("Tool call was not executed.".into(), true),
+        ToolApprovalState::Cancelled { .. } => (CANCELLED_AFTER_START_MESSAGE.to_owned(), true),
+        ToolApprovalState::Pending | ToolApprovalState::Approved => {
+            ("Tool call was not executed.".into(), true)
+        }
     }
 }
 

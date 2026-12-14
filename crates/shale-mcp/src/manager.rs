@@ -185,11 +185,20 @@ struct DiscardOnDrop<'a> {
     gate: &'a ApprovalGate,
     id: ToolCallId,
     armed: bool,
+    /// Set once `tools/call` is dispatched and left set until the guard is
+    /// disarmed. A drop in that window, including while server health is
+    /// recorded, must not look like a user denial.
+    started: bool,
 }
 
 impl Drop for DiscardOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        if self.started {
+            self.gate.note_cancelled_after_start(self.id);
+        } else {
             self.gate.discard(self.id);
         }
     }
@@ -397,9 +406,11 @@ impl McpManager {
         self.inner.bump();
     }
 
-    /// Denies all pending approvals and disconnects every server.
+    /// Denies all pending approvals, drops untaken cancelled-after-start
+    /// records, and disconnects every server.
     pub async fn shutdown(&self) {
         self.cancel_all_pending("shutting down");
+        self.inner.gate.clear_cancelled_after_start();
         let ids: Vec<String> = self
             .inner
             .servers()
@@ -763,6 +774,26 @@ impl McpManager {
         self.inner.gate.cancel_all_pending(reason)
     }
 
+    /// Takes the audit record for a `tools/call` that was dropped after it
+    /// started. `None` when the call was still waiting for approval.
+    ///
+    /// The record is [`shale_core::ToolApprovalState::Cancelled`], not
+    /// `Denied`, and its output is
+    /// [`shale_core::CANCELLED_AFTER_START_MESSAGE`].
+    #[must_use]
+    pub fn take_cancelled_after_start(&self, tool_call_id: ToolCallId) -> Option<ToolCallRecord> {
+        self.inner.gate.take_cancelled_after_start(tool_call_id)
+    }
+
+    /// Removes a call that [`Self::await_and_execute`] has not started.
+    ///
+    /// Stop can win after an auto-approved call is registered and before that
+    /// future is polled. [`Self::deny`] rejects an already-approved id, so the
+    /// entry is removed here and never dispatched.
+    pub fn discard_unstarted(&self, tool_call_id: ToolCallId) {
+        self.inner.gate.discard_if_not_started(tool_call_id);
+    }
+
     /// Denies every still-pending call scoped to `conversation_id`, leaving
     /// pending calls in all other conversations untouched.
     pub fn cancel_pending_for_conversation(
@@ -783,7 +814,10 @@ impl McpManager {
     ///   any auto-approved tool schema has not changed, runs `tools/call` with
     ///   `timeout` (clamped to 10 minutes), and returns the completed record.
     ///
-    /// Dropping the returned future discards the call.
+    /// Dropping the future before `tools/call` is sent discards the call.
+    /// Dropping it after dispatch sends `notifications/cancelled` with reason
+    /// `"user cancelled"` and stores a cancelled-after-start record for
+    /// [`Self::take_cancelled_after_start`]. That record is not `Denied`.
     pub async fn await_and_execute(
         &self,
         tool_call_id: ToolCallId,
@@ -795,6 +829,7 @@ impl McpManager {
             gate,
             id: tool_call_id,
             armed: true,
+            started: false,
         };
         match receiver.await {
             Ok(Decision::Approved) => {}
@@ -819,9 +854,13 @@ impl McpManager {
                     self.inner.bump();
                     error_output("tool call aborted: tool input schema changed after auto-approval")
                 } else {
+                    guard.started = true;
                     let (out, health) = client
                         .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
                         .await;
+                    // Leave `started` set across `record_health`. A fatal call
+                    // awaits `client.close()`, and dropping there must stay
+                    // Cancelled rather than fall through to a denial.
                     self.record_health(&record.server_id, health).await;
                     out
                 }

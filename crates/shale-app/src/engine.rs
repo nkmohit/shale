@@ -11,7 +11,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -3625,20 +3625,48 @@ fn spawn_assistant_stream(
                             !auto_approved,
                         );
 
+                        // Stop can land during the persist above. Checking
+                        // before `select!` keeps an auto-approved call off the
+                        // wire: an unbiased select may poll `await_and_execute`
+                        // first and dispatch `tools/call` after Stop.
+                        if cancel.is_cancelled() {
+                            let _ = state.mcp.deny(tc_id, "generation stopped");
+                            state.mcp.discard_unstarted(tc_id);
+                            let stopped = generation_stopped_record(&assistant_msg.tool_calls[idx]);
+                            assistant_msg.tool_calls[idx] = stopped.clone();
+                            persist_tool_calls(
+                                &state,
+                                conversation_id,
+                                message_id,
+                                &assistant_msg.tool_calls,
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
+                            state.record_tool_call_and_emit(
+                                conversation_id,
+                                message_id,
+                                stopped.clone(),
+                                false,
+                            );
+                            round_records.push(stopped);
+                            break;
+                        }
+
                         let completed = tokio::select! {
                             _ = cancel.cancelled() => {
-                                let _ = state.mcp.deny(tc_id, "generation stopped");
-                                let mut cancelled_rec = assistant_msg.tool_calls[idx].clone();
-                                cancelled_rec.approval = ToolApprovalState::Denied {
-                                    reason: "generation stopped".into(),
-                                };
-                                cancelled_rec.output = Some(ToolCallOutput {
-                                    content: "Generation stopped by user.".into(),
-                                    is_error: true,
-                                    structured_content: None,
-                                });
-                                cancelled_rec.finished_at = Some(Utc::now());
-                                cancelled_rec
+                                // Dropping `await_and_execute` already ran. If
+                                // `tools/call` was in flight, that drop notified
+                                // the server and stashed a Cancelled record.
+                                // Rewriting it as Denied would hide side effects.
+                                if let Some(cancelled_rec) =
+                                    state.mcp.take_cancelled_after_start(tc_id)
+                                {
+                                    cancelled_rec
+                                } else {
+                                    let _ = state.mcp.deny(tc_id, "generation stopped");
+                                    generation_stopped_record(&assistant_msg.tool_calls[idx])
+                                }
                             }
                             res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
                                 match res {
@@ -3787,6 +3815,49 @@ async fn record_refused_tool_call(
     record
 }
 
+static TOOL_PERSIST_PAUSE: LazyLock<Mutex<HashSet<ConversationId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn tool_persist_pause_armed(conversation_id: ConversationId) -> bool {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&conversation_id)
+}
+
+/// After a tool-call row is written, hold that persist for a short window.
+///
+/// Lets a test deliver Stop after the row is visible and before
+/// `await_and_execute` is polled. Production never arms this.
+pub fn pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(conversation_id);
+}
+
+/// Clears [`pause_after_tool_persist`] for one conversation.
+pub fn clear_pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&conversation_id);
+}
+
+fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallRecord {
+    let mut stopped = record.clone();
+    stopped.approval = ToolApprovalState::Denied {
+        reason: "generation stopped".into(),
+    };
+    stopped.output = Some(ToolCallOutput {
+        content: "Generation stopped by user.".into(),
+        is_error: true,
+        structured_content: None,
+    });
+    stopped.finished_at = Some(Utc::now());
+    stopped
+}
+
 async fn persist_tool_calls(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -3807,7 +3878,13 @@ async fn persist_tool_calls(
     match tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
         .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if tool_persist_pause_armed(conversation_id) {
+                // Tests Stop during this await, after the row is visible and
+                // before the caller enters `select!`.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if suppress_events.load(Ordering::SeqCst)
                 || state.is_conversation_deleted(conversation_id) => {}
