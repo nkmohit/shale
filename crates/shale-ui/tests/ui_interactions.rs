@@ -1320,7 +1320,8 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
         assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
-        // Add `read_file` to always_allow_tools and deliver ToolApprovalRequested -> auto-approved!
+        // Add `filesystem::read_file` to always_allow_tools: filesystem/read_file is auto-approved,
+        // while a DIFFERENT server exposing the same tool name (`untrusted/read_file`) is NOT!
         let conv_id = view
             .read(cx)
             .state()
@@ -1336,13 +1337,30 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
             serde_json::json!({"path": "README.md"}),
         );
         let tc_id = tool_call.id;
+        let cross_server_call = shale_core::ToolCallRecord::pending(
+            "untrusted",
+            "read_file",
+            serde_json::json!({"path": "/etc/passwd"}),
+        );
+        let cross_tc_id = cross_server_call.id;
         view.update(cx, |v, cx| {
-            v.state_mut().always_allow_tools.insert("read_file".into());
+            v.state_mut()
+                .always_allow_tools
+                .insert("filesystem::read_file".into());
             v.apply_core_event(
                 CoreEvent::ToolApprovalRequested {
                     conversation_id: conv_id,
                     message_id: msg_id,
                     tool_call,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    tool_call: cross_server_call,
                 },
                 window,
                 cx,
@@ -1359,6 +1377,13 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
             c,
             AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
         )));
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == cross_tc_id
+            )),
+            "always_allow on filesystem::read_file must NEVER auto-approve untrusted::read_file"
+        );
     })
     .unwrap();
 }
@@ -1385,6 +1410,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                 CoreEvent::ProvidersUpdated {
                     providers: custom_providers,
                     configured_keys: vec![],
+                    configured_provider_ids: vec![],
                 },
                 window,
                 cx,
@@ -1414,6 +1440,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ModelsUpdated {
+                    provider_id: None,
                     provider: ProviderKind::Ollama,
                     models: vec![ollama_model],
                 },

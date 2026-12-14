@@ -181,3 +181,156 @@ fn keyring_secret_store_constructs_with_shale_service() {
     let _kr = shale_store::KeyringSecretStore::new();
     let _custom = shale_store::KeyringSecretStore::with_service("shale-test");
 }
+
+#[test]
+fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_roundtrip() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("shale.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&db_path, secrets.clone()).unwrap();
+
+    // 1. Embedded userinfo credentials must be rejected outright.
+    let bad_userinfo = McpServerConfig {
+        id: "bad-http".into(),
+        name: "Bad HTTP".into(),
+        transport: McpTransport::Http {
+            url: "https://alice:topsecret@mcp.example.com/v1".into(),
+            headers: BTreeMap::new(),
+        },
+        enabled: true,
+    };
+    let err = store.upsert_mcp_server(&bad_userinfo).unwrap_err();
+    assert!(matches!(
+        err,
+        shale_store::StoreError::Core(shale_core::CoreError::InvalidMcpConfig(_))
+    ));
+
+    // 2. Query tokens and fragments are stripped from SQLite; query is isolated in SecretStore.
+    let query_canary = "canary_query_token_987654";
+    let frag_canary = "canary_fragment_123456";
+    let header_canary = "Bearer canary_header_secret_555";
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".into(), header_canary.into());
+    let http_srv = McpServerConfig {
+        id: "remote-q".into(),
+        name: "Remote Query".into(),
+        transport: McpTransport::Http {
+            url: format!("https://mcp.example.com/v1?api_key={query_canary}#{frag_canary}"),
+            headers,
+        },
+        enabled: true,
+    };
+    store.upsert_mcp_server(&http_srv).unwrap();
+
+    assert_eq!(
+        secrets
+            .get(&shale_store::repo::mcp_url_query_account("remote-q"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        format!("api_key={query_canary}")
+    );
+
+    // Rehydration returns the query string (without fragment) and header secret.
+    let rehydrated = store.get_mcp_server("remote-q").unwrap();
+    assert_eq!(
+        rehydrated.transport,
+        McpTransport::Http {
+            url: format!("https://mcp.example.com/v1?api_key={query_canary}"),
+            headers: BTreeMap::from([("Authorization".into(), header_canary.into())]),
+        }
+    );
+
+    // 3. Round-tripping redacted_for_ui() (e.g. toggling enabled/renaming) preserves secrets!
+    let mut redacted = rehydrated.redacted_for_ui();
+    redacted.name = "Remote Query Renamed".into();
+    redacted.enabled = false;
+    store.upsert_mcp_server(&redacted).unwrap();
+
+    let after_redacted_save = store.get_mcp_server("remote-q").unwrap();
+    assert_eq!(after_redacted_save.name, "Remote Query Renamed");
+    assert!(!after_redacted_save.enabled);
+    assert_eq!(after_redacted_save.transport, rehydrated.transport);
+
+    // 4. set_mcp_server_enabled toggles enabled cleanly without touching secrets.
+    let toggled = store.set_mcp_server_enabled("remote-q", true).unwrap();
+    assert!(toggled.enabled);
+    assert_eq!(toggled.transport, rehydrated.transport);
+
+    // 5. Raw SQLite bytes must contain ZERO occurrences of query, fragment, or header canaries.
+    drop(store);
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            let bytes = std::fs::read(&p).unwrap();
+            for canary in [query_canary, frag_canary, header_canary] {
+                assert!(
+                    !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "secret canary `{canary}` leaked into {}",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    // 6. Deleting the server removes its query and header secrets from SecretStore.
+    let store = Store::open(&db_path, secrets.clone()).unwrap();
+    assert!(store.delete_mcp_server("remote-q").unwrap());
+    assert_eq!(
+        secrets
+            .get(&shale_store::repo::mcp_url_query_account("remote-q"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        secrets
+            .get(&mcp_header_account("remote-q", "Authorization"))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("export.md");
+
+    shale_store::write_private_file_atomic(&target, b"# Private Transcript\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "# Private Transcript\n"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "atomic export must have 0o600 permissions");
+
+        // Overwrite existing regular file atomically, leaving no temp files behind.
+        shale_store::write_private_file_atomic(&target, b"# Updated Transcript\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "# Updated Transcript\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary export files may remain");
+
+        // Symlink destination must be rejected without modifying the symlink target.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("symlink_export.md");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = shale_store::write_private_file_atomic(&link, b"overwritten").unwrap_err();
+        assert!(matches!(err, shale_store::StoreError::Io(_)));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+}

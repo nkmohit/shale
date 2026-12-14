@@ -257,6 +257,105 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
     Ok(())
 }
 
+/// Atomically writes `contents` to `path` via a sibling temporary file with
+/// owner-only permissions (`0o600` on Unix) followed by `rename`, refusing to
+/// follow or overwrite symbolic links.
+///
+/// Guarantees that concurrent readers or crashes never observe a truncated file
+/// and that the file is never world-readable at any point during creation.
+pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
+    let path = path.as_ref();
+    let file_name = path.file_name().ok_or_else(|| {
+        StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("export destination has no filename: {}", path.display()),
+        ))
+    })?;
+    if file_name.is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export destination filename must not be empty",
+        )));
+    }
+    reject_symlink_or_non_file(path)?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if !meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "export parent path is not a directory: {}",
+                        parent.display()
+                    ),
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Err(e) => return Err(StoreError::Io(e)),
+    }
+
+    struct TempGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
+    let tmp_path = parent.join(tmp_name);
+    let mut guard = TempGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(o_nofollow_flag());
+    }
+    let mut file = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    std::fs::rename(&tmp_path, path)?;
+    guard.armed = false;
+    Ok(())
+}
+
 /// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;

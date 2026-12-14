@@ -45,6 +45,7 @@ fn test_engine_config() -> EngineConfig {
         max_tool_rounds: 5,
         coalesce_window: Duration::from_millis(8),
         rss_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
     }
 }
 
@@ -132,9 +133,11 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             parent_id: None,
             content: "Explain Rust borrow checking in three sentences.".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
 
@@ -233,9 +236,11 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             parent_id: None,
             content: "Branch A prompt".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
     let first_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -260,9 +265,11 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             target_message_id: u1_id,
             new_content: "Branch B edited prompt".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MOCK_ARENA_MODELS[1].0.into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
     let second_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -347,6 +354,7 @@ async fn run_arena_4_models_parallel_and_pick_winner() {
     let targets: Vec<ArenaTarget> = MOCK_ARENA_MODELS
         .iter()
         .map(|(model_id, _, _, _)| ArenaTarget {
+            provider_id: None,
             provider_kind: ProviderKind::OpenAiCompatible,
             model_id: (*model_id).to_owned(),
             params: ModelParams::default(),
@@ -511,6 +519,7 @@ async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
     let raw_secret = "sk-shale-e2e-super-secret-token-9876543210";
     handle
         .send(AppCommand::SaveApiKey {
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             account: ProviderKind::OpenAiCompatible
                 .default_keychain_account()
@@ -546,9 +555,11 @@ async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
             parent_id: None,
             content: "Ping with saved key".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -727,9 +738,11 @@ async fn stop_generation_cancels_mid_stream_cleanly() {
             parent_id: None,
             content: "Stream a long response that will be cancelled.".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
 
@@ -1120,9 +1133,11 @@ async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists
             parent_id: None,
             content: "First prompt on a brand new phantom conversation.".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
 
@@ -1272,9 +1287,11 @@ async fn demo_seed_bootstrap_loads_real_sqlite_tree_and_accepts_send_and_branch_
             parent_id: switched.conversation().active_leaf,
             content: "Follow-up question on the seeded demo thread.".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
 
@@ -1347,9 +1364,11 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
                 parent_id: None,
                 content: prompt.into(),
                 attachments: Vec::new(),
+                provider_id: None,
                 provider: ProviderKind::OpenAiCompatible,
                 model_id: "gpt-4.1".into(),
                 params: ModelParams::default(),
+                use_knowledge: false,
             })
             .unwrap();
     }
@@ -1501,9 +1520,11 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             parent_id: None,
             content: "Invoke two tools in one turn.".into(),
             attachments: Vec::new(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
+            use_knowledge: false,
         })
         .unwrap();
 
@@ -1587,6 +1608,7 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     let targets: Vec<ArenaTarget> = MOCK_ARENA_MODELS
         .iter()
         .map(|(model_id, _, _, _)| ArenaTarget {
+            provider_id: None,
             provider_kind: ProviderKind::OpenAiCompatible,
             model_id: (*model_id).to_owned(),
             params: ModelParams::default(),

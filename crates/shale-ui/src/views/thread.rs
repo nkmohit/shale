@@ -783,7 +783,7 @@ fn render_message_row(
     for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
         let is_primary_pending = first_pending_call_id == Some(tc.id);
         let output_open = expanded_outputs.contains(&tc.id);
-        let allowed = always_allow.contains(&tc.tool_name);
+        let allowed = always_allow.contains(&tc.scoped_tool_key());
         tool_cards = tool_cards.child(render_tool_call_card(
             view,
             conv_id,
@@ -936,12 +936,16 @@ fn render_message_row(
                 .tooltip("Regenerate response")
                 .on_click(move |_, _, cx| {
                     view_regen.update(cx, |this, _cx| {
+                        let use_knowledge = this.state.knowledge_rag_enabled
+                            && this.state.knowledge_folders.iter().any(|f| f.enabled);
                         this.emit_command(AppCommand::Regenerate {
                             conversation_id: conv_id,
                             assistant_message_id: msg_id,
+                            provider_id: this.state.active_provider_id,
                             provider: this.state.active_provider,
                             model_id: this.state.active_model_id.clone(),
                             params: this.state.model_params.clone(),
+                            use_knowledge,
                         });
                     });
                 }),
@@ -1126,7 +1130,9 @@ fn render_tool_call_card(
     let view_deny = view.clone();
     let view_allow = view.clone();
     let view_output = view.clone();
+    let server_id_allow = tc.server_id.clone();
     let tool_name_allow = tc.tool_name.clone();
+    let scoped_key_allow = tc.scoped_tool_key();
 
     v_flex()
         .id(("mcp-card", row_ix * 16 + tc_idx))
@@ -1204,15 +1210,22 @@ fn render_tool_call_card(
                         Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
                             .small()
                             .checked(always_allow)
-                            .label(format!("Always allow {}", tc.tool_name))
+                            .label(format!("Always allow {}/{}", tc.server_id, tc.tool_name))
                             .on_change(move |checked, _, cx| {
-                                let name = tool_name_allow.clone();
+                                let key = scoped_key_allow.clone();
+                                let srv = server_id_allow.clone();
+                                let tool = tool_name_allow.clone();
                                 view_allow.update(cx, |this, cx| {
                                     if *checked {
-                                        this.state.always_allow_tools.insert(name);
+                                        this.state.always_allow_tools.insert(key);
                                     } else {
-                                        this.state.always_allow_tools.remove(&name);
+                                        this.state.always_allow_tools.remove(&key);
                                     }
+                                    this.emit_command(shale_core::AppCommand::SetToolAlwaysAllow {
+                                        server_id: srv,
+                                        tool_name: tool,
+                                        allowed: *checked,
+                                    });
                                     cx.notify();
                                 });
                             }),

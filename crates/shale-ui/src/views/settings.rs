@@ -278,6 +278,7 @@ impl ShaleRootView {
                 let keychain_account = cfg.keychain_account.clone();
                 let key_input = self.provider_key_inputs.get(&kind).cloned();
                 let url_input = self.provider_url_inputs.get(&kind).cloned();
+                let provider_id = cfg.id;
                 let cfg_clone = cfg.clone();
 
                 let card = v_flex()
@@ -419,6 +420,7 @@ impl ShaleRootView {
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.emit_command(AppCommand::RefreshModels {
+                                            provider_id: Some(provider_id),
                                             provider: kind,
                                         });
                                         this.state.push_notification(
@@ -444,6 +446,7 @@ impl ShaleRootView {
                                             let raw = input.read(cx).value().to_string();
                                             if !raw.trim().is_empty() {
                                                 this.emit_command(AppCommand::SaveApiKey {
+                                                    provider_id: Some(provider_id),
                                                     provider: kind,
                                                     account: keychain_account.clone(),
                                                     api_key: SecretKey::new(raw),
@@ -537,7 +540,7 @@ impl ShaleRootView {
                 McpTransport::Stdio { command, args, .. } => {
                     ("stdio", format!("{command} {}", args.join(" ")))
                 }
-                McpTransport::Http { url, .. } => ("http", url.clone()),
+                McpTransport::Http { url, .. } => ("http", shale_core::mcp::redact_url(url)),
             };
             let tool_count = match status {
                 McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
