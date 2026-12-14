@@ -16,6 +16,9 @@ const WORKSPACE_CMD: &str = "cargo test --workspace --exclude shale-ui --no-fail
 const UI_CMD: &str = "cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked";
 const SCREENSHOT_CMD: &str =
     "xvfb-run -a cargo test -p shale-ui --test render_screenshots --locked";
+/// Same commit and compiler as the other non-MSRV CI jobs. `@stable` fails `msrv_toolchain`.
+const PINNED_TOOLCHAIN: &str = "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1";
+const PINNED_TOOLCHAIN_VERSION: &str = "toolchain: \"1.100.1\"";
 const UI_STEP_IF: &str = "${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}";
 /// Skip every ordinary job when a private repo's nightly schedule fires.
 const PRIVATE_SCHEDULE_SKIP: &str =
@@ -136,6 +139,20 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
     assert!(
         workflow.render_job.contains(SCREENSHOT_CMD),
         "render_screenshots must run under xvfb"
+    );
+    assert!(
+        workflow.render_job.contains(PINNED_TOOLCHAIN),
+        "render_screenshots must pin dtolnay/rust-toolchain to a commit, not @stable"
+    );
+    assert!(
+        !workflow
+            .render_job
+            .contains("dtolnay/rust-toolchain@stable"),
+        "render_screenshots still floats on the stable toolchain"
+    );
+    assert!(
+        workflow.render_job.contains(PINNED_TOOLCHAIN_VERSION),
+        "render_screenshots must install toolchain 1.100.1"
     );
     assert!(
         workflow.render_job.contains("lvp_icd"),
