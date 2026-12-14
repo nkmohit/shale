@@ -16,10 +16,10 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ExportFormat, McpServerStatus, McpTransport, NotificationLevel, ProviderKind,
-    SecretKey, ShaleThemeTokens, ThemeAppearance,
+    SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
 };
 
-use crate::state::{BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab};
+use crate::state::{BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, sanitized_export_filename};
 use crate::theme::{
     ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, format_number,
     format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
@@ -183,90 +183,264 @@ impl ShaleRootView {
         let vw: f32 = window.viewport_size().width.into();
         let single_col = vw < 1160.0;
         let providers = self.state.providers.clone();
-        let configured = self.state.configured_keys.clone();
+        let discovered = self.state.discovered_runtimes.clone();
+        let scanning = self.state.local_discovery_in_progress;
 
-        // Quick-add OpenAI-compatible presets (Groq, DeepSeek, Together AI, Mistral)
-        let active_compat_url = self
-            .state
-            .providers
-            .iter()
-            .find(|c| c.kind == ProviderKind::OpenAiCompatible)
-            .map(|c| c.base_url.clone())
-            .unwrap_or_default();
-
-        let mut preset_strip = h_flex().w_full().gap(px(8.)).flex_wrap();
-        for preset in BUILTIN_PROVIDER_PRESETS {
-            let is_active = active_compat_url == preset.base_url;
-            let preset_copy = *preset;
-            preset_strip = preset_strip.child(
-                v_flex()
-                    .id(SharedString::from(format!("provider-preset-{}", preset.id)))
-                    .test_support()
-                    .aria_label(format!("Quick-add {}", preset.name))
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_w(px(160.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .gap(px(2.))
-                    .rounded(px(8.))
-                    .bg(if is_active {
-                        p.primary.opacity(0.12)
-                    } else {
-                        p.surface
-                    })
-                    .border_1()
-                    .border_color(if is_active { p.primary } else { p.border })
-                    .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_provider_preset(preset_copy, window, cx);
-                    }))
+        // Local Runtime Auto-Discovery panel
+        let mut discovery_card = v_flex()
+            .id("local-runtime-discovery-card")
+            .test_support()
+            .aria_label("Local runtime discovery")
+            .w_full()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
                             .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_active { p.primary } else { p.foreground })
-                                    .whitespace_nowrap()
-                                    .child(preset.name),
+                                h_flex()
+                                    .gap(px(7.))
+                                    .items_center()
+                                    .child(Icon::new(IconName::Cpu).small().text_color(p.primary))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child("Local Runtime Auto-Discovery"),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .text_color(if is_active { p.primary } else { p.tertiary })
-                                    .whitespace_nowrap()
-                                    .child(if is_active { "Active" } else { "Quick-add" }),
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child(
+                                        "Probe localhost for Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, and MLX.",
+                                    ),
                             ),
                     )
                     .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.muted_foreground)
-                            .truncate()
-                            .child(preset.tagline),
+                        Button::new("discover-local-runtimes-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label(if scanning {
+                                "Scanning localhost..."
+                            } else {
+                                "Discover local models"
+                            })
+                            .disabled(scanning)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_local_runtime_discovery(cx);
+                            })),
                     ),
             );
+
+        if !discovered.is_empty() {
+            let mut rt_list = v_flex().w_full().gap(px(6.));
+            for (r_idx, rt) in discovered.into_iter().enumerate() {
+                let preset_id = rt.preset_id.clone();
+                let online = rt.online;
+                let models_preview = if rt.models.is_empty() {
+                    "No loaded models reported".to_owned()
+                } else {
+                    let shown: Vec<&str> = rt
+                        .models
+                        .iter()
+                        .take(3)
+                        .map(|m| m.display_name.as_str())
+                        .collect();
+                    let extra = rt.models.len().saturating_sub(3);
+                    if extra > 0 {
+                        format!("{} (+{extra} more)", shown.join(", "))
+                    } else {
+                        shown.join(", ")
+                    }
+                };
+                rt_list =
+                    rt_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("discovered-runtime-{r_idx}")))
+                            .test_support()
+                            .aria_label(format!("{} {}", rt.display_name, rt.base_url))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.muted)
+                            .border_1()
+                            .border_color(if online {
+                                p.success.opacity(0.35)
+                            } else {
+                                p.border_subtle
+                            })
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .child(
+                                                div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                                    if online { p.success } else { p.tertiary },
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.foreground)
+                                                    .child(rt.display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_family(mono.clone())
+                                                    .text_color(p.tertiary)
+                                                    .truncate()
+                                                    .child(rt.base_url),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_family(mono.clone())
+                                            .text_color(p.muted_foreground)
+                                            .truncate()
+                                            .child(models_preview),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "discovered-runtime-install-{r_idx}"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .label("Install")
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.emit_command(AppCommand::InstallProviderPreset {
+                                            preset_id: preset_id.clone(),
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+            }
+            discovery_card = discovery_card.child(rt_list);
+        }
+
+        // Quick-add OpenAI-compatible presets (2x4 grid: Groq, DeepSeek, Together, Mistral, Perplexity, xAI, Cerebras, Fireworks)
+        let preset_cols = if single_col { 2 } else { 4 };
+        let mut preset_grid = v_flex().w_full().gap(px(8.));
+        for chunk in BUILTIN_PROVIDER_PRESETS.chunks(preset_cols) {
+            let mut row = h_flex().w_full().gap(px(8.)).items_stretch();
+            for preset in chunk {
+                let expected_acct = format!("provider:{}", preset.id);
+                let is_installed =
+                    self.state.providers.iter().any(|c| {
+                        c.base_url == preset.base_url || c.keychain_account == expected_acct
+                    });
+                let preset_copy = *preset;
+                row = row.child(
+                    v_flex()
+                        .id(SharedString::from(format!("provider-preset-{}", preset.id)))
+                        .test_support()
+                        .aria_label(format!("Quick-add {}", preset.name))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(140.))
+                        .px(px(11.))
+                        .py(px(9.))
+                        .gap(px(3.))
+                        .rounded(px(8.))
+                        .bg(if is_installed {
+                            p.primary.opacity(0.12)
+                        } else {
+                            p.surface
+                        })
+                        .border_1()
+                        .border_color(if is_installed { p.primary } else { p.border })
+                        .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_provider_preset(preset_copy, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_installed {
+                                            p.primary
+                                        } else {
+                                            p.foreground
+                                        })
+                                        .truncate()
+                                        .child(preset.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .text_color(if is_installed {
+                                            p.primary
+                                        } else {
+                                            p.tertiary
+                                        })
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .child(if is_installed { "Added" } else { "+ Add" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted_foreground)
+                                .truncate()
+                                .child(preset.tagline),
+                        ),
+                );
+            }
+            if chunk.len() < preset_cols {
+                for _ in 0..(preset_cols - chunk.len()) {
+                    row = row.child(div().flex_1());
+                }
+            }
+            preset_grid = preset_grid.child(row);
         }
 
         let cols_per_row = if single_col { 1 } else { 2 };
         let mut rows = v_flex().w_full().gap(px(12.));
-        for chunk in providers.chunks(cols_per_row) {
+        for (chunk_ix, chunk) in providers.chunks(cols_per_row).enumerate() {
             let mut row = h_flex().w_full().gap(px(12.)).items_stretch();
-            for cfg in chunk {
+            for (in_chunk, cfg) in chunk.iter().enumerate() {
+                let card_idx = chunk_ix * cols_per_row + in_chunk;
                 let kind = cfg.kind;
-                let has_key = configured.contains(&kind) || kind.is_local();
-                let model_count = self
-                    .state
-                    .models
-                    .iter()
-                    .filter(|m| m.provider_kind == kind)
-                    .count();
+                let provider_id = cfg.id;
+                let has_key = self.state.is_provider_configured(cfg);
+                let model_count = self.state.provider_model_count(cfg);
                 let status_color = if has_key { p.success } else { p.tertiary };
                 let status_text = if kind.is_local() {
                     format!("Local · {model_count} models")
@@ -276,16 +450,21 @@ impl ShaleRootView {
                     "Not configured".into()
                 };
                 let keychain_account = cfg.keychain_account.clone();
-                let key_input = self.provider_key_inputs.get(&kind).cloned();
-                let url_input = self.provider_url_inputs.get(&kind).cloned();
-                let provider_id = cfg.id;
+                let keychain_account_del = cfg.keychain_account.clone();
+                let key_input = self.provider_key_inputs.get(&provider_id).cloned();
+                let url_input = self.provider_url_inputs.get(&provider_id).cloned();
                 let cfg_clone = cfg.clone();
+                let id_slug = if kind == ProviderKind::OpenAiCompatible {
+                    format!("{}-{card_idx}", cfg.display_name)
+                } else {
+                    kind.display_name().to_owned()
+                };
+                let can_delete_provider = kind == ProviderKind::OpenAiCompatible;
 
                 let card = v_flex()
-                    .id(SharedString::from(format!(
-                        "provider-card-{}",
-                        kind.display_name()
-                    )))
+                    .id(SharedString::from(format!("provider-card-{id_slug}")))
+                    .test_support()
+                    .aria_label(format!("Provider {}", cfg.display_name))
                     .flex_1()
                     .min_w_0()
                     .p(px(16.))
@@ -364,12 +543,11 @@ impl ShaleRootView {
                                     el.child(
                                         Input::new(&input_state)
                                             .id(SharedString::from(format!(
-                                                "provider-key-{}",
-                                                kind.display_name()
+                                                "provider-key-{id_slug}"
                                             )))
                                             .small()
                                             .mask_toggle()
-                                            .aria_label(format!("{} API key", kind.display_name())),
+                                            .aria_label(format!("{} API key", cfg.display_name)),
                                     )
                                 }),
                         )
@@ -390,13 +568,12 @@ impl ShaleRootView {
                                         el.child(
                                             Input::new(&input_state)
                                                 .id(SharedString::from(format!(
-                                                    "provider-url-{}",
-                                                    kind.display_name()
+                                                    "provider-url-{id_slug}"
                                                 )))
                                                 .small()
                                                 .aria_label(format!(
                                                     "{} base URL",
-                                                    kind.display_name()
+                                                    cfg.display_name
                                                 )),
                                         )
                                     }),
@@ -407,41 +584,107 @@ impl ShaleRootView {
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.))
+                            .gap(px(6.))
+                            .flex_wrap()
                             .child(
-                                Button::new(SharedString::from(format!(
-                                    "provider-refresh-{}",
-                                    kind.display_name()
-                                )))
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .label("Models")
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.emit_command(AppCommand::RefreshModels {
-                                            provider_id: Some(provider_id),
-                                            provider: kind,
-                                        });
-                                        this.state.push_notification(
-                                            NotificationLevel::Info,
-                                            "Refreshing models",
-                                            format!("Querying {} catalog", kind.display_name()),
-                                        );
-                                        cx.notify();
-                                    },
-                                )),
+                                h_flex()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "provider-refresh-{id_slug}"
+                                        )))
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .label("Models")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.emit_command(AppCommand::RefreshModels {
+                                                    provider_id: Some(provider_id),
+                                                    provider: kind,
+                                                });
+                                                this.state.push_notification(
+                                                    NotificationLevel::Info,
+                                                    "Refreshing models",
+                                                    format!(
+                                                        "Querying {} catalog",
+                                                        cfg_clone.display_name
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .when(kind.requires_api_key() && has_key, |el| {
+                                        let acct = keychain_account_del.clone();
+                                        let slug = id_slug.clone();
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "provider-delete-key-{slug}"
+                                            )))
+                                            .ghost()
+                                            .danger()
+                                            .xsmall()
+                                            .label("Clear key")
+                                            .accessibility_label(format!(
+                                                "Delete API key for {}",
+                                                cfg.display_name
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state
+                                                    .configured_provider_ids
+                                                    .retain(|id| *id != provider_id);
+                                                if kind != ProviderKind::OpenAiCompatible {
+                                                    this.state
+                                                        .configured_keys
+                                                        .retain(|k| *k != kind);
+                                                }
+                                                this.emit_command(AppCommand::DeleteApiKey {
+                                                    provider_id: Some(provider_id),
+                                                    provider: kind,
+                                                    account: acct.clone(),
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                    .when(can_delete_provider, |el| {
+                                        let slug = id_slug.clone();
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "provider-delete-config-{slug}"
+                                            )))
+                                            .ghost()
+                                            .danger()
+                                            .xsmall()
+                                            .label("Remove")
+                                            .accessibility_label(format!(
+                                                "Delete provider {}",
+                                                cfg.display_name
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.state
+                                                    .providers
+                                                    .retain(|c| c.id != provider_id);
+                                                this.sync_provider_url_widgets(window, cx);
+                                                this.emit_command(
+                                                    AppCommand::DeleteProviderConfig {
+                                                        provider_id,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
                             )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "provider-save-{}",
-                                    kind.display_name()
-                                )))
-                                .primary()
-                                .xsmall()
-                                .label("Save")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                            .child({
+                                let cfg_for_save = cfg.clone();
+                                Button::new(SharedString::from(format!("provider-save-{id_slug}")))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Save")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(input) = &key_input {
                                             let raw = input.read(cx).value().to_string();
                                             if !raw.trim().is_empty() {
@@ -454,6 +697,15 @@ impl ShaleRootView {
                                                 input.update(cx, |s, cx| {
                                                     s.set_value("", window, cx);
                                                 });
+                                                if !this
+                                                    .state
+                                                    .configured_provider_ids
+                                                    .contains(&provider_id)
+                                                {
+                                                    this.state
+                                                        .configured_provider_ids
+                                                        .push(provider_id);
+                                                }
                                                 if !this.state.configured_keys.contains(&kind) {
                                                     this.state.configured_keys.push(kind);
                                                 }
@@ -461,13 +713,13 @@ impl ShaleRootView {
                                         }
                                         if let Some(u_input) = &url_input {
                                             let new_url = u_input.read(cx).value().to_string();
-                                            let mut updated = cfg_clone.clone();
+                                            let mut updated = cfg_for_save.clone();
                                             updated.base_url = new_url.clone();
                                             if let Some(slot) = this
                                                 .state
                                                 .providers
                                                 .iter_mut()
-                                                .find(|c| c.kind == kind)
+                                                .find(|c| c.id == provider_id)
                                             {
                                                 slot.base_url = new_url;
                                             }
@@ -478,12 +730,14 @@ impl ShaleRootView {
                                         this.state.push_notification(
                                             NotificationLevel::Success,
                                             "Saved",
-                                            format!("Updated {} settings", kind.display_name()),
+                                            format!(
+                                                "Updated {} settings",
+                                                cfg_for_save.display_name
+                                            ),
                                         );
                                         cx.notify();
-                                    },
-                                )),
-                            ),
+                                    }))
+                            }),
                     );
                 row = row.child(card);
             }
@@ -501,6 +755,7 @@ impl ShaleRootView {
                 "API keys live exclusively in your OS keychain and are never stored in the database.",
                 p,
             ))
+            .child(discovery_card)
             .child(
                 v_flex()
                     .w_full()
@@ -510,9 +765,9 @@ impl ShaleRootView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("QUICK-ADD OPENAI-COMPATIBLE PRESETS"),
+                            .child("ONE-CLICK PROVIDER PRESETS (INSTALL MULTIPLE INSTANCES)"),
                     )
-                    .child(preset_strip),
+                    .child(preset_grid),
             )
             .child(rows)
     }
@@ -549,95 +804,164 @@ impl ShaleRootView {
                 McpServerStatus::Disconnected => "disconnected".into(),
             };
             let server_id = cfg.id.clone();
+            let server_id_del = cfg.id.clone();
             let enabled = cfg.enabled;
 
-            list = list.child(
-                h_flex()
-                    .h(px(48.))
-                    .px(px(14.))
-                    .when(idx > 0, |this| {
-                        this.border_t_1().border_color(p.border_subtle)
-                    })
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .items_center()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .whitespace_nowrap()
-                                    .child(cfg.name.clone()),
-                            )
-                            .child(
-                                Tag::custom(p.elevated, p.muted_foreground, p.border)
-                                    .outline()
-                                    .small()
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .whitespace_nowrap()
-                                            .child(transport_tag),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .font_family(mono.clone())
-                                    .text_color(p.muted_foreground)
-                                    .child(endpoint),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(12.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_color(p.tertiary)
-                                    .whitespace_nowrap()
-                                    .child(tool_count),
-                            )
-                            .child(
-                                Switch::new(("settings-mcp-switch", idx))
-                                    .small()
-                                    .checked(enabled)
-                                    .on_change(cx.listener(move |this, checked, _, cx| {
-                                        if let Some((srv, _)) = this
-                                            .state
-                                            .mcp_servers
-                                            .iter_mut()
-                                            .find(|(c, _)| c.id == server_id)
-                                        {
-                                            srv.enabled = *checked;
-                                            let updated = srv.clone();
-                                            this.emit_command(AppCommand::SaveMcpServer {
-                                                config: updated,
+            list =
+                list.child(
+                    h_flex()
+                        .h(px(48.))
+                        .px(px(14.))
+                        .when(idx > 0, |this| {
+                            this.border_t_1().border_color(p.border_subtle)
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .gap(px(10.))
+                                .items_center()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.foreground)
+                                        .whitespace_nowrap()
+                                        .child(cfg.name.clone()),
+                                )
+                                .child(
+                                    Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                        .outline()
+                                        .small()
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .whitespace_nowrap()
+                                                .child(transport_tag),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .font_family(mono.clone())
+                                        .text_color(p.muted_foreground)
+                                        .child(endpoint),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(10.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .text_color(p.tertiary)
+                                        .whitespace_nowrap()
+                                        .child(tool_count),
+                                )
+                                .child(
+                                    Switch::new(("settings-mcp-switch", idx))
+                                        .small()
+                                        .checked(enabled)
+                                        .on_change(cx.listener(move |this, checked, _, cx| {
+                                            if let Some((srv, _)) = this
+                                                .state
+                                                .mcp_servers
+                                                .iter_mut()
+                                                .find(|(c, _)| c.id == server_id)
+                                            {
+                                                srv.enabled = *checked;
+                                            }
+                                            this.emit_command(AppCommand::SetMcpServerEnabled {
+                                                server_id: server_id.clone(),
+                                                enabled: *checked,
                                             });
-                                        }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-mcp-delete-{idx}"
+                                    )))
+                                    .ghost()
+                                    .danger()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .accessibility_label(format!("Delete MCP server {}", cfg.name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state
+                                            .mcp_servers
+                                            .retain(|(c, _)| c.id != server_id_del);
+                                        this.emit_command(AppCommand::DeleteMcpServer {
+                                            server_id: server_id_del.clone(),
+                                        });
                                         cx.notify();
                                     })),
-                            ),
+                                ),
+                        ),
+                );
+        }
+
+        let add_card = v_flex()
+            .w_full()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Add MCP Server"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div().w(px(180.)).child(
+                            Input::new(&self.new_mcp_name_input)
+                                .id("settings-mcp-name-input")
+                                .small()
+                                .aria_label("MCP server name"),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.new_mcp_cmd_input)
+                                .id("settings-mcp-cmd-input")
+                                .small()
+                                .aria_label("MCP command or HTTP URL"),
+                        ),
+                    )
+                    .child(
+                        Button::new("settings-add-mcp-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_add_mcp_server(window, cx);
+                            })),
                     ),
             );
-        }
 
         v_flex()
             .w_full()
@@ -648,6 +972,7 @@ impl ShaleRootView {
                 p,
             ))
             .child(list)
+            .child(add_card)
     }
 
     fn render_settings_appearance(
@@ -817,6 +1142,7 @@ impl ShaleRootView {
                                             this.emit_command(AppCommand::ImportZedTheme {
                                                 json: raw,
                                             });
+                                            this.persist_preferences();
                                             this.state.push_notification(
                                                 NotificationLevel::Success,
                                                 "Theme applied",
@@ -1257,6 +1583,71 @@ impl ShaleRootView {
                         "Local models billed at $0.00".into(),
                     )),
             )
+            .child(
+                h_flex()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.foreground)
+                                    .child("Monthly Spend Guardrail (USD)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child("Drives the sidebar spend meter and budget threshold alerts."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div().w(px(104.)).child(
+                                    Input::new(&self.monthly_budget_input)
+                                        .id("cost-monthly-budget-input")
+                                        .small()
+                                        .aria_label("Monthly budget in USD"),
+                                ),
+                            )
+                            .child(
+                                Button::new("cost-monthly-budget-save")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Save budget")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this.monthly_budget_input.read(cx).value();
+                                        if let Ok(parsed) = raw.trim().parse::<f64>()
+                                            && parsed.is_finite()
+                                            && parsed >= 0.0
+                                        {
+                                            this.state.monthly_budget_usd = parsed;
+                                            this.persist_preferences();
+                                            this.state.push_notification(
+                                                NotificationLevel::Success,
+                                                "Budget updated",
+                                                format!("Monthly budget set to {}", format_usd(parsed)),
+                                            );
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
             .child(table)
     }
 
@@ -1264,68 +1655,153 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let active_id = self.state.active_preset_id;
         let mut list = v_flex().w_full().gap(px(10.));
-        for preset in &self.state.presets {
+        for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
             let selected = active_id == Some(pid);
             let preset_clone = preset.clone();
-            list = list.child(
+            list =
+                list.child(
+                    h_flex()
+                        .p(px(14.))
+                        .rounded(px(8.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(if selected { p.primary } else { p.border })
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.foreground)
+                                                .child(preset.name.clone()),
+                                        )
+                                        .when_some(preset.hotkey_slot, |this, s| {
+                                            this.child(kbd_chip(
+                                                if cfg!(target_os = "macos") {
+                                                    format!("⌘{s}")
+                                                } else {
+                                                    format!("Ctrl+{s}")
+                                                },
+                                                cx,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted_foreground)
+                                        .child(preset.description.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new((
+                                        "settings-select-preset",
+                                        pid.as_uuid().as_u128() as usize,
+                                    ))
+                                    .outline()
+                                    .xsmall()
+                                    .selected(selected)
+                                    .label(if selected { "Active" } else { "Activate" })
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.apply_preset_and_sync(&preset_clone, window, cx);
+                                            this.emit_command(AppCommand::SelectPreset {
+                                                preset_id: pid,
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-delete-preset-{idx}"
+                                    )))
+                                    .ghost()
+                                    .danger()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .accessibility_label(format!("Delete preset {}", preset.name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.presets.retain(|pr| pr.id != pid);
+                                        if this.state.active_preset_id == Some(pid) {
+                                            this.state.active_preset_id =
+                                                this.state.presets.first().map(|pr| pr.id);
+                                        }
+                                        this.emit_command(AppCommand::DeletePreset {
+                                            preset_id: pid,
+                                        });
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                );
+        }
+
+        let create_card = v_flex()
+            .w_full()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Create Custom Preset"),
+            )
+            .child(
                 h_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(if selected { p.primary } else { p.border })
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
+                    .w_full()
+                    .gap(px(8.))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.foreground)
-                                            .child(preset.name.clone()),
-                                    )
-                                    .when_some(preset.hotkey_slot, |this, s| {
-                                        this.child(kbd_chip(
-                                            if cfg!(target_os = "macos") {
-                                                format!("⌘{s}")
-                                            } else {
-                                                format!("Ctrl+{s}")
-                                            },
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.muted_foreground)
-                                    .child(preset.description.clone()),
-                            ),
+                        div().w(px(220.)).child(
+                            Input::new(&self.new_preset_name_input)
+                                .id("settings-preset-name-input")
+                                .small()
+                                .aria_label("Preset name"),
+                        ),
                     )
                     .child(
-                        Button::new(("settings-select-preset", pid.as_uuid().as_u128() as usize))
-                            .outline()
-                            .xsmall()
-                            .selected(selected)
-                            .label(if selected { "Active" } else { "Activate" })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_preset_and_sync(&preset_clone, window, cx);
-                                this.emit_command(AppCommand::SelectPreset { preset_id: pid });
-                                cx.notify();
-                            })),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.new_preset_desc_input)
+                                .id("settings-preset-desc-input")
+                                .small()
+                                .aria_label("Preset description"),
+                        ),
                     ),
+            )
+            .child(Textarea::new(&self.new_preset_prompt_input).aria_label("Preset system prompt"))
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("settings-save-preset-btn")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("Save preset")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_save_custom_preset(window, cx);
+                        })),
+                ),
             );
-        }
 
         v_flex()
             .w_full()
@@ -1336,6 +1812,7 @@ impl ShaleRootView {
                 p,
             ))
             .child(list)
+            .child(create_card)
     }
 
     fn render_settings_keybindings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1633,6 +2110,7 @@ impl ShaleRootView {
                                     .checked(compact)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.compact_density = *checked;
+                                        this.persist_preferences();
                                         cx.notify();
                                     })),
                             ),
@@ -1671,6 +2149,7 @@ impl ShaleRootView {
                                     .checked(show_perf)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.show_perf_chip = *checked;
+                                        this.persist_preferences();
                                         cx.notify();
                                     })),
                             ),
@@ -1750,76 +2229,143 @@ impl ShaleRootView {
                             ),
                     ),
             )
-            .child(
-                // Privacy-first manual Update Check card
-                h_flex()
+            .child({
+                let update_result = self.state.update_check_result.clone();
+                let status_color = match &update_result {
+                    Some(UpdateCheckStatus::UpToDate { .. }) => p.success,
+                    Some(UpdateCheckStatus::UpdateAvailable { .. }) => p.primary,
+                    Some(UpdateCheckStatus::Error { .. }) => p.danger,
+                    None => p.muted_foreground,
+                };
+                let release_meta = match &update_result {
+                    Some(UpdateCheckStatus::UpdateAvailable {
+                        tag,
+                        release_url,
+                        release_notes,
+                        ..
+                    }) => Some((tag.clone(), release_url.clone(), release_notes.clone())),
+                    _ => None,
+                };
+
+                v_flex()
+                    .id("settings-update-card")
+                    .test_support()
+                    .aria_label("Software updates")
                     .p(px(14.))
+                    .gap(px(10.))
                     .rounded(px(8.))
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
                     .child(
-                        v_flex()
-                            .gap(px(3.))
-                            .min_w_0()
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
                             .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
+                                v_flex()
+                                    .gap(px(3.))
+                                    .min_w_0()
+                                    .flex_1()
                                     .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.foreground)
-                                            .child("Updates"),
+                                        h_flex()
+                                            .gap(px(8.))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.foreground)
+                                                    .child("Updates"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_family(mono.clone())
+                                                    .font_features(tabular_mono_features())
+                                                    .text_color(p.tertiary)
+                                                    .child("v0.1.0"),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .font_family(mono)
-                                            .font_features(tabular_mono_features())
-                                            .text_color(p.tertiary)
-                                            .child("v0.1.0"),
+                                            .id("settings-update-status-text")
+                                            .test_support()
+                                            .aria_label(
+                                                update_status.clone().unwrap_or_else(|| {
+                                                    "100% local".into()
+                                                }),
+                                            )
+                                            .text_size(px(12.))
+                                            .text_color(status_color)
+                                            .child(update_status.unwrap_or_else(|| {
+                                                "100% local · Zero background telemetry or automatic update pings."
+                                                    .into()
+                                            })),
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(if update_status.is_some() {
-                                        p.success
-                                    } else {
-                                        p.muted_foreground
-                                    })
-                                    .child(update_status.unwrap_or_else(|| {
-                                        "100% local · Zero background telemetry or automatic update pings."
-                                            .into()
+                                Button::new("settings-check-updates-btn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Check for updates")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update_check_result = None;
+                                        this.state.update_check_status = Some(
+                                            "Checking GitHub releases (SHA-256 verified)..."
+                                                .into(),
+                                        );
+                                        this.emit_command(AppCommand::CheckForUpdates);
+                                        cx.notify();
                                     })),
                             ),
                     )
-                    .child(
-                        Button::new("settings-check-updates-btn")
-                            .outline()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("Check for updates")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update_check_status = Some(
-                                    "You are up to date (Shale v0.1.0 · SHA-256 verified release channel)."
-                                        .into(),
-                                );
-                                this.state.push_notification(
-                                    NotificationLevel::Success,
-                                    "Up to date",
-                                    "Shale v0.1.0 is the latest version.",
-                                );
-                                cx.notify();
-                            })),
-                    ),
-            )
+                    .when_some(release_meta, |this, (tag, release_url, notes)| {
+                        this.child(
+                            v_flex()
+                                .id("settings-update-available-banner")
+                                .test_support()
+                                .aria_label(format!("Update available {tag}"))
+                                .p(px(10.))
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.primary.opacity(0.10))
+                                .border_1()
+                                .border_color(p.primary.opacity(0.35))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_family(mono.clone())
+                                                .text_color(p.primary)
+                                                .child(format!("Release {tag}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_family(mono)
+                                                .text_color(p.muted_foreground)
+                                                .truncate()
+                                                .child(release_url),
+                                        ),
+                                )
+                                .when(!notes.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.muted_foreground)
+                                            .child(notes),
+                                    )
+                                }),
+                        )
+                    })
+            })
     }
 
     fn render_settings_data(
@@ -1828,13 +2374,423 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let active_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
+        let active_title = self.state.active_conversation_title().to_owned();
+        let default_md_name = sanitized_export_filename(&active_title, ExportFormat::Markdown);
+        let default_json_name = sanitized_export_filename(&active_title, ExportFormat::Json);
         let vw: f32 = window.viewport_size().width.into();
         let stack_cards = vw < 1100.0;
 
-        let export_card = v_flex()
+        // 1. Local Knowledge Base (RAG) Management Card
+        let mut knowledge_card = v_flex()
+            .id("settings-knowledge-card")
+            .test_support()
+            .aria_label("Local Knowledge Base")
+            .w_full()
+            .p(px(16.))
+            .gap(px(12.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.foreground)
+                                    .child("Local Knowledge Base (RAG)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child(
+                                        "Index local Markdown, code, and notes folders for hybrid BM25 + semantic citations.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Switch::new("settings-rag-global-toggle")
+                            .small()
+                            .checked(self.state.knowledge_rag_enabled)
+                            .label("RAG")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.state.knowledge_rag_enabled = *checked;
+                                this.persist_preferences();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.knowledge_folder_input)
+                                .id("settings-knowledge-path-input")
+                                .small()
+                                .aria_label("Local knowledge folder path"),
+                        ),
+                    )
+                    .child(
+                        Button::new("settings-knowledge-add-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Add folder")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_add_knowledge_folder(window, cx);
+                            })),
+                    ),
+            );
+
+        if !self.state.knowledge_folders.is_empty() {
+            let mut folder_list = v_flex()
+                .w_full()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.border_subtle)
+                .bg(p.muted)
+                .overflow_hidden();
+
+            for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
+                let fid_toggle = folder.id.clone();
+                let fid_reindex = folder.id.clone();
+                let fid_remove = folder.id.clone();
+                let enabled = folder.enabled;
+                let stats = if folder.chunk_count > 0 {
+                    format!(
+                        "{} files · {} chunks",
+                        folder.indexed_files, folder.chunk_count
+                    )
+                } else {
+                    format!("{} files", folder.indexed_files)
+                };
+
+                folder_list = folder_list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("settings-knowledge-row-{idx}")))
+                        .test_support()
+                        .aria_label(format!("{} ({stats})", folder.name))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .when(idx > 0, |this| {
+                            this.border_t_1().border_color(p.border_subtle)
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(Icon::new(IconName::FolderOpen).xsmall().text_color(
+                                            if enabled { p.primary } else { p.tertiary },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.foreground)
+                                                .truncate()
+                                                .child(folder.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_family(mono.clone())
+                                                .font_features(tabular_mono_features())
+                                                .text_color(p.tertiary)
+                                                .whitespace_nowrap()
+                                                .child(stats),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_family(mono.clone())
+                                        .text_color(p.muted_foreground)
+                                        .truncate()
+                                        .child(folder.path.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-knowledge-reindex-{idx}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Reindex")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_command(AppCommand::ReindexKnowledgeFolder {
+                                            folder_id: fid_reindex.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Switch::new(("settings-knowledge-toggle", idx))
+                                        .small()
+                                        .checked(enabled)
+                                        .on_change(cx.listener(move |this, checked, _, cx| {
+                                            if let Some(f) =
+                                                this.state.knowledge_folders.get_mut(idx)
+                                            {
+                                                f.enabled = *checked;
+                                            }
+                                            this.emit_command(AppCommand::ToggleKnowledgeFolder {
+                                                folder_id: fid_toggle.clone(),
+                                                enabled: *checked,
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-knowledge-remove-{idx}"
+                                    )))
+                                    .ghost()
+                                    .danger()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .accessibility_label(format!(
+                                        "Remove knowledge folder {}",
+                                        folder.name
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.knowledge_folders.retain(|f| f.id != fid_remove);
+                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
+                                            folder_id: fid_remove.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                );
+            }
+            knowledge_card = knowledge_card.child(folder_list);
+        }
+
+        // 2. Universal Chat Archive Import (8 Formats)
+        let format_pills = |items: &[&'static str]| {
+            let mut row = h_flex().gap(px(5.)).flex_wrap();
+            for &name in items {
+                row = row.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(p.elevated)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(name),
+                );
+            }
+            row
+        };
+
+        let last_import = self.state.last_import_summary.clone();
+        let import_card = v_flex()
+            .id("settings-universal-import-card")
+            .test_support()
+            .aria_label("Universal chat import")
             .flex_1()
             .min_w_0()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Universal Chat Import (8 Formats)"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child("Auto-detects format and preserves edit/regenerate branches cleanly."),
+            )
+            .child(format_pills(&[
+                "ChatGPT",
+                "Claude",
+                "Cherry Studio",
+                "Chatbox",
+                "Open WebUI",
+                "Shale JSON",
+                "Markdown",
+                "JSONL",
+            ]))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.import_path_input)
+                                .id("settings-import-auto-input")
+                                .small()
+                                .aria_label("Chat export file path"),
+                        ),
+                    )
+                    .child(
+                        Button::new("settings-import-auto-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::Inbox)
+                            .label("Import")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_import_auto(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(last_import, |this, summary| {
+                this.child(
+                    div()
+                        .id("settings-import-summary")
+                        .test_support()
+                        .aria_label(format!(
+                            "Imported {} conversations",
+                            summary.conversations_imported
+                        ))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(p.success.opacity(0.12))
+                        .border_1()
+                        .border_color(p.success.opacity(0.35))
+                        .text_size(px(11.5))
+                        .font_family(mono.clone())
+                        .text_color(p.success)
+                        .child(format!(
+                            "Imported {} chats ({} messages) from {}",
+                            summary.conversations_imported,
+                            summary.messages_imported,
+                            summary.format
+                        )),
+                )
+            });
+
+        // 3. External IDE & App Config Import
+        let last_ext = self.state.last_external_config_import.clone();
+        let external_config_card = v_flex()
+            .id("settings-external-config-card")
+            .test_support()
+            .aria_label("External IDE and app config import")
+            .flex_1()
+            .min_w_0()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Import External IDE / App Config"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child("Import MCP servers and provider definitions from existing AI tools."),
+            )
+            .child(format_pills(&[
+                "Claude Desktop",
+                "Cursor",
+                "VS Code",
+                "Zed",
+                "Continue",
+            ]))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.external_config_path_input)
+                                .id("settings-import-config-input")
+                                .small()
+                                .aria_label("External config file path"),
+                        ),
+                    )
+                    .child(
+                        Button::new("settings-import-config-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::Settings2)
+                            .label("Import config")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_import_external_config(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(last_ext, |this, (app, mcp_n, prov_n)| {
+                this.child(
+                    div()
+                        .id("settings-external-config-summary")
+                        .test_support()
+                        .aria_label(format!("Imported from {app}"))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(p.success.opacity(0.12))
+                        .border_1()
+                        .border_color(p.success.opacity(0.35))
+                        .text_size(px(11.5))
+                        .font_family(mono.clone())
+                        .text_color(p.success)
+                        .child(format!(
+                            "{app}: imported {mcp_n} MCP servers & {prov_n} providers"
+                        )),
+                )
+            });
+
+        // 4. Safe Sanitized Title-Derived Export Card
+        let default_md_for_click = default_md_name.clone();
+        let default_json_for_click = default_json_name;
+        let export_card = v_flex()
+            .id("settings-export-card")
+            .test_support()
+            .aria_label("Export active thread")
+            .w_full()
             .p(px(16.))
             .gap(px(10.))
             .rounded(px(8.))
@@ -1852,7 +2808,15 @@ impl ShaleRootView {
                 div()
                     .text_size(px(12.))
                     .text_color(p.muted_foreground)
-                    .child("Write clean Markdown or lossless branched JSON."),
+                    .child(format!(
+                        "Writes clean Markdown or lossless branched JSON into Downloads ({default_md_name})."
+                    )),
+            )
+            .child(
+                Input::new(&self.export_path_input)
+                    .id("settings-export-path-input")
+                    .small()
+                    .aria_label("Custom export destination path"),
             )
             .child(
                 h_flex()
@@ -1866,10 +2830,16 @@ impl ShaleRootView {
                             .disabled(active_id.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(cid) = active_id {
+                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
+                                    let destination_path = if custom.is_empty() {
+                                        default_md_for_click.clone()
+                                    } else {
+                                        custom
+                                    };
                                     this.emit_command(AppCommand::ExportConversation {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
-                                        destination_path: "conversation.md".into(),
+                                        destination_path,
                                     });
                                 }
                                 cx.notify();
@@ -1883,10 +2853,16 @@ impl ShaleRootView {
                             .disabled(active_id.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(cid) = active_id {
+                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
+                                    let destination_path = if custom.is_empty() {
+                                        default_json_for_click.clone()
+                                    } else {
+                                        custom
+                                    };
                                     this.emit_command(AppCommand::ExportConversation {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
-                                        destination_path: "conversation.json".into(),
+                                        destination_path,
                                     });
                                 }
                                 cx.notify();
@@ -1894,69 +2870,37 @@ impl ShaleRootView {
                     ),
             );
 
-        let import_card = v_flex()
-            .flex_1()
-            .min_w_0()
-            .p(px(16.))
-            .gap(px(10.))
-            .rounded(px(8.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.foreground)
-                    .child("Import ChatGPT Archive"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child(
-                        "Stream conversations.json while preserving every edit/regenerate branch.",
-                    ),
-            )
-            .child(
-                Button::new("import-chatgpt-btn")
-                    .primary()
-                    .small()
-                    .icon(IconName::Inbox)
-                    .label("Import conversations.json")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit_command(AppCommand::ImportChatGpt {
-                            source_path: "conversations.json".into(),
-                        });
-                        cx.notify();
-                    })),
-            );
-
-        let cards = if stack_cards {
+        let migration_cards = if stack_cards {
             v_flex()
                 .w_full()
                 .gap(px(12.))
-                .child(export_card)
                 .child(import_card)
+                .child(external_config_card)
                 .into_any_element()
         } else {
             h_flex()
                 .w_full()
                 .gap(px(12.))
-                .child(export_card)
+                .items_stretch()
                 .child(import_card)
+                .child(external_config_card)
                 .into_any_element()
         };
 
         v_flex()
+            .id("settings-data-view")
+            .test_support()
+            .aria_label("Data and Portability")
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
                 "Data & Portability",
-                "100% local · Zero telemetry. All conversations stay on your device with full Markdown/JSON export.",
+                "100% local · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
                 p,
             ))
-            .child(cards)
+            .child(knowledge_card)
+            .child(migration_cards)
+            .child(export_card)
     }
 }
 

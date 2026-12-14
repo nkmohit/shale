@@ -1,14 +1,16 @@
-//! Empty-conversation welcome view with Shale strata mark, responsive 2x2 quick cards, and preset chips.
+//! Elevated Raycast-style empty state with Indigo-glow strata mark, 3 1-click onboarding cards, and preset chips.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
+};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px,
 };
 use shale_core::AppCommand;
 
-use crate::state::{AppMode, SettingsTab};
+use crate::state::{AppMode, SettingsTab, short_preset_label};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, shale_strata_mark, tabular_mono_features,
 };
@@ -24,153 +26,166 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let ollama_detected = self.state.local_ollama_detected;
+        let online_local_count = self
+            .state
+            .discovered_runtimes
+            .iter()
+            .filter(|r| r.online)
+            .count();
+        let any_local_online = ollama_detected || online_local_count > 0;
+        let local_desc: String = if online_local_count > 0 {
+            format!(
+                "{online_local_count} local runtime{} online — ready to chat",
+                if online_local_count == 1 { "" } else { "s" }
+            )
+        } else if ollama_detected {
+            "Ollama detected on :11434 — scan for more runtimes".into()
+        } else {
+            "Auto-discover Ollama, LM Studio, vLLM & llama.cpp".into()
+        };
+
         let active_preset_id = self.state.active_preset_id;
         let presets = self.state.presets.clone();
         let center_w = self.estimated_center_width(window);
-        let stack_cards = center_w < 500.0;
+        let stack_cards = center_w < 620.0;
 
         let quick_card = |id: &'static str,
                           icon: IconName,
                           title: &'static str,
-                          desc: &'static str,
+                          desc: String,
                           shortcut: Option<&'static str>,
                           status_dot: bool,
                           on_click: CardClickHandler,
                           cx: &mut Context<Self>| {
-            div()
+            v_flex()
                 .id(id)
+                .test_support()
+                .aria_label(title)
                 .cursor_pointer()
                 .flex_1()
-                .min_w(px(210.))
-                .min_h(px(78.))
-                .p(px(12.))
-                .rounded(px(8.))
-                .bg(p.background)
+                .min_w(px(196.))
+                .min_h(px(104.))
+                .p(px(14.))
+                .gap(px(10.))
+                .rounded(px(10.))
+                .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
                 .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
-                .flex()
-                .items_start()
-                .gap(px(12.))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_click(this, window, cx);
                 }))
                 .child(
-                    div()
-                        .w(px(30.))
-                        .h(px(30.))
-                        .rounded(px(6.))
-                        .bg(p.elevated)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .flex()
+                    h_flex()
+                        .w_full()
                         .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(Icon::new(icon).small().text_color(p.primary)),
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(30.))
+                                .h(px(30.))
+                                .rounded(px(7.))
+                                .bg(p.primary.opacity(0.12))
+                                .border_1()
+                                .border_color(p.primary.opacity(0.28))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(Icon::new(icon).small().text_color(p.primary)),
+                        )
+                        .when_some(shortcut, |this, sc| this.child(kbd_chip(sc, cx)))
+                        .when(shortcut.is_none() && status_dot, |this| {
+                            this.child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(p.success.opacity(0.14))
+                                    .border_1()
+                                    .border_color(p.success.opacity(0.35))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(p.success)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.success)
+                                            .whitespace_nowrap()
+                                            .child("Online"),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
-                        .flex_1()
-                        .min_w_0()
                         .gap(px(3.))
+                        .min_w_0()
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.foreground)
-                                                .truncate()
-                                                .child(title),
-                                        )
-                                        .when(status_dot, |this| {
-                                            this.child(
-                                                div()
-                                                    .w(px(6.))
-                                                    .h(px(6.))
-                                                    .rounded_full()
-                                                    .bg(p.success)
-                                                    .flex_shrink_0(),
-                                            )
-                                        }),
-                                )
-                                .when_some(shortcut, |this, sc| this.child(kbd_chip(sc, cx))),
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .truncate()
+                                .child(title),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.muted_foreground)
-                                .line_height(px(16.))
+                                .line_height(px(17.))
                                 .child(desc),
                         ),
                 )
         };
 
-        let card1 = quick_card(
-            "empty-card-new-chat",
-            IconName::Plus,
-            "New chat",
-            "Start a fresh branched thread",
-            Some(platform_shortcut("⌘N", "Ctrl+N")),
+        let card_import = quick_card(
+            "empty-card-import",
+            IconName::Inbox,
+            "Import chats",
+            "ChatGPT, Claude, Cherry Studio, Chatbox & Open WebUI".into(),
+            None,
             false,
             Box::new(|this, window, cx| {
-                this.composer_input
-                    .update(cx, |state, cx| state.focus(window, cx));
+                this.state.settings_tab = SettingsTab::Data;
+                this.set_mode(AppMode::Settings, window, cx);
             }),
             cx,
         );
 
-        let card2 = quick_card(
-            "empty-card-arena",
-            IconName::LayoutDashboard,
-            "4-model Arena",
-            "Compare Claude, GPT, Gemini, Llama",
-            Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
-            false,
-            Box::new(|this, window, cx| {
-                this.set_mode(AppMode::Arena, window, cx);
-            }),
-            cx,
-        );
-
-        let card3 = quick_card(
+        let card_local = quick_card(
             "empty-card-local",
             IconName::Cpu,
-            "Connect local model",
-            if ollama_detected {
-                "Ollama detected on :11434"
-            } else {
-                "Configure Ollama or LM Studio"
-            },
+            "Connect local models",
+            local_desc,
             None,
-            ollama_detected,
+            any_local_online,
             Box::new(|this, window, cx| {
+                this.trigger_local_runtime_discovery(cx);
                 this.state.settings_tab = SettingsTab::Providers;
                 this.set_mode(AppMode::Settings, window, cx);
             }),
             cx,
         );
 
-        let card4 = quick_card(
-            "empty-card-import",
-            IconName::Inbox,
-            "Import ChatGPT export",
-            "Bring conversations.json, keep branches",
-            None,
+        let card_arena = quick_card(
+            "empty-card-arena",
+            IconName::LayoutDashboard,
+            "Launch 4-Model Arena",
+            "Compare Claude, GPT, Gemini & local Llama side-by-side".into(),
+            Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
             false,
             Box::new(|this, window, cx| {
-                this.state.settings_tab = SettingsTab::Data;
-                this.set_mode(AppMode::Settings, window, cx);
+                this.set_mode(AppMode::Arena, window, cx);
             }),
             cx,
         );
@@ -186,7 +201,7 @@ impl ShaleRootView {
                     format!("Ctrl+{s}")
                 }
             });
-            let name = preset.name.clone();
+            let name = short_preset_label(&preset.name);
             let preset_clone = preset;
 
             preset_row = preset_row.child(
@@ -240,23 +255,54 @@ impl ShaleRootView {
             );
         }
 
-        let cards_grid = if stack_cards {
+        let cards_row = if stack_cards {
             v_flex()
                 .w_full()
-                .pt(px(8.))
+                .pt(px(10.))
                 .gap(px(10.))
-                .child(card1)
-                .child(card2)
-                .child(card3)
-                .child(card4)
+                .child(card_import)
+                .child(card_local)
+                .child(card_arena)
+                .into_any_element()
         } else {
-            v_flex()
+            h_flex()
                 .w_full()
-                .pt(px(8.))
+                .pt(px(10.))
                 .gap(px(12.))
-                .child(h_flex().w_full().gap(px(12.)).child(card1).child(card2))
-                .child(h_flex().w_full().gap(px(12.)).child(card3).child(card4))
+                .items_stretch()
+                .child(card_import)
+                .child(card_local)
+                .child(card_arena)
+                .into_any_element()
         };
+
+        let glow_badge = div()
+            .w(px(68.))
+            .h(px(68.))
+            .rounded(px(18.))
+            .bg(p.primary.opacity(if p.is_dark { 0.10 } else { 0.08 }))
+            .border_1()
+            .border_color(p.primary.opacity(if p.is_dark { 0.30 } else { 0.24 }))
+            .shadow(vec![
+                box_shadow(
+                    0.,
+                    0.,
+                    32.,
+                    2.,
+                    p.primary.opacity(if p.is_dark { 0.24 } else { 0.14 }),
+                ),
+                box_shadow(
+                    0.,
+                    6.,
+                    16.,
+                    -4.,
+                    p.primary.opacity(if p.is_dark { 0.18 } else { 0.10 }),
+                ),
+            ])
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(shale_strata_mark(36., p.primary, p.muted_foreground));
 
         v_flex()
             .id("shale-empty-state")
@@ -278,16 +324,16 @@ impl ShaleRootView {
                     .pb(px(24.))
                     .child(
                         v_flex()
-                            .max_w(px(640.))
+                            .max_w(px(740.))
                             .w_full()
                             .min_w_0()
                             .items_center()
                             .gap(px(14.))
-                            .child(shale_strata_mark(40., p.primary, p.muted_foreground))
+                            .child(glow_badge)
                             .child(
                                 v_flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
                                             .text_size(px(22.))
@@ -300,11 +346,13 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .text_color(p.muted_foreground)
                                             .text_center()
-                                            .child("Local-first. Any model. Your keys stay in the OS keychain."),
+                                            .child(
+                                                "Local-first. Any model. Your keys stay in the OS keychain.",
+                                            ),
                                     ),
                             )
-                            .child(cards_grid)
-                            .child(div().pt(px(8.)).w_full().child(preset_row)),
+                            .child(cards_row)
+                            .child(div().pt(px(6.)).w_full().child(preset_row)),
                     ),
             )
             .child(self.render_composer(window, cx))

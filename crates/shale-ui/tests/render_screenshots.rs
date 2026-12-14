@@ -1,8 +1,8 @@
-//! Offscreen Vulkan/Metal screenshot harness rendering 11 deterministic Shale PNGs
-//! (10 at 1440x900 plus 1 responsive 1024x700 compact layout proof).
+//! Offscreen Vulkan/Metal screenshot harness rendering 14 deterministic Shale PNGs
+//! (13 at 1440x900 plus 1 responsive 1024x700 compact layout proof).
 //!
 //! Run with:
-//! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v4 cargo test -p shale-ui --test render_screenshots`
+//! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
 
 extern crate gpui_kit as gpui;
 
@@ -14,8 +14,10 @@ use gpui_kit::assets::Assets;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, HeadlessAppContext, px, size};
+use shale_core::{DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind};
 use shale_ui::{
-    AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_showcase_state, register_keybindings,
+    AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_math_mermaid_state,
+    demo_showcase_state, register_keybindings,
 };
 
 fn main() {
@@ -29,7 +31,7 @@ fn main() {
 fn run_screenshots() {
     let out_dir = std::env::var("SHALE_SCREENSHOT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/shale-screenshots-v4"));
+        .unwrap_or_else(|_| PathBuf::from("/tmp/shale-screenshots-v5"));
     std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
     let mut cx = HeadlessAppContext::with_platform(
@@ -42,7 +44,7 @@ fn run_screenshots() {
         register_keybindings(cx);
     });
 
-    // 1. Chat Dark (Hero state with blockquote, citations, MCP approval, Inspector)
+    // 1. Chat Dark (2-tab title bar, subtle User Turn Card, hover-revealed actions, RAG + MCP composer)
     capture_state(
         &mut cx,
         &out_dir,
@@ -73,7 +75,7 @@ fn run_screenshots() {
         },
     );
 
-    // 3. Arena Dark (4-column comparison)
+    // 3. Arena Dark (4-column comparison with live Fastest TTFT / Lowest Cost / Highest tok/s badges)
     let mut arena_state = demo_showcase_state();
     arena_state.mode = AppMode::Arena;
     arena_state.inspector_collapsed = true;
@@ -87,7 +89,7 @@ fn run_screenshots() {
         |_, _, _| {},
     );
 
-    // 4. Empty State Dark
+    // 4. Empty State Dark (Indigo-glow strata mark + 3 1-click onboarding hero cards)
     let mut empty_state = demo_showcase_state();
     empty_state.active_tree = None;
     empty_state.composer_attachments.clear();
@@ -115,7 +117,7 @@ fn run_screenshots() {
         |_, _, _| {},
     );
 
-    // 6. Settings Usage & Cost Dark
+    // 6. Settings Usage & Cost Dark (with Monthly Spend Guardrail editor)
     let mut cost_state = demo_showcase_state();
     cost_state.mode = AppMode::Settings;
     cost_state.settings_tab = SettingsTab::UsageCost;
@@ -222,8 +224,160 @@ fn run_screenshots() {
         },
     );
 
+    // 12. Elevated Empty State & 1-Click Migration Hero (Dark)
+    let mut empty_hero_state = demo_showcase_state();
+    empty_hero_state.active_tree = None;
+    empty_hero_state.composer_attachments.clear();
+    empty_hero_state.inspector_collapsed = true;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "12_empty_state_dark.png",
+        1440,
+        900,
+        empty_hero_state,
+        |_, _, _| {},
+    );
+
+    // 13. Native GPUI LaTeX Math Display Cards + Native Mermaid Flowchart Diagram
+    let mut math_mermaid_state = demo_math_mermaid_state();
+    math_mermaid_state.inspector_collapsed = true;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "13_math_mermaid_dark.png",
+        1440,
+        900,
+        math_mermaid_state,
+        |view, _window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+    );
+
+    // 14. Arena Mode with Myers "Diff vs Winner" toggled ON
+    let mut arena_diff_state = demo_showcase_state();
+    arena_diff_state.mode = AppMode::Arena;
+    arena_diff_state.inspector_collapsed = true;
+    arena_diff_state.arena_diff_mode = true;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "14_arena_diff_dark.png",
+        1440,
+        900,
+        arena_diff_state,
+        |_, _, _| {},
+    );
+
+    // 14. Settings -> Providers with Local Runtime Auto-Discovery + 8 One-Click Presets + Multi-Instance Groq/DeepSeek
+    let mut providers_state = demo_showcase_state();
+    providers_state.mode = AppMode::Settings;
+    providers_state.settings_tab = SettingsTab::Providers;
+    let groq_id = ProviderId::new();
+    let deepseek_id = ProviderId::new();
+    providers_state.providers.insert(
+        0,
+        ProviderConfig {
+            id: deepseek_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            enabled: true,
+            keychain_account: "provider:deepseek".into(),
+        },
+    );
+    providers_state.providers.insert(
+        0,
+        ProviderConfig {
+            id: groq_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            enabled: true,
+            keychain_account: "provider:groq".into(),
+        },
+    );
+    providers_state.configured_provider_ids.push(groq_id);
+    providers_state.models_by_provider_id.insert(
+        groq_id,
+        vec![
+            ModelInfo {
+                id: "llama-3.3-70b-versatile".into(),
+                display_name: "Llama 3.3 70B Versatile".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 128_000,
+                max_output_tokens: 32_768,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            },
+            ModelInfo {
+                id: "deepseek-r1-distill-llama-70b".into(),
+                display_name: "DeepSeek R1 Distill 70B".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 128_000,
+                max_output_tokens: 16_384,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: true,
+                pricing: None,
+            },
+        ],
+    );
+    providers_state.discovered_runtimes = vec![
+        DiscoveredRuntimeSummary {
+            preset_id: "ollama".into(),
+            display_name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            online: true,
+            models: vec![ModelInfo {
+                id: "llama3.3:70b".into(),
+                display_name: "Llama 3.3 70B".into(),
+                provider_kind: ProviderKind::Ollama,
+                context_window: 131_072,
+                max_output_tokens: 8_192,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+            detected_server: Some("Ollama".into()),
+        },
+        DiscoveredRuntimeSummary {
+            preset_id: "lm-studio".into(),
+            display_name: "LM Studio".into(),
+            kind: ProviderKind::LmStudio,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            online: true,
+            models: vec![ModelInfo {
+                id: "qwen2.5-coder-32b".into(),
+                display_name: "Qwen 2.5 Coder 32B".into(),
+                provider_kind: ProviderKind::LmStudio,
+                context_window: 32_768,
+                max_output_tokens: 8_192,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+            detected_server: Some("LM Studio".into()),
+        },
+    ];
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "15_settings_providers_migration_dark.png",
+        1440,
+        900,
+        providers_state,
+        |_, _, _| {},
+    );
+
     println!(
-        "All 11 Shale screenshots rendered cleanly into {}",
+        "All 15 Shale screenshots rendered cleanly into {}",
         out_dir.display()
     );
 }

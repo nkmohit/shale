@@ -64,16 +64,21 @@ fn mode_switching_cycles_all_workspace_modes(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(window.try_find("shale-thread-pane").is_some());
+        // Titlebar mode switcher is decluttered to 2 tabs: Chat | Arena
+        assert!(window.try_find("mode-chat").is_some());
+        assert!(window.try_find("mode-arena").is_some());
+        assert!(window.try_find("mode-quick-ask").is_none());
+        assert!(window.try_find("mode-settings").is_none());
 
         window.click("mode-arena", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Arena);
         assert!(window.try_find("shale-arena-view").is_some());
 
-        window.click("mode-quick-ask", cx);
+        window.click("titlebar-quick-ask", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
         assert!(window.try_find("shale-quick-ask-card").is_some());
 
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Settings);
         assert!(window.try_find("shale-settings-view").is_some());
 
@@ -484,7 +489,7 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("mode-quick-ask", cx);
+        window.click("titlebar-quick-ask", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
         assert!(window.try_find("shale-quick-ask-card").is_some());
 
@@ -515,7 +520,7 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
 
         // Re-open Quick Ask and dismiss via Escape key even while Input is focused.
-        window.click("mode-quick-ask", cx);
+        window.click("titlebar-quick-ask", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
         window.press("escape", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
@@ -803,7 +808,7 @@ fn settings_tab_switching_and_masked_api_key_save_clears_plaintext(cx: &mut Test
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Settings);
 
         // Switch across Providers, MCP, Appearance, UsageCost
@@ -855,7 +860,7 @@ fn invalid_zed_theme_json_emits_error_toast_without_corrupting_theme(cx: &mut Te
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         window.click("settings-nav-Appearance", cx);
         assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Appearance);
 
@@ -1036,7 +1041,7 @@ fn six_builtin_themes_switch_live_in_appearance_and_command_palette(cx: &mut Tes
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         window.click("settings-nav-Appearance", cx);
         assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Appearance);
         assert!(window.try_find("settings-appearance-view").is_some());
@@ -1184,7 +1189,7 @@ fn send_mode_toggle_updates_composer_behavior_and_footer_hint(cx: &mut TestAppCo
         assert!(hint_enter.contains("↵ send"));
 
         // Open Settings -> General and switch to Cmd/Ctrl+Enter sends
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         window.click("settings-nav-General", cx);
         window.click("send-mode-mod-enter", cx);
         assert_eq!(
@@ -1215,7 +1220,7 @@ fn compact_density_and_ui_font_scale_zoom_apply_live(cx: &mut TestAppContext) {
         assert_eq!(f32::from(cx.theme().font_size), 14.0);
 
         // Open Settings -> General, click 16px font button & compact density switch
-        window.click("mode-settings", cx);
+        window.click("sidebar-settings", cx);
         window.click("settings-nav-General", cx);
         window.click("font-size-16", cx);
         assert_eq!(f32::from(cx.theme().font_size), 16.0);
@@ -1369,10 +1374,14 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
         window.render_frame(cx);
 
         let cmds = commands.lock().unwrap();
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            AppCommand::SaveMcpServer { config } if !config.enabled
-        )));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: false, .. }))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: true, .. }))
+        );
         assert!(cmds.iter().any(|c| matches!(
             c,
             AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
@@ -1557,7 +1566,7 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
         );
 
         // Re-open Quick Ask with empty response and click Promote -> transitions to Chat & starts generation
-        window.click("mode-quick-ask", cx);
+        window.click("titlebar-quick-ask", cx);
         window.click("quick-ask-promote", cx);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(view.read(cx).state().pending_send.is_some());
@@ -1601,22 +1610,42 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
         window.click("sources-drawer-toggle", cx);
         assert!(window.try_find("sources-drawer-panel").is_none());
 
-        // Settings -> Providers quick-add Groq preset updates OpenAI-Compatible base URL
-        window.click("mode-settings", cx);
+        // Settings -> Providers quick-add Groq preset installs a dedicated Groq provider card
+        window.click("sidebar-settings", cx);
         window.click("settings-nav-Providers", cx);
         window.click("provider-preset-groq", cx);
-        let compat_url = view
+        let groq_cfg = view
             .read(cx)
-            .provider_url_input(ProviderKind::OpenAiCompatible)
-            .expect("compat url")
+            .state()
+            .providers
+            .iter()
+            .find(|c| c.base_url == "https://api.groq.com/openai/v1")
+            .expect("groq provider card installed")
+            .clone();
+        let groq_url = view
+            .read(cx)
+            .provider_url_input_by_id(groq_cfg.id)
+            .expect("groq url input")
             .read(cx)
             .value()
             .to_string();
-        assert_eq!(compat_url, "https://api.groq.com/openai/v1");
+        assert_eq!(groq_url, "https://api.groq.com/openai/v1");
 
-        // Settings -> General manual privacy-first Check for updates button
+        // Settings -> General manual privacy-first Check for updates emits CheckForUpdates and renders UpdateCheckCompleted
         window.click("settings-nav-General", cx);
         window.click("settings-check-updates-btn", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateCheckCompleted {
+                    status: shale_core::UpdateCheckStatus::UpToDate {
+                        current_version: "0.1.0".into(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
         assert!(
             view.read(cx)
                 .state()
@@ -1630,9 +1659,12 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
     let cmds = commands.lock().unwrap();
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::SaveProviderConfig { config }
-        if config.kind == ProviderKind::OpenAiCompatible && config.base_url.contains("groq.com")
+        AppCommand::InstallProviderPreset { preset_id } if preset_id == "groq"
     )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::CheckForUpdates))
+    );
 }
 
 #[gpui_kit::test]
@@ -1669,14 +1701,14 @@ fn responsive_layout_at_1024x700_and_900x600_auto_collapses_inspector(cx: &mut T
             window.click("mode-arena", cx);
             assert!(window.try_find("shale-arena-view").is_some());
 
-            window.click("mode-settings", cx);
+            window.click("sidebar-settings", cx);
             window.click("settings-nav-Usage & Cost", cx);
             assert!(window.try_find("settings-usage-cost").is_some());
             window.click("settings-nav-Providers", cx);
             window.click("settings-nav-Appearance", cx);
             assert!(window.try_find("settings-appearance-view").is_some());
 
-            window.click("mode-quick-ask", cx);
+            window.click("titlebar-quick-ask", cx);
             assert!(window.try_find("shale-quick-ask-card").is_some());
             window.press("escape", cx);
 
@@ -1690,4 +1722,793 @@ fn responsive_layout_at_1024x700_and_900x600_auto_collapses_inspector(cx: &mut T
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Mutate theme, font size, sidebar collapse, RAG toggle, send mode, and monthly budget
+        window.click("toggle-theme", cx);
+        window.click("toggle-sidebar", cx);
+        window.click("toggle-sidebar", cx);
+        window.click("composer-knowledge-toggle", cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.click("font-size-16", cx);
+        window.click("send-mode-mod-enter", cx);
+        window.click("settings-nav-Usage & Cost", cx);
+        let budget_input = view.read(cx).monthly_budget_input().clone();
+        budget_input.update(cx, |s, cx| s.set_value("75.00", window, cx));
+        window.render_frame(cx);
+        window.click("cost-monthly-budget-save", cx);
+
+        let before_hydrate_saves = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::SavePreferences { .. }))
+            .count();
+        assert!(
+            before_hydrate_saves >= 5,
+            "expected >= 5 SavePreferences emissions across user mutations, got {before_hydrate_saves}"
+        );
+
+        // Hydrate from CoreEvent::PreferencesLoaded: updates live theme, font scale, send mode, budget WITHOUT emitting SavePreferences loop!
+        let loaded = shale_core::AppPreferences {
+            active_theme_name: "Tokyo Night".into(),
+            is_dark: true,
+            ui_font_scale: 15.0 / 14.0,
+            send_mode: shale_core::SendMode::EnterSends,
+            compact_density: true,
+            monthly_budget_usd: 120.0,
+            knowledge_rag_enabled: false,
+            ..Default::default()
+        };
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: loaded,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
+        assert!(view.read(cx).state().compact_density);
+        assert!(!view.read(cx).state().knowledge_rag_enabled);
+        assert_eq!(view.read(cx).state().send_mode, shale_core::SendMode::EnterSends);
+        assert!((view.read(cx).state().monthly_budget_usd - 120.0).abs() < 1e-6);
+        assert!((f32::from(cx.theme().font_size) - 15.0).abs() < 0.1);
+
+        let after_hydrate_saves = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::SavePreferences { .. }))
+            .count();
+        assert_eq!(
+            after_hydrate_saves, before_hydrate_saves,
+            "PreferencesLoaded hydration must not re-emit SavePreferences"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_folder_and_conversation_crud_emits_all_typed_commands(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Create folder
+        window.click("sidebar-add-folder", cx);
+        let folder_input = view.read(cx).new_folder_input().clone();
+        folder_input.update(cx, |s, cx| s.set_value("Architecture", window, cx));
+        window.render_frame(cx);
+        window.click("sidebar-create-folder-confirm", cx);
+
+        // 2. Rename first folder (hover reveals rename/delete buttons via group_hover)
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-rename-0", cx);
+        let rename_input = view.read(cx).rename_input().clone();
+        rename_input.update(cx, |s, cx| s.set_value("Core Systems", window, cx));
+        window.render_frame(cx);
+        window.click("sidebar-folder-rename-confirm", cx);
+
+        // 3. Conversation quick actions: Pin/Unpin, Fork, Move to Folder, Rename, Delete
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        assert!(window.try_find("sidebar-thread-action-tray").is_some());
+        window.click("thread-action-fork", cx);
+
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-pin", cx);
+
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-move-folder-0", cx);
+
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-rename", cx);
+        rename_input.update(cx, |s, cx| s.set_value("Renamed Thread", window, cx));
+        window.render_frame(cx);
+        window.click("sidebar-rename-confirm", cx);
+
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-delete", cx);
+
+        // 4. Delete folder
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-delete-0", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::CreateFolder { name } if name == "Architecture"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::RenameFolder { name, .. } if name == "Core Systems"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteFolder { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::PinConversation { .. }))
+    );
+    assert!(cmds.iter().any(
+        |c| matches!(c, AppCommand::RenameConversation { title, .. } if title == "Renamed Thread")
+    ));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::MoveConversationToFolder { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::ForkConversation { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteConversation { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+
+        // Install BOTH Groq and DeepSeek simultaneously as independent ProviderId instances
+        window.click("provider-preset-groq", cx);
+        window.click("provider-preset-deepseek", cx);
+
+        let groq_id = view
+            .read(cx)
+            .state()
+            .providers
+            .iter()
+            .find(|c| c.display_name == "Groq")
+            .expect("Groq installed")
+            .id;
+        let deepseek_id = view
+            .read(cx)
+            .state()
+            .providers
+            .iter()
+            .find(|c| c.display_name == "DeepSeek")
+            .expect("DeepSeek installed")
+            .id;
+        assert_ne!(groq_id, deepseek_id);
+
+        // Groq and DeepSeek have independent URL and API key inputs keyed by ProviderId
+        assert_eq!(
+            view.read(cx)
+                .provider_url_input_by_id(groq_id)
+                .unwrap()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "https://api.groq.com/openai/v1"
+        );
+        assert_eq!(
+            view.read(cx)
+                .provider_url_input_by_id(deepseek_id)
+                .unwrap()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "https://api.deepseek.com/v1"
+        );
+
+        // Save key ONLY for Groq -> Groq configured, DeepSeek stays unconfigured
+        let groq_idx = view
+            .read(cx)
+            .state()
+            .providers
+            .iter()
+            .position(|c| c.id == groq_id)
+            .unwrap();
+        let groq_key = view
+            .read(cx)
+            .provider_key_input_by_id(groq_id)
+            .unwrap()
+            .clone();
+        groq_key.update(cx, |s, cx| s.set_value("gsk-synthetic-test-01", window, cx));
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("provider-save-Groq-{groq_idx}")),
+            cx,
+        );
+
+        assert!(
+            view.read(cx).state().is_provider_configured(
+                view.read(cx)
+                    .state()
+                    .providers
+                    .iter()
+                    .find(|c| c.id == groq_id)
+                    .unwrap()
+            )
+        );
+        assert!(
+            !view.read(cx).state().is_provider_configured(
+                view.read(cx)
+                    .state()
+                    .providers
+                    .iter()
+                    .find(|c| c.id == deepseek_id)
+                    .unwrap()
+            )
+        );
+
+        // Clear Groq API key -> emits DeleteApiKey
+        window.click(
+            gpui_kit::SharedString::from(format!("provider-delete-key-Groq-{groq_idx}")),
+            cx,
+        );
+        // Delete DeepSeek provider config -> emits DeleteProviderConfig
+        let ds_idx = view
+            .read(cx)
+            .state()
+            .providers
+            .iter()
+            .position(|c| c.id == deepseek_id)
+            .unwrap();
+        window.click(
+            gpui_kit::SharedString::from(format!("provider-delete-config-DeepSeek-{ds_idx}")),
+            cx,
+        );
+
+        // Trigger Local Runtime Auto-Discovery and receive discovered runtimes
+        window.click("discover-local-runtimes-btn", cx);
+        assert!(view.read(cx).state().local_discovery_in_progress);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalRuntimesDiscovered {
+                    runtimes: vec![shale_core::DiscoveredRuntimeSummary {
+                        preset_id: "lm-studio".into(),
+                        display_name: "LM Studio".into(),
+                        kind: ProviderKind::LmStudio,
+                        base_url: "http://127.0.0.1:1234/v1".into(),
+                        online: true,
+                        models: vec![],
+                        detected_server: Some("LM Studio".into()),
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().local_discovery_in_progress);
+        assert!(window.try_find("discovered-runtime-0").is_some());
+        window.click("discovered-runtime-install-0", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(
+        |c| matches!(c, AppCommand::InstallProviderPreset { preset_id } if preset_id == "groq")
+    ));
+    assert!(cmds.iter().any(
+        |c| matches!(c, AppCommand::InstallProviderPreset { preset_id } if preset_id == "deepseek")
+    ));
+    assert!(cmds.iter().any(
+        |c| matches!(c, AppCommand::InstallProviderPreset { preset_id } if preset_id == "lm-studio")
+    ));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteApiKey { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteProviderConfig { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DiscoverLocalRuntimes))
+    );
+}
+
+#[gpui_kit::test]
+fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut TestAppContext) {
+    // Unit verification of sanitized title-derived export filenames
+    assert_eq!(
+        shale_ui::sanitized_export_filename(
+            "GPUI Virtualized Scroll & MCP Tools",
+            shale_core::ExportFormat::Markdown
+        ),
+        "gpui-virtualized-scroll-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
+        "shale-thread.json"
+    );
+
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        assert!(window.try_find("settings-data-view").is_some());
+
+        // 1. Knowledge RAG CRUD: Add, Reindex, Remove
+        let kf_input = view.read(cx).knowledge_folder_input().clone();
+        kf_input.update(cx, |s, cx| s.set_value("/tmp/my-docs", window, cx));
+        window.render_frame(cx);
+        window.click("settings-knowledge-add-btn", cx);
+        window.click("settings-knowledge-reindex-0", cx);
+        window.click("settings-knowledge-remove-0", cx);
+
+        // 2. Universal Auto-Import (8 formats)
+        let import_input = view.read(cx).import_path_input().clone();
+        import_input.update(cx, |s, cx| {
+            s.set_value("/tmp/claude_export.json", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-import-auto-btn", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ImportCompleted {
+                    summary: shale_core::ImportSummary {
+                        format: "Claude".into(),
+                        conversations_imported: 12,
+                        messages_imported: 148,
+                        skipped: 0,
+                        warnings: vec![],
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-import-summary").is_some());
+
+        // 3. External IDE / App Config Import
+        let ext_input = view.read(cx).external_config_path_input().clone();
+        ext_input.update(cx, |s, cx| {
+            s.set_value("/tmp/claude_desktop_config.json", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-import-config-btn", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ExternalConfigImported {
+                    source_app: "Claude Desktop".into(),
+                    mcp_servers_imported: 3,
+                    providers_imported: 1,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-external-config-summary")
+                .is_some()
+        );
+
+        // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
+        window.click("export-md-btn", cx);
+        window.click("export-json-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, AppCommand::AddKnowledgeFolder { path } if path == "/tmp/my-docs")
+        )
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::ReindexKnowledgeFolder { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
+    );
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/claude_export.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
+        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
+        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+    )));
+}
+
+#[gpui_kit::test]
+fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+
+        // MCP Add & Delete
+        window.click("settings-nav-MCP Servers", cx);
+        let mcp_name = view.read(cx).new_mcp_name_input().clone();
+        let mcp_cmd = view.read(cx).new_mcp_cmd_input().clone();
+        mcp_name.update(cx, |s, cx| s.set_value("memory", window, cx));
+        mcp_cmd.update(cx, |s, cx| s.set_value("npx -y mcp-memory", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.click("settings-mcp-delete-0", cx);
+
+        // Presets Save & Delete
+        window.click("settings-nav-Presets", cx);
+        let preset_name = view.read(cx).new_preset_name_input().clone();
+        let preset_prompt = view.read(cx).new_preset_prompt_input().clone();
+        preset_name.update(cx, |s, cx| s.set_value("SQL Architect", window, cx));
+        preset_prompt.update(cx, |s, cx| {
+            s.set_value("Optimize SQLite WAL queries.", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.click("settings-delete-preset-0", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::SaveMcpServer { config } if config.name == "memory"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteMcpServer { .. }))
+    );
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, AppCommand::SavePreset { preset } if preset.name == "SQL Architect")
+        )
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeletePreset { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn arena_live_winner_badges_and_myers_diff_toggle(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Auto-computed live badges across columns: Fastest TTFT, Lowest Cost, Highest tok/s
+        assert!(window.try_find("arena-badge-fastest-3").is_some());
+        assert!(window.try_find("arena-badge-cheapest-3").is_some());
+        assert!(window.try_find("arena-badge-tps-1").is_some());
+
+        // Toggle Myers Diff vs Winner ON
+        assert!(!view.read(cx).state().arena_diff_mode);
+        window.click("arena-diff-toggle", cx);
+        assert!(view.read(cx).state().arena_diff_mode);
+        assert!(window.try_find("arena-diff-baseline-0").is_some());
+        assert!(window.try_find("arena-diff-view-1").is_some());
+        assert!(window.try_find("arena-diff-view-2").is_some());
+        assert!(window.try_find("arena-diff-view-3").is_some());
+
+        // Toggle OFF cleanly returns to Markdown
+        window.click("arena-diff-toggle", cx);
+        assert!(!view.read(cx).state().arena_diff_mode);
+        assert!(window.try_find("arena-diff-view-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_math_display_and_mermaid_diagram_render_and_degrade_cleanly(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::demo_math_mermaid_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_item(0, cx));
+        window.render_frame(cx);
+
+        // Native LaTeX math cards and Mermaid diagram card render inside the rich message
+        assert!(window.try_find("math-card-r1-b1").is_some());
+        assert!(window.try_find("math-card-r1-b3").is_some());
+        assert!(window.try_find("mermaid-card-r1-b5").is_some());
+
+        // Malformed Mermaid & unclosed streaming math/mermaid blocks degrade cleanly with zero panics
+        let conv_id = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .unwrap()
+            .conversation()
+            .id;
+        let parent_id = view.read(cx).state().active_messages().last().map(|m| m.id);
+        let malformed = shale_core::Message::assistant(
+            conv_id,
+            parent_id,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Malformed Mermaid:\n\n```mermaid\nnot_a_valid_diagram ???\n```\n\nUnclosed streaming math:\n\n$$\\frac{1}{x",
+            MessageStatus::Streaming,
+        );
+        view.update(cx, |v, cx| {
+            if let Some(tree) = &mut v.state_mut().active_tree {
+                let _ = tree.insert_message(malformed);
+            }
+            let count = v.state().active_message_count();
+            v.scroller().update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("mermaid-card-r2-b1").is_some());
+        assert!(window.try_find("math-card-r2-b3").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_state_onboarding_hero_cards_and_concise_composer_preset(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-empty-state").is_some());
+        // Concise preset pill avoids ugly mid-word truncation
+        assert_eq!(
+            window.find("composer-preset-pill").label(),
+            Some("Preset: Systems")
+        );
+
+        // Card 1: Import chats -> Settings -> Data
+        window.click("empty-card-import", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
+
+        // Return to Empty Chat, Card 2: Connect local models -> DiscoverLocalRuntimes + Settings -> Providers
+        window.click("mode-chat", cx);
+        window.click("empty-card-local", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Providers);
+
+        // Return to Empty Chat, Card 3: Launch 4-Model Arena -> Arena mode
+        window.click("mode-chat", cx);
+        window.click("empty-card-arena", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DiscoverLocalRuntimes))
+    );
+}
+
+#[gpui_kit::test]
+fn hover_revealed_message_actions_and_user_header_edit_branch(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        // Hovering the user turn card (row 2) reveals the header Edit & Copy actions cleanly
+        window.hover(("msg-row", 2usize), cx);
+        window.click(("msg-edit-branch", 2usize), cx);
+        assert!(view.read(cx).state().editing_message_id.is_some());
+        assert!(
+            view.read(cx)
+                .composer_input()
+                .read(cx)
+                .value()
+                .contains("Cargo.toml")
+        );
+
+        // Latest assistant message (row 3) has actions immediately visible without hovering
+        window.click(("msg-copy", 3usize), cx);
+        assert!(view.read(cx).state().copied_message_id.is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::General;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-check-updates-btn", cx);
+
+        // UpdateAvailable renders dedicated banner with release tag and notes
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateCheckCompleted {
+                    status: shale_core::UpdateCheckStatus::UpdateAvailable {
+                        current_version: "0.1.0".into(),
+                        latest_version: "0.2.0".into(),
+                        tag: "v0.2.0".into(),
+                        release_url: "https://github.com/nkmohit/shale/releases/tag/v0.2.0".into(),
+                        release_notes: "Native LaTeX math and Mermaid diagrams.".into(),
+                        asset_name: None,
+                        asset_url: None,
+                        expected_sha256: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-update-available-banner")
+                .is_some()
+        );
+
+        // Error clears release banner and displays diagnostic status
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::UpdateCheckCompleted {
+                    status: shale_core::UpdateCheckStatus::Error {
+                        message: "offline".into(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-update-available-banner")
+                .is_none()
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .update_check_status
+                .as_deref()
+                .is_some_and(|s| s.contains("offline"))
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::CheckForUpdates))
+    );
+}
+
+#[gpui_kit::test]
+fn native_mermaid_sequence_and_state_diagrams_render_cleanly(cx: &mut TestAppContext) {
+    let mut state = shale_ui::demo_math_mermaid_state();
+    let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let parent_id = state.active_messages().last().map(|m| m.id);
+    let seq_and_state = shale_core::Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Sequence diagram:\n\n```mermaid\nsequenceDiagram\n    participant UI as Shale UI\n    participant Engine as ShaleEngine\n    UI->>Engine: SendMessage\n    Engine-->>UI: StreamDelta\n```\n\nState diagram:\n\n```mermaid\nstateDiagram-v2\n    [*] --> Idle\n    Idle --> Streaming\n    Streaming --> [*]\n```",
+        MessageStatus::Complete,
+    );
+    if let Some(tree) = &mut state.active_tree {
+        let _ = tree.insert_message(seq_and_state);
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .find("mermaid-card-r2-b1")
+                .label()
+                .is_some_and(|l| l.contains("sequenceDiagram"))
+        );
+        assert!(
+            window
+                .find("mermaid-card-r2-b3")
+                .label()
+                .is_some_and(|l| l.contains("stateDiagram-v2"))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+
+        // Reasoning effort change persists preferences
+        window.click("effort-High", cx);
+        assert_eq!(
+            view.read(cx).state().model_params.reasoning_effort,
+            Some(shale_core::ReasoningEffort::High)
+        );
+
+        // Inspector Local Knowledge Reindex and Remove emit typed commands
+        window.click("inspector-knowledge-reindex-0", cx);
+        window.click("inspector-knowledge-remove-0", cx);
+        assert!(view.read(cx).state().knowledge_folders.is_empty());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SavePreferences { preferences }
+        if preferences.model_params.reasoning_effort == Some(shale_core::ReasoningEffort::High)
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::ReindexKnowledgeFolder { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
+    );
 }

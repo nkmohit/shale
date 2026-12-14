@@ -82,6 +82,8 @@ impl ShaleRootView {
                 let active = effort == target;
                 div()
                     .id(gpui_kit::SharedString::from(format!("effort-{label}")))
+                    .test_support()
+                    .aria_label(format!("Reasoning effort {label}"))
                     .cursor_pointer()
                     .flex_1()
                     .h(px(20.))
@@ -104,6 +106,7 @@ impl ShaleRootView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.model_params.reasoning_effort = target;
+                        this.persist_preferences();
                         cx.notify();
                     }))
                     .child(label)
@@ -363,6 +366,9 @@ impl ShaleRootView {
                 ));
             for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
                 let enabled = folder.enabled;
+                let folder_id_toggle = folder.id.clone();
+                let folder_id_reindex = folder.id.clone();
+                let folder_id_remove = folder.id.clone();
                 let label = format!("{}/", folder.name);
                 let count_label = format!("{} indexed", folder.indexed_files);
                 sec = sec.child(
@@ -370,12 +376,13 @@ impl ShaleRootView {
                         .h(px(24.))
                         .items_center()
                         .justify_between()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
                                 .min_w_0()
+                                .flex_1()
                                 .child(
                                     Icon::new(IconName::FolderOpen)
                                         .xsmall()
@@ -402,15 +409,62 @@ impl ShaleRootView {
                                 ),
                         )
                         .child(
-                            Switch::new(("inspector-knowledge-switch", idx))
-                                .small()
-                                .checked(enabled)
-                                .on_change(cx.listener(move |this, checked, _, cx| {
-                                    if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
-                                        f.enabled = *checked;
-                                    }
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .gap(px(3.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "inspector-knowledge-reindex-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .accessibility_label(format!("Reindex folder {idx}"))
+                                    .tooltip("Reindex folder")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_command(AppCommand::ReindexKnowledgeFolder {
+                                            folder_id: folder_id_reindex.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "inspector-knowledge-remove-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .accessibility_label(format!("Remove folder {idx}"))
+                                    .tooltip("Remove folder")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state
+                                            .knowledge_folders
+                                            .retain(|f| f.id != folder_id_remove);
+                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
+                                            folder_id: folder_id_remove.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Switch::new(("inspector-knowledge-switch", idx))
+                                        .small()
+                                        .checked(enabled)
+                                        .on_change(cx.listener(move |this, checked, _, cx| {
+                                            if let Some(f) =
+                                                this.state.knowledge_folders.get_mut(idx)
+                                            {
+                                                f.enabled = *checked;
+                                            }
+                                            this.emit_command(AppCommand::ToggleKnowledgeFolder {
+                                                folder_id: folder_id_toggle.clone(),
+                                                enabled: *checked,
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -488,11 +542,11 @@ impl ShaleRootView {
                                     .find(|(c, _)| c.id == server_id)
                                 {
                                     srv.enabled = *checked;
-                                    let updated = srv.clone();
-                                    this.emit_command(AppCommand::SaveMcpServer {
-                                        config: updated,
-                                    });
                                 }
+                                this.emit_command(AppCommand::SetMcpServerEnabled {
+                                    server_id: server_id.clone(),
+                                    enabled: *checked,
+                                });
                                 cx.notify();
                             })),
                     ),
@@ -676,6 +730,7 @@ impl ShaleRootView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.inspector_collapsed = true;
                                 this.state.inspector_user_pinned_open = false;
+                                this.persist_preferences();
                                 cx.notify();
                             })),
                     ),
