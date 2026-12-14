@@ -412,6 +412,8 @@ pub struct ShaleUiState {
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
+    /// Tool calls whose argument preview the user expanded past the safety cut.
+    pub expanded_tool_args: HashSet<ToolCallId>,
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_folders: Vec<KnowledgeFolder>,
@@ -508,6 +510,7 @@ impl Default for ShaleUiState {
             always_allow_tools: HashSet::new(),
             expanded_reasoning: HashSet::new(),
             expanded_tool_outputs: HashSet::new(),
+            expanded_tool_args: HashSet::new(),
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_folders: Vec::new(),

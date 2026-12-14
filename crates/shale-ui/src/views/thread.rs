@@ -26,6 +26,7 @@ use crate::theme::{
     provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::approval_args;
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -1161,8 +1162,6 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
-    let pretty_args =
-        serde_json::to_string_pretty(&tc.arguments).unwrap_or_else(|_| tc.arguments.to_string());
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => {
@@ -1218,6 +1217,27 @@ fn render_tool_call_card(
     let view_deny = view.clone();
     let view_allow = view.clone();
     let view_output = view.clone();
+    let view_args = view.clone();
+    let args_expanded = view.read(cx).state.expanded_tool_args.contains(&tc.id);
+    let args_preview = approval_args::preview_tool_arguments(&tc.arguments, args_expanded);
+    let args_truncated = args_preview.truncated();
+    let size_label = args_preview.size_label();
+    let truncation_label = args_preview.truncation_label();
+    let hidden_label = args_preview.hidden_scalar_label();
+    let show_expander = args_preview.show_expander();
+    let expander_label = args_preview.expander_label();
+    let mut args_aria = size_label.clone();
+    if let Some(note) = &hidden_label {
+        args_aria.push(' ');
+        args_aria.push_str(note);
+    }
+    if let Some(note) = &truncation_label {
+        args_aria.push(' ');
+        args_aria.push_str(note);
+    }
+    args_aria.push(' ');
+    args_aria.push_str(&args_preview.visible_text);
+    let args_text = args_preview.visible_text;
     let server_id_allow = tc.server_id.clone();
     let tool_name_allow = tc.tool_name.clone();
     let scoped_key_allow = tc.scoped_tool_key();
@@ -1277,14 +1297,88 @@ fn render_tool_call_card(
                 )
                 .child(state_tag),
         )
-        .child(
-            // Syntax-colored pretty JSON arguments inset (horizontally scrollable)
-            div()
+        .child({
+            let args_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-json-args".into()
+            } else {
+                ("mcp-json-args", row_ix * 16 + tc_idx).into()
+            };
+            let hidden_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-hidden-revealed".into()
+            } else {
+                ("mcp-args-hidden-revealed", row_ix * 16 + tc_idx).into()
+            };
+            let truncated_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-truncated".into()
+            } else {
+                ("mcp-args-truncated", row_ix * 16 + tc_idx).into()
+            };
+            let expand_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-args-expand".into()
+            } else {
+                ("mcp-args-expand", row_ix * 16 + tc_idx).into()
+            };
+            let mut block = v_flex()
+                .w_full()
+                .min_w_0()
                 .px(px(10.))
                 .pt(px(8.))
                 .pb(px(10.))
-                .child(render_syntax_json_box(&pretty_args, p, mono.clone())),
-        )
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(if args_truncated {
+                            p.warning
+                        } else {
+                            p.muted_foreground
+                        })
+                        .whitespace_normal()
+                        .child(size_label),
+                );
+            if let Some(note) = hidden_label.clone() {
+                block = block.child(approval_note(hidden_id, note, p, mono.clone()));
+            }
+            block = block.child(render_syntax_json_box(
+                &args_text,
+                args_id,
+                args_aria,
+                p,
+                mono.clone(),
+            ));
+            if let Some(note) = truncation_label.clone() {
+                block = block.child(approval_note(truncated_id, note, p, mono.clone()));
+            }
+            if show_expander {
+                block = block.child(
+                    Button::new(expand_id)
+                        .ghost()
+                        .small()
+                        .label(expander_label)
+                        .accessibility_label(if args_truncated {
+                            "Show hidden tool arguments"
+                        } else {
+                            "Show fewer tool arguments"
+                        })
+                        .on_click(move |_, _, cx| {
+                            view_args.update(cx, |this, cx| {
+                                if !this.state.expanded_tool_args.remove(&tc_id) {
+                                    this.state.expanded_tool_args.insert(tc_id);
+                                }
+                                this.scroller.update(cx, |s, cx| {
+                                    s.remeasure_items(row_ix..row_ix + 1, cx);
+                                });
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            block
+        })
         .when(is_pending, |this| {
             this.child(
                 h_flex()
@@ -1506,16 +1600,49 @@ pub fn code_block_copy_actions(
         )
 }
 
-/// Renders pretty-printed JSON with clean Shale syntax colors and horizontal scroll support.
+/// Warning line for a partial argument preview or a revealed hidden scalar.
+fn approval_note(
+    id: impl Into<gpui_kit::ElementId>,
+    text: impl Into<SharedString>,
+    p: ShalePalette,
+    mono: SharedString,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .bg(p.warning.opacity(0.12))
+        .border_1()
+        .border_color(p.warning.opacity(0.45))
+        .text_size(px(11.5))
+        .font_family(mono)
+        .text_color(p.warning)
+        .whitespace_normal()
+        .child(text.into())
+}
+
+/// Renders pretty-printed JSON that soft-wraps inside the card.
+///
+/// Lines are already wrapped by [`approval_args::preview_tool_arguments`]. This
+/// box does not scroll horizontally: a scroller would hide the tail of a padded
+/// command with no sign that more text exists.
 fn render_syntax_json_box(
     json_text: &str,
+    id: impl Into<gpui_kit::ElementId>,
+    aria_label: impl Into<SharedString>,
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
     let mut box_el = v_flex()
-        .id("mcp-json-args-scroll")
+        .id(id)
+        .test_support()
+        .aria_label(aria_label)
         .w_full()
-        .overflow_x_scroll()
+        .min_w_0()
         .px(px(12.))
         .py(px(8.))
         .rounded(px(6.))
@@ -1530,8 +1657,10 @@ fn render_syntax_json_box(
         let indent_len = line.len() - line.trim_start().len();
         let indent = &line[..indent_len];
         let trimmed = line.trim_start();
+        let omission = trimmed.contains("more chars not shown");
 
-        let line_el = if let Some(rest) = trimmed.strip_prefix('"')
+        let line_el = if !omission
+            && let Some(rest) = trimmed.strip_prefix('"')
             && let Some(colon_idx) = rest.find("\":")
         {
             let key = &trimmed[..colon_idx + 2];
@@ -1555,31 +1684,42 @@ fn render_syntax_json_box(
 
             h_flex()
                 .w_full()
-                .items_center()
-                .whitespace_nowrap()
-                .child(div().whitespace_nowrap().child(indent.to_owned()))
+                .min_w_0()
+                .flex_wrap()
+                .items_start()
                 .child(
                     div()
-                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .child(indent.to_owned()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_color(p.syntax_key)
                         .child(key.to_owned()),
                 )
                 .child(
                     div()
-                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .whitespace_normal()
                         .text_color(p.syntax_punct)
                         .child(": "),
                 )
                 .child(
                     div()
-                        .whitespace_nowrap()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_color(val_color)
                         .child(val_core.to_owned()),
                 )
                 .when(!trailing_comma.is_empty(), |el| {
                     el.child(
                         div()
-                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .whitespace_normal()
                             .text_color(p.syntax_punct)
                             .child(trailing_comma),
                     )
@@ -1588,8 +1728,9 @@ fn render_syntax_json_box(
         } else {
             div()
                 .w_full()
-                .whitespace_nowrap()
-                .text_color(p.syntax_punct)
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(if omission { p.warning } else { p.syntax_punct })
                 .child(line.to_owned())
                 .into_any_element()
         };

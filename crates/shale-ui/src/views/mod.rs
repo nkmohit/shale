@@ -1,5 +1,6 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
+mod approval_args;
 mod arena;
 mod composer;
 mod empty_state;
