@@ -179,18 +179,40 @@ fn needs(block: &str) -> Vec<String> {
     for line in block.lines() {
         let trimmed = line.trim();
         if !in_needs {
-            if trimmed == "needs:" {
+            let Some(rest) = trimmed.strip_prefix("needs:") else {
+                continue;
+            };
+            let rest = rest.trim();
+            if rest.is_empty() {
                 in_needs = true;
+                continue;
             }
-            continue;
+            return inline_needs(rest);
         }
         if let Some(item) = trimmed.strip_prefix("- ") {
-            items.push(item.to_string());
+            items.push(yaml_token(item));
         } else {
             break;
         }
     }
     items
+}
+
+fn inline_needs(rest: &str) -> Vec<String> {
+    let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(yaml_token)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn yaml_token(value: &str) -> String {
+    value
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string()
 }
 
 fn workspace_version() -> String {
@@ -474,13 +496,17 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
     assert!(perf.contains("ci --fail-on-budget"));
     assert!(perf.contains("30000000"));
 
-    for job in ["build-macos", "build-linux", "build-windows"] {
-        let block = job_block(RELEASE_WORKFLOW, job);
+    for job in [
+        "test",
+        "perf-gate",
+        "build-macos",
+        "build-linux",
+        "build-windows",
+    ] {
+        let deps = needs(&job_block(RELEASE_WORKFLOW, job));
         assert!(
-            block
-                .lines()
-                .any(|line| line.trim() == "needs: [verify-tag-version]"),
-            "{job} must wait for the tag version check"
+            deps.iter().any(|dep| dep == "verify-tag-version"),
+            "{job} must wait for the tag version check, needs={deps:?}"
         );
     }
 }
@@ -491,24 +517,38 @@ fn signing_steps_call_the_guard_before_the_unsigned_path() {
     let plan = macos
         .find("release_guards.sh macos-plan")
         .expect("macOS signing step missing macos-plan");
+    let build = macos
+        .find("name: Build release binary")
+        .expect("macOS release build step missing");
     let ad_hoc = macos
         .find("codesign --force --deep --sign -")
         .expect("workflow_dispatch ad-hoc signature path was removed");
+    assert!(
+        plan < build,
+        "macOS signing guard must run before the release build"
+    );
     assert!(
         plan < ad_hoc,
         "signing guard must run before ad-hoc codesign"
     );
 
     let windows = job_block(RELEASE_WORKFLOW, "build-windows");
-    assert_eq!(windows.matches("release_guards.sh windows-plan").count(), 2);
+    assert_eq!(windows.matches("release_guards.sh windows-plan").count(), 3);
     assert!(!windows.contains("IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PFX)"));
     assert!(!windows.contains("IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)"));
     let plan_at = windows
         .find("windows-plan")
         .expect("Windows signing steps missing windows-plan");
+    let build_at = windows
+        .find("name: Build release binary")
+        .expect("Windows release build step missing");
     let skip_at = windows
         .find("exit 0")
         .expect("workflow_dispatch Windows skip path was removed");
+    assert!(
+        plan_at < build_at,
+        "Windows signing guard must run before the release build"
+    );
     assert!(
         plan_at < skip_at,
         "Windows signing guard must run before the unsigned skip"

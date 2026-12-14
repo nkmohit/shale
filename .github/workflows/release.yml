@@ -92,6 +92,16 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "bundle_version=${BUNDLE_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Check macOS signing plan
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash packaging/scripts/release_guards.sh macos-plan
+
       - name: Build release binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -390,6 +400,13 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "msi_version=${MSI_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Check Windows signing plan
+        shell: bash
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: bash packaging/scripts/release_guards.sh windows-plan
+
       - name: Build release binary
         shell: bash
         env:
@@ -405,7 +422,7 @@ jobs:
             throw "Expected generated icon at dist/shale.ico"
           }
 
-      - name: Sign shale.exe (optional Authenticode credentials)
+      - name: Sign shale.exe
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
@@ -492,7 +509,7 @@ jobs:
             -o "dist/artifacts/shale-$version-x86_64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
 
-      - name: Sign MSI installer (optional Authenticode credentials)
+      - name: Sign MSI installer
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -563,6 +580,7 @@ jobs:
 
   test:
     name: Test
+    needs: [verify-tag-version]
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -602,6 +620,7 @@ jobs:
 
   perf-gate:
     name: Performance gate
+    needs: [verify-tag-version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

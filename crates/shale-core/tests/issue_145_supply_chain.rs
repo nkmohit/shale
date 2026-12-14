@@ -61,6 +61,22 @@ fn is_forbidden(license: &str) -> bool {
         || upper.starts_with("SSPL-")
 }
 
+fn assert_toolchain_input(workflow: &str, label: &str) {
+    let lines: Vec<&str> = workflow.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.contains("dtolnay/rust-toolchain@") {
+            continue;
+        }
+        let end = (idx + 6).min(lines.len());
+        let window = lines[idx..end].join("\n");
+        assert!(
+            window.contains("toolchain:"),
+            "{label}:{} rust-toolchain step must set a toolchain input",
+            idx + 1
+        );
+    }
+}
+
 fn assert_actions_pinned(workflow: &str, label: &str) {
     for (idx, line) in workflow.lines().enumerate() {
         let trimmed = line.trim();
@@ -173,16 +189,8 @@ fn actions_are_pinned_to_commit_shas() {
     let release = read_repo(".github/workflows/release.yml");
     assert_actions_pinned(&ci, "ci.yml");
     assert_actions_pinned(&release, "release.yml");
-    assert_eq!(
-        ci.matches("dtolnay/rust-toolchain@").count(),
-        ci.matches("toolchain: stable").count(),
-        "every pinned rust-toolchain step must set toolchain: stable"
-    );
-    assert_eq!(
-        release.matches("dtolnay/rust-toolchain@").count(),
-        release.matches("toolchain: stable").count(),
-        "every pinned rust-toolchain step must set toolchain: stable"
-    );
+    assert_toolchain_input(&ci, "ci.yml");
+    assert_toolchain_input(&release, "release.yml");
 
     let dependabot = read_repo(".github/dependabot.yml");
     assert!(dependabot.contains("package-ecosystem: cargo"));

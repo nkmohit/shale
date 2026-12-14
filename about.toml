@@ -1,5 +1,8 @@
 # Licenses accepted in the THIRD_PARTY_LICENSES notice generated for release
 # artifacts. GPL, AGPL, and SSPL are not accepted. The set matches deny.toml.
+#
+# max-depth stops cargo-about from walking every source file in the graph.
+max-depth = 1
 
 accepted = [
     "Apache-2.0",
@@ -32,3 +35,6 @@ targets = [
 ignore-build-dependencies = false
 ignore-dev-dependencies = true
 ignore-transitive-dependencies = false
+
+[private]
+ignore = true

@@ -61,9 +61,10 @@ ignore = false
 
 [bans]
 multiple-versions = "warn"
-# Path-only workspace crates are reported as wildcards. They are not semver
-# `*` requirements, so wildcard lint stays at the cargo-deny default.
-wildcards = "allow"
+# Reject crates.io `*` requirements. Path and git dependencies are not
+# semver wildcards and stay allowed.
+wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
