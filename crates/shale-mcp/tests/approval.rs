@@ -352,6 +352,145 @@ async fn dropping_in_flight_tool_call_notifies_server_and_records_cancelled_afte
 }
 
 #[tokio::test]
+async fn dropping_in_flight_http_tool_call_cancels_with_integer_request_id() {
+    let fx = StdioFixture::new();
+    let http = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = McpManager::new();
+    manager
+        .upsert_server(http_config("http", &http.url(), BTreeMap::new()))
+        .await;
+    manager.connect("http").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending(
+            "http",
+            "sleep",
+            json!({"ms": 5000}),
+        ))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_contains("tools/call sleep id=")
+        })
+        .await,
+        "HTTP tools/call did not start: {:?}",
+        http.state.log_lines()
+    );
+    let call_id = http
+        .state
+        .log_lines()
+        .iter()
+        .find_map(|line| {
+            let rest = line.strip_prefix("tools/call sleep id=")?;
+            serde_json::from_str::<serde_json::Value>(rest)
+                .ok()
+                .and_then(|value| value.as_u64())
+        })
+        .expect("tools/call id must be a JSON integer");
+
+    task.abort();
+    assert!(
+        task.await
+            .expect_err("in-flight HTTP call must be aborted")
+            .is_cancelled()
+    );
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_lines().iter().any(|line| {
+                line.contains("notification notifications/cancelled")
+                    && line.contains("\"reason\":\"user cancelled\"")
+            })
+        })
+        .await,
+        "HTTP cancellation not observed: {:?}",
+        http.state.log_lines()
+    );
+    let params = http
+        .state
+        .log_lines()
+        .iter()
+        .find_map(|line| {
+            let json_at = line.find('{')?;
+            if !line.contains("notifications/cancelled") {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&line[json_at..]).ok()
+        })
+        .expect("cancellation params");
+    assert!(
+        params
+            .get("requestId")
+            .is_some_and(serde_json::Value::is_number),
+        "requestId must be a JSON number, got {params}"
+    );
+    assert_eq!(params["requestId"].as_u64(), Some(call_id));
+    assert_eq!(params["reason"].as_str(), Some("user cancelled"));
+
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("cancelled-after-start record");
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_clears_untaken_cancelled_after_start_records() {
+    let fx = StdioFixture::new();
+    let manager = McpManager::new();
+    manager.upsert_server(fx.config("fs", &[])).await;
+    manager.connect("fs").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("fs", "sleep", json!({"ms": 5000})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("tools/call sleep")
+        })
+        .await,
+        "tool call did not start: {:?}",
+        fx.log_lines()
+    );
+    task.abort();
+    let _ = task.await;
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fx.log_contains("notification notifications/cancelled user cancelled")
+        })
+        .await,
+        "cancellation was not recorded before shutdown: {:?}",
+        fx.log_lines()
+    );
+
+    manager.shutdown().await;
+    assert!(
+        manager.take_cancelled_after_start(id).is_none(),
+        "shutdown must drop untaken cancelled-after-start records"
+    );
+}
+
+#[tokio::test]
 async fn cancel_all_pending_denies_waiters_without_touching_server() {
     let fx = StdioFixture::new();
     let manager = McpManager::new();

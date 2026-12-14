@@ -185,8 +185,9 @@ struct DiscardOnDrop<'a> {
     gate: &'a ApprovalGate,
     id: ToolCallId,
     armed: bool,
-    /// Set only while `tools/call` is on the wire. A drop in that window must
-    /// not look like a user denial.
+    /// Set once `tools/call` is dispatched and left set until the guard is
+    /// disarmed. A drop in that window, including while server health is
+    /// recorded, must not look like a user denial.
     started: bool,
 }
 
@@ -405,9 +406,11 @@ impl McpManager {
         self.inner.bump();
     }
 
-    /// Denies all pending approvals and disconnects every server.
+    /// Denies all pending approvals, drops untaken cancelled-after-start
+    /// records, and disconnects every server.
     pub async fn shutdown(&self) {
         self.cancel_all_pending("shutting down");
+        self.inner.gate.clear_cancelled_after_start();
         let ids: Vec<String> = self
             .inner
             .servers()
@@ -782,6 +785,15 @@ impl McpManager {
         self.inner.gate.take_cancelled_after_start(tool_call_id)
     }
 
+    /// Removes a call that [`Self::await_and_execute`] has not started.
+    ///
+    /// Stop can win after an auto-approved call is registered and before that
+    /// future is polled. [`Self::deny`] rejects an already-approved id, so the
+    /// entry is removed here and never dispatched.
+    pub fn discard_unstarted(&self, tool_call_id: ToolCallId) {
+        self.inner.gate.discard_if_not_started(tool_call_id);
+    }
+
     /// Denies every still-pending call scoped to `conversation_id`, leaving
     /// pending calls in all other conversations untouched.
     pub fn cancel_pending_for_conversation(
@@ -846,7 +858,9 @@ impl McpManager {
                     let (out, health) = client
                         .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
                         .await;
-                    guard.started = false;
+                    // Leave `started` set across `record_health`. A fatal call
+                    // awaits `client.close()`, and dropping there must stay
+                    // Cancelled rather than fall through to a denial.
                     self.record_health(&record.server_id, health).await;
                     out
                 }

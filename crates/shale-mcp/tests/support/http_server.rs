@@ -237,7 +237,8 @@ async fn handle_post(
             StatusCode::ACCEPTED.into_response()
         }
         (Some(method), None) => {
-            state.record(format!("notification {method} proto={proto}"));
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            state.record(format!("notification {method} proto={proto} {params}"));
             StatusCode::ACCEPTED.into_response()
         }
         (Some(method), Some(id)) => {
@@ -293,7 +294,7 @@ async fn handle_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            state.record(format!("tools/call {name}"));
+            state.record(format!("tools/call {name} id={id}"));
             let result = match name {
                 "huge_body" => {
                     let text = "x".repeat(5 * 1024 * 1024);

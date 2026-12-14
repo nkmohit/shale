@@ -138,6 +138,9 @@ struct AlwaysAllowEntry {
     expected_schema: Option<Value>,
 }
 
+/// Cap on cancelled-after-start records retained until the engine takes them.
+const MAX_CANCELLED_AFTER_START: usize = 64;
+
 struct Entry {
     record: ToolCallRecord,
     conversation_id: Option<ConversationId>,
@@ -654,6 +657,21 @@ impl ApprovalGate {
         self.state().entries.remove(&id);
     }
 
+    /// Removes a call that has not entered `tools/call`. An in-flight call is
+    /// left for [`Self::note_cancelled_after_start`].
+    pub(crate) fn discard_if_not_started(&self, id: ToolCallId) {
+        let mut state = self.state();
+        if state.entries.get(&id).is_some_and(|entry| !entry.executing) {
+            state.entries.remove(&id);
+        }
+    }
+
+    /// Drops cancelled-after-start records nobody took. Called on shutdown so
+    /// abandoned calls do not stay in memory for the process lifetime.
+    pub(crate) fn clear_cancelled_after_start(&self) {
+        self.state().cancelled_after_start.clear();
+    }
+
     /// Records an in-flight call that was dropped after `tools/call` started.
     ///
     /// The record is `Cancelled`, not `Denied`: the server was asked to stop
@@ -676,6 +694,15 @@ impl ApprovalGate {
             structured_content: None,
         });
         entry.record.finished_at = Some(Utc::now());
+        while state.cancelled_after_start.len() >= MAX_CANCELLED_AFTER_START {
+            let oldest = state
+                .cancelled_after_start
+                .iter()
+                .min_by_key(|(_, record)| record.finished_at)
+                .map(|(id, _)| *id);
+            let Some(oldest) = oldest else { break };
+            state.cancelled_after_start.remove(&oldest);
+        }
         state.cancelled_after_start.insert(id, entry.record);
     }
 
@@ -791,6 +818,29 @@ mod tests {
             }
         );
         assert_eq!(gate.get(b).unwrap().approval, ToolApprovalState::Approved);
+    }
+
+    #[test]
+    fn cancelled_after_start_is_bounded_and_cleared() {
+        let gate = ApprovalGate::new();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CANCELLED_AFTER_START + 5 {
+            let id = gate.register(record()).unwrap();
+            gate.approve(id).unwrap();
+            gate.note_cancelled_after_start(id);
+            ids.push(id);
+        }
+        let kept = ids
+            .iter()
+            .filter(|id| gate.take_cancelled_after_start(**id).is_some())
+            .count();
+        assert_eq!(kept, MAX_CANCELLED_AFTER_START);
+
+        let id = gate.register(record()).unwrap();
+        gate.approve(id).unwrap();
+        gate.note_cancelled_after_start(id);
+        gate.clear_cancelled_after_start();
+        assert!(gate.take_cancelled_after_start(id).is_none());
     }
 
     #[test]

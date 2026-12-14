@@ -3625,6 +3625,34 @@ fn spawn_assistant_stream(
                             !auto_approved,
                         );
 
+                        // Stop can land during the persist above. Checking
+                        // before `select!` keeps an auto-approved call off the
+                        // wire: an unbiased select may poll `await_and_execute`
+                        // first and dispatch `tools/call` after Stop.
+                        if cancel.is_cancelled() {
+                            let _ = state.mcp.deny(tc_id, "generation stopped");
+                            state.mcp.discard_unstarted(tc_id);
+                            let stopped = generation_stopped_record(&assistant_msg.tool_calls[idx]);
+                            assistant_msg.tool_calls[idx] = stopped.clone();
+                            persist_tool_calls(
+                                &state,
+                                conversation_id,
+                                message_id,
+                                &assistant_msg.tool_calls,
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
+                            state.record_tool_call_and_emit(
+                                conversation_id,
+                                message_id,
+                                stopped.clone(),
+                                false,
+                            );
+                            round_records.push(stopped);
+                            break;
+                        }
+
                         let completed = tokio::select! {
                             _ = cancel.cancelled() => {
                                 // Dropping `await_and_execute` already ran. If
@@ -3637,17 +3665,7 @@ fn spawn_assistant_stream(
                                     cancelled_rec
                                 } else {
                                     let _ = state.mcp.deny(tc_id, "generation stopped");
-                                    let mut cancelled_rec = assistant_msg.tool_calls[idx].clone();
-                                    cancelled_rec.approval = ToolApprovalState::Denied {
-                                        reason: "generation stopped".into(),
-                                    };
-                                    cancelled_rec.output = Some(ToolCallOutput {
-                                        content: "Generation stopped by user.".into(),
-                                        is_error: true,
-                                        structured_content: None,
-                                    });
-                                    cancelled_rec.finished_at = Some(Utc::now());
-                                    cancelled_rec
+                                    generation_stopped_record(&assistant_msg.tool_calls[idx])
                                 }
                             }
                             res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
@@ -3795,6 +3813,20 @@ async fn record_refused_tool_call(
         false,
     );
     record
+}
+
+fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallRecord {
+    let mut stopped = record.clone();
+    stopped.approval = ToolApprovalState::Denied {
+        reason: "generation stopped".into(),
+    };
+    stopped.output = Some(ToolCallOutput {
+        content: "Generation stopped by user.".into(),
+        is_error: true,
+        structured_content: None,
+    });
+    stopped.finished_at = Some(Utc::now());
+    stopped
 }
 
 async fn persist_tool_calls(
