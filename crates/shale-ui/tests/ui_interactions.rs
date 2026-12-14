@@ -1379,7 +1379,7 @@ fn keyboard_cheatsheet_modal_opens_reflects_send_mode_and_dismisses(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn send_mode_toggle_updates_composer_behavior_and_footer_hint(cx: &mut TestAppContext) {
+fn send_mode_toggle_updates_composer_behavior_and_input_tooltip(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -1388,10 +1388,11 @@ fn send_mode_toggle_updates_composer_behavior_and_footer_hint(cx: &mut TestAppCo
             view.read(cx).state().send_mode,
             shale_ui::SendMode::EnterSends
         );
+        assert!(window.try_find("composer-footer-hint").is_none());
         let hint_enter = window
-            .find("composer-footer-hint")
+            .find("composer-input-wrap")
             .label()
-            .expect("footer hint")
+            .expect("composer tooltip")
             .to_owned();
         assert!(hint_enter.contains("↵ send"));
 
@@ -1404,12 +1405,12 @@ fn send_mode_toggle_updates_composer_behavior_and_footer_hint(cx: &mut TestAppCo
             shale_ui::SendMode::ModEnterSends
         );
 
-        // Return to Chat and verify composer hint dynamically reflects ModEnterSends
+        // Return to Chat and verify the input tooltip reflects ModEnterSends
         window.click("mode-chat", cx);
         let hint_mod = window
-            .find("composer-footer-hint")
+            .find("composer-input-wrap")
             .label()
-            .expect("updated footer hint")
+            .expect("updated composer tooltip")
             .to_owned();
         assert!(hint_mod.contains("↵ newline"));
         assert_ne!(hint_enter, hint_mod);

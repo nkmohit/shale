@@ -9,8 +9,8 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _, div, hsla,
-    prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _,
+    Window, div, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
@@ -607,6 +607,14 @@ pub fn platform_shortcut(mac: &'static str, non_mac: &'static str) -> &'static s
     } else {
         non_mac
     }
+}
+
+/// Builds a text tooltip the way the GPUI `Tooltip` example does.
+pub fn text_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
 }
 
 /// Renders a crisp Shale keycap chip (`18px` height, `11px` medium tabular mono, nowrap).

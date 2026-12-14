@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, Overflow, ParentElement as _, PathBuilder, Pixels, SharedString, StyleRefinement,
+    IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString, StyleRefinement,
     Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
 use shale_core::{
@@ -41,7 +41,8 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let view = cx.entity();
         let row_style = StyleRefinement::default().px(px(0.)).pb(px(0.));
-        let list_style = StyleRefinement::default().pt(px(12.)).pb(px(12.));
+        // `list_example` uses a short list inset; rows carry their own padding.
+        let list_style = StyleRefinement::default().pt(px(4.)).pb(px(4.));
 
         let scroller = MessageScroller::new(
             "shale-message-scroller",
@@ -298,9 +299,8 @@ fn render_message_row(
     // Header bar
     let role_glyph = if is_user {
         div()
-            .w(px(18.))
-            .h(px(18.))
-            .rounded(px(4.))
+            .size(px(16.))
+            .rounded_md()
             .bg(p.elevated)
             .border_1()
             .border_color(p.border)
@@ -317,9 +317,8 @@ fn render_message_row(
         let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
         let dot = provider_dot_color(kind, p.is_dark);
         div()
-            .w(px(18.))
-            .h(px(18.))
-            .rounded(px(4.))
+            .size(px(16.))
+            .rounded_md()
             .bg(dot.opacity(0.18))
             .border_1()
             .border_color(dot.opacity(0.45))
@@ -511,23 +510,23 @@ fn render_message_row(
     }
 
     let header = h_flex()
-        .h(px(22.))
+        .h(px(20.))
         .w_full()
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap_2()
         .min_w_0()
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap_2()
                 .items_center()
                 .min_w_0()
                 .child(role_glyph)
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.foreground)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
                         .truncate()
                         .child(role_name),
                 )
@@ -1071,55 +1070,22 @@ fn render_message_row(
         .when_some(branch_switcher, |this, sw| this.child(sw))
         .child(secondary_strip);
 
-    // Subtle +3% luminance lifted surface for User turns (no chat bubbles, crisp 1px hairline)
-    let user_card_bg = if p.is_dark {
-        p.background.blend(p.elevated.opacity(0.55))
-    } else {
-        p.surface
-    };
-
+    let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {
-        let user_card = v_flex()
-            .w_full()
-            .px(px(16.))
-            .py(if compact { px(9.) } else { px(12.) })
-            .gap(if compact { px(4.) } else { px(6.) })
-            .rounded(px(8.))
-            .bg(if highlighted {
-                p.primary.opacity(0.10)
-            } else {
-                user_card_bg
-            })
-            .border_1()
-            .border_color(if highlighted {
-                p.primary.opacity(0.55)
-            } else {
-                p.border
-            })
-            .child(header)
-            .child(body_el);
-
         v_flex()
             .w_full()
             .max_w(px(760.))
             .mx_auto()
-            .gap(px(4.))
-            .child(user_card)
+            .gap(row_gap)
+            .child(header)
+            .child(body_el)
             .when(show_assistant_actions_row, |this| this.child(actions_row))
     } else {
         v_flex()
             .w_full()
             .max_w(px(760.))
             .mx_auto()
-            .gap(if compact { px(5.) } else { px(8.) })
-            .when(highlighted, |this| {
-                this.border_1()
-                    .border_color(p.primary.opacity(0.55))
-                    .rounded(px(8.))
-                    .bg(p.primary.opacity(0.10))
-                    .px(px(12.))
-                    .py(px(8.))
-            })
+            .gap(row_gap)
             .child(header)
             .when_some(reasoning_block, |this, block| this.child(block))
             .when(!msg.tool_calls.is_empty(), |this| this.child(tool_cards))
@@ -1129,18 +1095,28 @@ fn render_message_row(
             .child(div().pt(px(2.)).child(actions_row))
     };
 
-    let user_py = if compact { px(5.) } else { px(8.) };
-    let asst_py = if compact { px(10.) } else { px(14.) };
+    let user_py = if compact { px(6.) } else { px(8.) };
+    let asst_py = if compact { px(8.) } else { px(10.) };
+    let row_bg = if highlighted {
+        p.primary.opacity(0.12)
+    } else if is_user {
+        p.surface
+    } else {
+        p.background
+    };
 
-    // Unified px(24.) matching Composer outer padding
+    // Full-width rows with a hairline, matching `list_example` (`border_b_1`, `text_sm`).
     div()
         .id(("msg-row", ix))
         .test_support()
         .group(row_group)
         .w_full()
-        .px(px(24.))
+        .px_4()
         .py(if is_user { user_py } else { asst_py })
-        .bg(p.background)
+        .text_sm()
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .bg(row_bg)
         .child(inner)
         .into_any_element()
 }
@@ -1783,10 +1759,10 @@ fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoE
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
-        .pt(px(26.))
-        .pb(px(10.))
+        .pt(px(22.))
+        .pb(px(8.))
         .px(px(12.))
-        .rounded(px(8.))
+        .rounded_md()
         .border_1()
         .border_color(p.border)
         .bg(p.muted);
@@ -1803,13 +1779,13 @@ pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let table_head = StyleRefinement::default().bg(p.muted);
 
     TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.65))
+        .paragraph_gap(gpui_kit::rems(0.45))
         .heading_font_size(|level, _base| match level {
-            1 => px(20.),
-            2 => px(17.),
-            3 => px(15.),
-            4 => px(14.),
-            _ => Pixels::from(13.5),
+            1 => px(16.),
+            2 => px(15.),
+            3 => px(14.),
+            4 => px(13.),
+            _ => px(13.),
         })
         .code_block(code_block)
         .table(table)
