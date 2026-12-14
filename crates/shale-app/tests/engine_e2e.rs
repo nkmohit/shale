@@ -1843,6 +1843,159 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
 }
 
 #[tokio::test]
+async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
+    struct ClearPause(shale_core::ConversationId);
+    impl Drop for ClearPause {
+        fn drop(&mut self) {
+            shale_app::engine::clear_pause_after_tool_persist(self.0);
+        }
+    }
+
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let started_flag = tmp.path().join("tool-started");
+    let cancel_log = tmp.path().join("cancel-log");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && tools.iter().any(|tool| tool.name == "echo_tool") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SetToolAlwaysAllow {
+            server_id: "mock-slow".into(),
+            tool_name: "echo_tool".into(),
+            allowed: true,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences }
+            if preferences
+                .always_allow_tools
+                .iter()
+                .any(|key| key == "mock-slow::echo_tool") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let conv_id = shale_core::ConversationId::new();
+    let _pause = ClearPause(conv_id);
+    shale_app::engine::pause_after_tool_persist(conv_id);
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Run the slow tool.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let (msg_id, tool_call_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(tree) = store.load_tree(conv_id)
+                && let Some(msg) = tree.all_messages().find(|msg| !msg.tool_calls.is_empty())
+            {
+                let tool_call = &msg.tool_calls[0];
+                assert_eq!(
+                    tool_call.approval,
+                    ToolApprovalState::Approved,
+                    "always-allow must approve before dispatch"
+                );
+                return (msg.id, tool_call.id);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("auto-approved tool call was not persisted");
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: Some(msg_id),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == conv_id && message_id == msg_id => {
+            assert_eq!(status, MessageStatus::Cancelled);
+            Some(())
+        }
+        CoreEvent::ToolApprovalRequested { .. } => {
+            panic!("always-allow call must not ask for approval");
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let persisted = store.get_message(msg_id).unwrap();
+    let tool_call = persisted
+        .tool_calls
+        .iter()
+        .find(|tc| tc.id == tool_call_id)
+        .expect("persisted tool call");
+    assert_eq!(
+        tool_call.approval,
+        ToolApprovalState::Denied {
+            reason: "generation stopped".into()
+        }
+    );
+    let output = tool_call.output.as_ref().expect("tool output");
+    assert_eq!(output.content, "Generation stopped by user.");
+    assert!(
+        !started_flag.exists(),
+        "Stop during persist must not dispatch tools/call"
+    );
+    let cancel_text = std::fs::read_to_string(&cancel_log).unwrap_or_default();
+    assert!(
+        !cancel_text.contains("notifications/cancelled"),
+        "unstarted stop contacted the server: {cancel_text}"
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
 async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_arenas() {
     // Slow stream (10 tok/s, 80 tokens -> ~8s) so cancellation deterministically cuts it short.
     let mock = spawn_mock_server(MockServerConfig::ephemeral(10.0, 5, 80))

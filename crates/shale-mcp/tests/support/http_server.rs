@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,9 @@ pub struct ServerState {
     pub log: Mutex<Vec<String>>,
     pub required_auth: Option<String>,
     pub root: PathBuf,
+    /// When set, `DELETE` logs `DELETE hang` and does not answer. Used to hold
+    /// `client.close()` open after a fatal `tools/call`.
+    pub hang_delete: AtomicBool,
 }
 
 impl ServerState {
@@ -71,6 +74,7 @@ impl TestHttpServer {
             log: Mutex::new(Vec::new()),
             required_auth: required_auth.map(str::to_owned),
             root,
+            hang_delete: AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/mcp", any(mcp_endpoint))
@@ -168,6 +172,10 @@ async fn mcp_endpoint(
     let session = header_str(&headers, "mcp-session-id").map(str::to_owned);
     match method {
         axum::http::Method::DELETE => {
+            if state.hang_delete.load(Ordering::SeqCst) {
+                state.record("DELETE hang".into());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
             state.record(format!(
                 "DELETE session={}",
                 session.clone().unwrap_or_default()
@@ -284,6 +292,11 @@ async fn handle_request(
                 "description": "Returns a >4 MiB JSON body to verify body capping.",
                 "inputSchema": {"type": "object", "properties": {}}
             }));
+            specs.push(json!({
+                "name": "unauthorized",
+                "description": "Returns 401 so the client treats the call as fatal and closes.",
+                "inputSchema": {"type": "object", "properties": {}}
+            }));
             json_response(StatusCode::OK, None, &reply(json!({"tools": specs})))
         }
         "ping" => json_response(StatusCode::OK, None, &reply(json!({}))),
@@ -304,6 +317,10 @@ async fn handle_request(
                     let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     tools::text_result("slept")
+                }
+                "unauthorized" => {
+                    state.hang_delete.store(true, Ordering::SeqCst);
+                    return StatusCode::UNAUTHORIZED.into_response();
                 }
                 other => match tools::call_sync_tool(&state.root, other, &args) {
                     Some(Ok(result)) => result,

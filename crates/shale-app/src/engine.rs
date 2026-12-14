@@ -11,7 +11,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -3815,6 +3815,35 @@ async fn record_refused_tool_call(
     record
 }
 
+static TOOL_PERSIST_PAUSE: LazyLock<Mutex<HashSet<ConversationId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn tool_persist_pause_armed(conversation_id: ConversationId) -> bool {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&conversation_id)
+}
+
+/// After a tool-call row is written, hold that persist for a short window.
+///
+/// Lets a test deliver Stop after the row is visible and before
+/// `await_and_execute` is polled. Production never arms this.
+pub fn pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(conversation_id);
+}
+
+/// Clears [`pause_after_tool_persist`] for one conversation.
+pub fn clear_pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&conversation_id);
+}
+
 fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallRecord {
     let mut stopped = record.clone();
     stopped.approval = ToolApprovalState::Denied {
@@ -3849,7 +3878,13 @@ async fn persist_tool_calls(
     match tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
         .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if tool_persist_pause_armed(conversation_id) {
+                // Tests Stop during this await, after the row is visible and
+                // before the caller enters `select!`.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if suppress_events.load(Ordering::SeqCst)
                 || state.is_conversation_deleted(conversation_id) => {}

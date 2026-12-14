@@ -448,6 +448,68 @@ async fn dropping_in_flight_http_tool_call_cancels_with_integer_request_id() {
 }
 
 #[tokio::test]
+async fn drop_during_fatal_close_records_cancelled_not_denied() {
+    let fx = StdioFixture::new();
+    let http = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = McpManager::new();
+    manager
+        .upsert_server(http_config("http", &http.url(), BTreeMap::new()))
+        .await;
+    manager.connect("http").await.unwrap();
+
+    let id = manager
+        .request_approval(ToolCallRecord::pending("http", "unauthorized", json!({})))
+        .unwrap();
+    manager.approve(id).unwrap();
+
+    let task = tokio::spawn({
+        let m = manager.clone();
+        async move { m.await_and_execute(id, Duration::from_secs(30)).await }
+    });
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            http.state.log_contains("tools/call unauthorized")
+                && http.state.log_contains("DELETE hang")
+        })
+        .await,
+        "fatal close did not start: {:?}",
+        http.state.log_lines()
+    );
+
+    task.abort();
+    assert!(
+        task.await
+            .expect_err("drop during close must abort the call")
+            .is_cancelled()
+    );
+
+    assert!(
+        manager.gate().get(id).is_none(),
+        "the call must leave the active gate"
+    );
+    let recorded = manager
+        .take_cancelled_after_start(id)
+        .expect("drop during close must stash Cancelled, not discard");
+    assert!(
+        !matches!(recorded.approval, ToolApprovalState::Denied { .. }),
+        "executed call was recorded as Denied: {:?}",
+        recorded.approval
+    );
+    assert_eq!(
+        recorded.approval,
+        ToolApprovalState::Cancelled {
+            reason: "user cancelled".into()
+        }
+    );
+    let out = recorded.output.expect("output");
+    assert!(out.is_error);
+    assert_eq!(out.content, "cancelled after start; may have side effects");
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_clears_untaken_cancelled_after_start_records() {
     let fx = StdioFixture::new();
     let manager = McpManager::new();
