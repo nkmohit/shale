@@ -8,6 +8,7 @@
 //! - Deterministic 7-gate CI benchmark suite runner & Markdown/CSV report generation
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -667,6 +668,7 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     cfg.arena_ttft_ms = 10;
     cfg.arena_tokens_per_column = 60;
     cfg.binary_path = Some(fake_release_bin);
+    cfg.bench_binary_path = Some(PathBuf::from(env!("CARGO_BIN_EXE_shale-bench")));
 
     let report = run_ci_suite(&cfg).await.expect("run ci suite");
     assert_eq!(report.gates.len(), 7);
@@ -823,6 +825,7 @@ async fn ci_suite_reports_failure_when_gate7_exceeds_budget() {
     cfg.arena_tokens_per_column = 30;
     cfg.knowledge_docs = 40;
     cfg.budgets.knowledge_1k_p50_ms = 0.000_1;
+    cfg.bench_binary_path = Some(PathBuf::from(env!("CARGO_BIN_EXE_shale-bench")));
 
     let report = run_ci_suite(&cfg)
         .await

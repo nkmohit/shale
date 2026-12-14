@@ -51,6 +51,9 @@ pub struct CiRunConfig {
     pub arena_tokens_per_column: usize,
     /// Optional explicit path to the stripped release binary for Gate 5.
     pub binary_path: Option<PathBuf>,
+    /// Optional explicit path to the `shale-bench` binary for Gate 3's isolated working-set probe.
+    #[serde(default)]
+    pub bench_binary_path: Option<PathBuf>,
     /// Fail Gate 5 if the release binary is missing rather than marking it `SKIPPED`.
     pub require_binary: bool,
     /// Local document count for Gate 7 (`Knowledge Base Hybrid Search`). Default: `1,000`.
@@ -75,6 +78,7 @@ impl Default for CiRunConfig {
             arena_ttft_ms: 40,
             arena_tokens_per_column: 200,
             binary_path: None,
+            bench_binary_path: None,
             require_binary: false,
             knowledge_docs: DEFAULT_KNOWLEDGE_DOC_COUNT,
             knowledge_top_k: DEFAULT_KNOWLEDGE_TOP_K,
@@ -436,7 +440,7 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
     // Seed the database and close all parent handles before probing in an isolated child process.
     let _ = seed_sqlite_database(ws_cfg, &db_path)?;
 
-    let (probe, isolation_label) = match resolve_working_set_probe_binary() {
+    let (probe, isolation_label) = match resolve_bench_binary(config.bench_binary_path.as_deref()) {
         Some(probe_bin) => (
             spawn_isolated_working_set_probe(&probe_bin, &db_path)?,
             "isolated child process",
@@ -481,43 +485,123 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
     })
 }
 
-fn resolve_working_set_probe_binary() -> Option<PathBuf> {
-    let bin_name = format!("shale-bench{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe() {
-        if exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| stem.eq_ignore_ascii_case("shale-bench"))
-        {
-            return Some(exe);
+/// Resolves the `shale-bench` executable used to spawn Gate 3's isolated
+/// `working-set-probe` child process.
+///
+/// Resolution order:
+/// 1. Explicit path (`CiRunConfig::bench_binary_path`).
+/// 2. `SHALE_BENCH_BIN` environment variable.
+/// 3. `std::env::current_exe()` when it is `shale-bench` (or accepts `working-set-probe`).
+/// 4. Sibling/ancestor `shale-bench(.exe)` relative to `current_exe()`.
+/// 5. `CARGO_TARGET_DIR/{debug,release}` and `target/{debug,release}`.
+#[must_use]
+pub fn resolve_bench_binary(explicit: Option<&Path>) -> Option<PathBuf> {
+    let env_bin = std::env::var_os("SHALE_BENCH_BIN").map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+
+    resolve_bench_binary_with(
+        explicit,
+        env_bin.as_deref(),
+        current_exe.as_deref(),
+        cargo_target_dir.as_deref(),
+        std::env::consts::EXE_SUFFIX,
+        exe_accepts_working_set_probe,
+    )
+}
+
+fn exe_accepts_working_set_probe(exe: &Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem.eq_ignore_ascii_case("shale-bench") {
+        return true;
+    }
+    if !stem.to_ascii_lowercase().starts_with("shale-bench") {
+        return false;
+    }
+    Command::new(exe)
+        .args(["working-set-probe", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("working-set-probe")
+        })
+}
+
+fn resolve_bench_binary_with<F>(
+    explicit: Option<&Path>,
+    env_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    cargo_target_dir: Option<&Path>,
+    exe_suffix: &str,
+    accepts_probe: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    if let Some(path) = explicit
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+
+    if let Some(path) = env_bin
+        && !path.as_os_str().is_empty()
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+
+    let bin_name = format!("shale-bench{exe_suffix}");
+    if let Some(exe) = current_exe {
+        if exe.is_file() && accepts_probe(exe) {
+            return Some(exe.to_path_buf());
         }
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(&bin_name);
-            if sibling.is_file() {
-                return Some(sibling);
+        // Walk up ancestors of `current_exe` (up to 6 levels) so both legacy
+        // `target/<profile>/deps/<test>` and Cargo build-dir
+        // `target/<profile>/build/<pkg>/<hash>/out/<test>` layouts find
+        // `target/<profile>/shale-bench(.exe)`.
+        let mut cursor = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cursor else {
+                break;
+            };
+            let candidate = dir.join(&bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
-            if let Some(parent) = dir.parent() {
-                let parent_bin = parent.join(&bin_name);
-                if parent_bin.is_file() {
-                    return Some(parent_bin);
-                }
+            cursor = dir.parent();
+        }
+    }
+
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+
+    if let Some(target_dir) = cargo_target_dir {
+        for profile in profiles {
+            let candidate = target_dir.join(profile).join(&bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
 
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        let candidate = PathBuf::from(target_dir).join(profile).join(&bin_name);
+    for profile in profiles {
+        let candidate = PathBuf::from("target").join(profile).join(&bin_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    let default_candidate = PathBuf::from("target").join(profile).join(&bin_name);
-    default_candidate.is_file().then_some(default_candidate)
+
+    None
 }
 
 fn spawn_isolated_working_set_probe(
@@ -972,5 +1056,81 @@ mod tests {
                 PathBuf::from("target").join("release").join("shale-app"),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_bench_binary_respects_priority_and_cargo_build_dir_layout() -> Result<()> {
+        let dir = TempDir::new()?;
+        let explicit_bin = dir.path().join("explicit-bench");
+        let env_bin = dir.path().join("env-bench");
+        let self_bin = dir.path().join("shale-bench");
+        fs::write(&explicit_bin, b"explicit")?;
+        fs::write(&env_bin, b"env")?;
+        fs::write(&self_bin, b"self")?;
+
+        // 1. Explicit path beats SHALE_BENCH_BIN and current_exe.
+        let resolved = resolve_bench_binary_with(
+            Some(&explicit_bin),
+            Some(&env_bin),
+            Some(&self_bin),
+            None,
+            "",
+            |_| true,
+        );
+        assert_eq!(resolved, Some(explicit_bin));
+
+        // 2. SHALE_BENCH_BIN beats current_exe when explicit is absent.
+        let resolved =
+            resolve_bench_binary_with(None, Some(&env_bin), Some(&self_bin), None, "", |_| true);
+        assert_eq!(resolved, Some(env_bin));
+
+        // 3. current_exe is used when it accepts working-set-probe.
+        let resolved = resolve_bench_binary_with(None, None, Some(&self_bin), None, "", |_| true);
+        assert_eq!(resolved, Some(self_bin));
+
+        // 4. Nested Cargo build-dir layout (`target/debug/build/shale-bench/<hash>/out/<test>`)
+        //    walks ancestors to locate `target/debug/shale-bench.exe`.
+        let nested_out = dir
+            .path()
+            .join("target")
+            .join("debug")
+            .join("build")
+            .join("shale-bench")
+            .join("deadbeef")
+            .join("out");
+        fs::create_dir_all(&nested_out)?;
+        let test_exe = nested_out.join("bench_suite-deadbeef.exe");
+        let debug_bench = dir
+            .path()
+            .join("target")
+            .join("debug")
+            .join("shale-bench.exe");
+        fs::write(&test_exe, b"test")?;
+        fs::write(&debug_bench, b"bench")?;
+
+        let resolved =
+            resolve_bench_binary_with(None, None, Some(&test_exe), None, ".exe", |_| false);
+        assert_eq!(resolved, Some(debug_bench));
+
+        // 5. CARGO_TARGET_DIR fallback finds target/{debug,release}/shale-bench.
+        let isolated_dir = TempDir::new()?;
+        let target_dir = isolated_dir.path().join("custom-target");
+        let release_dir = target_dir.join("release");
+        fs::create_dir_all(&release_dir)?;
+        let release_bench = release_dir.join("shale-bench");
+        fs::write(&release_bench, b"release")?;
+
+        let unrelated_exe = isolated_dir.path().join("unrelated-runner");
+        fs::write(&unrelated_exe, b"other")?;
+        let resolved = resolve_bench_binary_with(
+            None,
+            None,
+            Some(&unrelated_exe),
+            Some(&target_dir),
+            "",
+            |_| false,
+        );
+        assert_eq!(resolved, Some(release_bench));
+        Ok(())
     }
 }
