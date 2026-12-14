@@ -47,7 +47,10 @@ pub use convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
 };
 pub use error::{ProviderError, ProviderResult, redact};
-pub use gemini::{GeminiProvider, sanitize_openapi_schema};
+pub use gemini::{
+    GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
+};
+pub use http::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip};
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,

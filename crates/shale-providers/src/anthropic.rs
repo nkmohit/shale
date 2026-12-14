@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -23,8 +25,8 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, METADATA_TIMEOUT, ReqCtx, SseDecoder,
-    build_client, byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header,
-    validate_base_url,
+    build_client, build_client_with_resolver, byte_stream, drive_sse, get_json, join_url,
+    send_request, sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
 use crate::traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
@@ -61,6 +63,28 @@ impl AnthropicProvider {
     /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
     /// `config.kind` is not [`ProviderKind::Anthropic`].
     pub fn new(config: &ProviderConfig, api_key: Option<SecretKey>) -> Result<Self, ProviderError> {
+        Self::build(config, api_key, None)
+    }
+
+    /// Constructs a validated Anthropic client backed by a custom inner DNS
+    /// resolver wrapped in [`crate::ValidatingDnsResolver`] (primarily for testing).
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
+    /// `config.kind` is not [`ProviderKind::Anthropic`].
+    pub fn new_with_resolver(
+        config: &ProviderConfig,
+        api_key: Option<SecretKey>,
+        resolver: Arc<dyn Resolve>,
+    ) -> Result<Self, ProviderError> {
+        Self::build(config, api_key, Some(resolver))
+    }
+
+    fn build(
+        config: &ProviderConfig,
+        api_key: Option<SecretKey>,
+        resolver: Option<Arc<dyn Resolve>>,
+    ) -> Result<Self, ProviderError> {
         if config.kind != ProviderKind::Anthropic {
             return Err(ProviderError::InvalidConfig(format!(
                 "{} is not Anthropic",
@@ -70,8 +94,34 @@ impl AnthropicProvider {
         let api_key = api_key.filter(|k| !k.is_empty());
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
         let bypass_proxy = base_url.bypass_proxy();
-        let stream_client = build_client(bypass_proxy, None, CONNECT_TIMEOUT)?;
-        let meta_client = build_client(bypass_proxy, Some(METADATA_TIMEOUT), CONNECT_TIMEOUT)?;
+        let dns_policy = base_url.dns_policy(config.kind);
+        let (stream_client, meta_client) = match resolver {
+            Some(res) => (
+                build_client_with_resolver(
+                    bypass_proxy,
+                    None,
+                    CONNECT_TIMEOUT,
+                    dns_policy,
+                    Arc::clone(&res),
+                )?,
+                build_client_with_resolver(
+                    bypass_proxy,
+                    Some(METADATA_TIMEOUT),
+                    CONNECT_TIMEOUT,
+                    dns_policy,
+                    res,
+                )?,
+            ),
+            None => (
+                build_client(bypass_proxy, None, CONNECT_TIMEOUT, dns_policy)?,
+                build_client(
+                    bypass_proxy,
+                    Some(METADATA_TIMEOUT),
+                    CONNECT_TIMEOUT,
+                    dns_policy,
+                )?,
+            ),
+        };
         Ok(Self {
             base_url,
             api_key,

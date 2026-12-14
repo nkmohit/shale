@@ -17,16 +17,21 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::Resolve;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+
+use crate::http::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip};
 
 /// Default GitHub Releases API endpoint for Shale stable releases.
 pub const DEFAULT_GITHUB_RELEASE_URL: &str =
@@ -817,37 +822,8 @@ fn authority_has_at(raw: &str) -> bool {
     authority.contains('@')
 }
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
-    }
-}
-
 fn is_blocked_or_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-            v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_cgnat
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_or_private_ip(IpAddr::V4(v4));
-            }
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
+    is_blocked_ip(ip) || is_private_ip(ip)
 }
 
 fn validate_endpoint_url(
@@ -1096,12 +1072,39 @@ impl UpdateChecker {
     /// Returns [`UpdateError::InvalidUrl`] if `endpoint` fails validation or
     /// [`UpdateError::Network`] if the HTTP client fails to initialize.
     pub fn with_endpoint(endpoint: impl Into<String>) -> Result<Self, UpdateError> {
-        let raw = endpoint.into();
+        Self::build(endpoint.into(), None)
+    }
+
+    /// Creates an [`UpdateChecker`] targeting a custom release endpoint backed
+    /// by a custom inner DNS resolver wrapped in [`ValidatingDnsResolver`]
+    /// (primarily for testing).
+    ///
+    /// # Errors
+    /// Returns [`UpdateError::InvalidUrl`] if `endpoint` fails validation or
+    /// [`UpdateError::Network`] if the HTTP client fails to initialize.
+    pub fn with_endpoint_and_resolver(
+        endpoint: impl Into<String>,
+        resolver: Arc<dyn Resolve>,
+    ) -> Result<Self, UpdateError> {
+        Self::build(endpoint.into(), Some(resolver))
+    }
+
+    fn build(raw: String, resolver: Option<Arc<dyn Resolve>>) -> Result<Self, UpdateError> {
         let validated = validate_endpoint_url(&raw, true)?;
+        let dns_policy = if validated.is_loopback {
+            DnsPolicy::LoopbackOnly
+        } else {
+            DnsPolicy::PublicOnly
+        };
+        let validating_resolver = match resolver {
+            Some(inner) => ValidatingDnsResolver::with_resolver(inner, dns_policy),
+            None => ValidatingDnsResolver::new(dns_policy),
+        };
         let mut builder = reqwest::Client::builder()
             .connect_timeout(UPDATE_CHECK_TIMEOUT)
             .timeout(UPDATE_CHECK_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(validating_resolver))
             .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
         if validated.is_loopback {
             builder = builder.no_proxy();
@@ -1262,7 +1265,7 @@ impl UpdateChecker {
             let mut resp = req
                 .send()
                 .await
-                .map_err(|e| UpdateError::Network(e.without_url().to_string()))?;
+                .map_err(|e| UpdateError::Network(format_reqwest_error(e)))?;
 
             let status = resp.status();
             if is_redirect_status(status) && max_redirects > 0 {
@@ -1306,7 +1309,7 @@ impl UpdateChecker {
             while let Some(chunk) = resp
                 .chunk()
                 .await
-                .map_err(|e| UpdateError::Network(e.without_url().to_string()))?
+                .map_err(|e| UpdateError::Network(format_reqwest_error(e)))?
             {
                 if buf.len().saturating_add(chunk.len()) > MAX_UPDATE_RESPONSE_BYTES {
                     return Err(UpdateError::ResponseTooLarge {
@@ -1323,6 +1326,26 @@ impl UpdateChecker {
             message: format!("too many redirects (maximum {max_redirects} allowed)"),
         })
     }
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut chain = err.to_string();
+    let mut source = StdError::source(&err);
+    let mut depth = 0;
+    while let Some(src) = source {
+        let s = src.to_string();
+        if !chain.contains(&s) {
+            chain.push_str(": ");
+            chain.push_str(&s);
+        }
+        source = src.source();
+        depth += 1;
+        if depth > 6 {
+            break;
+        }
+    }
+    crate::error::redact(&chain, None)
 }
 
 async fn read_error_summary(mut resp: reqwest::Response) -> String {

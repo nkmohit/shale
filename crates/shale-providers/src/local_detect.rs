@@ -11,7 +11,10 @@ use std::time::Duration;
 use shale_core::provider::{ModelInfo, ProviderKind};
 
 use crate::catalog::local_model;
-use crate::http::{MAX_JSON_BODY_BYTES, build_client, join_url, read_body_capped};
+use crate::http::{
+    DnsPolicy, HostClass, MAX_JSON_BODY_BYTES, build_client, join_url, read_body_capped,
+    validate_base_url,
+};
 
 /// Default timeout for local server discovery probes.
 pub const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -59,7 +62,7 @@ pub async fn detect_local_servers_at(
     lm_studio_base: &str,
     timeout: Duration,
 ) -> LocalDetectionReport {
-    let client = match build_client(true, Some(timeout), timeout) {
+    let client = match build_client(true, Some(timeout), timeout, DnsPolicy::LocalNetwork) {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(error = %e, "local probe client build failed");
@@ -85,8 +88,23 @@ fn offline(kind: ProviderKind, base_url: &str) -> LocalServerProbe {
     }
 }
 
+fn is_valid_local_probe_base(kind: ProviderKind, base_url: &str) -> bool {
+    if base_url.trim().is_empty() {
+        return false;
+    }
+    matches!(
+        validate_base_url(kind, base_url, false),
+        Ok(validated)
+            if matches!(validated.host_class, HostClass::Loopback | HostClass::Private)
+    )
+}
+
 async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> LocalServerProbe {
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
+    if !is_valid_local_probe_base(ProviderKind::Ollama, base_url) {
+        tracing::debug!("ollama probe rejected non-local or blocked base URL");
+        return offline(ProviderKind::Ollama, root);
+    }
     let url = join_url(root, "api/tags");
     let resp = match client.get(&url).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -115,6 +133,10 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> LocalServerPr
 
 async fn probe_lm_studio(client: &reqwest::Client, base_url: &str) -> LocalServerProbe {
     let normalized = base_url.trim_end_matches('/');
+    if !is_valid_local_probe_base(ProviderKind::LmStudio, base_url) {
+        tracing::debug!("lm studio probe rejected non-local or blocked base URL");
+        return offline(ProviderKind::LmStudio, normalized);
+    }
     let url = if normalized.ends_with("/v1") {
         join_url(normalized, "models")
     } else {
