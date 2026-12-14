@@ -14,6 +14,7 @@ pub mod http;
 pub mod jsonrpc;
 pub mod manager;
 pub mod output;
+mod proxy_dns;
 pub mod stdio;
 pub mod transport;
 

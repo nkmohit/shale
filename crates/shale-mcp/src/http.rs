@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::proxy_dns::{DnsProxyGuard, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEvent};
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -358,6 +359,7 @@ struct ReplyBudget {
 /// JSON-RPC transport over MCP Streamable HTTP.
 pub struct HttpTransport {
     client: Client,
+    guard: DnsProxyGuard,
     url: Url,
     base_headers: HeaderMap,
     state: Mutex<SessionState>,
@@ -388,18 +390,45 @@ impl HttpTransport {
         headers: &std::collections::BTreeMap<String, String>,
         events: mpsc::UnboundedSender<TransportEvent>,
     ) -> McpResult<Self> {
-        Self::build(raw_url, headers, events, Arc::new(SystemDnsResolver))
+        Self::build(
+            raw_url,
+            headers,
+            events,
+            Arc::new(SystemDnsResolver),
+            None,
+            false,
+        )
     }
 
     /// Validates the endpoint and headers and builds the HTTP client with a
     /// custom inner DNS resolver wrapped in [`ValidatingDnsResolver`].
+    ///
+    /// Proxies are disabled so connect-time DNS validation always sees the
+    /// target host, even when `HTTPS_PROXY` is set in the environment.
     pub fn new_with_resolver(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
         events: mpsc::UnboundedSender<TransportEvent>,
         resolver: Arc<dyn Resolve>,
     ) -> McpResult<Self> {
-        Self::build(raw_url, headers, events, resolver)
+        Self::build(raw_url, headers, events, resolver, None, true)
+    }
+
+    /// Like [`Self::new_with_resolver`], but sends every request through
+    /// `proxy` after validating the target hostname.
+    ///
+    /// `proxy` is not included in errors because it may embed credentials.
+    ///
+    /// # Errors
+    /// Returns [`McpError::InvalidConfig`] when the endpoint or `proxy` is invalid.
+    pub fn new_with_resolver_and_proxy(
+        raw_url: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+        events: mpsc::UnboundedSender<TransportEvent>,
+        resolver: Arc<dyn Resolve>,
+        proxy: &str,
+    ) -> McpResult<Self> {
+        Self::build(raw_url, headers, events, resolver, Some(proxy), false)
     }
 
     fn build(
@@ -407,6 +436,8 @@ impl HttpTransport {
         headers: &std::collections::BTreeMap<String, String>,
         events: mpsc::UnboundedSender<TransportEvent>,
         resolver: Arc<dyn Resolve>,
+        explicit_proxy: Option<&str>,
+        hermetic_direct: bool,
     ) -> McpResult<Self> {
         if has_control_chars(raw_url) {
             return Err(McpError::InvalidConfig(
@@ -467,25 +498,42 @@ impl HttpTransport {
             base_headers.insert(name, value);
         }
         let loopback_only = url.scheme() == "http";
+        let validating = Arc::new(ValidatingDnsResolver::with_resolver(
+            resolver,
+            loopback_only,
+        ));
         let mut builder = Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .dns_resolver(Arc::new(ValidatingDnsResolver::with_resolver(
-                resolver,
-                loopback_only,
-            )))
+            .dns_resolver(Arc::clone(&validating))
             .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
-        if is_loopback {
+        let check = if let Some(raw_proxy) = explicit_proxy {
+            let proxy = reqwest::Proxy::all(raw_proxy)
+                .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
+            builder = builder.proxy(proxy);
+            ProxyCheck::Always
+        } else if is_loopback || hermetic_direct {
             builder = builder.no_proxy();
-        }
+            ProxyCheck::Never
+        } else {
+            ProxyCheck::System(SystemProxySnapshot::from_env())
+        };
         let client = builder.build()?;
         Ok(Self {
             client,
+            guard: DnsProxyGuard::new(validating, check),
             url,
             base_headers,
             state: Mutex::new(SessionState::default()),
             events,
         })
+    }
+
+    async fn ensure_target_resolved(&self) -> McpResult<()> {
+        self.guard
+            .preflight(&self.url)
+            .await
+            .map_err(McpError::Http)
     }
 
     /// Current `Mcp-Session-Id`, if the server issued one.
@@ -558,6 +606,7 @@ impl HttpTransport {
         with_session: bool,
         timeout: Option<Duration>,
     ) -> McpResult<Response> {
+        self.ensure_target_resolved().await?;
         let had_session = with_session && lock(&self.state).session_id.is_some();
         let response = self
             .post_builder(body, with_session, timeout)
@@ -810,6 +859,13 @@ impl Transport for HttpTransport {
     async fn shutdown(&self) {
         let session = lock(&self.state).session_id.take();
         if session.is_none() {
+            return;
+        }
+        if let Err(err) = self.ensure_target_resolved().await {
+            tracing::debug!(error = %err, "mcp session DELETE blocked by DNS policy");
+            let _ = self
+                .events
+                .send(TransportEvent::Closed("disconnected".into()));
             return;
         }
         // Restore the session id just for the DELETE request.

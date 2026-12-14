@@ -33,6 +33,7 @@ use shale_mcp::{
     TransportEvent,
 };
 use support::eventually;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 // ---------------------------------------------------------------------------
@@ -767,6 +768,96 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
     )
     .unwrap();
     assert!(transport.request(1, "ping", None).await.is_err());
+}
+
+#[tokio::test]
+async fn http_proxy_preflight_blocks_metadata_rebinding_before_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy canary");
+    let port = listener.local_addr().expect("local addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_task = Arc::clone(&accepts);
+    let handle = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let (resolver, calls) =
+        StaticResolver::new(vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let transport = HttpTransport::new_with_resolver_and_proxy(
+        "https://rebind-imds.example.com/mcp",
+        &BTreeMap::new(),
+        tx,
+        resolver,
+        &format!("http://127.0.0.1:{port}"),
+    )
+    .expect("construct proxied transport");
+    let err = transport
+        .request(1, "initialize", Some(json!({})))
+        .await
+        .expect_err("proxied MCP client must block metadata rebinding");
+    assert!(
+        matches!(err, McpError::Http(ref msg) if msg.contains("blocked by SSRF policy")),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "proxy path never resolved the target"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "blocked target was sent to the proxy"
+    );
+    handle.abort();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind open proxy canary");
+    let open_port = listener.local_addr().expect("local addr").port();
+    let open_accepts = Arc::new(AtomicUsize::new(0));
+    let open_task = Arc::clone(&open_accepts);
+    let open_handle = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            open_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (ok_resolver, ok_calls) =
+        StaticResolver::new(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let transport = HttpTransport::new_with_resolver_and_proxy(
+        "https://rebind-imds.example.com/mcp",
+        &BTreeMap::new(),
+        tx,
+        ok_resolver,
+        &format!("http://127.0.0.1:{open_port}"),
+    )
+    .expect("construct proxied transport");
+    let open_err = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.request(1, "initialize", Some(json!({}))),
+    )
+    .await
+    .expect("public target via proxy should finish against the canary")
+    .expect_err("fake proxy does not complete the HTTPS tunnel");
+    assert!(
+        !matches!(open_err, McpError::Http(ref msg) if msg.contains("blocked by SSRF policy")),
+        "public address must not be rejected by SSRF policy: {open_err:?}"
+    );
+    assert!(ok_calls.load(Ordering::SeqCst) >= 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while open_accepts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        open_accepts.load(Ordering::SeqCst) >= 1,
+        "allowed target never reached the proxy"
+    );
+    open_handle.abort();
 }
 
 // ---------------------------------------------------------------------------

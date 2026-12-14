@@ -18,6 +18,7 @@ mod http;
 pub mod local_detect;
 pub mod openai;
 pub mod presets;
+mod proxy_dns;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
