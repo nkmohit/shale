@@ -743,18 +743,17 @@ impl EngineState {
         self.active_arena_count.store(count, Ordering::SeqCst);
     }
 
-    fn cancel_all_active_arenas(&self) -> usize {
+    fn cancel_arena_session(&self, session_id: ArenaSessionId) -> bool {
         let Ok(guard) = self.active_arenas.lock() else {
-            return 0;
+            return false;
         };
-        let mut count = 0;
-        for run in guard.values() {
-            if !run.cancel.is_cancelled() {
-                run.cancel.cancel();
-                count += 1;
-            }
+        if let Some(run) = guard.get(&session_id)
+            && !run.cancel.is_cancelled()
+        {
+            run.cancel.cancel();
+            return true;
         }
-        count
+        false
     }
 
     fn decrement_arena_column(&self, session_id: ArenaSessionId) {
@@ -1786,7 +1785,7 @@ async fn bootstrap(state: &Arc<EngineState>) {
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
-/// Urgent control commands (`StopGeneration`, `ApproveToolCall`, `DenyToolCall`,
+/// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
 /// `SearchConversations`) complete synchronously in microseconds; all SQLite,
 /// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
 fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
@@ -1878,6 +1877,9 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             message_id,
         } => {
             dispatch_stop_generation(state, conversation_id, message_id);
+        }
+        AppCommand::StopArena { session_id } => {
+            dispatch_stop_arena(state, session_id);
         }
         AppCommand::RunArena { prompt, targets } => {
             let s = Arc::clone(state);
@@ -2752,15 +2754,15 @@ fn dispatch_stop_generation(
         return;
     }
 
-    if message_id.is_none() {
-        state.cancel_all_active_arenas();
-    }
-
     // Reconcile any orphaned Streaming/Pending rows in SQLite off the command loop.
     let s = Arc::clone(state);
     state.enqueue_conversation_task(conversation_id, async move {
         reconcile_orphaned_streaming_messages(&s, conversation_id, message_id).await;
     });
+}
+
+fn dispatch_stop_arena(state: &Arc<EngineState>, session_id: ArenaSessionId) {
+    state.cancel_arena_session(session_id);
 }
 
 async fn reconcile_orphaned_streaming_messages(

@@ -4332,3 +4332,179 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn mode_scoped_stop_dispatches_per_mode_and_arena_stop_button_works(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+
+    // Add a streaming assistant message to the active Chat conversation so both Chat
+    // and Arena have in-progress streams simultaneously.
+    let (chat_conv_id, chat_streaming_msg_id) = {
+        let tree = state
+            .active_tree
+            .as_mut()
+            .expect("demo state has active conversation");
+        let conv_id = tree.conversation().id;
+        let parent_id = tree.current_active_path().last().map(|m| m.id);
+        let streaming_msg = Message::assistant(
+            conv_id,
+            parent_id,
+            ProviderKind::Anthropic,
+            "claude-sonnet-5-5",
+            "Streaming reply...",
+            MessageStatus::Streaming,
+        );
+        let msg_id = streaming_msg.id;
+        tree.insert_message(streaming_msg)
+            .expect("insert streaming message");
+        (conv_id, msg_id)
+    };
+    let arena_session_id = state
+        .arena_session
+        .as_ref()
+        .expect("demo state has streaming arena session")
+        .id;
+
+    let (handle, view, cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1) In Chat mode, Cmd-. stops ONLY the active conversation stream, never Arena.
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        let chat_cmds: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(chat_cmds.len(), 1);
+        assert!(matches!(
+            chat_cmds[0],
+            AppCommand::StopGeneration {
+                conversation_id,
+                message_id: Some(msg_id),
+            } if conversation_id == chat_conv_id && msg_id == chat_streaming_msg_id
+        ));
+
+        // 2) Switch to Arena mode: Stop button must be visible while columns stream.
+        window.click("mode-arena", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert!(
+            window.try_find("arena-stop-btn").is_some(),
+            "Arena Stop button should render while at least one column is streaming"
+        );
+
+        // Cmd-. in Arena stops ONLY the active Arena session, NOT the hidden Chat stream.
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        let arena_key_cmds: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(arena_key_cmds.len(), 1);
+        assert!(matches!(
+            arena_key_cmds[0],
+            AppCommand::StopArena { session_id } if session_id == arena_session_id
+        ));
+
+        // Clicking the Arena Stop button emits StopArena for the active session.
+        window.click("arena-stop-btn", cx);
+        let arena_btn_cmds: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(arena_btn_cmds.len(), 1);
+        assert!(matches!(
+            arena_btn_cmds[0],
+            AppCommand::StopArena { session_id } if session_id == arena_session_id
+        ));
+
+        // 3) Quick Ask mode: Cmd-. and Escape dismiss must not cancel Chat or Arena.
+        window.click("titlebar-quick-ask", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "Cmd-. in Quick Ask must not cancel hidden Chat or Arena"
+        );
+        window.press("escape", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "dismissing Quick Ask must not cancel unrelated sessions"
+        );
+
+        // 4) Settings mode: Cmd-. must not cancel hidden Chat or Arena.
+        window.click("sidebar-settings", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "Cmd-. in Settings must not cancel hidden Chat or Arena"
+        );
+
+        // 5) Once all Arena columns finish, the Stop button disappears and Cmd-. is a no-op.
+        window.click("mode-arena", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id: arena_session_id,
+                    column_index: 3,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("arena-stop-btn").is_none(),
+            "Arena Stop button should hide once no columns are streaming"
+        );
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "Cmd-. in Arena with no streaming columns should emit no command"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_stop_works_when_no_conversation_is_open(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let col = ArenaColumn::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-5-5",
+        ModelParams::default(),
+    );
+    let session =
+        ArenaSession::new("Fresh install Arena prompt", vec![col]).expect("valid arena session");
+    let session_id = session.id;
+    state.arena_session = Some(session);
+    assert!(state.active_tree.is_none());
+
+    let (handle, _, cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("arena-stop-btn").is_some());
+
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("."), cx);
+        let key_cmds: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(key_cmds.len(), 1);
+        assert!(matches!(
+            key_cmds[0],
+            AppCommand::StopArena { session_id: sid } if sid == session_id
+        ));
+
+        window.click("arena-stop-btn", cx);
+        let btn_cmds: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(btn_cmds.len(), 1);
+        assert!(matches!(
+            btn_cmds[0],
+            AppCommand::StopArena { session_id: sid } if sid == session_id
+        ));
+    })
+    .unwrap();
+}

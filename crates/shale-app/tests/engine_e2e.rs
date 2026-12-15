@@ -2056,13 +2056,37 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     .await;
     assert_eq!(handle.active_arena_count(), 1);
 
-    // Issue StopGeneration with no active chat stream -> must cancel the active Arena.
+    // 1. Issue StopGeneration with no active chat stream -> MUST NOT cancel the active Arena (#106).
     handle
         .send(AppCommand::StopGeneration {
             conversation_id: shale_core::ConversationId::new(),
             message_id: None,
         })
         .unwrap();
+
+    // 2. Issue StopArena for an unrelated session ID -> MUST NOT cancel the active Arena.
+    handle
+        .send(AppCommand::StopArena {
+            session_id: shale_core::ArenaSessionId::new(),
+        })
+        .unwrap();
+
+    // Confirm the active Arena keeps streaming deltas after both unrelated stop commands.
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaDelta {
+            session_id: sid, ..
+        } if sid == session_id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        handle.active_arena_count(),
+        1,
+        "StopGeneration and unrelated StopArena must not cancel the active Arena"
+    );
+
+    // 3. Issue StopArena for the active session_id -> must cancel all 4 columns promptly.
+    handle.send(AppCommand::StopArena { session_id }).unwrap();
 
     let mut cancelled_cols = 0usize;
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -3829,6 +3853,239 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
         promoted.current_active_path()[1].latency,
         Some(expected_latency)
     );
+
+    drop(handle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_arena_and_stop_generation_are_mutually_isolated() {
+    // Moderate stream (25 tok/s, 25 tokens -> ~1s) so both streams overlap deterministically
+    // while the un-cancelled stream finishes quickly in CI.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(25.0, 5, 25))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    // Create a conversation for concurrent chat streaming.
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Concurrent Chat".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    let targets = vec![
+        ArenaTarget::new(
+            ProviderKind::OpenAiCompatible,
+            MOCK_ARENA_MODELS[0].0,
+            ModelParams::default(),
+        ),
+        ArenaTarget::new(
+            ProviderKind::OpenAiCompatible,
+            MOCK_ARENA_MODELS[1].0,
+            ModelParams::default(),
+        ),
+    ];
+
+    // Part A: Start both Chat and Arena; StopArena cancels ONLY Arena while Chat completes.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Keep streaming while arena stops".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Stop this arena only".into(),
+            targets: targets.clone(),
+        })
+        .unwrap();
+
+    let mut chat_msg_id = None;
+    let mut arena_session_id = None;
+    let mut arena_got_delta = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(chat_msg_id.is_some() && arena_got_delta) {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id,
+                    ..
+                } if conversation_id == conv_id => {
+                    chat_msg_id = Some(message_id);
+                }
+                CoreEvent::ArenaStarted { session } => {
+                    arena_session_id = Some(session.id);
+                }
+                CoreEvent::ArenaDelta { session_id, .. }
+                    if arena_session_id == Some(session_id) =>
+                {
+                    arena_got_delta = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both chat and arena should start streaming");
+
+    let sid = arena_session_id.expect("arena session started");
+    let mid = chat_msg_id.expect("chat stream started");
+
+    handle
+        .send(AppCommand::StopArena { session_id: sid })
+        .unwrap();
+
+    let mut arena_cancelled = 0usize;
+    let mut chat_status = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while arena_cancelled < 2 || chat_status.is_none() {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaColumnFinished {
+                    session_id, status, ..
+                } if session_id == sid => {
+                    assert_eq!(status, MessageStatus::Cancelled);
+                    arena_cancelled += 1;
+                }
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id,
+                    status,
+                    ..
+                } if conversation_id == conv_id && message_id == mid => {
+                    chat_status = Some(status);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("arena should cancel and chat should finish");
+    assert_eq!(
+        chat_status,
+        Some(MessageStatus::Complete),
+        "StopArena must NOT cancel a concurrently streaming chat conversation"
+    );
+
+    // Part B: Start both Chat and Arena; StopGeneration cancels ONLY Chat while Arena completes.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: Some(mid),
+            content: "Stop this chat only".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Keep streaming while chat stops".into(),
+            targets,
+        })
+        .unwrap();
+
+    let mut chat2_msg_id = None;
+    let mut arena2_session_id = None;
+    let mut arena2_got_delta = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(chat2_msg_id.is_some() && arena2_got_delta) {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id,
+                    ..
+                } if conversation_id == conv_id && message_id != mid => {
+                    chat2_msg_id = Some(message_id);
+                }
+                CoreEvent::ArenaStarted { session } if session.id != sid => {
+                    arena2_session_id = Some(session.id);
+                }
+                CoreEvent::ArenaDelta { session_id, .. }
+                    if arena2_session_id == Some(session_id) =>
+                {
+                    arena2_got_delta = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("second chat and arena should start streaming");
+
+    let sid2 = arena2_session_id.expect("second arena session started");
+    let mid2 = chat2_msg_id.expect("second chat stream started");
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: Some(mid2),
+        })
+        .unwrap();
+
+    let mut arena2_completed = 0usize;
+    let mut chat2_status = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while arena2_completed < 2 || chat2_status.is_none() {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaColumnFinished {
+                    session_id, status, ..
+                } if session_id == sid2 => {
+                    assert_eq!(
+                        status,
+                        MessageStatus::Complete,
+                        "StopGeneration must NOT cancel a concurrently streaming Arena"
+                    );
+                    arena2_completed += 1;
+                }
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id,
+                    status,
+                    ..
+                } if conversation_id == conv_id && message_id == mid2 => {
+                    chat2_status = Some(status);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("chat should cancel and arena should complete");
+    assert_eq!(chat2_status, Some(MessageStatus::Cancelled));
+    assert_eq!(handle.active_arena_count(), 0);
 
     drop(handle);
 }
