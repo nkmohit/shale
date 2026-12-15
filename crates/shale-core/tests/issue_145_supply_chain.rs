@@ -11,7 +11,9 @@ fn repo_root() -> PathBuf {
 
 fn read_repo(rel: &str) -> String {
     let path = repo_root().join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {rel}: {err}"))
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {rel}: {err}"))
+        .replace("\r\n", "\n")
 }
 
 fn section<'a>(text: &'a str, name: &str) -> &'a str {

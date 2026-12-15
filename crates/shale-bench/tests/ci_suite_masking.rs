@@ -224,7 +224,9 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
 
 fn read_ci_workflow() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
-    fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 fn parse_workflow(yaml: &str) -> Workflow {

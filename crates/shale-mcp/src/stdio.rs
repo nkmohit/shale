@@ -755,7 +755,7 @@ mod tests {
         ] {
             assert!(keys.iter().any(|k| k == wanted), "{wanted} missing");
         }
-        let path = env[OsStr::new("PATH")].to_string_lossy().into_owned();
+        let path = env[OsStr::new("PATH")].to_string_lossy().replace('\\', "/");
         assert!(path.starts_with("/usr/bin"));
         assert!(path.contains("/tmp/shale-test-user/.cargo/bin"));
     }

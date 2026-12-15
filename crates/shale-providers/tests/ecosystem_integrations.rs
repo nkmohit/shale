@@ -1473,6 +1473,7 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
             .expect("mac claude")
             .path
             .to_string_lossy()
+            .replace('\\', "/")
             .contains("Library/Application Support/Claude/claude_desktop_config.json")
     );
 
@@ -1483,6 +1484,7 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
             .expect("win zed")
             .path
             .to_string_lossy()
+            .replace('\\', "/")
             .contains("AppData")
     );
 
