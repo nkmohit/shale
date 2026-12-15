@@ -1,13 +1,27 @@
 //! Transport abstraction shared by the stdio and Streamable HTTP implementations.
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::sync::{mpsc, watch};
 
 use crate::error::McpResult;
 
 /// Maximum size of one JSON-RPC line/event/body accepted from a server.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Default capacity of the bounded transport notification queue per connection.
+pub const TRANSPORT_EVENT_QUEUE_CAP: usize = 64;
+/// Maximum byte length accepted for a server notification `method` name.
+pub const MAX_NOTIFICATION_METHOD_BYTES: usize = 256;
+/// Maximum serialized byte size retained for a single server notification's
+/// `params` payload. Larger payloads are stripped before queueing.
+pub const MAX_NOTIFICATION_PARAMS_BYTES: usize = 16 * 1024;
+
+pub(crate) const TOOLS_LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
 
 /// Asynchronous events surfaced by a transport outside of request/response.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +33,287 @@ pub enum TransportEvent {
     },
     /// The transport is permanently closed (process exit, EOF, ...).
     Closed(String),
+}
+
+#[derive(Debug, Default)]
+struct TransportEventStats {
+    dropped_notifications: AtomicU64,
+    truncated_notification_params: AtomicU64,
+    coalesced_tools_list_changed: AtomicU64,
+}
+
+fn should_log_rate_limited(count: u64) -> bool {
+    count == 1 || count.is_power_of_two() || count.is_multiple_of(256)
+}
+
+struct LimitWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl io::Write for LimitWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(io::Error::other("notification params limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns `true` if serializing `value` as compact JSON exceeds `limit` bytes.
+///
+/// Short-circuits as soon as `limit` is exceeded without buffering the payload.
+pub(crate) fn json_exceeds_bytes(value: &Value, limit: usize) -> bool {
+    let mut writer = LimitWriter { written: 0, limit };
+    serde_json::to_writer(&mut writer, value).is_err()
+}
+
+/// Bounded sender for [`TransportEvent`]s.
+///
+/// * Ordinary notifications go through a bounded queue; overflowing entries
+///   are dropped and counted rather than growing memory without bound.
+/// * Notification `params` larger than [`MAX_NOTIFICATION_PARAMS_BYTES`] are
+///   stripped before queueing, and overly long method names are dropped.
+/// * `notifications/tools/list_changed` is coalesced out-of-band so bursts
+///   occupy O(1) memory and cannot be starved by other notification floods.
+/// * [`TransportEvent::Closed`] is delivered out-of-band and is never dropped
+///   or delayed behind queued notifications.
+#[derive(Debug, Clone)]
+pub struct TransportEventSender {
+    notifications: mpsc::Sender<TransportEvent>,
+    closed: watch::Sender<Option<String>>,
+    tools_list_changed: watch::Sender<u64>,
+    stats: Arc<TransportEventStats>,
+}
+
+/// Bounded receiver paired with [`TransportEventSender`].
+#[derive(Debug)]
+pub struct TransportEventReceiver {
+    notifications: mpsc::Receiver<TransportEvent>,
+    closed: watch::Receiver<Option<String>>,
+    tools_list_changed: watch::Receiver<u64>,
+    closed_emitted: bool,
+    last_list_changed_seen: u64,
+    stats: Arc<TransportEventStats>,
+}
+
+/// Creates a bounded transport event channel with `capacity` slots for
+/// ordinary notifications (clamped to at least 1).
+#[must_use]
+pub fn transport_event_channel(capacity: usize) -> (TransportEventSender, TransportEventReceiver) {
+    let (notifications_tx, notifications_rx) = mpsc::channel(capacity.max(1));
+    let (closed_tx, closed_rx) = watch::channel(None);
+    let (tools_list_changed_tx, tools_list_changed_rx) = watch::channel(0u64);
+    let stats = Arc::new(TransportEventStats::default());
+    (
+        TransportEventSender {
+            notifications: notifications_tx,
+            closed: closed_tx,
+            tools_list_changed: tools_list_changed_tx,
+            stats: Arc::clone(&stats),
+        },
+        TransportEventReceiver {
+            notifications: notifications_rx,
+            closed: closed_rx,
+            tools_list_changed: tools_list_changed_rx,
+            closed_emitted: false,
+            last_list_changed_seen: 0,
+            stats,
+        },
+    )
+}
+
+impl TransportEventSender {
+    /// Sends any [`TransportEvent`] using the bounded/coalescing policy.
+    pub fn send(&self, event: TransportEvent) {
+        match event {
+            TransportEvent::Notification { method, params } => {
+                self.send_notification(method, params);
+            }
+            TransportEvent::Closed(reason) => self.send_closed(reason),
+        }
+    }
+
+    /// Sends a server notification, applying size bounds, coalescing for
+    /// `notifications/tools/list_changed`, and drop-on-full backpressure.
+    pub fn send_notification(&self, method: String, params: Option<Value>) {
+        if method.len() > MAX_NOTIFICATION_METHOD_BYTES {
+            let dropped = self
+                .stats
+                .dropped_notifications
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if should_log_rate_limited(dropped) {
+                tracing::warn!(
+                    method_bytes = method.len(),
+                    limit = MAX_NOTIFICATION_METHOD_BYTES,
+                    dropped_total = dropped,
+                    "dropping mcp notification with oversized method name"
+                );
+            }
+            return;
+        }
+        if method == TOOLS_LIST_CHANGED_METHOD {
+            self.stats
+                .coalesced_tools_list_changed
+                .fetch_add(1, Ordering::Relaxed);
+            self.tools_list_changed
+                .send_modify(|v| *v = v.wrapping_add(1));
+            return;
+        }
+        let params = match params {
+            Some(value) if json_exceeds_bytes(&value, MAX_NOTIFICATION_PARAMS_BYTES) => {
+                let truncated = self
+                    .stats
+                    .truncated_notification_params
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if should_log_rate_limited(truncated) {
+                    tracing::warn!(
+                        method = %method,
+                        limit = MAX_NOTIFICATION_PARAMS_BYTES,
+                        truncated_total = truncated,
+                        "dropping oversized mcp notification params"
+                    );
+                }
+                None
+            }
+            other => other,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self
+            .notifications
+            .try_send(TransportEvent::Notification { method, params })
+        {
+            let dropped = self
+                .stats
+                .dropped_notifications
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if should_log_rate_limited(dropped) {
+                tracing::warn!(
+                    dropped_total = dropped,
+                    "dropping mcp notification: bounded event queue saturated"
+                );
+            }
+        }
+    }
+
+    /// Signals permanent transport closure. Never blocks and never drops.
+    pub fn send_closed(&self, reason: String) {
+        self.closed.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Total notifications dropped due to queue saturation or oversized method.
+    #[must_use]
+    pub fn dropped_notifications(&self) -> u64 {
+        self.stats.dropped_notifications.load(Ordering::Relaxed)
+    }
+
+    /// Total notification `params` stripped for exceeding
+    /// [`MAX_NOTIFICATION_PARAMS_BYTES`].
+    #[must_use]
+    pub fn truncated_notification_params(&self) -> u64 {
+        self.stats
+            .truncated_notification_params
+            .load(Ordering::Relaxed)
+    }
+
+    /// Total `notifications/tools/list_changed` notifications observed.
+    #[must_use]
+    pub fn coalesced_tools_list_changed(&self) -> u64 {
+        self.stats
+            .coalesced_tools_list_changed
+            .load(Ordering::Relaxed)
+    }
+}
+
+impl TransportEventReceiver {
+    /// Checks synchronously whether a `Closed` event is already pending.
+    pub(crate) fn try_take_closed(&mut self) -> Option<String> {
+        if self.closed_emitted {
+            return None;
+        }
+        let reason = self.closed.borrow_and_update().clone()?;
+        self.closed_emitted = true;
+        Some(reason)
+    }
+
+    /// Receives the next event, always prioritizing [`TransportEvent::Closed`]
+    /// ahead of any buffered notifications.
+    ///
+    /// Cancel-safe for use inside `tokio::select!`.
+    pub async fn recv(&mut self) -> Option<TransportEvent> {
+        let mut closed_open = true;
+        let mut list_changed_open = true;
+        let mut notifications_open = true;
+
+        loop {
+            if self.closed_emitted {
+                return None;
+            }
+            if let Some(reason) = self.try_take_closed() {
+                return Some(TransportEvent::Closed(reason));
+            }
+            let current_list_changed = *self.tools_list_changed.borrow_and_update();
+            if current_list_changed != self.last_list_changed_seen {
+                self.last_list_changed_seen = current_list_changed;
+                return Some(TransportEvent::Notification {
+                    method: TOOLS_LIST_CHANGED_METHOD.to_owned(),
+                    params: None,
+                });
+            }
+            if !closed_open && !list_changed_open && !notifications_open {
+                return None;
+            }
+            tokio::select! {
+                biased;
+
+                res = self.closed.changed(), if closed_open => {
+                    if res.is_err() {
+                        closed_open = false;
+                    }
+                }
+                res = self.tools_list_changed.changed(), if list_changed_open => {
+                    if res.is_err() {
+                        list_changed_open = false;
+                    }
+                }
+                msg = self.notifications.recv(), if notifications_open => {
+                    match msg {
+                        Some(event) => return Some(event),
+                        None => notifications_open = false,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Total notifications dropped due to queue saturation or oversized method.
+    #[must_use]
+    pub fn dropped_notifications(&self) -> u64 {
+        self.stats.dropped_notifications.load(Ordering::Relaxed)
+    }
+
+    /// Total notification `params` stripped for exceeding
+    /// [`MAX_NOTIFICATION_PARAMS_BYTES`].
+    #[must_use]
+    pub fn truncated_notification_params(&self) -> u64 {
+        self.stats
+            .truncated_notification_params
+            .load(Ordering::Relaxed)
+    }
 }
 
 /// A bidirectional JSON-RPC channel to one MCP server.

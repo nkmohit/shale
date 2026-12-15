@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming};
-use crate::transport::{LineRead, MAX_MESSAGE_BYTES, Transport, TransportEvent, read_line_capped};
+use crate::transport::{
+    LineRead, MAX_MESSAGE_BYTES, Transport, TransportEventSender, read_line_capped,
+};
 
 /// Grace period between closing stdin and killing the child.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -413,7 +415,7 @@ impl StdioTransport {
         command: &str,
         args: &[String],
         config_env: &BTreeMap<String, String>,
-        events: mpsc::UnboundedSender<TransportEvent>,
+        events: TransportEventSender,
     ) -> McpResult<Arc<Self>> {
         if command.trim().is_empty() || command.contains('\0') {
             return Err(McpError::InvalidConfig("empty or invalid command".into()));
@@ -574,7 +576,7 @@ async fn reader_task(
     reply_tx: mpsc::Sender<String>,
     shutdown_tx: watch::Sender<bool>,
     stderr_handle: tokio::task::JoinHandle<()>,
-    events: mpsc::UnboundedSender<TransportEvent>,
+    events: TransportEventSender,
 ) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -624,14 +626,14 @@ async fn reader_task(
         format!("server closed stdout (stderr: {tail})")
     };
     shared.fail_all(&reason);
-    let _ = events.send(TransportEvent::Closed(reason));
+    events.send_closed(reason);
 }
 
 fn dispatch(
     message: Incoming,
     shared: &Arc<Shared>,
     reply_tx: &mpsc::Sender<String>,
-    events: &mpsc::UnboundedSender<TransportEvent>,
+    events: &TransportEventSender,
 ) {
     match message {
         Incoming::Response { id, outcome } => {
@@ -664,7 +666,7 @@ fn dispatch(
             }
         }
         Incoming::Notification { method, params } => {
-            let _ = events.send(TransportEvent::Notification { method, params });
+            events.send_notification(method, params);
         }
     }
 }

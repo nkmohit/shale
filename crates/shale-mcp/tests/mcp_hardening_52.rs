@@ -29,12 +29,11 @@ use shale_mcp::http::{
 use shale_mcp::jsonrpc;
 use shale_mcp::stdio::StdioTransport;
 use shale_mcp::{
-    ClientOptions, MAX_MESSAGE_BYTES, McpClient, McpError, McpManager, McpResult, Transport,
-    TransportEvent,
+    ClientOptions, MAX_MESSAGE_BYTES, McpClient, McpError, McpManager, McpResult,
+    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, transport_event_channel,
 };
 use support::eventually;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -104,7 +103,7 @@ exec sleep 60
 "#
     );
 
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport =
         StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -151,7 +150,7 @@ async fn stdio_reaps_unexpectedly_exited_child_without_zombie() {
     let pid_path = pid_file.to_string_lossy().into_owned();
 
     let script = format!("echo $$ > '{pid_path}'; exit 1");
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport =
         StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -198,7 +197,7 @@ async fn stdio_drop_without_shutdown_kills_and_reaps_child() {
     let pid_path = pid_file.to_string_lossy().into_owned();
 
     let script = format!("echo $$ > '{pid_path}'; exec sleep 60");
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport =
         StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -464,7 +463,7 @@ async fn http_caps_server_request_reply_amplification_in_sse_stream() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport =
         HttpTransport::new(&format!("http://{addr}/mcp"), &BTreeMap::new(), tx).unwrap();
 
@@ -500,7 +499,7 @@ async fn http_times_out_stalled_server_request_replies_without_compounding() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport =
         HttpTransport::new(&format!("http://{addr}/mcp"), &BTreeMap::new(), tx).unwrap();
 
@@ -528,7 +527,7 @@ async fn http_times_out_stalled_server_request_replies_without_compounding() {
 
 #[test]
 fn http_rejects_plaintext_remote_http_and_allows_loopback_or_https() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let none = BTreeMap::new();
 
     for rejected in [
@@ -566,7 +565,7 @@ fn http_rejects_plaintext_remote_http_and_allows_loopback_or_https() {
 
 #[test]
 fn http_rejects_reserved_and_hop_by_hop_headers() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     for reserved in [
         "Host",
         "HOST",
@@ -607,7 +606,7 @@ fn http_rejects_reserved_and_hop_by_hop_headers() {
 
 #[test]
 fn http_blocks_expanded_metadata_cgnat_this_network_and_ipv6_transition_ranges() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let none = BTreeMap::new();
 
     let blocked_urls = [
@@ -700,7 +699,7 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
 
     for (url, ips) in blocked_cases {
         let (mock_resolver, calls) = StaticResolver::new(ips.clone());
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             HttpTransport::new_with_resolver(url, &BTreeMap::new(), tx, mock_resolver).unwrap();
         let err = transport
@@ -741,7 +740,7 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
     });
 
     let (ok_resolver, ok_calls) = StaticResolver::new(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver(
         &format!("http://localhost:{port}/mcp"),
         &BTreeMap::new(),
@@ -759,7 +758,7 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
     // Ensure ValidatingDnsResolver rejects empty address lists as well.
     let (empty_resolver, _) = StaticResolver::new(vec![]);
     let _ = ValidatingDnsResolver::with_resolver(empty_resolver.clone(), false);
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver(
         "https://empty.example.com/mcp",
         &BTreeMap::new(),
@@ -786,7 +785,7 @@ async fn http_proxy_preflight_blocks_metadata_rebinding_before_connect() {
 
     let (resolver, calls) =
         StaticResolver::new(vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]);
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver_and_proxy(
         "https://rebind-imds.example.com/mcp",
         &BTreeMap::new(),
@@ -828,7 +827,7 @@ async fn http_proxy_preflight_blocks_metadata_rebinding_before_connect() {
     });
     let (ok_resolver, ok_calls) =
         StaticResolver::new(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver_and_proxy(
         "https://rebind-imds.example.com/mcp",
         &BTreeMap::new(),
@@ -912,7 +911,7 @@ async fn client_breaks_duplicate_and_cyclic_tools_list_pagination_loops() {
             })
         }),
     });
-    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let client = McpClient::from_transport("loop".into(), transport, rx, ClientOptions::default())
         .await
         .unwrap();
@@ -931,7 +930,7 @@ async fn client_breaks_duplicate_and_cyclic_tools_list_pagination_loops() {
             _ => json!({"tools": []}),
         }),
     });
-    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let client = McpClient::from_transport("cycle".into(), transport, rx, ClientOptions::default())
         .await
         .unwrap();
@@ -978,7 +977,7 @@ async fn client_deduplicates_validates_names_and_caps_tool_metadata() {
         }),
     });
 
-    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let client = McpClient::from_transport("caps".into(), transport, rx, ClientOptions::default())
         .await
         .unwrap();
@@ -1007,7 +1006,7 @@ async fn client_enforces_max_tools_and_aggregate_metadata_byte_cap() {
             })
         }),
     });
-    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let client = McpClient::from_transport("many".into(), transport, rx, ClientOptions::default())
         .await
         .unwrap();
@@ -1039,7 +1038,7 @@ async fn client_enforces_max_tools_and_aggregate_metadata_byte_cap() {
             })
         }),
     });
-    let (_tx, rx) = mpsc::unbounded_channel();
+    let (_tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let client = McpClient::from_transport("heavy".into(), transport, rx, ClientOptions::default())
         .await
         .unwrap();
