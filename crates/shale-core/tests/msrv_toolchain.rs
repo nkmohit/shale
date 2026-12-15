@@ -248,6 +248,7 @@ fn workspace_root() -> PathBuf {
 fn read(path: &Path) -> String {
     fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 fn unique_assignment(text: &str, key: &str) -> Result<String, String> {
