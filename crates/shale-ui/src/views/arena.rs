@@ -20,7 +20,7 @@ use shale_core::{
     ProviderKind,
 };
 
-use crate::state::{AppMode, compute_arena_badges, short_model_label};
+use crate::state::{AppMode, SettingsTab, compute_arena_badges, short_model_label};
 use crate::theme::{ShalePalette, format_number, format_usd, provider_dot, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
@@ -50,6 +50,9 @@ impl ShaleRootView {
         let winner_summary = session.as_ref().and_then(|s| {
             let idx = s.winner?;
             let col = s.columns.get(idx)?;
+            if !matches!(col.status, MessageStatus::Complete) || col.content.trim().is_empty() {
+                return None;
+            }
             Some((
                 s.prompt.clone(),
                 col.provider_kind,
@@ -253,6 +256,11 @@ impl ShaleRootView {
             let sess_id = sess.id;
             let winner = sess.winner;
             let baseline_idx = winner
+                .or_else(|| {
+                    sess.columns.iter().position(|c| {
+                        matches!(c.status, MessageStatus::Complete) && !c.content.trim().is_empty()
+                    })
+                })
                 .unwrap_or(0)
                 .min(sess.columns.len().saturating_sub(1));
             let baseline_content = sess
@@ -277,6 +285,13 @@ impl ShaleRootView {
                     col.status,
                     MessageStatus::Pending | MessageStatus::Streaming
                 );
+                let error_message = match &col.status {
+                    MessageStatus::Error(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                let is_error = error_message.is_some();
+                let can_select_or_continue =
+                    matches!(col.status, MessageStatus::Complete) && !col.content.trim().is_empty();
                 let col_badges = badges.get(idx).copied().unwrap_or_default();
                 let is_fastest_ttft = col_badges.fastest_ttft;
                 let is_cheapest = col_badges.lowest_cost;
@@ -313,9 +328,25 @@ impl ShaleRootView {
                         .xsmall()
                         .text_color(p.success)
                         .into_any_element(),
-                    MessageStatus::Error(_) => Icon::new(IconName::CircleAlert)
-                        .xsmall()
-                        .text_color(p.danger)
+                    MessageStatus::Error(_) => h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .xsmall()
+                                .text_color(p.danger),
+                        )
+                        .when(!compact_col, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.danger)
+                                    .whitespace_nowrap()
+                                    .child("error"),
+                            )
+                        })
                         .into_any_element(),
                     MessageStatus::Cancelled => div()
                         .text_size(px(11.))
@@ -546,7 +577,100 @@ impl ShaleRootView {
                                         this.sync_arena_scroll_from(idx);
                                         cx.notify();
                                     }))
-                                    .child(if diff_mode && sess.columns.len() >= 2 {
+                                    .child(if let Some(err) = error_message {
+                                        let display_err = if err.trim().is_empty() {
+                                            "Request failed".to_owned()
+                                        } else {
+                                            err
+                                        };
+                                        let error_card = v_flex()
+                                            .id(SharedString::from(format!(
+                                                "arena-col-error-{idx}"
+                                            )))
+                                            .test_support()
+                                            .aria_label(format!("Error: {display_err}"))
+                                            .w_full()
+                                            .p(px(12.))
+                                            .gap(px(8.))
+                                            .rounded(px(8.))
+                                            .bg(p.danger.opacity(0.08))
+                                            .border_1()
+                                            .border_color(p.danger.opacity(0.35))
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(6.))
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(IconName::CircleAlert)
+                                                            .small()
+                                                            .text_color(p.danger),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.danger)
+                                                            .child("Request failed"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "arena-col-error-msg-{idx}"
+                                                    )))
+                                                    .test_support()
+                                                    .aria_label(display_err.clone())
+                                                    .text_size(px(12.))
+                                                    .line_height(px(18.))
+                                                    .text_color(p.foreground)
+                                                    .child(display_err),
+                                            )
+                                            .child(
+                                                h_flex().pt(px(2.)).child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "arena-col-configure-provider-{idx}"
+                                                    )))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .icon(IconName::Settings)
+                                                    .label("Configure provider")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.state.settings_tab =
+                                                            SettingsTab::Providers;
+                                                        this.set_mode(
+                                                            AppMode::Settings,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                            );
+
+                                        if col.content.trim().is_empty() {
+                                            error_card.into_any_element()
+                                        } else {
+                                            v_flex()
+                                                .id(SharedString::from(format!(
+                                                    "arena-col-partial-{idx}"
+                                                )))
+                                                .test_support()
+                                                .aria_label(col.content.clone())
+                                                .w_full()
+                                                .gap(px(12.))
+                                                .child(
+                                                    TextView::markdown(md_id, col.content.clone())
+                                                        .style(md_style.clone())
+                                                        .blockquote_style(bq_style.clone())
+                                                        .selectable(true)
+                                                        .stream_fade(false)
+                                                        .code_block_actions(
+                                                            code_block_copy_actions,
+                                                        ),
+                                                )
+                                                .child(error_card)
+                                                .into_any_element()
+                                        }
+                                    } else if diff_mode && sess.columns.len() >= 2 {
                                         if idx == baseline_idx {
                                             v_flex()
                                                 .id(SharedString::from(format!(
@@ -634,68 +758,91 @@ impl ShaleRootView {
                     )
                     .child(
                         // Responsive telemetry strip (drops middle tok item when narrow < 240px)
-                        h_flex()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .border_t_1()
-                            .border_color(p.border_subtle)
-                            .bg(p.surface)
-                            .items_center()
-                            .gap(px(5.))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .text_color(if is_fastest_ttft {
-                                        p.success
-                                    } else {
-                                        p.muted_foreground
-                                    })
-                                    .child(if compact_col {
-                                        ttft_str
-                                    } else {
-                                        format!("TTFT {ttft_str}")
-                                    }),
-                            )
-                            .child(div().text_color(p.border).child("·"))
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .text_color(if is_highest_tps {
-                                        p.primary
-                                    } else {
-                                        p.muted_foreground
-                                    })
-                                    .child(tps_str),
-                            )
-                            .when(!compact_col, |this| {
-                                this.child(div().text_color(p.border).child("·")).child(
+                        if is_error
+                            && col.latency.is_none()
+                            && col.usage.is_none()
+                            && col.cost_usd.is_none()
+                        {
+                            h_flex()
+                                .h(px(32.))
+                                .px(px(10.))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.surface)
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(p.danger.opacity(0.85))
+                                .child("Failed · no telemetry")
+                        } else {
+                            h_flex()
+                                .h(px(32.))
+                                .px(px(10.))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.surface)
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .child(
                                     div()
                                         .whitespace_nowrap()
                                         .flex_shrink_0()
-                                        .text_color(p.muted_foreground)
-                                        .child(tok_str),
+                                        .text_color(if is_fastest_ttft {
+                                            p.success
+                                        } else {
+                                            p.muted_foreground
+                                        })
+                                        .child(if compact_col {
+                                            ttft_str
+                                        } else {
+                                            format!("TTFT {ttft_str}")
+                                        }),
                                 )
-                            })
-                            .child(div().text_color(p.border).child("·"))
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .text_color(if is_cheapest {
-                                        p.success
-                                    } else {
-                                        p.muted_foreground
-                                    })
-                                    .child(cost_str),
-                            ),
+                                .child(div().text_color(p.border).child("·"))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .text_color(if is_highest_tps {
+                                            p.primary
+                                        } else {
+                                            p.muted_foreground
+                                        })
+                                        .child(tps_str),
+                                )
+                                .when(!compact_col, |this| {
+                                    this.child(div().text_color(p.border).child("·")).child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .text_color(p.muted_foreground)
+                                            .child(tok_str),
+                                    )
+                                })
+                                .child(div().text_color(p.border).child("·"))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .text_color(if is_cheapest {
+                                            p.success
+                                        } else {
+                                            p.muted_foreground
+                                        })
+                                        .child(cost_str),
+                                )
+                        },
                     )
                     .child(
                         // Column actions footer (compact labels at 1024px so both buttons stay 1-line)
@@ -715,6 +862,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .selected(is_winner)
+                                    .disabled(!can_select_or_continue)
                                     .icon(if is_winner {
                                         IconName::StarFill
                                     } else {
@@ -728,14 +876,18 @@ impl ShaleRootView {
                                         "Pick winner"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(s) = &mut this.state.arena_session {
+                                        if let Some(s) = &mut this.state.arena_session
+                                            && let Some(c) = s.columns.get(idx)
+                                            && matches!(c.status, MessageStatus::Complete)
+                                            && !c.content.trim().is_empty()
+                                        {
                                             let _ = s.pick_winner(idx);
+                                            this.emit_command(AppCommand::PickArenaWinner {
+                                                session_id: sess_id,
+                                                column_index: idx,
+                                            });
+                                            cx.notify();
                                         }
-                                        this.emit_command(AppCommand::PickArenaWinner {
-                                            session_id: sess_id,
-                                            column_index: idx,
-                                        });
-                                        cx.notify();
                                     })),
                             )
                             .child(
@@ -744,6 +896,7 @@ impl ShaleRootView {
                                 )))
                                 .ghost()
                                 .xsmall()
+                                .disabled(!can_select_or_continue)
                                 .label(if compact_col {
                                     "Chat →"
                                 } else {
@@ -751,13 +904,19 @@ impl ShaleRootView {
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: prompt_for_chat.clone(),
-                                            response: col_content.clone(),
-                                            provider: col_provider,
-                                            model_id: col_model_id.clone(),
-                                        });
-                                        this.set_mode(AppMode::Chat, window, cx);
+                                        if let Some(s) = &this.state.arena_session
+                                            && let Some(c) = s.columns.get(idx)
+                                            && matches!(c.status, MessageStatus::Complete)
+                                            && !c.content.trim().is_empty()
+                                        {
+                                            this.emit_command(AppCommand::PromoteQuickAsk {
+                                                prompt: prompt_for_chat.clone(),
+                                                response: col_content.clone(),
+                                                provider: col_provider,
+                                                model_id: col_model_id.clone(),
+                                            });
+                                            this.set_mode(AppMode::Chat, window, cx);
+                                        }
                                     },
                                 )),
                             ),

@@ -3697,3 +3697,227 @@ fn mcp_settings_form_validates_and_roundtrips_tool_timeout(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let auth_error = "authentication failed: Anthropic: API key is not configured";
+    let timeout_error = "stream interrupted: upstream timeout";
+    let partial_text = "Partial answer before timeout";
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let cols = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::Ollama, "llama3.3:70b", ModelParams::default()),
+        ];
+        let session = ArenaSession::new("Compare error handling", cols).unwrap();
+        let session_id = session.id;
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaStarted {
+                    session: Box::new(session),
+                },
+                window,
+                cx,
+            );
+
+            // Col 0: immediate error with synthetic fastest/cheapest telemetry -> must NOT win badges.
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 0,
+                    usage: None,
+                    latency: Some(ResponseLatency::from_metrics(10, 50, 500)),
+                    cost_usd: Some(0.0),
+                    status: MessageStatus::Error(auth_error.into()),
+                },
+                window,
+                cx,
+            );
+
+            // Col 1: partial streamed delta followed by error -> must preserve partial text + show error card.
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 1,
+                    text_delta: partial_text.into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 1,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Error(timeout_error.into()),
+                },
+                window,
+                cx,
+            );
+
+            // Col 2: valid completed response.
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 2,
+                    text_delta: "Complete answer from Gemini.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 2,
+                    usage: Some(TokenUsage {
+                        input_tokens: 80,
+                        output_tokens: 160,
+                        reasoning_tokens: 0,
+                        cached_tokens: 0,
+                    }),
+                    latency: Some(ResponseLatency::from_metrics(180, 1500, 160)),
+                    cost_usd: Some(0.005),
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+
+            // Col 3: completed but empty response -> must also block Pick winner / Continue.
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 3,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Inline error cards render with the exact error messages.
+        assert!(window.try_find("arena-col-error-0").is_some());
+        assert_eq!(
+            window.find("arena-col-error-msg-0").label(),
+            Some(auth_error)
+        );
+        assert!(window.try_find("arena-col-partial-0").is_none());
+
+        // Partial streamed text is preserved alongside the inline error card.
+        assert!(window.try_find("arena-col-partial-1").is_some());
+        assert_eq!(
+            window.find("arena-col-partial-1").label(),
+            Some(partial_text)
+        );
+        assert!(window.try_find("arena-col-error-1").is_some());
+        assert_eq!(
+            window.find("arena-col-error-msg-1").label(),
+            Some(timeout_error)
+        );
+
+        // Completed column renders normally without an error card.
+        assert!(window.try_find("arena-col-error-2").is_none());
+
+        // Failed column 0 must NEVER win Fastest TTFT / Lowest Cost / Highest tok/s badges.
+        assert!(window.try_find("arena-badge-fastest-0").is_none());
+        assert!(window.try_find("arena-badge-cheapest-0").is_none());
+        assert!(window.try_find("arena-badge-tps-0").is_none());
+
+        // Completed column 2 wins the speed/cost badges instead.
+        assert!(window.try_find("arena-badge-fastest-2").is_some());
+        assert!(window.try_find("arena-badge-cheapest-2").is_some());
+        assert!(window.try_find("arena-badge-tps-2").is_some());
+
+        // Failed columns (0, 1) and empty column (3) cannot be picked as winner or continued.
+        for blocked_idx in [0usize, 1, 3] {
+            window.click(
+                gpui_kit::SharedString::from(format!("arena-pick-winner-{blocked_idx}")),
+                cx,
+            );
+            assert_eq!(
+                view.read(cx)
+                    .state()
+                    .arena_session
+                    .as_ref()
+                    .and_then(|s| s.winner),
+                None,
+                "column {blocked_idx} must not be pickable as winner"
+            );
+
+            window.click(
+                gpui_kit::SharedString::from(format!("arena-continue-chat-{blocked_idx}")),
+                cx,
+            );
+            assert_eq!(
+                view.read(cx).state().mode,
+                AppMode::Arena,
+                "column {blocked_idx} must not continue into Chat"
+            );
+        }
+
+        // Valid completed column 2 CAN be picked as winner.
+        window.click("arena-pick-winner-2", cx);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .and_then(|s| s.winner),
+            Some(2)
+        );
+
+        // Configure provider button on failed column navigates to Settings -> Providers.
+        window.click("arena-col-configure-provider-0", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(
+            view.read(cx).state().settings_tab,
+            shale_ui::SettingsTab::Providers
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .all(|c| !matches!(c, AppCommand::PromoteQuickAsk { .. })),
+        "blocked columns must not emit PromoteQuickAsk"
+    );
+    assert_eq!(
+        cmds.iter()
+            .filter(|c| matches!(c, AppCommand::PickArenaWinner { .. }))
+            .count(),
+        1
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::PickArenaWinner {
+            column_index: 2,
+            ..
+        }
+    )));
+}
