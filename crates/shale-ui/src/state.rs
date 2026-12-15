@@ -296,22 +296,60 @@ impl Default for PerfMetrics {
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuickAskState {
     pub prompt: String,
+    /// Prompt text that `response` / `error` / `latency` / `usage` / `response_status` belong to.
+    pub answered_prompt: Option<String>,
     pub response: String,
     pub provider: ProviderKind,
     pub model_id: String,
     pub is_streaming: bool,
     pub latency: Option<ResponseLatency>,
+    pub usage: Option<TokenUsage>,
+    pub response_status: Option<MessageStatus>,
+    pub active_request_id: Option<u64>,
+    pub next_request_id: u64,
+    pub error: Option<String>,
+}
+
+impl QuickAskState {
+    /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
+    pub fn clear_answer(&mut self) {
+        self.answered_prompt = None;
+        self.response.clear();
+        self.error = None;
+        self.latency = None;
+        self.usage = None;
+        self.response_status = None;
+    }
+
+    /// Returns `true` only when the current response is a cleanly completed answer
+    /// belonging to `prompt` (never streaming, cancelled, errored, or stale).
+    #[must_use]
+    pub fn has_promotable_answer_for(&self, prompt: &str) -> bool {
+        let trimmed = prompt.trim();
+        !trimmed.is_empty()
+            && !self.is_streaming
+            && self.error.is_none()
+            && self.response_status == Some(MessageStatus::Complete)
+            && !self.response.trim().is_empty()
+            && self.answered_prompt.as_deref().map(str::trim) == Some(trimmed)
+    }
 }
 
 impl Default for QuickAskState {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            answered_prompt: None,
             response: String::new(),
             provider: ProviderKind::OpenAi,
             model_id: DEFAULT_QUICK_ASK_MODEL_ID.into(),
             is_streaming: false,
             latency: None,
+            usage: None,
+            response_status: None,
+            active_request_id: None,
+            next_request_id: 1,
+            error: None,
         }
     }
 }
@@ -888,6 +926,46 @@ impl ShaleUiState {
                     && session.id == session_id
                 {
                     let _ = session.pick_winner(column_index);
+                }
+            }
+            CoreEvent::QuickAskDelta {
+                request_id,
+                text_delta,
+                reasoning_delta: _,
+            } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.response.push_str(&text_delta);
+                    self.quick_ask.is_streaming = true;
+                    self.quick_ask.error = None;
+                }
+            }
+            CoreEvent::QuickAskCompleted {
+                request_id,
+                usage,
+                latency,
+                status,
+            } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.is_streaming = false;
+                    self.quick_ask.active_request_id = None;
+                    self.quick_ask.response_status = Some(status.clone());
+                    if usage.is_some() {
+                        self.quick_ask.usage = usage;
+                    }
+                    if latency.is_some() {
+                        self.quick_ask.latency = latency;
+                    }
+                    if let MessageStatus::Error(err) = status {
+                        self.quick_ask.error = Some(err);
+                    }
+                }
+            }
+            CoreEvent::QuickAskError { request_id, error } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.is_streaming = false;
+                    self.quick_ask.active_request_id = None;
+                    self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
+                    self.quick_ask.error = Some(error);
                 }
             }
             CoreEvent::ToolApprovalRequested {
@@ -2290,11 +2368,17 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
 
     let quick_ask = QuickAskState {
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
+        answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
         provider: ProviderKind::OpenAi,
         model_id: "gpt-6-luna".into(),
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
+        usage: None,
+        response_status: Some(MessageStatus::Complete),
+        active_request_id: None,
+        next_request_id: 1,
+        error: None,
     };
 
     let mut message_citations = HashMap::new();

@@ -704,6 +704,7 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
             s.focus(window, cx);
         });
         view.update(cx, |v, cx| {
+            v.state_mut().quick_ask.answered_prompt = Some("How does SQLite WAL mode work?".into());
             v.state_mut().quick_ask.is_streaming = true;
             v.state_mut().quick_ask.response = "WAL appends frames to `-wal` ".into();
             v.state_mut()
@@ -711,6 +712,7 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
                 .response
                 .push_str("so readers never block writers.");
             v.state_mut().quick_ask.is_streaming = false;
+            v.state_mut().quick_ask.response_status = Some(MessageStatus::Complete);
             cx.notify();
         });
         window.render_frame(cx);
@@ -3922,4 +3924,411 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
             ..
         }
     )));
+}
+
+#[gpui_kit::test]
+fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.response.clear();
+    state.quick_ask.latency = None;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open Quick Ask and enter a prompt.
+        window.click("titlebar-quick-ask", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Explain Rust Send and Sync", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        // 1) Enter streams in place without switching away from Quick Ask.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(1));
+        assert!(
+            window.try_find("quick-ask-stop").is_some(),
+            "Stop button must be visible while Quick Ask is streaming"
+        );
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::RunQuickAsk {
+                    request_id: 1,
+                    prompt,
+                    ..
+                } if prompt == "Explain Rust Send and Sync"
+            )));
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    AppCommand::PromoteQuickAsk { .. } | AppCommand::CreateConversation { .. }
+                )),
+                "plain Enter must stream in place rather than promoting to a full chat"
+            );
+        }
+
+        // Apply streamed deltas (and verify stale request_id is ignored).
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 999,
+                    text_delta: "STALE".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 1,
+                    text_delta: "`Send` allows ownership transfer across threads.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.response,
+            "`Send` allows ownership transfer across threads."
+        );
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        // 2) Clicking Stop cancels the active stream cleanly while keeping Quick Ask open.
+        window.click("quick-ask-stop", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, None);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::CancelQuickAsk {
+                request_id: Some(1)
+            }
+        )));
+
+        // 3) Re-submit with Enter, complete streaming, then Cmd/Ctrl-Enter promotes with answer.
+        qa_input.update(cx, |s, cx| s.focus(window, cx));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(2));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 2,
+                    text_delta: "Send moves across threads; Sync shares references.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: 2,
+                    usage: None,
+                    latency: Some(shale_core::ResponseLatency::from_metrics(42, 320, 48)),
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert!(view.read(cx).state().quick_ask.latency.is_some());
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::PromoteQuickAsk { prompt, response, .. }
+            if prompt == "Explain Rust Send and Sync"
+                && response == "Send moves across threads; Sync shares references."
+        )));
+
+        // 4) Re-open Quick Ask, start streaming, and press Esc -> cancels stream and dismisses.
+        window.click("titlebar-quick-ask", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        qa_input.update(cx, |s, cx| s.focus(window, cx));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(3));
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::CancelQuickAsk {
+                request_id: Some(3)
+            }
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_promote(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // (a) Ask A -> complete -> edit prompt to B -> Cmd-Enter must NOT carry stale answer A.
+        window.click("titlebar-quick-ask", cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question A", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.answered_prompt.as_deref(),
+            Some("Question A")
+        );
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 1,
+                    text_delta: "Answer to A".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: 1,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.response, "Answer to A");
+
+        // Edit prompt to B -> stale answer A is cleared and Cmd-Enter creates a fresh streaming chat.
+        commands.lock().unwrap().clear();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question B", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().quick_ask.response.is_empty(),
+            "editing prompt away from answered_prompt must clear stale response"
+        );
+        assert_eq!(view.read(cx).state().quick_ask.answered_prompt, None);
+
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
+                "Cmd-Enter after editing prompt must NOT promote stale answer A"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                "Cmd-Enter after editing prompt must create a new conversation to stream Question B"
+            );
+        }
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .pending_send
+                .as_ref()
+                .map(|p| p.content.as_str()),
+            Some("Question B")
+        );
+
+        // (b) Dismiss (Esc) -> reopen clears stale response / answered_prompt / error.
+        window.click("titlebar-quick-ask", cx);
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question C", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 2,
+                    text_delta: "Answer to C".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: 2,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.response, "Answer to C");
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().quick_ask.response.is_empty(),
+            "reopening Quick Ask after dismiss must not show stale response"
+        );
+        assert_eq!(view.read(cx).state().quick_ask.answered_prompt, None);
+        assert_eq!(view.read(cx).state().quick_ask.error, None);
+
+        // (c) Cmd-Enter after partial deltas + QuickAskError does NOT save as Complete
+        //     and does NOT push a redundant error toast.
+        let toasts_before_error = view.read(cx).state().notifications.len();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question D", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 3,
+                    text_delta: "Partial before crash".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskError {
+                    request_id: 3,
+                    error: "upstream 502".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.error.as_deref(),
+            Some("upstream 502")
+        );
+        assert_eq!(
+            view.read(cx).state().notifications.len(),
+            toasts_before_error,
+            "Quick Ask inline error must not also spam an error toast"
+        );
+
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
+                "Cmd-Enter after QuickAskError must NOT save partial/errored text as Complete"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                "Cmd-Enter after QuickAskError must stream fresh in a new conversation"
+            );
+        }
+
+        // (d) Cmd-Enter mid-stream cancels Quick Ask and streams fresh in full chat.
+        window.click("titlebar-quick-ask", cx);
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Question E", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 4,
+                    text_delta: "Halfway through".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.is_streaming);
+
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    AppCommand::CancelQuickAsk {
+                        request_id: Some(4)
+                    }
+                )),
+                "Cmd-Enter mid-stream must cancel the active Quick Ask stream"
+            );
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
+                "Cmd-Enter mid-stream must NOT save truncated partial text as Complete"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                "Cmd-Enter mid-stream must create a new conversation to stream fresh"
+            );
+        }
+    })
+    .unwrap();
 }

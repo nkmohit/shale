@@ -469,10 +469,34 @@ struct EngineState {
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
+    active_quick_ask: Mutex<Option<QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     saved_always_allow: Mutex<Vec<String>>,
     rss_bytes: Arc<AtomicU64>,
+}
+
+struct QuickAskRun {
+    request_id: u64,
+    cancel: CancellationToken,
+}
+
+/// RAII cleanup guard clearing `active_quick_ask` when a Quick Ask stream exits.
+struct QuickAskGuard {
+    state: Arc<EngineState>,
+    request_id: u64,
+}
+
+impl Drop for QuickAskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.state.active_quick_ask.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|run| run.request_id == self.request_id)
+        {
+            *slot = None;
+        }
+    }
 }
 
 struct ArenaRun {
@@ -547,6 +571,7 @@ impl ShaleEngine {
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
+            active_quick_ask: Mutex::new(None),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             saved_always_allow: Mutex::new(Vec::new()),
@@ -1869,16 +1894,43 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_pick_arena_winner(&s, session_id, column_index).await;
             });
         }
+        AppCommand::RunQuickAsk {
+            request_id,
+            prompt,
+            provider_id,
+            provider,
+            model_id,
+            params,
+        } => {
+            dispatch_run_quick_ask(
+                state,
+                request_id,
+                prompt,
+                provider_id,
+                provider,
+                model_id,
+                params,
+            );
+        }
+        AppCommand::CancelQuickAsk { request_id } => {
+            dispatch_cancel_quick_ask(state, request_id);
+        }
         AppCommand::PromoteQuickAsk {
             prompt,
             response,
             provider,
             model_id,
+            usage,
+            latency,
         } => {
+            // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
+            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
+            dispatch_cancel_quick_ask(state, None);
             state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id).await;
+                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
+                    .await;
             });
         }
         AppCommand::SearchConversations { query, limit } => {
@@ -4615,12 +4667,272 @@ async fn handle_pick_arena_winner(
     }
 }
 
+fn dispatch_cancel_quick_ask(state: &Arc<EngineState>, request_id: Option<u64>) {
+    if let Ok(mut slot) = state.active_quick_ask.lock()
+        && let Some(run) = slot.as_ref()
+        && (request_id.is_none() || request_id == Some(run.request_id))
+    {
+        run.cancel.cancel();
+        *slot = None;
+    }
+}
+
+struct QuickAskStreamRequest {
+    request_id: u64,
+    prompt: String,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+}
+
+fn dispatch_run_quick_ask(
+    state: &Arc<EngineState>,
+    request_id: u64,
+    prompt: String,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    if prompt.trim().is_empty() {
+        state.emit(CoreEvent::QuickAskCompleted {
+            request_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        return;
+    }
+
+    let cancel = state.shutdown.child_token();
+    if let Ok(mut slot) = state.active_quick_ask.lock() {
+        let prev = slot.replace(QuickAskRun {
+            request_id,
+            cancel: cancel.clone(),
+        });
+        if let Some(prev) = prev {
+            prev.cancel.cancel();
+        }
+    }
+
+    let req = QuickAskStreamRequest {
+        request_id,
+        prompt,
+        provider_id,
+        provider,
+        model_id,
+        params,
+    };
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        run_quick_ask_stream(s, req, cancel).await;
+    });
+}
+
+fn resolve_active_preset_params(
+    store: &Store,
+) -> Result<Option<ModelParams>, shale_store::StoreError> {
+    let params = store
+        .get_setting(ACTIVE_PRESET_SETTING_KEY)?
+        .and_then(|raw| raw.parse::<PresetId>().ok())
+        .and_then(|pid| {
+            store
+                .list_presets()
+                .ok()?
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| {
+                    let mut params = p.default_params;
+                    if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
+                        params.system_prompt = Some(p.system_prompt);
+                    }
+                    params
+                })
+        });
+    Ok(params)
+}
+
+async fn run_quick_ask_stream(
+    state: Arc<EngineState>,
+    req: QuickAskStreamRequest,
+    cancel: CancellationToken,
+) {
+    let _guard = QuickAskGuard {
+        state: Arc::clone(&state),
+        request_id: req.request_id,
+    };
+
+    if cancel.is_cancelled() {
+        state.emit(CoreEvent::QuickAskCompleted {
+            request_id: req.request_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Cancelled,
+        });
+        return;
+    }
+
+    let (resolved_cfg, client) = match state
+        .resolve_provider_client(req.provider_id, req.provider)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            if cancel.is_cancelled() {
+                state.emit(CoreEvent::QuickAskCompleted {
+                    request_id: req.request_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                });
+            } else {
+                state.emit(CoreEvent::QuickAskError {
+                    request_id: req.request_id,
+                    error: err,
+                });
+            }
+            return;
+        }
+    };
+
+    if cancel.is_cancelled() {
+        state.emit(CoreEvent::QuickAskCompleted {
+            request_id: req.request_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Cancelled,
+        });
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or(req.params);
+
+    let synthetic_conv = ConversationId::new();
+    let user_msg = Message::user(synthetic_conv, None, req.prompt);
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params);
+    let started = Instant::now();
+
+    let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {
+        Ok(s) => s,
+        Err(ProviderError::Cancelled) => {
+            state.emit(CoreEvent::QuickAskCompleted {
+                request_id: req.request_id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Cancelled,
+            });
+            return;
+        }
+        Err(err) => {
+            if cancel.is_cancelled() {
+                state.emit(CoreEvent::QuickAskCompleted {
+                    request_id: req.request_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                });
+            } else {
+                state.emit(CoreEvent::QuickAskError {
+                    request_id: req.request_id,
+                    error: err.to_string(),
+                });
+            }
+            return;
+        }
+    };
+
+    let coalesce_cfg = CoalesceConfig::new(req.provider, &req.model_id)
+        .with_window(state.config.coalesce_window)
+        .with_pricing(state.cached_pricing(Some(resolved_cfg.id), req.provider, &req.model_id))
+        .with_started_at(started);
+    let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+
+    let mut final_usage = None;
+    let mut final_latency = None;
+
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            next_item = stream.next() => match next_item {
+                Some(item) => item,
+                None => break,
+            },
+        };
+        match item {
+            Ok(CoalescedEvent::Delta(delta)) => {
+                state.emit(CoreEvent::QuickAskDelta {
+                    request_id: req.request_id,
+                    text_delta: delta.text,
+                    reasoning_delta: delta.reasoning,
+                });
+            }
+            Ok(CoalescedEvent::Usage(u)) => {
+                final_usage = Some(u);
+            }
+            Ok(CoalescedEvent::Finished(summary)) => {
+                if summary.usage.is_some() {
+                    final_usage = summary.usage;
+                }
+                final_latency = Some(summary.latency);
+            }
+            Ok(CoalescedEvent::ToolCall { .. }) => {}
+            Err(ProviderError::Cancelled) => {
+                state.emit(CoreEvent::QuickAskCompleted {
+                    request_id: req.request_id,
+                    usage: final_usage,
+                    latency: final_latency,
+                    status: MessageStatus::Cancelled,
+                });
+                return;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    state.emit(CoreEvent::QuickAskCompleted {
+                        request_id: req.request_id,
+                        usage: final_usage,
+                        latency: final_latency,
+                        status: MessageStatus::Cancelled,
+                    });
+                } else {
+                    state.emit(CoreEvent::QuickAskError {
+                        request_id: req.request_id,
+                        error: err.to_string(),
+                    });
+                }
+                return;
+            }
+        }
+    }
+
+    let status = if cancel.is_cancelled() {
+        MessageStatus::Cancelled
+    } else {
+        MessageStatus::Complete
+    };
+    state.emit(CoreEvent::QuickAskCompleted {
+        request_id: req.request_id,
+        usage: final_usage,
+        latency: final_latency,
+        status,
+    });
+}
+
 async fn handle_promote_quick_ask(
     state: &Arc<EngineState>,
     prompt: String,
     response: String,
     provider: ProviderKind,
     model_id: String,
+    usage: Option<TokenUsage>,
+    latency: Option<ResponseLatency>,
 ) {
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
@@ -4635,25 +4947,7 @@ async fn handle_promote_quick_ask(
         let u_id = tree.insert_message(user_msg.clone())?;
 
         let stream_payload = if should_stream {
-            let params = store
-                .get_setting(ACTIVE_PRESET_SETTING_KEY)?
-                .and_then(|raw| raw.parse::<PresetId>().ok())
-                .and_then(|pid| {
-                    store
-                        .list_presets()
-                        .ok()?
-                        .into_iter()
-                        .find(|p| p.id == pid)
-                        .map(|p| {
-                            let mut params = p.default_params;
-                            if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty()
-                            {
-                                params.system_prompt = Some(p.system_prompt);
-                            }
-                            params
-                        })
-                })
-                .unwrap_or_default();
+            let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
@@ -4665,14 +4959,17 @@ async fn handle_promote_quick_ask(
             tree.insert_message(assistant_msg.clone())?;
             Some((conv_id, assistant_msg, vec![user_msg], params))
         } else {
-            tree.insert_message(Message::assistant(
+            let mut assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
                 provider,
                 model_clone,
                 response,
                 MessageStatus::Complete,
-            ))?;
+            );
+            assistant_msg.usage = usage;
+            assistant_msg.latency = latency;
+            tree.insert_message(assistant_msg)?;
             None
         };
 

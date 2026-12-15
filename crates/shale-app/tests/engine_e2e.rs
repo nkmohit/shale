@@ -806,6 +806,8 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             response: "Amortized O(1) time.".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
         })
         .unwrap();
 
@@ -2319,6 +2321,8 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
+            usage: None,
+            latency: None,
         })
         .unwrap();
 
@@ -3657,4 +3661,174 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
 
     handle.shutdown();
     mock_task.abort();
+}
+
+#[tokio::test]
+async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_streaming() {
+    let fast_mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn fast mock server");
+    let slow_mock = spawn_mock_server(MockServerConfig::ephemeral(8.0, 10, 64))
+        .await
+        .expect("spawn slow mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        fast_mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+    let model = MOCK_ARENA_MODELS[0].0.to_owned();
+
+    // 1. RunQuickAsk streams deltas in place without creating any persisted conversation.
+    handle
+        .send(AppCommand::RunQuickAsk {
+            request_id: 1,
+            prompt: "Explain Rust Pin in one sentence.".into(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    let mut streamed = String::new();
+    let latency = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for quick ask stream")
+            .expect("event channel closed");
+        match ev {
+            CoreEvent::QuickAskDelta {
+                request_id: 1,
+                text_delta,
+                ..
+            } => streamed.push_str(&text_delta),
+            CoreEvent::QuickAskCompleted {
+                request_id: 1,
+                latency,
+                status,
+                ..
+            } => {
+                assert_eq!(status, MessageStatus::Complete);
+                break latency;
+            }
+            CoreEvent::QuickAskError { error, .. } => {
+                panic!("unexpected quick ask error: {error}");
+            }
+            _ => {}
+        }
+    };
+    assert!(
+        !streamed.trim().is_empty(),
+        "expected non-empty in-place Quick Ask answer"
+    );
+    assert!(latency.is_some(), "expected Quick Ask latency metrics");
+    assert!(
+        store.list_conversations().unwrap().is_empty(),
+        "in-place Quick Ask must not create a persisted conversation"
+    );
+
+    // 2. CancelQuickAsk cleanly stops an active in-place stream.
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        slow_mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+    handle
+        .send(AppCommand::RunQuickAsk {
+            request_id: 2,
+            prompt: "Write a long treatise on B-trees.".into(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+
+    let _first_chunk = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::QuickAskDelta {
+            request_id: 2,
+            text_delta,
+            ..
+        } if !text_delta.is_empty() => Some(text_delta),
+        CoreEvent::QuickAskError { error, .. } => {
+            panic!("unexpected slow quick ask error: {error}")
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::CancelQuickAsk {
+            request_id: Some(2),
+        })
+        .unwrap();
+
+    let cancel_status = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::QuickAskCompleted {
+            request_id: 2,
+            status,
+            ..
+        } => Some(status),
+        _ => None,
+    })
+    .await;
+    assert_eq!(cancel_status, MessageStatus::Cancelled);
+
+    // 3. Promoting the streamed Quick Ask answer persists it directly into a full conversation,
+    //    preserving usage and latency metadata.
+    let expected_usage = shale_core::TokenUsage {
+        input_tokens: 18,
+        output_tokens: 42,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 0,
+    };
+    let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            prompt: "Explain Rust Pin in one sentence.".into(),
+            response: streamed.clone(),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model,
+            usage: Some(expected_usage),
+            latency: Some(expected_latency),
+        })
+        .unwrap();
+
+    let promoted = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(promoted.len(), 2);
+    assert_eq!(promoted.current_active_path()[1].content, streamed);
+    assert_eq!(
+        promoted.current_active_path()[1].status,
+        MessageStatus::Complete
+    );
+    assert_eq!(
+        promoted.current_active_path()[1].usage.as_ref(),
+        Some(&expected_usage)
+    );
+    assert_eq!(
+        promoted.current_active_path()[1].latency,
+        Some(expected_latency)
+    );
+
+    drop(handle);
 }
