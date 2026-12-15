@@ -228,7 +228,7 @@ impl OpenAiProvider {
 
         if is_reasoning_family {
             if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_completion_tokens".into(), json!(max_tokens));
+                body.insert("max_completion_tokens".into(), json!(max_tokens.max(1)));
             }
             if opts.include_reasoning_effort
                 && let Some(effort) = req.params.reasoning_effort
@@ -247,7 +247,7 @@ impl OpenAiProvider {
                 body.insert("top_p".into(), json!(top_p));
             }
             if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_tokens".into(), json!(max_tokens));
+                body.insert("max_tokens".into(), json!(max_tokens.max(1)));
             }
             // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
             // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
@@ -433,13 +433,14 @@ impl LlmProvider for OpenAiProvider {
 
         let url = join_url(&self.api_base(), "models");
         let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
-        Ok(match self.kind {
+        let models = match self.kind {
             ProviderKind::OpenAi => parse_openai_models(&json),
             ProviderKind::OpenRouter => parse_openrouter_models(&json),
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
             _ => parse_compat_models(self.kind, &json),
-        })
+        };
+        Ok(models)
     }
 
     async fn stream_chat(
@@ -1006,12 +1007,20 @@ fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
                 return None;
             }
             let m = openai_meta(id);
+            let context_window = positive_u32_field(
+                item,
+                &["context_window", "context_length", "max_context_length"],
+            )
+            .unwrap_or(m.context_window);
+            let max_output_tokens =
+                positive_u32_field(item, &["max_completion_tokens", "max_output_tokens"])
+                    .unwrap_or(m.max_output_tokens);
             Some(ModelInfo {
                 id: id.to_owned(),
                 provider_kind: ProviderKind::OpenAi,
                 display_name: id.to_owned(),
-                context_window: m.context_window,
-                max_output_tokens: m.max_output_tokens,
+                context_window,
+                max_output_tokens,
                 supports_vision: m.vision,
                 supports_tools: true,
                 supports_reasoning: m.reasoning,
@@ -1040,17 +1049,18 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(id)
                 .to_owned();
-            let context_window = item
-                .get("context_length")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(128_000);
+            let fallback = compat_meta(id);
+            let context_window = positive_u32_field(item, &["context_length", "context_window"])
+                .unwrap_or(fallback.context_window);
             let max_output_tokens = item
                 .get("top_provider")
-                .and_then(|tp| tp.get("max_completion_tokens"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or_else(|| context_window.min(16_384));
+                .and_then(|tp| {
+                    positive_u32_field(tp, &["max_completion_tokens", "max_output_tokens"])
+                })
+                .or_else(|| {
+                    positive_u32_field(item, &["max_completion_tokens", "max_output_tokens"])
+                })
+                .unwrap_or_else(|| fallback.max_output_tokens.min(context_window));
             let supports_vision = item
                 .get("architecture")
                 .and_then(|a| a.get("input_modalities"))

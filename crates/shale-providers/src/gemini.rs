@@ -20,7 +20,7 @@ use shale_core::provider::{
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{gemini_fallback_catalog, gemini_supports_thinking};
+use crate::catalog::{gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
@@ -1117,8 +1117,14 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
         id: id.to_owned(),
         provider_kind: ProviderKind::Google,
         display_name,
-        context_window: item.input_token_limit.unwrap_or(1_048_576),
-        max_output_tokens: item.output_token_limit.unwrap_or(8_192),
+        context_window: item
+            .input_token_limit
+            .filter(|&n| n > 0)
+            .unwrap_or(1_048_576),
+        max_output_tokens: item
+            .output_token_limit
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| gemini_max_output(id)),
         supports_vision: true,
         supports_tools: !lower.starts_with("gemma-"),
         supports_reasoning: item

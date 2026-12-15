@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,8 +20,9 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_replay_state, tool_result,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
+    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
+    tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -46,6 +47,7 @@ pub struct AnthropicProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
+    discovered_max_output: RwLock<HashMap<String, u32>>,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -108,6 +110,7 @@ impl AnthropicProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            discovered_max_output: RwLock::new(HashMap::new()),
         })
     }
 
@@ -116,6 +119,41 @@ impl AnthropicProvider {
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
+    }
+
+    /// Returns the discovered output token limit cached from `/v1/models` for `model`, if any.
+    #[must_use]
+    pub fn discovered_max_output(&self, model: &str) -> Option<u32> {
+        let cache = self
+            .discovered_max_output
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(model)
+            .copied()
+            .or_else(|| cache.get(&bare_model(model)).copied())
+    }
+
+    fn record_discovered_max_outputs(&self, discovered: &[(String, u32)]) {
+        if discovered.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .discovered_max_output
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, limit) in discovered {
+            if *limit > 0 {
+                cache.insert(id.clone(), *limit);
+            }
+        }
+    }
+
+    fn effective_max_output(&self, req: &ChatRequest) -> u32 {
+        req.discovered_max_output_tokens
+            .filter(|&n| n > 0)
+            .or_else(|| self.discovered_max_output(&req.model))
+            .unwrap_or_else(|| anthropic_max_output(&req.model))
     }
 
     fn label(&self) -> &'static str {
@@ -146,12 +184,13 @@ impl AnthropicProvider {
         opts: RequestOptions,
     ) -> Result<BuiltRequestBody, ProviderError> {
         let caps = anthropic_capabilities(&req.model);
-        let model_max = anthropic_max_output(&req.model);
+        let model_max = self.effective_max_output(req);
         let mut max_tokens = req
             .params
             .max_tokens
             .map(|m| m.max(1))
-            .unwrap_or_else(|| model_max.min(16_384));
+            .or(opts.max_tokens_override)
+            .unwrap_or(model_max);
 
         let mut thinking_payload: Option<Value> = None;
         let mut output_config_payload: Option<Value> = None;
@@ -183,7 +222,10 @@ impl AnthropicProvider {
                     };
                     // Only expand `max_tokens` when the caller left it unset; never
                     // silently raise an explicit user limit.
-                    if req.params.max_tokens.is_none() && max_tokens < target.saturating_mul(2) {
+                    if req.params.max_tokens.is_none()
+                        && opts.max_tokens_override.is_none()
+                        && max_tokens < target.saturating_mul(2)
+                    {
                         max_tokens = target.saturating_mul(2).min(model_max);
                     }
                     // Reserve at least half of `max_tokens` for the visible answer so
@@ -287,6 +329,7 @@ struct RequestOptions {
     allow_output_config: bool,
     allow_prior_turn_thinking: bool,
     allow_thinking_blocks: bool,
+    max_tokens_override: Option<u32>,
 }
 
 impl Default for RequestOptions {
@@ -299,7 +342,60 @@ impl Default for RequestOptions {
             allow_output_config: true,
             allow_prior_turn_thinking: true,
             allow_thinking_blocks: true,
+            max_tokens_override: None,
         }
+    }
+}
+
+/// Parses Anthropic's reported per-model output token ceiling from HTTP 400
+/// messages such as:
+/// `max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for <model>`.
+fn parse_anthropic_max_tokens_limit(lower: &str) -> Option<u32> {
+    let idx = lower.find("max_tokens")?;
+    let after_key = &lower[idx + "max_tokens".len()..];
+    let (prefix, after_gt) = after_key.split_once('>')?;
+    // Guard against matching an unrelated `>` far away in the message.
+    if prefix.len() > 64 {
+        return None;
+    }
+    let digits: String = after_gt
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let parsed = digits.parse::<u32>().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
+/// Monotonically steps down an automatic default `max_tokens` when an upstream
+/// Anthropic-compatible server rejects a generous default with HTTP 400.
+const fn step_down_default_max_tokens(current: u32) -> Option<u32> {
+    if current > 16_384 {
+        Some(16_384)
+    } else if current > 8_192 {
+        Some(8_192)
+    } else if current > 4_096 {
+        Some(4_096)
+    } else {
+        None
+    }
+}
+
+/// Chooses the next strictly smaller `max_tokens` to retry with after HTTP 400.
+/// Prefers the exact ceiling reported by Anthropic (`max_tokens: N > LIMIT`)
+/// whenever it is strictly below `current`, and falls back to the fixed ladder
+/// (`16,384 -> 8,192 -> 4,096`) for proxies that omit a numeric limit when
+/// `allow_blind_ladder` is `true`.
+fn next_step_down_max_tokens(current: u32, lower: &str, allow_blind_ladder: bool) -> Option<u32> {
+    if let Some(reported) = parse_anthropic_max_tokens_limit(lower)
+        && reported < current
+    {
+        return Some(reported);
+    }
+    if allow_blind_ladder {
+        step_down_default_max_tokens(current)
+    } else {
+        None
     }
 }
 
@@ -539,6 +635,7 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let mut models = Vec::new();
+        let mut discovered_limits: Vec<(String, u32)> = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut seen_cursors = HashSet::new();
         let mut after_id: Option<String> = None;
@@ -558,6 +655,7 @@ impl LlmProvider for AnthropicProvider {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(error = %e, "anthropic model list failed; using fallback catalog");
+                    self.record_discovered_max_outputs(&discovered_limits);
                     return Ok(if models.is_empty() {
                         anthropic_fallback_catalog()
                     } else {
@@ -576,11 +674,12 @@ impl LlmProvider for AnthropicProvider {
                     continue;
                 }
                 let mut info = anthropic_model(id, item.display_name.as_deref().unwrap_or(""));
-                if let Some(ctx_len) = item.max_input_tokens {
+                if let Some(ctx_len) = item.max_input_tokens.filter(|&n| n > 0) {
                     info.context_window = ctx_len;
                 }
-                if let Some(max_out) = item.max_tokens {
+                if let Some(max_out) = item.max_tokens.filter(|&n| n > 0) {
                     info.max_output_tokens = max_out;
+                    discovered_limits.push((id.to_owned(), max_out));
                 }
                 models.push(info);
             }
@@ -594,6 +693,8 @@ impl LlmProvider for AnthropicProvider {
                 _ => break,
             }
         }
+
+        self.record_discovered_max_outputs(&discovered_limits);
 
         if models.is_empty() {
             Ok(anthropic_fallback_catalog())
@@ -697,6 +798,7 @@ impl LlmProvider for AnthropicProvider {
                         opts.allow_thinking_blocks = false;
                         changed = true;
                     }
+                    let thinking_changed = changed;
                     let mentions_temp = lower.contains("temperature");
                     let mentions_top_p = lower.contains("top_p");
                     if mentions_temp && mentions_top_p && sent_temp && sent_top_p {
@@ -714,6 +816,19 @@ impl LlmProvider for AnthropicProvider {
                             opts.allow_top_p = false;
                             changed = true;
                         }
+                    }
+                    if req.params.max_tokens.is_none()
+                        && lower.contains("max_tokens")
+                        && let Some(cur) = built
+                            .body
+                            .get("max_tokens")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                        && let Some(next) =
+                            next_step_down_max_tokens(cur, &lower, !thinking_changed)
+                    {
+                        opts.max_tokens_override = Some(next);
+                        changed = true;
                     }
                     if !changed {
                         return Err(ProviderError::Http {
@@ -773,7 +888,7 @@ struct AnthropicModelItem {
     display_name: Option<String>,
     #[serde(default)]
     max_input_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "max_output_tokens")]
     max_tokens: Option<u32>,
 }
 
