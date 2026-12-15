@@ -214,20 +214,35 @@ pub enum ThinkSegment {
 const OPEN_TAG: &str = "<think>";
 const CLOSE_TAG: &str = "</think>";
 
-/// Streaming state machine that routes text inside inline `<think>…</think>`
-/// tags (DeepSeek-R1 distills, QwQ, LM Studio/Ollama defaults) to reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThinkState {
+    /// Before the first non-whitespace content has been resolved.
+    #[default]
+    Leading,
+    /// Inside the leading `<think>…</think>` block.
+    Inside,
+    /// Past the leading think block (either none was present, or `</think>` closed it).
+    Done,
+}
+
+/// Streaming state machine that routes text inside a leading inline
+/// `<think>…</think>` block (DeepSeek-R1 distills, QwQ, LM Studio/Ollama
+/// defaults) to reasoning.
 ///
-/// Tags split across chunks are handled by holding back any trailing partial
-/// tag prefix until the next chunk disambiguates it.
+/// Only a `<think>` tag appearing as the first non-whitespace text of the
+/// response is treated as a reasoning delimiter; any `<think>` appearing later
+/// in prose or code blocks (or after `</think>`) is emitted verbatim as text.
+/// Tags split across chunks are handled by holding back any partial tag prefix
+/// until the next chunk disambiguates it.
 #[derive(Debug, Default)]
 pub struct ThinkTagSplitter {
-    inside: bool,
+    state: ThinkState,
     pending: String,
     trim_leading: bool,
 }
 
 impl ThinkTagSplitter {
-    /// Creates a splitter in the "outside tags" state.
+    /// Creates a splitter ready to inspect the start of a response.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -236,34 +251,68 @@ impl ThinkTagSplitter {
     /// Returns `true` while inside an open `<think>` block.
     #[must_use]
     pub const fn is_inside(&self) -> bool {
-        self.inside
+        matches!(self.state, ThinkState::Inside)
     }
 
     /// Feeds a content delta and appends routed segments to `out`.
     pub fn push(&mut self, input: &str, out: &mut Vec<ThinkSegment>) {
+        if self.state == ThinkState::Done {
+            self.emit(input, out);
+            return;
+        }
         let mut buf = std::mem::take(&mut self.pending);
         buf.push_str(input);
         let mut rest: &str = &buf;
         loop {
-            let tag = if self.inside { CLOSE_TAG } else { OPEN_TAG };
-            if let Some(pos) = rest.find(tag) {
-                self.emit(&rest[..pos], out);
-                self.inside = !self.inside;
-                self.trim_leading = true;
-                rest = &rest[pos + tag.len()..];
-                continue;
+            match self.state {
+                ThinkState::Leading => {
+                    let trimmed = rest.trim_start();
+                    if trimmed.is_empty() {
+                        self.pending = rest.to_owned();
+                        break;
+                    }
+                    if let Some(after_open) = trimmed.strip_prefix(OPEN_TAG) {
+                        self.state = ThinkState::Inside;
+                        self.trim_leading = true;
+                        rest = after_open;
+                        continue;
+                    }
+                    if OPEN_TAG.starts_with(trimmed) {
+                        self.pending = rest.to_owned();
+                        break;
+                    }
+                    self.state = ThinkState::Done;
+                    self.emit(rest, out);
+                    break;
+                }
+                ThinkState::Inside => {
+                    if let Some(pos) = rest.find(CLOSE_TAG) {
+                        self.emit(&rest[..pos], out);
+                        self.state = ThinkState::Done;
+                        self.trim_leading = true;
+                        rest = &rest[pos + CLOSE_TAG.len()..];
+                        continue;
+                    }
+                    let hold = partial_suffix_len(rest, CLOSE_TAG);
+                    let (emit, keep) = rest.split_at(rest.len() - hold);
+                    self.emit(emit, out);
+                    self.pending = keep.to_owned();
+                    break;
+                }
+                ThinkState::Done => {
+                    self.emit(rest, out);
+                    break;
+                }
             }
-            let hold = partial_suffix_len(rest, tag);
-            let (emit, keep) = rest.split_at(rest.len() - hold);
-            self.emit(emit, out);
-            self.pending = keep.to_owned();
-            break;
         }
     }
 
     /// Flushes any held-back partial tag as literal text of the current mode.
     pub fn finish(&mut self, out: &mut Vec<ThinkSegment>) {
         let pending = std::mem::take(&mut self.pending);
+        if self.state == ThinkState::Leading {
+            self.state = ThinkState::Done;
+        }
         self.emit(&pending, out);
     }
 
@@ -279,7 +328,7 @@ impl ThinkTagSplitter {
         if text.is_empty() {
             return;
         }
-        match (out.last_mut(), self.inside) {
+        match (out.last_mut(), self.is_inside()) {
             (Some(ThinkSegment::Reasoning(prev)), true)
             | (Some(ThinkSegment::Text(prev)), false) => {
                 prev.push_str(text);
@@ -415,5 +464,91 @@ mod tests {
         let (text, reasoning) = split_all(&["a <thi"]);
         assert_eq!(text, "a <thi");
         assert!(reasoning.is_empty());
+    }
+
+    #[test]
+    fn leading_whitespace_before_think_tag_splits_cleanly() {
+        let full = "  \n\t<think>\nLet me reason.\n</think>\n\nFinal answer.";
+        let idx: Vec<usize> = full.char_indices().map(|(i, _)| i).skip(1).collect();
+        for &cut in &idx {
+            let (text, reasoning) = split_all(&[&full[..cut], &full[cut..]]);
+            assert_eq!(reasoning, "Let me reason.\n", "cut={cut}");
+            assert_eq!(text, "Final answer.", "cut={cut}");
+        }
+        let chars: Vec<String> = full.chars().map(String::from).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let (text, reasoning) = split_all(&refs);
+        assert_eq!(reasoning, "Let me reason.\n");
+        assert_eq!(text, "Final answer.");
+    }
+
+    #[test]
+    fn leading_whitespace_before_non_think_text_is_preserved() {
+        for full in [
+            "  \n<p>hello</p>",
+            "  \n<this>not think</this>",
+            "\t  plain",
+        ] {
+            let idx: Vec<usize> = full.char_indices().map(|(i, _)| i).skip(1).collect();
+            for &cut in &idx {
+                let (text, reasoning) = split_all(&[&full[..cut], &full[cut..]]);
+                assert_eq!(text, full, "cut={cut}");
+                assert!(reasoning.is_empty(), "cut={cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn mid_response_think_tag_in_prose_and_code_is_literal_text() {
+        let cases = [
+            "DeepSeek uses <think>reasoning</think> tags to delimit chain of thought.",
+            "Example of an unclosed <think> tag in prose.",
+            "```xml\n<think>\nstep 1\n</think>\n```\nDone.",
+        ];
+        for full in cases {
+            let idx: Vec<usize> = full.char_indices().map(|(i, _)| i).skip(1).collect();
+            for &cut in &idx {
+                let (text, reasoning) = split_all(&[&full[..cut], &full[cut..]]);
+                assert_eq!(text, full, "cut={cut}");
+                assert!(reasoning.is_empty(), "cut={cut}");
+            }
+            let chars: Vec<String> = full.chars().map(String::from).collect();
+            let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+            let (text, reasoning) = split_all(&refs);
+            assert_eq!(text, full);
+            assert!(reasoning.is_empty());
+        }
+    }
+
+    #[test]
+    fn think_tag_after_closing_think_block_is_literal_text() {
+        let full = "<think>\nPlan.\n</think>\n\nUse <think>example</think> in prose.";
+        let idx: Vec<usize> = full.char_indices().map(|(i, _)| i).skip(1).collect();
+        for &cut in &idx {
+            let (text, reasoning) = split_all(&[&full[..cut], &full[cut..]]);
+            assert_eq!(reasoning, "Plan.\n", "cut={cut}");
+            assert_eq!(text, "Use <think>example</think> in prose.", "cut={cut}");
+        }
+        let chars: Vec<String> = full.chars().map(String::from).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        let (text, reasoning) = split_all(&refs);
+        assert_eq!(reasoning, "Plan.\n");
+        assert_eq!(text, "Use <think>example</think> in prose.");
+    }
+
+    #[test]
+    fn unterminated_leading_partial_tag_and_whitespace_flush_as_text() {
+        for input in ["<thi", "  <thi", "   \n"] {
+            let (text, reasoning) = split_all(&[input]);
+            assert_eq!(text, input);
+            assert!(reasoning.is_empty());
+        }
+    }
+
+    #[test]
+    fn unclosed_leading_think_block_flushes_as_reasoning() {
+        let (text, reasoning) = split_all(&["<think>\nstill thinking ", "</th"]);
+        assert!(text.is_empty());
+        assert_eq!(reasoning, "still thinking </th");
     }
 }

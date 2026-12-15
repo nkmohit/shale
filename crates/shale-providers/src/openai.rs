@@ -26,8 +26,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
+    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -536,7 +536,11 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = OpenAiSseDecoder::new(self.label(), self.api_key.clone());
+        let decoder = OpenAiSseDecoder::new(
+            self.label(),
+            self.api_key.clone(),
+            should_split_inline_think(self.kind, &req.model),
+        );
         Ok(drive_sse(
             bytes,
             decoder,
@@ -757,11 +761,43 @@ impl ToolCallAccumulator {
     }
 }
 
+/// Returns `true` when inline `<think>…</think>` splitting should be enabled
+/// for responses from `kind` and `model`.
+///
+/// Local runtimes (`Ollama`, `LmStudio`) frequently serve reasoning models (or
+/// custom aliases) that emit inline `<think>` blocks, so splitting is enabled
+/// for them. Official `OpenAi` models never emit inline `<think>` tags. For
+/// `OpenRouter` and `OpenAiCompatible` gateways, splitting is enabled only for
+/// model families known to emit inline `<think>` tags (e.g. DeepSeek-R1,
+/// DeepSeek-Reasoner, QwQ, Qwen3, `*-think*`), so standard cloud models
+/// (`gpt-*`, `claude-*`, `gemini-*`, `llama-*`, etc.) preserve literal `<think>`
+/// text verbatim.
+fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
+    if kind == ProviderKind::OpenAi {
+        return false;
+    }
+    if kind.is_local() {
+        return true;
+    }
+    let bare = bare_model(model);
+    [
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "-r1",
+        "qwq",
+        "qwen3",
+        "qwen-3",
+        "think",
+    ]
+    .iter()
+    .any(|needle| bare.contains(needle))
+        || bare.starts_with("r1-")
+}
+
 struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
-    think: ThinkTagSplitter,
-    saw_structured_reasoning: bool,
+    think: Option<ThinkTagSplitter>,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -769,12 +805,11 @@ struct OpenAiSseDecoder {
 }
 
 impl OpenAiSseDecoder {
-    fn new(label: &'static str, secret: Option<SecretKey>) -> Self {
+    fn new(label: &'static str, secret: Option<SecretKey>, enable_inline_think: bool) -> Self {
         Self {
             label,
             secret,
-            think: ThinkTagSplitter::new(),
-            saw_structured_reasoning: false,
+            think: enable_inline_think.then(ThinkTagSplitter::new),
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -782,7 +817,7 @@ impl OpenAiSseDecoder {
         }
     }
 
-    fn emit_think_segments(&mut self, segs: Vec<ThinkSegment>, out: &mut VecDeque<StreamPart>) {
+    fn emit_think_segments(segs: Vec<ThinkSegment>, out: &mut VecDeque<StreamPart>) {
         for seg in segs {
             match seg {
                 ThinkSegment::Text(t) if !t.is_empty() => out.push_back(StreamPart::Text(t)),
@@ -794,16 +829,20 @@ impl OpenAiSseDecoder {
         }
     }
 
+    fn finish_inline_think(&mut self, out: &mut VecDeque<StreamPart>) {
+        if let Some(mut think) = self.think.take() {
+            let mut tail = Vec::new();
+            think.finish(&mut tail);
+            Self::emit_think_segments(tail, out);
+        }
+    }
+
     fn finalize(&mut self, out: &mut VecDeque<StreamPart>) {
         if self.finished {
             return;
         }
         self.finished = true;
-        if !self.saw_structured_reasoning {
-            let mut tail = Vec::new();
-            self.think.finish(&mut tail);
-            self.emit_think_segments(tail, out);
-        }
+        self.finish_inline_think(out);
 
         let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
         let had_tools = self.tool_calls.drain_into(out, truncated);
@@ -894,23 +933,18 @@ impl SseDecoder for OpenAiSseDecoder {
                     .filter(|s| !s.is_empty())
                     .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
                 if let Some(r) = explicit_reasoning {
-                    if !self.saw_structured_reasoning {
-                        let mut tail = Vec::new();
-                        self.think.finish(&mut tail);
-                        self.emit_think_segments(tail, out);
-                        self.saw_structured_reasoning = true;
-                    }
+                    self.finish_inline_think(out);
                     out.push_back(StreamPart::Reasoning(r));
                 }
                 if let Some(content) = delta.content
                     && !content.is_empty()
                 {
-                    if self.saw_structured_reasoning {
-                        out.push_back(StreamPart::Text(content));
-                    } else {
+                    if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
-                        self.think.push(&content, &mut segs);
-                        self.emit_think_segments(segs, out);
+                        think.push(&content, &mut segs);
+                        Self::emit_think_segments(segs, out);
+                    } else {
+                        out.push_back(StreamPart::Text(content));
                     }
                 }
                 if let Some(calls) = delta.tool_calls {
@@ -937,11 +971,7 @@ impl SseDecoder for OpenAiSseDecoder {
 
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
         if self.finish_reason.is_none() {
-            if !self.saw_structured_reasoning {
-                let mut tail = Vec::new();
-                self.think.finish(&mut tail);
-                self.emit_think_segments(tail, out);
-            }
+            self.finish_inline_think(out);
             return Err(ProviderError::Truncated(format!(
                 "{}: stream ended before completion",
                 self.label
@@ -1169,4 +1199,66 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_think_scope_matches_provider_and_model() {
+        // Official OpenAI never emits inline `<think>` tags.
+        for model in ["gpt-4.1", "gpt-4o", "o3", "o4-mini", "gpt-5", "deepseek-r1"] {
+            assert!(
+                !should_split_inline_think(ProviderKind::OpenAi, model),
+                "OpenAI must not split inline <think> for {model}"
+            );
+        }
+
+        // Local runtimes always allow leading inline `<think>` splitting.
+        for kind in [ProviderKind::Ollama, ProviderKind::LmStudio] {
+            for model in ["deepseek-r1:8b", "qwq:32b", "llama3.2", "custom-local"] {
+                assert!(
+                    should_split_inline_think(kind, model),
+                    "{kind:?} must allow inline <think> for {model}"
+                );
+            }
+        }
+
+        // OpenRouter & OpenAiCompatible: disabled for non-think-tag cloud models.
+        for kind in [ProviderKind::OpenRouter, ProviderKind::OpenAiCompatible] {
+            for model in [
+                "openai/gpt-4.1",
+                "openai/o3",
+                "anthropic/claude-sonnet-4",
+                "google/gemini-2.5-pro",
+                "meta-llama/llama-3.3-70b-instruct",
+                "mistralai/mistral-large-latest",
+                "gpt-4.1",
+            ] {
+                assert!(
+                    !should_split_inline_think(kind, model),
+                    "{kind:?} must not split inline <think> for {model}"
+                );
+            }
+
+            // Enabled for models known to emit inline `<think>` tags.
+            for model in [
+                "deepseek/deepseek-r1",
+                "deepseek/deepseek-r1:free",
+                "deepseek/deepseek-reasoner",
+                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                "qwen/qwq-32b",
+                "qwen/qwen3-235b-a22b",
+                "qwen-3-32b",
+                "moonshotai/kimi-k2-thinking",
+                "perplexity/r1-1776",
+            ] {
+                assert!(
+                    should_split_inline_think(kind, model),
+                    "{kind:?} must allow inline <think> for {model}"
+                );
+            }
+        }
+    }
 }
