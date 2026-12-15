@@ -2701,18 +2701,43 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
-        if self.state.mode == AppMode::QuickAsk {
-            self.cancel_quick_ask(cx);
-            return;
+    /// Returns the active Arena session ID if any of its columns are pending or streaming.
+    pub(crate) fn streaming_arena_session_id(&self) -> Option<shale_core::ArenaSessionId> {
+        self.state.arena_session.as_ref().and_then(|session| {
+            session
+                .columns
+                .iter()
+                .any(|col| col.status.is_in_progress())
+                .then_some(session.id)
+        })
+    }
+
+    pub(crate) fn stop_arena(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.streaming_arena_session_id() {
+            self.emit_command(AppCommand::StopArena { session_id });
         }
-        if let Some(tree) = &self.state.active_tree {
-            let conv_id = tree.conversation().id;
-            let msg_id = self.state.streaming_message_id();
-            self.emit_command(AppCommand::StopGeneration {
-                conversation_id: conv_id,
-                message_id: msg_id,
-            });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        match self.state.mode {
+            AppMode::Chat => {
+                if let Some(tree) = &self.state.active_tree {
+                    let conv_id = tree.conversation().id;
+                    let msg_id = self.state.streaming_message_id();
+                    self.emit_command(AppCommand::StopGeneration {
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                    });
+                }
+            }
+            AppMode::Arena => {
+                if let Some(session_id) = self.streaming_arena_session_id() {
+                    self.emit_command(AppCommand::StopArena { session_id });
+                }
+            }
+            AppMode::QuickAsk => self.cancel_quick_ask(cx),
+            AppMode::Settings => {}
         }
         cx.notify();
     }

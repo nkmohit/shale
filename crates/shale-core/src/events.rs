@@ -306,6 +306,8 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: Option<MessageId>,
     },
+    /// Cancels an active Arena session without affecting chat streams or other sessions.
+    StopArena { session_id: ArenaSessionId },
     /// Runs up to 4 models side-by-side on the same prompt.
     RunArena {
         prompt: String,

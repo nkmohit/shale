@@ -21,7 +21,9 @@ use shale_core::{
 };
 
 use crate::state::{AppMode, SettingsTab, compute_arena_badges, short_model_label};
-use crate::theme::{ShalePalette, format_number, format_usd, provider_dot, tabular_mono_features};
+use crate::theme::{
+    ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
+};
 use crate::views::ShaleRootView;
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
@@ -955,6 +957,7 @@ impl ShaleRootView {
         }
 
         // Shared Arena bottom composer
+        let is_arena_streaming = self.streaming_arena_session_id().is_some();
         let run_label = format!("Run ×{col_count}");
         let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(
             h_flex()
@@ -976,6 +979,23 @@ impl ShaleRootView {
                             .aria_label("Arena prompt"),
                     ),
                 )
+                .when(is_arena_streaming, |this| {
+                    this.child(
+                        Button::new("arena-stop-btn")
+                            .danger()
+                            .small()
+                            .icon(IconName::Square)
+                            .label("Stop")
+                            .accessibility_label("Stop Arena")
+                            .tooltip(format!(
+                                "Stop Arena ({})",
+                                platform_shortcut("⌘.", "Ctrl+.")
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_arena(cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("arena-run-btn")
                         .primary()
