@@ -3636,3 +3636,64 @@ fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn mcp_settings_form_validates_and_roundtrips_tool_timeout(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let timeout_in = view.read(cx).new_mcp_timeout_input().clone();
+
+        // 1. Rejects out-of-range timeout (0 or > 600) without saving
+        name_in.update(cx, |s, cx| s.set_value("Builder", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("cargo-mcp", window, cx));
+        timeout_in.update(cx, |s, cx| s.set_value("999", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(commands.lock().unwrap().is_empty());
+
+        // 2. Accepts valid custom timeout (180s) and emits SaveMcpServer with tool_timeout_secs = Some(180)
+        timeout_in.update(cx, |s, cx| s.set_value("180", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(timeout_in.read(cx).value(), "");
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 1);
+        assert_eq!(
+            view.read(cx).state().mcp_servers[0].0.tool_timeout_secs,
+            Some(180)
+        );
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SaveMcpServer { config }
+                    if config.name == "Builder" && config.tool_timeout_secs == Some(180)
+            )));
+        }
+
+        // 3. Editing reloads "180" into the timeout input, and clearing it reverts to None
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(timeout_in.read(cx).value(), "180");
+
+        timeout_in.update(cx, |s, cx| s.set_value("", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().mcp_servers[0].0.tool_timeout_secs,
+            None
+        );
+    })
+    .unwrap();
+}

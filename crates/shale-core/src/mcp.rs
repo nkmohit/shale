@@ -173,6 +173,15 @@ impl fmt::Debug for McpTransport {
     }
 }
 
+/// Minimum configurable per-server MCP tool-call timeout in seconds.
+pub const MIN_MCP_TOOL_TIMEOUT_SECS: u64 = 1;
+
+/// Default per-server MCP tool-call timeout in seconds when unset.
+pub const DEFAULT_MCP_TOOL_TIMEOUT_SECS: u64 = 60;
+
+/// Maximum configurable per-server MCP tool-call timeout in seconds.
+pub const MAX_MCP_TOOL_TIMEOUT_SECS: u64 = 600;
+
 /// Configuration for a registered MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -180,9 +189,30 @@ pub struct McpServerConfig {
     pub name: String,
     pub transport: McpTransport,
     pub enabled: bool,
+    /// Optional per-server tool-call timeout override in seconds.
+    ///
+    /// When `None`, [`DEFAULT_MCP_TOOL_TIMEOUT_SECS`] (60s) is used. Effective
+    /// values are clamped to
+    /// `[MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "call_timeout_secs"
+    )]
+    pub tool_timeout_secs: Option<u64>,
 }
 
 impl McpServerConfig {
+    /// Returns the effective per-call tool timeout in seconds, falling back to
+    /// [`DEFAULT_MCP_TOOL_TIMEOUT_SECS`] and clamping into
+    /// `[MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS]`.
+    #[must_use]
+    pub fn effective_tool_timeout_secs(&self) -> u64 {
+        self.tool_timeout_secs
+            .unwrap_or(DEFAULT_MCP_TOOL_TIMEOUT_SECS)
+            .clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)
+    }
+
     /// Returns a copy safe to emit over [`crate::CoreEvent::McpServersUpdated`]
     /// and retain in UI state: all stdio env values, HTTP header values, and
     /// URL credentials/query/fragment tokens are removed.
@@ -193,6 +223,7 @@ impl McpServerConfig {
             name: self.name.clone(),
             transport: self.transport.redacted_for_ui(),
             enabled: self.enabled,
+            tool_timeout_secs: self.tool_timeout_secs,
         }
     }
 }
@@ -402,6 +433,7 @@ mod tests {
                 headers: BTreeMap::from([("Authorization".into(), "Bearer hdr_secret".into())]),
             },
             enabled: true,
+            tool_timeout_secs: None,
         };
         let dbg = format!("{cfg:?}");
         for secret in ["basic_secret", "query_secret", "frag_secret", "hdr_secret"] {
@@ -425,8 +457,10 @@ mod tests {
                 ]),
             },
             enabled: true,
+            tool_timeout_secs: Some(180),
         };
         let stdio_ui = stdio.redacted_for_ui();
+        assert_eq!(stdio_ui.tool_timeout_secs, Some(180));
         assert_eq!(stdio_ui.redacted_for_ui(), stdio_ui);
         let stdio_json = serde_json::to_string(&stdio_ui);
         assert!(stdio_json.is_ok());
@@ -455,6 +489,7 @@ mod tests {
                 ]),
             },
             enabled: true,
+            tool_timeout_secs: None,
         };
         let http_ui = http.redacted_for_ui();
         assert_eq!(http_ui.redacted_for_ui(), http_ui);
@@ -480,6 +515,68 @@ mod tests {
                     && headers.get("Authorization").map(String::as_str) == Some("")
                     && headers.get("X-Api-Key").map(String::as_str) == Some("")
         ));
+    }
+
+    #[test]
+    fn legacy_mcp_config_json_without_tool_timeout_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "id": "sqlite",
+            "name": "SQLite",
+            "transport": { "type": "stdio", "command": "mcp-sqlite" },
+            "enabled": true
+        }"#;
+        let cfg: McpServerConfig = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(cfg.tool_timeout_secs, None);
+        assert_eq!(
+            cfg.effective_tool_timeout_secs(),
+            DEFAULT_MCP_TOOL_TIMEOUT_SECS
+        );
+        let serialized = serde_json::to_string(&cfg).expect("serialize");
+        assert!(!serialized.contains("tool_timeout_secs"));
+    }
+
+    #[test]
+    fn mcp_config_tool_timeout_clamps_and_accepts_alias() {
+        let with_timeout = r#"{
+            "id": "build",
+            "name": "Build",
+            "transport": { "type": "stdio", "command": "cargo" },
+            "enabled": true,
+            "tool_timeout_secs": 180
+        }"#;
+        let cfg: McpServerConfig = serde_json::from_str(with_timeout).expect("timeout json");
+        assert_eq!(cfg.tool_timeout_secs, Some(180));
+        assert_eq!(cfg.effective_tool_timeout_secs(), 180);
+
+        let with_alias = r#"{
+            "id": "crawl",
+            "name": "Crawl",
+            "transport": { "type": "stdio", "command": "crawler" },
+            "enabled": true,
+            "call_timeout_secs": 300
+        }"#;
+        let aliased: McpServerConfig = serde_json::from_str(with_alias).expect("alias json");
+        assert_eq!(aliased.tool_timeout_secs, Some(300));
+        assert_eq!(aliased.effective_tool_timeout_secs(), 300);
+
+        let mut clamped = cfg;
+        clamped.tool_timeout_secs = Some(0);
+        assert_eq!(
+            clamped.effective_tool_timeout_secs(),
+            MIN_MCP_TOOL_TIMEOUT_SECS
+        );
+        clamped.tool_timeout_secs = Some(1);
+        assert_eq!(clamped.effective_tool_timeout_secs(), 1);
+        clamped.tool_timeout_secs = Some(9_999);
+        assert_eq!(
+            clamped.effective_tool_timeout_secs(),
+            MAX_MCP_TOOL_TIMEOUT_SECS
+        );
+        clamped.tool_timeout_secs = None;
+        assert_eq!(
+            clamped.effective_tool_timeout_secs(),
+            DEFAULT_MCP_TOOL_TIMEOUT_SECS
+        );
     }
 
     #[test]

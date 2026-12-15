@@ -177,6 +177,7 @@ for raw in sys.stdin:
             env: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 

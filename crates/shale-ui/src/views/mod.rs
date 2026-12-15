@@ -30,10 +30,11 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, DEFAULT_GOOGLE_MODEL_ID,
-    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, Folder, MAX_ARENA_COLUMNS,
-    McpServerConfig, McpTransport, MessageId, ModelParams, NotificationLevel, PresetId,
-    ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
-    ToolCallId,
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MCP_TOOL_TIMEOUT_SECS, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, Folder, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, MessageId, ModelParams,
+    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens,
+    ThemeAppearance, ToolApprovalState, ToolCallId,
 };
 
 use crate::actions::{
@@ -114,6 +115,7 @@ pub struct ShaleRootView {
     pub(crate) new_mcp_name_input: Entity<InputState>,
     pub(crate) new_mcp_cmd_input: Entity<InputState>,
     pub(crate) new_mcp_args_input: Entity<InputState>,
+    pub(crate) new_mcp_timeout_input: Entity<InputState>,
     pub(crate) mcp_secret_rows: Vec<McpSecretRowInput>,
     pub(crate) mcp_form_transport: McpFormTransport,
     pub(crate) editing_mcp_server_id: Option<String>,
@@ -314,6 +316,8 @@ impl ShaleRootView {
             InputState::new(window, cx)
                 .placeholder("Arguments (optional, e.g. -y @modelcontextprotocol/server-memory)")
         });
+        let new_mcp_timeout_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)"));
         let mcp_secret_rows = vec![Self::make_mcp_secret_row(
             "",
             McpFormTransport::Stdio,
@@ -657,6 +661,7 @@ impl ShaleRootView {
             new_mcp_name_input,
             new_mcp_cmd_input,
             new_mcp_args_input,
+            new_mcp_timeout_input,
             mcp_secret_rows,
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
@@ -1333,6 +1338,12 @@ impl ShaleRootView {
         self.editing_mcp_server_id = Some(cfg.id.clone());
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
+        let timeout_str = cfg
+            .tool_timeout_secs
+            .map(|secs| secs.to_string())
+            .unwrap_or_default();
+        self.new_mcp_timeout_input
+            .update(cx, |s, cx| s.set_value(timeout_str, window, cx));
 
         match cfg.transport {
             McpTransport::Stdio { command, args, env } => {
@@ -1396,6 +1407,8 @@ impl ShaleRootView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.new_mcp_args_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_timeout_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
             "",
             McpFormTransport::Stdio,
@@ -1429,6 +1442,12 @@ impl ShaleRootView {
         let name = self.new_mcp_name_input.read(cx).value().trim().to_owned();
         let raw_target = self.new_mcp_cmd_input.read(cx).value().trim().to_owned();
         let raw_args = self.new_mcp_args_input.read(cx).value().trim().to_owned();
+        let raw_timeout = self
+            .new_mcp_timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         let secrets = self.collect_mcp_secret_rows(cx);
 
         if name.is_empty() || raw_target.is_empty() {
@@ -1440,6 +1459,29 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+
+        let tool_timeout_secs = if raw_timeout.is_empty() {
+            None
+        } else {
+            match raw_timeout.parse::<u64>() {
+                Ok(secs)
+                    if (MIN_MCP_TOOL_TIMEOUT_SECS..=MAX_MCP_TOOL_TIMEOUT_SECS).contains(&secs) =>
+                {
+                    Some(secs)
+                }
+                _ => {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Invalid MCP tool timeout",
+                        format!(
+                            "Tool timeout must be a whole number between {MIN_MCP_TOOL_TIMEOUT_SECS} and {MAX_MCP_TOOL_TIMEOUT_SECS} seconds, or left blank for the {DEFAULT_MCP_TOOL_TIMEOUT_SECS}s default."
+                        ),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
 
         let use_http = self.mcp_form_transport == McpFormTransport::Http;
         if !use_http && (raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
@@ -1525,6 +1567,7 @@ impl ShaleRootView {
             name: name.clone(),
             transport,
             enabled,
+            tool_timeout_secs,
         };
         let redacted = config.redacted_for_ui();
 
@@ -1534,6 +1577,8 @@ impl ShaleRootView {
         self.new_mcp_cmd_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.new_mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_timeout_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
             "",
@@ -2270,6 +2315,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn new_mcp_args_input(&self) -> &Entity<InputState> {
         &self.new_mcp_args_input
+    }
+
+    /// Returns the MCP server tool timeout [`InputState`] entity.
+    #[must_use]
+    pub fn new_mcp_timeout_input(&self) -> &Entity<InputState> {
+        &self.new_mcp_timeout_input
     }
 
     /// Returns the number of secret key/value rows in the MCP add/edit form.
@@ -3135,6 +3186,7 @@ mod mcp_form_tests {
                     env: BTreeMap::new(),
                 },
                 enabled: true,
+                tool_timeout_secs: None,
             },
             shale_core::McpServerStatus::Disconnected,
         )];

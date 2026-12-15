@@ -211,6 +211,7 @@ done
             env: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let manager = McpManager::new();
@@ -600,6 +601,7 @@ done
             env: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let manager = McpManager::new();
@@ -664,6 +666,7 @@ async fn debug_redaction_audit_across_all_mcp_structs_and_errors() {
             env: BTreeMap::from([("SECRET_TOKEN".to_owned(), canary_env.to_owned())]),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let http_cfg = McpServerConfig {
@@ -677,6 +680,7 @@ async fn debug_redaction_audit_across_all_mcp_structs_and_errors() {
             )]),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);

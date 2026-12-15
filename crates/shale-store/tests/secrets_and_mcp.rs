@@ -80,6 +80,7 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
             env,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let mut headers = BTreeMap::new();
@@ -92,6 +93,7 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
             headers,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     store.upsert_mcp_server(&stdio_server).unwrap();
@@ -154,6 +156,7 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
             env: BTreeMap::new(),
         },
         enabled: false,
+        tool_timeout_secs: None,
     };
     store.upsert_mcp_server(&updated).unwrap();
     assert_eq!(
@@ -198,6 +201,7 @@ fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_ro
             headers: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
     let err = store.upsert_mcp_server(&bad_userinfo).unwrap_err();
     assert!(matches!(
@@ -219,6 +223,7 @@ fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_ro
             headers,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
     store.upsert_mcp_server(&http_srv).unwrap();
 
@@ -333,4 +338,68 @@ fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
         assert!(matches!(err, shale_store::StoreError::Io(_)));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     }
+}
+
+#[test]
+fn mcp_server_tool_timeout_round_trips_and_migrates_from_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v2.db");
+
+    // 1. Create a genuine v2 database without `tool_timeout_secs` column and insert a legacy row.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version    INTEGER PRIMARY KEY NOT NULL,
+                name       TEXT NOT NULL,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for migration in &shale_store::migrations::MIGRATIONS[..2] {
+            conn.execute_batch(migration.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![migration.version, migration.name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
+             VALUES ('legacy', 'Legacy Server', '{\"type\":\"stdio\",\"command\":\"echo\"}', 1, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Opening Store applies v3 migration seamlessly and loads legacy row with None timeout.
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&db_path, secrets).unwrap();
+    let legacy = store.get_mcp_server("legacy").unwrap();
+    assert_eq!(legacy.tool_timeout_secs, None);
+    assert_eq!(
+        legacy.effective_tool_timeout_secs(),
+        shale_core::DEFAULT_MCP_TOOL_TIMEOUT_SECS
+    );
+
+    // 3. Upserting a custom timeout persists and reloads across get/list.
+    let mut updated = legacy;
+    updated.tool_timeout_secs = Some(240);
+    store.upsert_mcp_server(&updated).unwrap();
+    assert_eq!(
+        store.get_mcp_server("legacy").unwrap().tool_timeout_secs,
+        Some(240)
+    );
+    assert_eq!(
+        store.list_mcp_servers().unwrap()[0].tool_timeout_secs,
+        Some(240)
+    );
+
+    // 4. Clearing back to None works cleanly.
+    updated.tool_timeout_secs = None;
+    store.upsert_mcp_server(&updated).unwrap();
+    assert_eq!(
+        store.get_mcp_server("legacy").unwrap().tool_timeout_secs,
+        None
+    );
 }

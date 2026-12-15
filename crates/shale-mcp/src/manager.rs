@@ -8,7 +8,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use shale_core::mcp::{REDACTED_PLACEHOLDER, redact_url};
+use shale_core::mcp::{
+    DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
+    REDACTED_PLACEHOLDER, redact_url,
+};
 use shale_core::{
     ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolCallId,
     ToolCallOutput, ToolCallRecord,
@@ -21,9 +24,9 @@ use crate::error::{McpError, McpResult};
 use crate::output::error_output;
 
 /// Longest per-call timeout honoured by [`McpManager::await_and_execute`].
-pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
 /// Default per-call timeout.
-pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS);
 /// Consecutive transport/protocol failures allowed before automatically
 /// disconnecting an unhealthy MCP server.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
@@ -682,6 +685,20 @@ impl McpManager {
         self.inner.gate.always_allowed_canonical_keys()
     }
 
+    /// Returns the effective per-call tool timeout configured for `server_id`,
+    /// falling back to [`DEFAULT_CALL_TIMEOUT`] when the server is unknown or
+    /// has no custom override.
+    #[must_use]
+    pub fn call_timeout_for_server(&self, server_id: &str) -> Duration {
+        self.inner
+            .servers()
+            .iter()
+            .find(|s| s.config.id == server_id)
+            .map_or(DEFAULT_CALL_TIMEOUT, |s| {
+                Duration::from_secs(s.config.effective_tool_timeout_secs())
+            })
+    }
+
     // ---- approval gate -----------------------------------------------------
 
     fn callable_tool(
@@ -689,7 +706,16 @@ impl McpManager {
         server_id: &str,
         tool_name: &str,
     ) -> Result<(Arc<McpClient>, McpToolSpec), ApprovalError> {
-        let client = {
+        let (client, spec, _) = self.callable_tool_with_timeout(server_id, tool_name)?;
+        Ok((client, spec))
+    }
+
+    fn callable_tool_with_timeout(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Result<(Arc<McpClient>, McpToolSpec, Option<Duration>), ApprovalError> {
+        let (client, server_timeout) = {
             let servers = self.inner.servers();
             let entry = servers
                 .iter()
@@ -701,7 +727,12 @@ impl McpManager {
             let client = entry
                 .live_client()
                 .ok_or_else(|| ApprovalError::ServerNotConnected(server_id.to_owned()))?;
-            Arc::clone(client)
+            let server_timeout = entry.config.tool_timeout_secs.map(|secs| {
+                Duration::from_secs(
+                    secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS),
+                )
+            });
+            (Arc::clone(client), server_timeout)
         };
         let spec = client
             .tools()
@@ -711,7 +742,7 @@ impl McpManager {
                 server: server_id.to_owned(),
                 tool: tool_name.to_owned(),
             })?;
-        Ok((client, spec))
+        Ok((client, spec, server_timeout))
     }
 
     /// Registers a model-initiated call as `Pending` (or immediately `Approved`
@@ -810,7 +841,8 @@ impl McpManager {
     ///   error output; the server is never contacted.
     /// * Approved → re-validates the approval under the gate's lock, verifies
     ///   any auto-approved tool schema has not changed, runs `tools/call` with
-    ///   `timeout` (clamped to 10 minutes), and returns the completed record.
+    ///   the server's configured `tool_timeout_secs` (falling back to `timeout`,
+    ///   clamped to 10 minutes), and returns the completed record.
     ///
     /// Dropping the future before `tools/call` is sent discards the call.
     /// Dropping it after dispatch sends `notifications/cancelled` with reason
@@ -841,10 +873,10 @@ impl McpManager {
         }
         // Authorization is re-checked under the lock right before dispatch.
         let (record, auto_approved_schema) = gate.authorize_execution_with_schema(tool_call_id)?;
-        let timeout = timeout.clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
-        let output: ToolCallOutput = match self.callable_tool(&record.server_id, &record.tool_name)
+        let output: ToolCallOutput = match self
+            .callable_tool_with_timeout(&record.server_id, &record.tool_name)
         {
-            Ok((client, tool_spec)) => {
+            Ok((client, tool_spec, server_timeout)) => {
                 if let Some(expected_schema) = auto_approved_schema
                     && tool_spec.input_schema != expected_schema
                 {
@@ -852,9 +884,16 @@ impl McpManager {
                     self.inner.bump();
                     error_output("tool call aborted: tool input schema changed after auto-approval")
                 } else {
+                    let effective_timeout = server_timeout
+                        .unwrap_or(timeout)
+                        .clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
                     guard.started = true;
                     let (out, health) = client
-                        .call_tool_checked(&record.tool_name, record.arguments.clone(), timeout)
+                        .call_tool_checked(
+                            &record.tool_name,
+                            record.arguments.clone(),
+                            effective_timeout,
+                        )
                         .await;
                     // Leave `started` set across `record_health`. A fatal call
                     // awaits `client.close()`, and dropping there must stay

@@ -187,6 +187,7 @@ impl ImportedMcpServer {
             name: self.name.clone(),
             transport,
             enabled: self.enabled,
+            tool_timeout_secs: None,
         }
     }
 

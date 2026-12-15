@@ -93,7 +93,10 @@ fn schema_v1_to_v2_migration_preserves_existing_data() {
     let secrets = Arc::new(MemorySecretStore::new());
     {
         let store = Store::open(&db_path, secrets).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::latest_version()
+        );
 
         // Verify all v1 data and v1 FTS5 search are intact.
         let conv = store.get_conversation(conv_id).unwrap();

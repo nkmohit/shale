@@ -256,6 +256,7 @@ exit 1
             env,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     // 1. Direct McpClient::connect failure must scrub secrets from Display and Debug.
@@ -350,6 +351,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let manager = McpManager::new();
