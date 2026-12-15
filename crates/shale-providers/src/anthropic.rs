@@ -15,7 +15,8 @@ use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    anthropic_fallback_catalog, anthropic_max_output, anthropic_model, anthropic_supports_thinking,
+    AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
+    anthropic_max_output, anthropic_model,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
@@ -144,6 +145,7 @@ impl AnthropicProvider {
         req: &ChatRequest,
         opts: RequestOptions,
     ) -> Result<Value, ProviderError> {
+        let caps = anthropic_capabilities(&req.model);
         let model_max = anthropic_max_output(&req.model);
         let mut max_tokens = req
             .params
@@ -151,33 +153,53 @@ impl AnthropicProvider {
             .map(|m| m.max(1))
             .unwrap_or_else(|| model_max.min(16_384));
 
-        let thinking_budget = if opts.allow_thinking && anthropic_supports_thinking(&req.model) {
-            req.params.reasoning_effort.and_then(|effort| {
-                let target: u32 = match effort {
-                    shale_core::provider::ReasoningEffort::Low => 2_048,
-                    shale_core::provider::ReasoningEffort::Medium => 8_192,
-                    shale_core::provider::ReasoningEffort::High => 16_384,
-                };
-                if max_tokens <= target && req.params.max_tokens.is_none() {
-                    max_tokens = target.saturating_add(4_096).min(model_max);
-                }
-                if max_tokens < 2_048 {
-                    let bumped = 2_048u32.min(model_max);
-                    if bumped < 2_048 {
-                        return None;
+        let mut thinking_payload: Option<Value> = None;
+        let mut output_config_payload: Option<Value> = None;
+
+        if opts.allow_thinking
+            && let Some(effort) = req.params.reasoning_effort
+        {
+            match caps.thinking_mode {
+                AnthropicThinkingMode::Adaptive => {
+                    // Preserve explicit `max_tokens` as requested; adaptive thinking shares the
+                    // caller's `max_tokens` budget rather than enforcing a separate `budget_tokens`.
+                    let mut thinking = Map::new();
+                    thinking.insert("type".into(), Value::String("adaptive".into()));
+                    if opts.allow_thinking_display {
+                        thinking.insert("display".into(), Value::String("summarized".into()));
                     }
-                    max_tokens = bumped;
+                    thinking_payload = Some(Value::Object(thinking));
+
+                    let effort_str = anthropic_effort_str(effort);
+                    if opts.allow_output_config && caps.effort_levels.contains(&effort_str) {
+                        output_config_payload = Some(json!({ "effort": effort_str }));
+                    }
                 }
-                let ceiling = max_tokens.saturating_sub(1_024);
-                if ceiling < 1_024 {
-                    None
-                } else {
-                    Some(target.clamp(1_024, ceiling))
+                AnthropicThinkingMode::Budget => {
+                    let target: u32 = match effort {
+                        shale_core::provider::ReasoningEffort::Low => 2_048,
+                        shale_core::provider::ReasoningEffort::Medium => 8_192,
+                        shale_core::provider::ReasoningEffort::High => 16_384,
+                    };
+                    // Only expand `max_tokens` when the caller left it unset; never
+                    // silently raise an explicit user limit.
+                    if req.params.max_tokens.is_none() && max_tokens < target.saturating_mul(2) {
+                        max_tokens = target.saturating_mul(2).min(model_max);
+                    }
+                    // Reserve at least half of `max_tokens` for the visible answer so
+                    // high effort on a tight explicit limit (e.g. 4096) doesn't starve output.
+                    let ceiling = max_tokens / 2;
+                    if ceiling >= 1_024 {
+                        let budget = target.clamp(1_024, ceiling);
+                        thinking_payload = Some(json!({
+                            "type": "enabled",
+                            "budget_tokens": budget,
+                        }));
+                    }
                 }
-            })
-        } else {
-            None
-        };
+                AnthropicThinkingMode::None => {}
+            }
+        }
 
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
@@ -190,15 +212,15 @@ impl AnthropicProvider {
 
         body.insert("messages".into(), Value::Array(serialize_messages(req)?));
 
-        if let Some(budget) = thinking_budget {
-            body.insert(
-                "thinking".into(),
-                json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }),
-            );
-        } else {
+        let thinking_active = thinking_payload.is_some();
+        if let Some(thinking) = thinking_payload {
+            body.insert("thinking".into(), thinking);
+        }
+        if let Some(output_config) = output_config_payload {
+            body.insert("output_config".into(), output_config);
+        }
+
+        if !thinking_active && caps.allows_sampling_params {
             if opts.allow_temperature
                 && let Some(temp) = req.params.temperature
             {
@@ -231,11 +253,21 @@ impl AnthropicProvider {
     }
 }
 
+const fn anthropic_effort_str(effort: shale_core::provider::ReasoningEffort) -> &'static str {
+    match effort {
+        shale_core::provider::ReasoningEffort::Low => "low",
+        shale_core::provider::ReasoningEffort::Medium => "medium",
+        shale_core::provider::ReasoningEffort::High => "high",
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RequestOptions {
     allow_temperature: bool,
     allow_top_p: bool,
     allow_thinking: bool,
+    allow_thinking_display: bool,
+    allow_output_config: bool,
 }
 
 impl Default for RequestOptions {
@@ -244,6 +276,8 @@ impl Default for RequestOptions {
             allow_temperature: true,
             allow_top_p: true,
             allow_thinking: true,
+            allow_thinking_display: true,
+            allow_output_config: true,
         }
     }
 }
@@ -510,6 +544,11 @@ impl LlmProvider for AnthropicProvider {
         let resp = loop {
             let body = self.build_request_body(&req, opts)?;
             let sent_thinking = body.get("thinking").is_some();
+            let sent_display = body
+                .get("thinking")
+                .and_then(|t| t.get("display"))
+                .is_some();
+            let sent_output_config = body.get("output_config").is_some();
             let sent_temp = body.get("temperature").is_some();
             let sent_top_p = body.get("top_p").is_some();
 
@@ -530,11 +569,26 @@ impl LlmProvider for AnthropicProvider {
                     status: 400,
                     ref message,
                 }) => {
+                    // Best-effort matching on Anthropic's 400 error text (exact wording may
+                    // change across API revisions). The loop is strictly bounded because each
+                    // branch monotonically disables one RequestOptions flag and stops when no
+                    // flag changes.
                     let lower = message.to_ascii_lowercase();
                     let mut changed = false;
-                    if sent_thinking
+                    if sent_display && opts.allow_thinking_display && lower.contains("display") {
+                        opts.allow_thinking_display = false;
+                        changed = true;
+                    } else if sent_output_config
+                        && opts.allow_output_config
+                        && (lower.contains("output_config") || lower.contains("effort"))
+                    {
+                        opts.allow_output_config = false;
+                        changed = true;
+                    } else if sent_thinking
                         && opts.allow_thinking
-                        && (lower.contains("thinking") || lower.contains("budget_tokens"))
+                        && (lower.contains("thinking")
+                            || lower.contains("budget_tokens")
+                            || lower.contains("adaptive"))
                     {
                         opts.allow_thinking = false;
                         changed = true;
