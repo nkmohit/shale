@@ -3179,3 +3179,101 @@ for raw in sys.stdin:
         enabled: true,
     }
 }
+
+#[tokio::test]
+async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("in-memory store"));
+
+    let conv = shale_core::Conversation::new("E2E Cost Dedup");
+    let conv_id = conv.id;
+    let mut tree = shale_core::ConversationTree::new(conv);
+    let u1 = tree
+        .insert_message(shale_core::Message::user(
+            conv_id,
+            None,
+            "Benchmark token accounting",
+        ))
+        .expect("insert user message");
+    let mut a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Token accounting verified.",
+        MessageStatus::Complete,
+    );
+    a1.usage = Some(shale_core::TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    a1.latency = Some(shale_core::ResponseLatency::from_metrics(110, 1_400, 100));
+    let a1_id = tree.insert_message(a1).expect("insert assistant message");
+    store.save_tree(&tree).expect("save original tree");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Baseline cost summary via engine.
+    handle.send(AppCommand::RequestCostSummary).unwrap();
+    let baseline = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(baseline.total_requests, 1);
+    assert_eq!(baseline.total_usage.input_tokens, 1_000_000);
+    assert!((baseline.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // Fork conversation via engine command.
+    handle
+        .send(AppCommand::ForkConversation {
+            conversation_id: conv_id,
+            pivot_message_id: a1_id,
+            new_title: Some("E2E Cost Dedup (Fork)".into()),
+        })
+        .unwrap();
+    let forked_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id != conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(forked_tree.len(), 2);
+    for msg in forked_tree.all_messages() {
+        assert_eq!(msg.usage, None);
+        assert_eq!(msg.latency, None);
+    }
+
+    // Re-import the exported original conversation with skip_existing=false.
+    let exported = shale_store::export_conversation_json(&tree).expect("export json");
+    let dup_report = store
+        .import_auto(
+            exported.as_bytes(),
+            shale_store::ImportOptions {
+                skip_existing: false,
+                ..shale_store::ImportOptions::default()
+            },
+        )
+        .expect("re-import json");
+    assert_eq!(dup_report.conversations_imported, 1);
+
+    // Cost summary requested through the engine must remain identical (no double-counting).
+    handle.send(AppCommand::RequestCostSummary).unwrap();
+    let after = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(after.total_requests, 1);
+    assert_eq!(after.total_usage.input_tokens, 1_000_000);
+    assert!((after.total_cost_usd - 2.5).abs() < 1e-9);
+
+    drop(handle);
+}

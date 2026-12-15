@@ -783,6 +783,10 @@ impl ConversationTree {
 
     /// Forks a brand-new independent [`ConversationTree`] containing a clean copy of
     /// the path from the root down to and including `pivot_id`.
+    ///
+    /// Cloned messages have their `usage` and `latency` cleared because those metrics
+    /// belong to the original conversation's API calls and must not be double-counted
+    /// in cost analytics.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
         if !self.messages.contains_key(&pivot_id) {
             return Err(CoreError::MessageNotFound(pivot_id));
@@ -810,6 +814,8 @@ impl ConversationTree {
             cloned.id = MessageId::new();
             cloned.conversation_id = forked.conversation.id;
             cloned.parent_id = new_parent;
+            cloned.usage = None;
+            cloned.latency = None;
             let inserted_id = forked.insert_message(cloned)?;
             new_parent = Some(inserted_id);
         }

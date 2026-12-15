@@ -551,3 +551,88 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
             .unwrap();
     assert!((summary.total_cost_usd - (expected_gpt + expected_claude)).abs() < 1e-9);
 }
+
+#[test]
+fn fork_from_does_not_double_count_usage_or_cost() {
+    let store = mem_store();
+    let conv = Conversation::new("Cost Dedup Original");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Summarize this book"))
+        .unwrap();
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Here is the summary.",
+        MessageStatus::Complete,
+    );
+    a1.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    a1.latency = Some(ResponseLatency::from_metrics(120, 1_500, 90));
+    let a1_id = tree.insert_message(a1).unwrap();
+    store.save_tree(&tree).unwrap();
+
+    let baseline = store.compute_cost_summary().unwrap();
+    assert_eq!(baseline.total_requests, 1);
+    assert_eq!(baseline.total_usage.input_tokens, 1_000_000);
+    assert!((baseline.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // Fork once and persist via save_tree: cost and token counts must NOT double.
+    let fork1 = tree.fork_from(a1_id, "Fork 1").unwrap();
+    let fork1_id = fork1.conversation().id;
+    let fork1_leaf = fork1.conversation().active_leaf.unwrap();
+    store.save_tree(&fork1).unwrap();
+
+    let after_fork1 = store.compute_cost_summary().unwrap();
+    assert_eq!(after_fork1.total_requests, 1);
+    assert_eq!(after_fork1.total_usage.input_tokens, 1_000_000);
+    assert!((after_fork1.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // Reloaded forked messages have cleared usage and latency in SQLite.
+    let reloaded_fork1 = store.load_tree(fork1_id).unwrap();
+    for msg in reloaded_fork1.all_messages() {
+        assert_eq!(msg.usage, None);
+        assert_eq!(msg.latency, None);
+    }
+
+    // Fork a second time (including from the fork itself): still no inflation.
+    let fork2 = reloaded_fork1.fork_from(fork1_leaf, "Fork 2").unwrap();
+    store.save_tree(&fork2).unwrap();
+    let after_fork2 = store.compute_cost_summary().unwrap();
+    assert_eq!(after_fork2.total_requests, 1);
+    assert_eq!(after_fork2.total_usage.input_tokens, 1_000_000);
+    assert!((after_fork2.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // Adding a brand-new reply on the forked conversation counts ONLY the new reply.
+    let u2 = Message::user(fork1_id, Some(fork1_leaf), "Follow-up on fork");
+    let u2_id = u2.id;
+    store.insert_message(&u2).unwrap();
+    let mut a2 = Message::assistant(
+        fork1_id,
+        Some(u2_id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "New forked answer.",
+        MessageStatus::Complete,
+    );
+    a2.usage = Some(TokenUsage {
+        input_tokens: 500_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    store.insert_message(&a2).unwrap();
+
+    let after_new_turn = store.compute_cost_summary().unwrap();
+    assert_eq!(after_new_turn.total_requests, 2);
+    assert_eq!(after_new_turn.total_usage.input_tokens, 1_500_000);
+    assert!((after_new_turn.total_cost_usd - 3.75).abs() < 1e-9);
+}
