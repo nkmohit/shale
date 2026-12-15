@@ -870,10 +870,14 @@ impl ShaleUiState {
                     && session.id == session_id
                     && let Some(col) = session.columns.get_mut(column_index)
                 {
+                    let is_error = matches!(status, MessageStatus::Error(_));
                     col.usage = usage;
                     col.latency = latency;
                     col.cost_usd = cost_usd;
                     col.status = status;
+                    if is_error && session.winner == Some(column_index) {
+                        session.winner = None;
+                    }
                 }
             }
             CoreEvent::ArenaWinnerPicked {
@@ -1507,23 +1511,29 @@ pub fn format_model_count(count: usize) -> String {
 }
 
 /// Computes automatic semantic winner badges (`Fastest TTFT`, `Lowest Cost`, `Highest tok/s`)
-/// across all columns of an [`ArenaSession`].
+/// across all eligible (non-failed, non-cancelled) columns of an [`ArenaSession`].
 #[must_use]
 pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
+    let is_eligible =
+        |c: &ArenaColumn| !matches!(c.status, MessageStatus::Error(_) | MessageStatus::Cancelled);
+
     let min_ttft = session
         .columns
         .iter()
+        .filter(|c| is_eligible(c))
         .filter_map(|c| c.latency.map(|l| l.ttft_ms))
         .min();
     let min_cost = session
         .columns
         .iter()
+        .filter(|c| is_eligible(c))
         .filter_map(|c| c.cost_usd)
         .filter(|c| c.is_finite())
         .min_by(|a, b| a.total_cmp(b));
     let max_tps = session
         .columns
         .iter()
+        .filter(|c| is_eligible(c))
         .filter_map(|c| c.latency.map(|l| l.tokens_per_sec))
         .filter(|t| t.is_finite() && *t > 0.0)
         .max_by(|a, b| a.total_cmp(b));
@@ -1531,17 +1541,22 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
     session
         .columns
         .iter()
-        .map(|col| ArenaColumnBadges {
-            fastest_ttft: min_ttft.is_some() && col.latency.map(|l| l.ttft_ms) == min_ttft,
-            lowest_cost: min_cost.is_some_and(|m| {
-                col.cost_usd
-                    .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
-            }),
-            highest_tps: max_tps.is_some_and(|m| {
-                col.latency.is_some_and(|l| {
-                    l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
-                })
-            }),
+        .map(|col| {
+            if !is_eligible(col) {
+                return ArenaColumnBadges::default();
+            }
+            ArenaColumnBadges {
+                fastest_ttft: min_ttft.is_some() && col.latency.map(|l| l.ttft_ms) == min_ttft,
+                lowest_cost: min_cost.is_some_and(|m| {
+                    col.cost_usd
+                        .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
+                }),
+                highest_tps: max_tps.is_some_and(|m| {
+                    col.latency.is_some_and(|l| {
+                        l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
+                    })
+                }),
+            }
         })
         .collect()
 }
