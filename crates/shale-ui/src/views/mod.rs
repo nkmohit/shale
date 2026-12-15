@@ -396,7 +396,7 @@ impl ShaleRootView {
             },
         ));
 
-        // Quick Ask live prompt sync + Enter promote & transition to Chat
+        // Quick Ask live prompt sync: Enter streams in place, Cmd/Ctrl-Enter promotes to Chat
         subscriptions.push(cx.subscribe_in(
             &quick_ask_input,
             window,
@@ -405,8 +405,12 @@ impl ShaleRootView {
                     this.state.quick_ask.prompt = state.read(cx).value().to_string();
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.promote_quick_ask(window, cx);
+                InputEvent::PressEnter { secondary, .. } => {
+                    if *secondary {
+                        this.promote_quick_ask(window, cx);
+                    } else {
+                        this.submit_quick_ask(window, cx);
+                    }
                 }
                 _ => {}
             },
@@ -833,6 +837,9 @@ impl ShaleRootView {
 
     /// Switches the active workspace mode (`Chat`, `Arena`, `QuickAsk`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.mode == AppMode::QuickAsk && mode != AppMode::QuickAsk {
+            self.cancel_quick_ask(cx);
+        }
         self.state.mode = mode;
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
@@ -1742,6 +1749,57 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
+    pub(crate) fn submit_quick_ask(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.quick_ask_input.read(cx).value().to_string();
+        let prompt = if typed.trim().is_empty() {
+            self.state.quick_ask.prompt.clone()
+        } else {
+            typed
+        };
+        if prompt.trim().is_empty() {
+            return;
+        }
+
+        let request_id = self.state.quick_ask.next_request_id.max(1);
+        self.state.quick_ask.next_request_id = request_id.saturating_add(1);
+        let provider = self.state.quick_ask.provider;
+        let provider_id = if self.state.active_provider == provider {
+            self.state.active_provider_id
+        } else {
+            None
+        };
+        let model_id = self.state.quick_ask.model_id.clone();
+        let params = self.state.model_params.clone();
+
+        self.state.quick_ask.prompt = prompt.clone();
+        self.state.quick_ask.response.clear();
+        self.state.quick_ask.error = None;
+        self.state.quick_ask.latency = None;
+        self.state.quick_ask.is_streaming = true;
+        self.state.quick_ask.active_request_id = Some(request_id);
+
+        self.emit_command(AppCommand::RunQuickAsk {
+            request_id,
+            prompt,
+            provider_id,
+            provider,
+            model_id,
+            params,
+        });
+        cx.notify();
+    }
+
+    /// Cancels any active in-place Quick Ask stream without dismissing the card (#114).
+    pub(crate) fn cancel_quick_ask(&mut self, cx: &mut Context<Self>) {
+        if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
+            let request_id = self.state.quick_ask.active_request_id.take();
+            self.state.quick_ask.is_streaming = false;
+            self.emit_command(AppCommand::CancelQuickAsk { request_id });
+            cx.notify();
+        }
+    }
+
     /// Promotes Quick Ask into Chat mode (and triggers generation when response is empty) (#29).
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.quick_ask_input.read(cx).value().to_string();
@@ -1753,6 +1811,7 @@ impl ShaleRootView {
         if prompt.trim().is_empty() {
             return;
         }
+        self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
         let response = self.state.quick_ask.response.clone();
         let provider = self.state.quick_ask.provider;
@@ -1815,6 +1874,7 @@ impl ShaleRootView {
 
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_quick_ask(cx);
         if self.state.standalone_quick_ask {
             window.remove_window();
             return;
@@ -2166,9 +2226,18 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.mode == AppMode::QuickAsk && key == "escape" {
-            self.dismiss_quick_ask(window, cx);
-            cx.stop_propagation();
+        if self.state.mode == AppMode::QuickAsk {
+            match key {
+                "enter" => {
+                    self.submit_quick_ask(window, cx);
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    self.dismiss_quick_ask(window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -2569,6 +2638,10 @@ impl ShaleRootView {
     }
 
     pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if self.state.mode == AppMode::QuickAsk {
+            self.cancel_quick_ask(cx);
+            return;
+        }
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
             let msg_id = self.state.streaming_message_id();
@@ -2707,6 +2780,12 @@ impl Render for ShaleRootView {
                 .justify_center()
                 .p(px(16.))
                 .capture_key_down(cx.listener(Self::handle_capture_key_down))
+                .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
+                    this.promote_quick_ask(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
+                    this.cancel_quick_ask(cx);
+                }))
                 .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                     this.dismiss_quick_ask(window, cx);
                 }))

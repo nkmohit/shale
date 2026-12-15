@@ -316,6 +316,17 @@ pub enum AppCommand {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
+    RunQuickAsk {
+        request_id: u64,
+        prompt: String,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        params: ModelParams,
+    },
+    /// Cancels the active in-place Quick Ask stream, if any.
+    CancelQuickAsk { request_id: Option<u64> },
     /// Promotes a Quick Ask exchange into a full persisted conversation.
     PromoteQuickAsk {
         prompt: String,
@@ -523,6 +534,21 @@ pub enum CoreEvent {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Incremental streamed text delta for an in-place Quick Ask request.
+    QuickAskDelta {
+        request_id: u64,
+        text_delta: String,
+        reasoning_delta: Option<String>,
+    },
+    /// An in-place Quick Ask stream finished (completed or cancelled).
+    QuickAskCompleted {
+        request_id: u64,
+        usage: Option<TokenUsage>,
+        latency: Option<ResponseLatency>,
+        status: MessageStatus,
+    },
+    /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
+    QuickAskError { request_id: u64, error: String },
     /// An MCP tool call requires explicit user approval before execution.
     ToolApprovalRequested {
         conversation_id: ConversationId,

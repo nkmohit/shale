@@ -3923,3 +3923,161 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
         }
     )));
 }
+
+#[gpui_kit::test]
+fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.response.clear();
+    state.quick_ask.latency = None;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open Quick Ask and enter a prompt.
+        window.click("titlebar-quick-ask", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Explain Rust Send and Sync", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        // 1) Enter streams in place without switching away from Quick Ask.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(1));
+        assert!(
+            window.try_find("quick-ask-stop").is_some(),
+            "Stop button must be visible while Quick Ask is streaming"
+        );
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::RunQuickAsk {
+                    request_id: 1,
+                    prompt,
+                    ..
+                } if prompt == "Explain Rust Send and Sync"
+            )));
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    AppCommand::PromoteQuickAsk { .. } | AppCommand::CreateConversation { .. }
+                )),
+                "plain Enter must stream in place rather than promoting to a full chat"
+            );
+        }
+
+        // Apply streamed deltas (and verify stale request_id is ignored).
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 999,
+                    text_delta: "STALE".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 1,
+                    text_delta: "`Send` allows ownership transfer across threads.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().quick_ask.response,
+            "`Send` allows ownership transfer across threads."
+        );
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        // 2) Clicking Stop cancels the active stream cleanly while keeping Quick Ask open.
+        window.click("quick-ask-stop", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, None);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::CancelQuickAsk {
+                request_id: Some(1)
+            }
+        )));
+
+        // 3) Re-submit with Enter, complete streaming, then Cmd/Ctrl-Enter promotes with answer.
+        qa_input.update(cx, |s, cx| s.focus(window, cx));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(2));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 2,
+                    text_delta: "Send moves across threads; Sync shares references.".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: 2,
+                    usage: None,
+                    latency: Some(shale_core::ResponseLatency::from_metrics(42, 320, 48)),
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert!(view.read(cx).state().quick_ask.latency.is_some());
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::PromoteQuickAsk { prompt, response, .. }
+            if prompt == "Explain Rust Send and Sync"
+                && response == "Send moves across threads; Sync shares references."
+        )));
+
+        // 4) Re-open Quick Ask, start streaming, and press Esc -> cancels stream and dismisses.
+        window.click("titlebar-quick-ask", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        qa_input.update(cx, |s, cx| s.focus(window, cx));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.is_streaming);
+        assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(3));
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::CancelQuickAsk {
+                request_id: Some(3)
+            }
+        )));
+    })
+    .unwrap();
+}

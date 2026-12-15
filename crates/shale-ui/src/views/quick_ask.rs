@@ -32,7 +32,9 @@ impl ShaleRootView {
         let model_id = qa.model_id.clone();
         let provider = qa.provider;
         let response_text = qa.response.clone();
+        let error_text = qa.error.clone();
         let is_streaming = qa.is_streaming;
+        let show_answer_pane = has_response || is_streaming || error_text.is_some();
         let is_focused = self
             .quick_ask_input
             .read(cx)
@@ -101,7 +103,7 @@ impl ShaleRootView {
                     )
                     .child(kbd_chip("Esc", cx)),
             )
-            .when(has_response, |this| {
+            .when(show_answer_pane, |this| {
                 this.child(
                     v_flex()
                         .w_full()
@@ -118,7 +120,7 @@ impl ShaleRootView {
                                 .py(px(14.))
                                 .gap(px(8.))
                                 .overflow_y_scrollbar()
-                                .when_some(latency_label, |el, lat| {
+                                .when(is_streaming || latency_label.is_some(), |el| {
                                     el.child(
                                         h_flex()
                                             .items_center()
@@ -127,30 +129,80 @@ impl ShaleRootView {
                                                 div()
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.tertiary)
+                                                    .text_color(if is_streaming {
+                                                        p.primary
+                                                    } else {
+                                                        p.tertiary
+                                                    })
                                                     .whitespace_nowrap()
-                                                    .child("ANSWER"),
+                                                    .child(if is_streaming {
+                                                        "ANSWER · Streaming…"
+                                                    } else {
+                                                        "ANSWER"
+                                                    }),
+                                            )
+                                            .when_some(latency_label, |row, lat| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .font_family(mono.clone())
+                                                        .font_features(tabular_mono_features())
+                                                        .text_color(p.tertiary)
+                                                        .whitespace_nowrap()
+                                                        .child(lat),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when_some(error_text, |el, err| {
+                                    el.child(
+                                        h_flex()
+                                            .id("quick-ask-error")
+                                            .test_support()
+                                            .gap(px(8.))
+                                            .px(px(10.))
+                                            .py(px(8.))
+                                            .rounded(px(8.))
+                                            .bg(p.danger.opacity(0.12))
+                                            .border_1()
+                                            .border_color(p.danger.opacity(0.4))
+                                            .items_center()
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .small()
+                                                    .text_color(p.danger),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .font_family(mono.clone())
-                                                    .font_features(tabular_mono_features())
-                                                    .text_color(p.tertiary)
-                                                    .whitespace_nowrap()
-                                                    .child(lat),
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.5))
+                                                    .text_color(p.danger)
+                                                    .child(err),
                                             ),
                                     )
                                 })
-                                .child(
-                                    TextView::markdown("quick-ask-md", response_text)
-                                        .style(build_markdown_style(p))
-                                        .blockquote_style(build_blockquote_style(p))
-                                        .selectable(true)
-                                        .stream_fade(is_streaming)
-                                        .code_block_actions(code_block_copy_actions),
-                                ),
+                                .when(has_response, |el| {
+                                    el.child(
+                                        TextView::markdown("quick-ask-md", response_text)
+                                            .style(build_markdown_style(p))
+                                            .blockquote_style(build_blockquote_style(p))
+                                            .selectable(true)
+                                            .stream_fade(is_streaming)
+                                            .code_block_actions(code_block_copy_actions),
+                                    )
+                                })
+                                .when(is_streaming && !has_response, |el| {
+                                    el.child(
+                                        div()
+                                            .id("quick-ask-streaming-placeholder")
+                                            .test_support()
+                                            .text_size(px(13.))
+                                            .text_color(p.muted_foreground)
+                                            .child("Thinking…"),
+                                    )
+                                }),
                         ),
                 )
             })
@@ -172,6 +224,32 @@ impl ShaleRootView {
                             .items_center()
                             .min_w_0()
                             .overflow_hidden()
+                            .child(if is_streaming {
+                                Button::new("quick-ask-stop")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Square)
+                                    .label("Stop")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_quick_ask(cx);
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(kbd_chip("↵", cx))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.muted_foreground)
+                                            .whitespace_nowrap()
+                                            .child("Ask"),
+                                    )
+                                    .into_any_element()
+                            })
                             .child(
                                 h_flex()
                                     .gap(px(4.))
@@ -192,7 +270,7 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ExternalLink)
-                                    .label("Promote to chat")
+                                    .label("Open in full chat")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.promote_quick_ask(window, cx);
                                     })),

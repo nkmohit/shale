@@ -301,6 +301,9 @@ pub struct QuickAskState {
     pub model_id: String,
     pub is_streaming: bool,
     pub latency: Option<ResponseLatency>,
+    pub active_request_id: Option<u64>,
+    pub next_request_id: u64,
+    pub error: Option<String>,
 }
 
 impl Default for QuickAskState {
@@ -312,6 +315,9 @@ impl Default for QuickAskState {
             model_id: DEFAULT_QUICK_ASK_MODEL_ID.into(),
             is_streaming: false,
             latency: None,
+            active_request_id: None,
+            next_request_id: 1,
+            error: None,
         }
     }
 }
@@ -888,6 +894,43 @@ impl ShaleUiState {
                     && session.id == session_id
                 {
                     let _ = session.pick_winner(column_index);
+                }
+            }
+            CoreEvent::QuickAskDelta {
+                request_id,
+                text_delta,
+                reasoning_delta: _,
+            } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.response.push_str(&text_delta);
+                    self.quick_ask.is_streaming = true;
+                    self.quick_ask.error = None;
+                }
+            }
+            CoreEvent::QuickAskCompleted {
+                request_id,
+                usage: _,
+                latency,
+                status,
+            } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.is_streaming = false;
+                    self.quick_ask.active_request_id = None;
+                    if latency.is_some() {
+                        self.quick_ask.latency = latency;
+                    }
+                    if let MessageStatus::Error(err) = status {
+                        self.quick_ask.error = Some(err.clone());
+                        self.push_notification(NotificationLevel::Error, "Quick Ask error", err);
+                    }
+                }
+            }
+            CoreEvent::QuickAskError { request_id, error } => {
+                if self.quick_ask.active_request_id == Some(request_id) {
+                    self.quick_ask.is_streaming = false;
+                    self.quick_ask.active_request_id = None;
+                    self.quick_ask.error = Some(error.clone());
+                    self.push_notification(NotificationLevel::Error, "Quick Ask error", error);
                 }
             }
             CoreEvent::ToolApprovalRequested {
@@ -2295,6 +2338,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         model_id: "gpt-6-luna".into(),
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
+        active_request_id: None,
+        next_request_id: 1,
+        error: None,
     };
 
     let mut message_citations = HashMap::new();
