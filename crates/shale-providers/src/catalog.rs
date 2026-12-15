@@ -180,14 +180,96 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     meta(128_000, 8_192, vision, reasoning)
 }
 
+/// Extended thinking wire protocol supported by an Anthropic model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnthropicThinkingMode {
+    /// Model does not support extended thinking (Claude 2 / 3 / 3.5 / Instant).
+    None,
+    /// Legacy extended thinking (`thinking: { "type": "enabled", "budget_tokens": ... }`).
+    /// Used by Claude 3.7 and Claude 4.0–4.5 families.
+    Budget,
+    /// Adaptive thinking (`thinking: { "type": "adaptive", "display": "summarized" }`
+    /// paired with `output_config: { "effort": ... }`).
+    /// Used by Claude 4.6+, 5.x, Fable, and future Claude families.
+    Adaptive,
+}
+
+/// Wire-level reasoning and sampling capabilities for an Anthropic model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnthropicModelCapabilities {
+    /// Extended thinking wire format supported by the model.
+    pub thinking_mode: AnthropicThinkingMode,
+    /// Whether `temperature` and `top_p` sampling parameters are accepted by the API
+    /// when thinking is not active. Current Claude models (4.6+, 5.x, Fable) reject
+    /// sampling parameters altogether.
+    pub allows_sampling_params: bool,
+    /// Effort levels accepted in `output_config.effort` for adaptive models.
+    pub effort_levels: &'static [&'static str],
+}
+
+const ADAPTIVE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high"];
+
+const ANTHROPIC_CAPS_NONE: AnthropicModelCapabilities = AnthropicModelCapabilities {
+    thinking_mode: AnthropicThinkingMode::None,
+    allows_sampling_params: true,
+    effort_levels: &[],
+};
+
+const ANTHROPIC_CAPS_BUDGET: AnthropicModelCapabilities = AnthropicModelCapabilities {
+    thinking_mode: AnthropicThinkingMode::Budget,
+    allows_sampling_params: true,
+    effort_levels: &[],
+};
+
+const ANTHROPIC_CAPS_ADAPTIVE: AnthropicModelCapabilities = AnthropicModelCapabilities {
+    thinking_mode: AnthropicThinkingMode::Adaptive,
+    allows_sampling_params: false,
+    effort_levels: ADAPTIVE_EFFORT_LEVELS,
+};
+
+fn is_legacy_claude_4(id: &str) -> bool {
+    for prefix in ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"] {
+        if let Some(rest) = id.strip_prefix(prefix) {
+            return rest.is_empty()
+                || rest.starts_with("-2025")
+                || rest.starts_with("-0")
+                || rest.starts_with(".0")
+                || rest.starts_with("-1")
+                || rest.starts_with(".1")
+                || rest.starts_with("-2")
+                || rest.starts_with(".2")
+                || rest.starts_with("-3")
+                || rest.starts_with(".3")
+                || rest.starts_with("-4")
+                || rest.starts_with(".4")
+                || rest.starts_with("-5")
+                || rest.starts_with(".5");
+        }
+    }
+    false
+}
+
+/// Returns wire-level thinking, sampling, and effort capabilities for an Anthropic model id.
+#[must_use]
+pub fn anthropic_capabilities(id: &str) -> AnthropicModelCapabilities {
+    let id = bare_model(id);
+    if id.starts_with("claude-3-7") || id.starts_with("claude-3.7") {
+        return ANTHROPIC_CAPS_BUDGET;
+    }
+    if id.starts_with("claude-3") || id.starts_with("claude-2") || id.starts_with("claude-instant")
+    {
+        return ANTHROPIC_CAPS_NONE;
+    }
+    if is_legacy_claude_4(&id) {
+        return ANTHROPIC_CAPS_BUDGET;
+    }
+    ANTHROPIC_CAPS_ADAPTIVE
+}
+
 /// Anthropic models that support extended thinking (3.7 and all 4.x+).
 #[must_use]
 pub fn anthropic_supports_thinking(id: &str) -> bool {
-    let id = bare_model(id);
-    if id.starts_with("claude-3-7") || id.starts_with("claude-3.7") {
-        return true;
-    }
-    !(id.starts_with("claude-3") || id.starts_with("claude-2") || id.starts_with("claude-instant"))
+    anthropic_capabilities(id).thinking_mode != AnthropicThinkingMode::None
 }
 
 /// Anthropic context window by family. Claude 5 and Fable are 1M; earlier models stay at 200K.
@@ -217,7 +299,11 @@ pub fn anthropic_max_output(id: &str) -> u32 {
     } else if id.starts_with("claude-opus-4-5") || id.starts_with("claude-opus-4.5") {
         64_000
     } else if id.starts_with("claude-opus-4") {
-        32_000
+        if is_legacy_claude_4(&id) {
+            32_000
+        } else {
+            128_000
+        }
     } else if id.starts_with("claude-sonnet-4")
         || id.starts_with("claude-3-7")
         || id.starts_with("claude-3.7")
@@ -325,7 +411,8 @@ mod tests {
     use shale_core::DEFAULT_MODEL_ID;
 
     use super::{
-        anthropic_fallback_catalog, anthropic_max_output, gemini_fallback_catalog,
+        AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
+        anthropic_max_output, anthropic_supports_thinking, gemini_fallback_catalog,
         gemini_supports_thinking, is_openai_chat_model,
     };
 
@@ -345,6 +432,7 @@ mod tests {
         }
         assert_eq!(anthropic_max_output("claude-opus-5-5"), 128_000);
         assert_eq!(anthropic_max_output("claude-fable-5.2"), 128_000);
+        assert_eq!(anthropic_max_output("claude-opus-4-8"), 128_000);
         assert_eq!(anthropic_max_output("claude-opus-4-20250514"), 32_000);
         assert_eq!(anthropic_max_output("claude-opus-4-5-20251101"), 64_000);
         assert!(gemini_supports_thinking("gemini-4-carbon"));
@@ -437,6 +525,68 @@ mod tests {
                 !is_openai_chat_model(model),
                 "expected Responses-only or non-chat model `{model}` to be excluded"
             );
+        }
+    }
+
+    #[test]
+    fn anthropic_capability_table_classifies_families() {
+        for adaptive in [
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-4.8",
+            "claude-sonnet-4-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "anthropic/claude-opus-5.5",
+        ] {
+            let caps = anthropic_capabilities(adaptive);
+            assert_eq!(
+                caps.thinking_mode,
+                AnthropicThinkingMode::Adaptive,
+                "{adaptive}"
+            );
+            assert!(!caps.allows_sampling_params, "{adaptive}");
+            assert_eq!(caps.effort_levels, &["low", "medium", "high"], "{adaptive}");
+            assert!(anthropic_supports_thinking(adaptive), "{adaptive}");
+        }
+
+        for budget in [
+            "claude-3-7-sonnet-20250219",
+            "claude-3.7-sonnet",
+            "claude-sonnet-4-20250514",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-20250514",
+            "claude-opus-4-1-20250805",
+            "claude-opus-4-5-20251101",
+        ] {
+            let caps = anthropic_capabilities(budget);
+            assert_eq!(
+                caps.thinking_mode,
+                AnthropicThinkingMode::Budget,
+                "{budget}"
+            );
+            assert!(caps.allows_sampling_params, "{budget}");
+            assert!(caps.effort_levels.is_empty(), "{budget}");
+            assert!(anthropic_supports_thinking(budget), "{budget}");
+        }
+
+        for legacy in [
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-haiku-20241022",
+            "claude-3-opus-20240229",
+            "claude-2.1",
+            "claude-instant-1.2",
+        ] {
+            let caps = anthropic_capabilities(legacy);
+            assert_eq!(caps.thinking_mode, AnthropicThinkingMode::None, "{legacy}");
+            assert!(caps.allows_sampling_params, "{legacy}");
+            assert!(caps.effort_levels.is_empty(), "{legacy}");
+            assert!(!anthropic_supports_thinking(legacy), "{legacy}");
         }
     }
 }
