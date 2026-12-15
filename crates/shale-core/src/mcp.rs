@@ -270,6 +270,22 @@ pub struct ToolCallRecord {
     pub output: Option<ToolCallOutput>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Provider-specific opaque replay metadata (e.g., Anthropic `thinking_blocks`,
+    /// Gemini `thoughtSignature`) persisted so multi-turn replay preserves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<Value>,
+    /// Zero-based tool-loop round index within the assistant turn that emitted
+    /// this tool call. `None` for legacy single-round rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_index: Option<u32>,
+    /// UTF-8 byte start offset in [`Message::content`](crate::tree::Message::content)
+    /// for the assistant text emitted during this tool-call round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_content_start: Option<usize>,
+    /// UTF-8 byte end offset in [`Message::content`](crate::tree::Message::content)
+    /// for the assistant text emitted during this tool-call round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_content_end: Option<usize>,
 }
 
 impl ToolCallRecord {
@@ -290,6 +306,10 @@ impl ToolCallRecord {
             output: None,
             started_at: Utc::now(),
             finished_at: None,
+            provider_state: None,
+            round_index: None,
+            round_content_start: None,
+            round_content_end: None,
         }
     }
 

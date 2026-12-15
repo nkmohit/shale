@@ -16,12 +16,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
-    anthropic_max_output, anthropic_model,
+    anthropic_max_output, anthropic_model, anthropic_supports_thinking,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema,
-    parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -144,7 +144,7 @@ impl AnthropicProvider {
         &self,
         req: &ChatRequest,
         opts: RequestOptions,
-    ) -> Result<Value, ProviderError> {
+    ) -> Result<BuiltRequestBody, ProviderError> {
         let caps = anthropic_capabilities(&req.model);
         let model_max = anthropic_max_output(&req.model);
         let mut max_tokens = req
@@ -210,7 +210,8 @@ impl AnthropicProvider {
             body.insert("system".into(), Value::String(sys));
         }
 
-        body.insert("messages".into(), Value::Array(serialize_messages(req)?));
+        let serialized = serialize_messages(req, opts)?;
+        body.insert("messages".into(), Value::Array(serialized.messages));
 
         let thinking_active = thinking_payload.is_some();
         if let Some(thinking) = thinking_payload {
@@ -249,7 +250,11 @@ impl AnthropicProvider {
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        Ok(Value::Object(body))
+        Ok(BuiltRequestBody {
+            body: Value::Object(body),
+            sent_prior_turn_thinking: serialized.sent_prior_turn_thinking,
+            sent_any_thinking: serialized.sent_any_thinking,
+        })
     }
 }
 
@@ -261,6 +266,18 @@ const fn anthropic_effort_str(effort: shale_core::provider::ReasoningEffort) -> 
     }
 }
 
+struct BuiltRequestBody {
+    body: Value,
+    sent_prior_turn_thinking: bool,
+    sent_any_thinking: bool,
+}
+
+struct SerializedMessages {
+    messages: Vec<Value>,
+    sent_prior_turn_thinking: bool,
+    sent_any_thinking: bool,
+}
+
 #[derive(Clone, Copy)]
 struct RequestOptions {
     allow_temperature: bool,
@@ -268,6 +285,8 @@ struct RequestOptions {
     allow_thinking: bool,
     allow_thinking_display: bool,
     allow_output_config: bool,
+    allow_prior_turn_thinking: bool,
+    allow_thinking_blocks: bool,
 }
 
 impl Default for RequestOptions {
@@ -278,12 +297,34 @@ impl Default for RequestOptions {
             allow_thinking: true,
             allow_thinking_display: true,
             allow_output_config: true,
+            allow_prior_turn_thinking: true,
+            allow_thinking_blocks: true,
         }
     }
 }
 
+/// Returns `true` when an Anthropic HTTP 400 error message indicates a rejected
+/// replayed `thinking` / `redacted_thinking` block (for example, a signature or
+/// prefix-binding mismatch after `system` or `tools` changed between turns).
+fn is_thinking_block_replay_error(lower: &str) -> bool {
+    let mentions_thinking = lower.contains("thinking") || lower.contains("redacted_thinking");
+    if !mentions_thinking {
+        return false;
+    }
+    lower.contains("signature")
+        || lower.contains("bound to")
+        || lower.contains("prefix")
+        || lower.contains("cannot be modified")
+        || lower.contains("modified")
+        || lower.contains("thinking block")
+        || lower.contains("redacted_thinking")
+}
+
 /// Converts conversation history into Anthropic's strict alternating user/assistant messages.
-fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+fn serialize_messages(
+    req: &ChatRequest,
+    opts: RequestOptions,
+) -> Result<SerializedMessages, ProviderError> {
     struct Turn {
         role: &'static str,
         blocks: Vec<Value>,
@@ -303,7 +344,12 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         turns.push(Turn { role, blocks });
     };
 
-    for msg in &req.messages {
+    let last_user_idx = req.messages.iter().rposition(|m| m.role == Role::User);
+    let model_supports_thinking = anthropic_supports_thinking(&req.model);
+    let mut sent_prior_turn_thinking = false;
+    let mut sent_any_thinking = false;
+
+    for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
             Role::System | Role::Tool => {}
             Role::User => {
@@ -317,69 +363,91 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if turns.is_empty() || !assistant_has_payload(msg) {
                     continue;
                 }
-                let mut blocks = Vec::new();
-                // Replay the leading thinking block(s) before any text/tool_use block so
-                // extended-thinking assistant turns always begin with thinking, while
-                // preserving interleaved thinking blocks attached to subsequent tool_use calls.
-                let first_thinking_emitted = if let Some(first_tc) = msg.tool_calls.first() {
-                    let cid = call_id(first_tc);
-                    if let Some(arr) = req
-                        .replay_state
-                        .get(&cid)
+                let is_prior_turn = last_user_idx.is_some_and(|u| msg_idx < u);
+                let allow_thinking_for_msg = model_supports_thinking
+                    && opts.allow_thinking_blocks
+                    && (!is_prior_turn || opts.allow_prior_turn_thinking);
+
+                for round in assistant_replay_rounds(msg) {
+                    let mut blocks = Vec::new();
+                    // Replay the leading thinking block(s) before any text/tool_use block so
+                    // extended-thinking assistant turns always begin with thinking, while
+                    // preserving interleaved thinking blocks attached to subsequent tool_use calls.
+                    let first_thinking_emitted = if allow_thinking_for_msg
+                        && let Some(first_tc) = round.tool_calls.first()
+                        && let Some(arr) = tool_replay_state(
+                            &req.replay_state,
+                            msg,
+                            first_tc,
+                            ProviderKind::Anthropic,
+                            &req.model,
+                        )
                         .and_then(|s| s.get("thinking_blocks"))
                         .and_then(Value::as_array)
                         && !arr.is_empty()
                     {
                         blocks.extend(arr.iter().cloned());
+                        sent_any_thinking = true;
+                        if is_prior_turn {
+                            sent_prior_turn_thinking = true;
+                        }
                         true
                     } else {
                         false
+                    };
+                    if !round.text.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": round.text }));
                     }
-                } else {
-                    false
-                };
-                if !msg.content.trim().is_empty() {
-                    blocks.push(json!({ "type": "text", "text": msg.content }));
-                }
-                for (idx, tc) in msg.tool_calls.iter().enumerate() {
-                    let cid = call_id(tc);
-                    if (idx > 0 || !first_thinking_emitted)
-                        && let Some(arr) = req
-                            .replay_state
-                            .get(&cid)
+                    for (idx, tc) in round.tool_calls.iter().enumerate() {
+                        let cid = call_id(tc);
+                        if allow_thinking_for_msg
+                            && (idx > 0 || !first_thinking_emitted)
+                            && let Some(arr) = tool_replay_state(
+                                &req.replay_state,
+                                msg,
+                                tc,
+                                ProviderKind::Anthropic,
+                                &req.model,
+                            )
                             .and_then(|s| s.get("thinking_blocks"))
                             .and_then(Value::as_array)
-                    {
-                        blocks.extend(arr.iter().cloned());
+                            && !arr.is_empty()
+                        {
+                            blocks.extend(arr.iter().cloned());
+                            sent_any_thinking = true;
+                            if is_prior_turn {
+                                sent_prior_turn_thinking = true;
+                            }
+                        }
+                        let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": cid,
+                            "name": wire_name,
+                            "input": args_object(&tc.arguments),
+                        }));
                     }
-                    let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": cid,
-                        "name": wire_name,
-                        "input": args_object(&tc.arguments),
-                    }));
-                }
-                if blocks.is_empty() {
-                    continue;
-                }
-                push_turn(&mut turns, "assistant", blocks);
+                    if blocks.is_empty() {
+                        continue;
+                    }
+                    push_turn(&mut turns, "assistant", blocks);
 
-                if !msg.tool_calls.is_empty() {
-                    let result_blocks: Vec<Value> = msg
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            let (content, is_error) = tool_result(tc);
-                            json!({
-                                "type": "tool_result",
-                                "tool_use_id": call_id(tc),
-                                "content": content,
-                                "is_error": is_error,
+                    if !round.tool_calls.is_empty() {
+                        let result_blocks: Vec<Value> = round
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let (content, is_error) = tool_result(tc);
+                                json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id(tc),
+                                    "content": content,
+                                    "is_error": is_error,
+                                })
                             })
-                        })
-                        .collect();
-                    push_turn(&mut turns, "user", result_blocks);
+                            .collect();
+                        push_turn(&mut turns, "user", result_blocks);
+                    }
                 }
             }
         }
@@ -392,7 +460,7 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         });
     }
 
-    Ok(turns
+    let messages = turns
         .into_iter()
         .map(|t| {
             // Keep tool_result blocks first within any merged user message.
@@ -411,7 +479,13 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 "content": blocks,
             })
         })
-        .collect())
+        .collect();
+
+    Ok(SerializedMessages {
+        messages,
+        sent_prior_turn_thinking,
+        sent_any_thinking,
+    })
 }
 
 /// Non-empty marker emitted when a user message has no text or inlineable attachments,
@@ -542,22 +616,23 @@ impl LlmProvider for AnthropicProvider {
 
         let mut opts = RequestOptions::default();
         let resp = loop {
-            let body = self.build_request_body(&req, opts)?;
-            let sent_thinking = body.get("thinking").is_some();
-            let sent_display = body
+            let built = self.build_request_body(&req, opts)?;
+            let sent_thinking = built.body.get("thinking").is_some();
+            let sent_display = built
+                .body
                 .get("thinking")
                 .and_then(|t| t.get("display"))
                 .is_some();
-            let sent_output_config = body.get("output_config").is_some();
-            let sent_temp = body.get("temperature").is_some();
-            let sent_top_p = body.get("top_p").is_some();
+            let sent_output_config = built.body.get("output_config").is_some();
+            let sent_temp = built.body.get("temperature").is_some();
+            let sent_top_p = built.body.get("top_p").is_some();
 
             match send_request(
                 || {
                     self.stream_client
                         .post(&url)
                         .headers(headers.clone())
-                        .json(&body)
+                        .json(&built.body)
                 },
                 &ctx,
                 &cancel,
@@ -575,6 +650,11 @@ impl LlmProvider for AnthropicProvider {
                     // flag changes.
                     let lower = message.to_ascii_lowercase();
                     let mut changed = false;
+                    let is_block_replay_err = is_thinking_block_replay_error(&lower);
+
+                    // If Anthropic rejects replayed thinking blocks (e.g. prefix/signature
+                    // mismatch after system prompt or MCP tool changes between turns), strip
+                    // prior-turn thinking blocks first while preserving active-turn thinking.
                     if sent_display && opts.allow_thinking_display && lower.contains("display") {
                         opts.allow_thinking_display = false;
                         changed = true;
@@ -584,6 +664,18 @@ impl LlmProvider for AnthropicProvider {
                     {
                         opts.allow_output_config = false;
                         changed = true;
+                    } else if is_block_replay_err
+                        && built.sent_prior_turn_thinking
+                        && opts.allow_prior_turn_thinking
+                    {
+                        opts.allow_prior_turn_thinking = false;
+                        changed = true;
+                    } else if is_block_replay_err
+                        && built.sent_any_thinking
+                        && opts.allow_thinking_blocks
+                    {
+                        opts.allow_thinking_blocks = false;
+                        changed = true;
                     } else if sent_thinking
                         && opts.allow_thinking
                         && (lower.contains("thinking")
@@ -591,6 +683,18 @@ impl LlmProvider for AnthropicProvider {
                             || lower.contains("adaptive"))
                     {
                         opts.allow_thinking = false;
+                        changed = true;
+                    } else if lower.contains("thinking")
+                        && built.sent_prior_turn_thinking
+                        && opts.allow_prior_turn_thinking
+                    {
+                        opts.allow_prior_turn_thinking = false;
+                        changed = true;
+                    } else if lower.contains("thinking")
+                        && built.sent_any_thinking
+                        && opts.allow_thinking_blocks
+                    {
+                        opts.allow_thinking_blocks = false;
                         changed = true;
                     }
                     let mentions_temp = lower.contains("temperature");

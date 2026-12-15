@@ -25,9 +25,9 @@ use crate::catalog::{
     local_model, openai_meta,
 };
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload, attachment_text,
-    call_id, inline_image, next_synthetic_call_id, object_schema, parse_tool_arguments,
-    system_text, tool_result,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
+    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -315,50 +315,54 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if !assistant_has_payload(msg) {
                     continue;
                 }
-                if msg.tool_calls.is_empty() {
-                    out.push(json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    }));
-                } else {
-                    let calls: Vec<Value> = msg
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                            let args_str = match &tc.arguments {
-                                Value::String(s) => s.clone(),
-                                other => {
-                                    serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned())
-                                }
-                            };
-                            json!({
-                                "id": call_id(tc),
-                                "type": "function",
-                                "function": {
-                                    "name": wire_name,
-                                    "arguments": args_str,
-                                }
-                            })
-                        })
-                        .collect();
-                    let content_val = if msg.content.is_empty() {
-                        Value::Null
+                for round in assistant_replay_rounds(msg) {
+                    if round.tool_calls.is_empty() {
+                        if !round.text.trim().is_empty() {
+                            out.push(json!({
+                                "role": "assistant",
+                                "content": round.text,
+                            }));
+                        }
                     } else {
-                        Value::String(msg.content.clone())
-                    };
-                    out.push(json!({
-                        "role": "assistant",
-                        "content": content_val,
-                        "tool_calls": calls,
-                    }));
-                    for tc in &msg.tool_calls {
-                        let (result_text, _is_err) = tool_result(tc);
+                        let calls: Vec<Value> = round
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let wire_name =
+                                    req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                                let args_str = match &tc.arguments {
+                                    Value::String(s) => s.clone(),
+                                    other => serde_json::to_string(other)
+                                        .unwrap_or_else(|_| "{}".to_owned()),
+                                };
+                                json!({
+                                    "id": call_id(tc),
+                                    "type": "function",
+                                    "function": {
+                                        "name": wire_name,
+                                        "arguments": args_str,
+                                    }
+                                })
+                            })
+                            .collect();
+                        let content_val = if round.text.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(round.text.to_owned())
+                        };
                         out.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id(tc),
-                            "content": result_text,
+                            "role": "assistant",
+                            "content": content_val,
+                            "tool_calls": calls,
                         }));
+                        for tc in round.tool_calls {
+                            let (result_text, _is_err) = tool_result(tc);
+                            out.push(json!({
+                                "role": "tool",
+                                "tool_call_id": call_id(tc),
+                                "content": result_text,
+                            }));
+                        }
                     }
                 }
             }

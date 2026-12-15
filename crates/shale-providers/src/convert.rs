@@ -1,5 +1,6 @@
 //! Shared history-conversion helpers used by every provider serializer.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,7 +8,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
-use shale_core::provider::ModelParams;
+use shale_core::provider::{ModelParams, ProviderKind};
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
 use crate::error::ProviderError;
@@ -366,6 +367,130 @@ pub(crate) fn system_text(params: &ModelParams, messages: &[Message]) -> Option<
 /// Whether an assistant message should be replayed (has content or tool calls).
 pub(crate) fn assistant_has_payload(m: &Message) -> bool {
     !m.content.trim().is_empty() || !m.tool_calls.is_empty()
+}
+
+/// One chronological assistant round extracted from a persisted [`Message`].
+///
+/// Multi-round tool turns are stored on a single assistant `Message` with
+/// per-round metadata on each [`ToolCallRecord`]. Providers replay each
+/// `AssistantReplayRound` in order (assistant text + tool calls -> tool results)
+/// followed by any trailing text-only final round.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AssistantReplayRound<'a> {
+    pub text: &'a str,
+    pub tool_calls: &'a [ToolCallRecord],
+}
+
+/// Splits an assistant [`Message`] into chronological replay rounds.
+///
+/// Legacy rows whose tool calls lack `round_index` metadata fall back to a
+/// single round containing `msg.content` and all `msg.tool_calls`, preserving
+/// backward compatibility with existing SQLite history.
+pub(crate) fn assistant_replay_rounds(msg: &Message) -> Vec<AssistantReplayRound<'_>> {
+    if msg.tool_calls.is_empty() {
+        return if msg.content.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![AssistantReplayRound {
+                text: msg.content.as_str(),
+                tool_calls: &[],
+            }]
+        };
+    }
+
+    let has_round_metadata = msg.tool_calls.iter().any(|tc| tc.round_index.is_some());
+    if !has_round_metadata {
+        return vec![AssistantReplayRound {
+            text: msg.content.as_str(),
+            tool_calls: &msg.tool_calls,
+        }];
+    }
+
+    let mut rounds: Vec<AssistantReplayRound<'_>> = Vec::new();
+    let mut idx = 0usize;
+    let mut last_content_end: Option<usize> = None;
+
+    while idx < msg.tool_calls.len() {
+        let group_round = msg.tool_calls[idx].round_index;
+        let start_idx = idx;
+        while idx < msg.tool_calls.len() && msg.tool_calls[idx].round_index == group_round {
+            idx += 1;
+        }
+        let slice = &msg.tool_calls[start_idx..idx];
+        let mut round_text = "";
+        if let Some((start, end)) = slice
+            .iter()
+            .find_map(|tc| Some((tc.round_content_start?, tc.round_content_end?)))
+            && start <= end
+            && let Some(s) = msg.content.get(start..end)
+        {
+            round_text = s;
+            last_content_end = Some(last_content_end.map_or(end, |prev| prev.max(end)));
+        }
+        rounds.push(AssistantReplayRound {
+            text: round_text,
+            tool_calls: slice,
+        });
+    }
+
+    let trailing = match last_content_end {
+        Some(end) => msg
+            .content
+            .get(end..)
+            .map(|t| t.strip_prefix("\n\n").unwrap_or(t)),
+        None => Some(msg.content.as_str()),
+    };
+    if let Some(tail) = trailing
+        && !tail.trim().is_empty()
+    {
+        rounds.push(AssistantReplayRound {
+            text: tail,
+            tool_calls: &[],
+        });
+    }
+
+    rounds
+}
+
+/// Returns `true` when `msg` was produced by the same `provider` and `model`
+/// as the active request, so persisted provider-specific replay metadata
+/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`) is compatible with
+/// the target endpoint.
+pub(crate) fn message_matches_provider_model(
+    msg: &Message,
+    provider: ProviderKind,
+    model: &str,
+) -> bool {
+    msg.provider_id == Some(provider)
+        && msg
+            .model_id
+            .as_deref()
+            .is_some_and(|m| bare_model(m) == bare_model(model))
+}
+
+/// Looks up provider-specific replay metadata (Anthropic `thinking_blocks`,
+/// Gemini `thoughtSignature`) for `tc`, preferring metadata persisted directly
+/// on the [`ToolCallRecord`] and falling back to `replay_state`.
+///
+/// Replay metadata is strictly gated on `msg` matching both `provider` and
+/// `model` so foreign or cross-model state (e.g., Claude 4.x thinking blocks
+/// sent to Claude 3.5, or Gemini `thoughtSignature` replayed across models or
+/// providers) is never emitted.
+pub(crate) fn tool_replay_state<'a>(
+    replay_state: &'a HashMap<String, Value>,
+    msg: &Message,
+    tc: &'a ToolCallRecord,
+    provider: ProviderKind,
+    model: &str,
+) -> Option<&'a Value> {
+    if !message_matches_provider_model(msg, provider, model) {
+        return None;
+    }
+    if let Some(state) = tc.provider_state.as_ref() {
+        return Some(state);
+    }
+    let cid = call_id(tc);
+    replay_state.get(&cid)
 }
 
 /// Normalizes a model id by stripping a vendor prefix (`openai/gpt-4o` → `gpt-4o`) and lowercasing.

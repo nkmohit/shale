@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::{gemini_fallback_catalog, gemini_supports_thinking};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
-    assistant_has_payload, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, system_text, tool_result,
+    assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
+    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -304,90 +304,101 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if !assistant_has_payload(msg) {
                     continue;
                 }
-                let has_any_sig = msg.tool_calls.iter().any(|tc| {
-                    let cid = call_id(tc);
-                    req.replay_state
-                        .get(&cid)
+                for round in assistant_replay_rounds(msg) {
+                    let has_any_sig = round.tool_calls.iter().any(|tc| {
+                        tool_replay_state(
+                            &req.replay_state,
+                            msg,
+                            tc,
+                            ProviderKind::Google,
+                            &req.model,
+                        )
                         .and_then(|s| s.get("thoughtSignature"))
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty())
-                });
+                    });
 
-                // Gemini 3 rejects replayed functionCall turns that lack a thoughtSignature.
-                // Keep any assistant prose in its `"model"` turn and isolate untrusted
-                // tool outputs in a `"user"` turn with explicit XML-escaped boundaries
-                // and a non-instruction marker so tool output cannot hijack the prompt.
-                if !msg.tool_calls.is_empty() && requires_sig && !has_any_sig {
-                    if !msg.content.trim().is_empty() {
-                        push_turn(&mut turns, "model", vec![json!({ "text": msg.content })]);
+                    // Gemini 3 rejects replayed functionCall turns that lack a thoughtSignature.
+                    // Keep any assistant prose in its `"model"` turn and isolate untrusted
+                    // tool outputs in a `"user"` turn with explicit XML-escaped boundaries
+                    // and a non-instruction marker so tool output cannot hijack the prompt.
+                    if !round.tool_calls.is_empty() && requires_sig && !has_any_sig {
+                        if !round.text.trim().is_empty() {
+                            push_turn(&mut turns, "model", vec![json!({ "text": round.text })]);
+                        }
+                        let mut block = String::from(FALLBACK_TOOL_RESULT_PREAMBLE);
+                        for tc in round.tool_calls {
+                            let (res, is_error) = tool_result(tc);
+                            let cid = call_id(tc);
+                            block.push('\n');
+                            block.push_str(&format_fallback_tool_result(
+                                &tc.tool_name,
+                                &cid,
+                                &res,
+                                is_error,
+                            ));
+                        }
+                        push_turn(&mut turns, "user", vec![json!({ "text": block })]);
+                        continue;
                     }
-                    let mut block = String::from(FALLBACK_TOOL_RESULT_PREAMBLE);
-                    for tc in &msg.tool_calls {
-                        let (res, is_error) = tool_result(tc);
+
+                    let mut model_parts = Vec::new();
+                    if !round.text.trim().is_empty() {
+                        model_parts.push(json!({ "text": round.text }));
+                    }
+                    for tc in round.tool_calls {
+                        let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
                         let cid = call_id(tc);
-                        block.push('\n');
-                        block.push_str(&format_fallback_tool_result(
-                            &tc.tool_name,
-                            &cid,
-                            &res,
-                            is_error,
-                        ));
-                    }
-                    push_turn(&mut turns, "user", vec![json!({ "text": block })]);
-                    continue;
-                }
-
-                let mut model_parts = Vec::new();
-                if !msg.content.trim().is_empty() {
-                    model_parts.push(json!({ "text": msg.content }));
-                }
-                for tc in &msg.tool_calls {
-                    let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                    let cid = call_id(tc);
-                    let mut fc = Map::new();
-                    fc.insert("name".into(), Value::String(wire_name));
-                    fc.insert("args".into(), args_object(&tc.arguments));
-                    if !cid.starts_with(SYNTHETIC_CALL_PREFIX) {
-                        fc.insert("id".into(), Value::String(cid.clone()));
-                    }
-                    let mut part = Map::new();
-                    part.insert("functionCall".into(), Value::Object(fc));
-                    if let Some(sig) = req
-                        .replay_state
-                        .get(&cid)
+                        let mut fc = Map::new();
+                        fc.insert("name".into(), Value::String(wire_name));
+                        fc.insert("args".into(), args_object(&tc.arguments));
+                        if !cid.starts_with(SYNTHETIC_CALL_PREFIX) {
+                            fc.insert("id".into(), Value::String(cid));
+                        }
+                        let mut part = Map::new();
+                        part.insert("functionCall".into(), Value::Object(fc));
+                        if let Some(sig) = tool_replay_state(
+                            &req.replay_state,
+                            msg,
+                            tc,
+                            ProviderKind::Google,
+                            &req.model,
+                        )
                         .and_then(|s| s.get("thoughtSignature"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                    {
-                        part.insert("thoughtSignature".into(), Value::String(sig.to_owned()));
+                        {
+                            part.insert("thoughtSignature".into(), Value::String(sig.to_owned()));
+                        }
+                        model_parts.push(Value::Object(part));
                     }
-                    model_parts.push(Value::Object(part));
-                }
-                push_turn(&mut turns, "model", model_parts);
+                    push_turn(&mut turns, "model", model_parts);
 
-                if !msg.tool_calls.is_empty() {
-                    let response_parts: Vec<Value> = msg
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                            let cid = call_id(tc);
-                            let (text, is_error) = tool_result(tc);
-                            let response_obj = if is_error {
-                                json!({ "error": text })
-                            } else {
-                                json!({ "output": text })
-                            };
-                            let mut fr = Map::new();
-                            fr.insert("name".into(), Value::String(wire_name));
-                            fr.insert("response".into(), response_obj);
-                            if !cid.starts_with(SYNTHETIC_CALL_PREFIX) {
-                                fr.insert("id".into(), Value::String(cid));
-                            }
-                            json!({ "functionResponse": Value::Object(fr) })
-                        })
-                        .collect();
-                    push_turn(&mut turns, "user", response_parts);
+                    if !round.tool_calls.is_empty() {
+                        let response_parts: Vec<Value> = round
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let wire_name =
+                                    req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                                let cid = call_id(tc);
+                                let (text, is_error) = tool_result(tc);
+                                let response_obj = if is_error {
+                                    json!({ "error": text })
+                                } else {
+                                    json!({ "output": text })
+                                };
+                                let mut fr = Map::new();
+                                fr.insert("name".into(), Value::String(wire_name));
+                                fr.insert("response".into(), response_obj);
+                                if !cid.starts_with(SYNTHETIC_CALL_PREFIX) {
+                                    fr.insert("id".into(), Value::String(cid));
+                                }
+                                json!({ "functionResponse": Value::Object(fr) })
+                            })
+                            .collect();
+                        push_turn(&mut turns, "user", response_parts);
+                    }
                 }
             }
         }
