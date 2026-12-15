@@ -199,8 +199,9 @@ mod process_group_regression {
     use std::time::Duration;
 
     use shale_mcp::stdio::{SHUTDOWN_GRACE, SHUTDOWN_TERM_GRACE, StdioTransport};
-    use shale_mcp::{Transport, TransportEvent};
-    use tokio::sync::mpsc;
+    use shale_mcp::{
+        TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, transport_event_channel,
+    };
 
     use crate::support::eventually;
 
@@ -249,7 +250,7 @@ mod process_group_regression {
         // Wrapper shell spawns a sleeping grandchild (inheriting stdout, just
         // like `npx` -> `node`) and waits on it.
         let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -298,7 +299,7 @@ mod process_group_regression {
              echo ready > '{ready_path}'\n\
              while :; do sleep 1; done"
         );
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -331,7 +332,7 @@ mod process_group_regression {
              sh -c \"trap '' TERM; echo \\$\\$ > '{gc_pid_path}'; exec sleep 60\" &\n\
              wait"
         );
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -371,7 +372,7 @@ mod process_group_regression {
         let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
 
         let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
@@ -396,7 +397,7 @@ mod process_group_regression {
         let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
 
         let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport =
             StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
 
