@@ -1065,28 +1065,69 @@ impl ShaleRootView {
             "Add MCP Server"
         };
         let secrets_label = match transport_mode {
-            McpFormTransport::Stdio => "Environment Variables (Keychain Secrets)",
-            McpFormTransport::Http => "HTTP Headers (Keychain Secrets)",
+            McpFormTransport::Stdio => "Environment Variables (Masked Secrets)",
+            McpFormTransport::Http => "HTTP Headers (Masked Secrets)",
+        };
+        let add_secret_label = match transport_mode {
+            McpFormTransport::Stdio => "Add variable",
+            McpFormTransport::Http => "Add header",
         };
         let secrets_help = if is_editing {
-            match transport_mode {
-                McpFormTransport::Stdio => {
-                    "One KEY=VALUE per line. Leave a value blank (KEY=) to keep its existing keychain secret; remove a line to delete it."
-                }
-                McpFormTransport::Http => {
-                    "One Header: Value per line. Leave a value blank (Header:) to keep its existing keychain secret; remove a line to delete it."
-                }
-            }
+            "Values are masked and never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
         } else {
-            match transport_mode {
-                McpFormTransport::Stdio => {
-                    "One KEY=VALUE per line. Values are stored exclusively in the OS keychain and never written to SQLite."
-                }
-                McpFormTransport::Http => {
-                    "One Header: Value per line (e.g. Authorization: Bearer ...). Values are stored exclusively in the OS keychain."
-                }
-            }
+            "Values are masked and stored in the OS keychain (or session memory if keychain is unavailable); never written to SQLite."
         };
+
+        let mut secret_rows_col = v_flex()
+            .id("settings-mcp-secrets-list")
+            .test_support()
+            .w_full()
+            .gap(px(6.));
+        for (idx, row) in self.mcp_secret_rows.iter().enumerate() {
+            let key_aria = match transport_mode {
+                McpFormTransport::Stdio => format!("MCP environment variable key {idx}"),
+                McpFormTransport::Http => format!("MCP HTTP header name {idx}"),
+            };
+            let val_aria = match transport_mode {
+                McpFormTransport::Stdio => format!("MCP environment variable secret value {idx}"),
+                McpFormTransport::Http => format!("MCP HTTP header secret value {idx}"),
+            };
+            secret_rows_col = secret_rows_col.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        div().w(px(180.)).child(
+                            Input::new(&row.key_input)
+                                .id(SharedString::from(format!("settings-mcp-secret-key-{idx}")))
+                                .small()
+                                .aria_label(key_aria),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.value_input)
+                                .id(SharedString::from(format!("settings-mcp-secret-val-{idx}")))
+                                .small()
+                                .mask_toggle()
+                                .aria_label(val_aria),
+                        ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "settings-mcp-secret-remove-{idx}"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Remove secret")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_mcp_secret_row(idx, cx);
+                        })),
+                    ),
+            );
+        }
 
         let stdio_btn = {
             let b = Button::new("settings-mcp-transport-stdio")
@@ -1204,15 +1245,31 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .w_full()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.muted_foreground)
-                            .child(secrets_label),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.muted_foreground)
+                                    .child(secrets_label),
+                            )
+                            .child(
+                                Button::new("settings-mcp-secret-add-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label(add_secret_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_mcp_secret_row(window, cx);
+                                    })),
+                            ),
                     )
-                    .child(Textarea::new(&self.new_mcp_secrets_input).aria_label(secrets_label))
+                    .child(secret_rows_col)
                     .child(
                         div()
                             .text_size(px(11.))
@@ -1370,6 +1427,12 @@ impl ShaleRootView {
                     ),
             )
             .when_some(last_ext, |this, (app, mcp_n, prov_n)| {
+                let mcp_word = if mcp_n == 1 {
+                    "MCP server"
+                } else {
+                    "MCP servers"
+                };
+                let prov_word = if prov_n == 1 { "provider" } else { "providers" };
                 this.child(
                     div()
                         .id("settings-mcp-import-summary")
@@ -1385,7 +1448,7 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .text_color(p.success)
                         .child(format!(
-                            "{app}: imported {mcp_n} MCP servers & {prov_n} providers"
+                            "{app}: imported {mcp_n} {mcp_word} & {prov_n} {prov_word}"
                         )),
                 )
             });
