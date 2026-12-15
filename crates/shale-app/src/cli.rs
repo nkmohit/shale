@@ -426,6 +426,16 @@ pub fn adjust_event_for_secret_status(
     }
 }
 
+/// Builds a [`CoreEvent::SecretStoreStatusChanged`] event from a resolved
+/// [`SecretBackendStatus`] so the UI reflects volatile session-only storage honestly.
+#[must_use]
+pub fn secret_store_status_event(status: &SecretBackendStatus) -> CoreEvent {
+    CoreEvent::SecretStoreStatusChanged {
+        volatile: status.is_volatile(),
+        reason: status.fallback_reason().map(str::to_owned),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

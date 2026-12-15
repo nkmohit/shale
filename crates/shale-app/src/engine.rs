@@ -1669,6 +1669,7 @@ async fn bootstrap(state: &Arc<EngineState>) {
         let detect_state = Arc::clone(state);
         tokio::spawn(async move {
             let report = detect_local_servers().await;
+            let mut online_runtimes = Vec::new();
             for probe in report.online_servers() {
                 tracing::info!(
                     provider = %probe.kind,
@@ -1684,7 +1685,24 @@ async fn bootstrap(state: &Arc<EngineState>) {
                     provider: probe.kind,
                     models: probe.models.clone(),
                 });
+                let (preset_id, display_name) = match probe.kind {
+                    ProviderKind::Ollama => ("ollama", "Ollama"),
+                    ProviderKind::LmStudio => ("lm-studio", "LM Studio"),
+                    other => ("local", other.display_name()),
+                };
+                online_runtimes.push(DiscoveredRuntimeSummary {
+                    preset_id: preset_id.to_owned(),
+                    display_name: display_name.to_owned(),
+                    kind: probe.kind,
+                    base_url: probe.base_url.clone(),
+                    online: probe.online,
+                    models: probe.models.clone(),
+                    detected_server: Some(display_name.to_owned()),
+                });
             }
+            detect_state.emit(CoreEvent::LocalRuntimesDiscovered {
+                runtimes: online_runtimes,
+            });
         });
     }
 }

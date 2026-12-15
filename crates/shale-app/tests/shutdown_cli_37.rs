@@ -243,6 +243,22 @@ fn volatile_secret_backend_rewrites_api_key_saved_toast_to_session_only_warning(
         adjust_event_for_secret_status(unrelated.clone(), Some(&volatile_status)),
         unrelated
     );
+
+    // secret_store_status_event communicates volatile vs keychain status directly to the UI.
+    assert_eq!(
+        shale_app::cli::secret_store_status_event(&volatile_status),
+        CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("headless linux".to_owned()),
+        }
+    );
+    assert_eq!(
+        shale_app::cli::secret_store_status_event(&SecretBackendStatus::Keychain),
+        CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        }
+    );
 }
 
 #[test]

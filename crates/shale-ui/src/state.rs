@@ -434,6 +434,7 @@ pub struct ShaleUiState {
     pub notifications: Vec<ToastMessage>,
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
+    pub secret_store_volatile: bool,
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
 }
@@ -531,6 +532,7 @@ impl Default for ShaleUiState {
             notifications: Vec::new(),
             standalone_quick_ask: false,
             local_ollama_detected: false,
+            secret_store_volatile: false,
             pending_send: None,
             next_toast_id: 1,
         }
@@ -948,9 +950,6 @@ impl ShaleUiState {
                 provider,
                 models,
             } => {
-                if provider == ProviderKind::Ollama {
-                    self.local_ollama_detected = !models.is_empty();
-                }
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
                 }
@@ -1095,12 +1094,9 @@ impl ShaleUiState {
             }
             CoreEvent::LocalRuntimesDiscovered { runtimes } => {
                 self.local_discovery_in_progress = false;
-                if runtimes
+                self.local_ollama_detected = runtimes
                     .iter()
-                    .any(|r| r.online && r.kind == ProviderKind::Ollama)
-                {
-                    self.local_ollama_detected = true;
-                }
+                    .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
             }
             CoreEvent::ExternalConfigImported {
@@ -1126,6 +1122,9 @@ impl ShaleUiState {
                         self.custom_themes.push(theme);
                     }
                 }
+            }
+            CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+                self.secret_store_volatile = volatile;
             }
             CoreEvent::Notification {
                 level,
@@ -1433,6 +1432,75 @@ impl ShaleUiState {
             .iter()
             .filter(|m| m.provider_kind == cfg.kind)
             .count()
+    }
+
+    /// Returns `true` when a local inference runtime of `kind` was confirmed online by a real probe.
+    #[must_use]
+    pub fn is_local_provider_online(&self, kind: ProviderKind) -> bool {
+        if !kind.is_local() {
+            return false;
+        }
+        if self
+            .discovered_runtimes
+            .iter()
+            .any(|r| r.online && r.kind == kind)
+        {
+            return true;
+        }
+        kind == ProviderKind::Ollama && self.local_ollama_detected
+    }
+
+    /// Returns the number of live-probed models for a local provider, or `0` when offline
+    /// (never counting static fallback catalog entries as detected local models).
+    #[must_use]
+    pub fn local_provider_model_count(&self, cfg: &ProviderConfig) -> usize {
+        if !self.is_local_provider_online(cfg.kind) {
+            return 0;
+        }
+        if let Some(rt) = self
+            .discovered_runtimes
+            .iter()
+            .find(|r| r.online && r.kind == cfg.kind)
+        {
+            return rt.models.len();
+        }
+        self.provider_model_count(cfg)
+    }
+
+    /// Formats the status badge text shown on a provider card in Settings → Providers.
+    #[must_use]
+    pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
+        if cfg.kind.is_local() {
+            if self.is_local_provider_online(cfg.kind) {
+                let live_count = self.local_provider_model_count(cfg);
+                format!("Local · {}", format_model_count(live_count))
+            } else {
+                "Local · Not detected".to_owned()
+            }
+        } else if self.is_provider_configured(cfg) {
+            let storage_label = if self.secret_store_volatile {
+                "Session only"
+            } else {
+                "Keychain"
+            };
+            format!(
+                "{storage_label} · {}",
+                format_model_count(self.provider_model_count(cfg))
+            )
+        } else {
+            "Not configured".to_owned()
+        }
+    }
+}
+
+/// Formats a model count with grammatically exact singular/plural wording
+/// (`"1 model"` vs `"0 models"`, `"2 models"`).
+#[must_use]
+pub fn format_model_count(count: usize) -> String {
+    if count == 1 {
+        "1 model".to_owned()
+    } else {
+        format!("{count} models")
     }
 }
 
@@ -2461,4 +2529,168 @@ flowchart LR
     state.active_tree = Some(tree);
     state.composer_attachments.clear();
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_model(id: &str, provider_kind: ProviderKind) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            display_name: id.into(),
+            provider_kind,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }
+    }
+
+    #[test]
+    fn format_model_count_uses_exact_singular_and_plural() {
+        assert_eq!(format_model_count(0), "0 models");
+        assert_eq!(format_model_count(1), "1 model");
+        assert_eq!(format_model_count(2), "2 models");
+        assert_eq!(format_model_count(4), "4 models");
+    }
+
+    #[test]
+    fn fallback_models_updated_never_marks_ollama_detected() {
+        let mut state = ShaleUiState::default();
+        let ollama_cfg = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Ollama)
+            .cloned()
+            .expect("default Ollama provider config");
+
+        assert!(!state.local_ollama_detected);
+        assert!(!state.is_local_provider_online(ProviderKind::Ollama));
+        assert_eq!(state.local_provider_model_count(&ollama_cfg), 0);
+        assert_eq!(
+            state.provider_status_badge(&ollama_cfg),
+            "Local · Not detected"
+        );
+
+        // Startup emits the static fallback catalog via ModelsUpdated; Ollama must remain offline.
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: None,
+            provider: ProviderKind::Ollama,
+            models: vec![sample_model("llama3.3:70b", ProviderKind::Ollama)],
+        });
+        assert!(!state.local_ollama_detected);
+        assert!(!state.is_local_provider_online(ProviderKind::Ollama));
+        assert_eq!(
+            state.provider_status_badge(&ollama_cfg),
+            "Local · Not detected"
+        );
+
+        // Real probe finding 1 online Ollama model marks it detected with singular "1 model".
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                online: true,
+                models: vec![sample_model("llama3.3:70b", ProviderKind::Ollama)],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+        assert!(state.local_ollama_detected);
+        assert!(state.is_local_provider_online(ProviderKind::Ollama));
+        assert_eq!(state.provider_status_badge(&ollama_cfg), "Local · 1 model");
+
+        // Probe finding 2 online models uses plural "2 models".
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                online: true,
+                models: vec![
+                    sample_model("llama3.3:70b", ProviderKind::Ollama),
+                    sample_model("qwen2.5-coder:32b", ProviderKind::Ollama),
+                ],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+        assert_eq!(state.provider_status_badge(&ollama_cfg), "Local · 2 models");
+
+        // Subsequent scan when Ollama stops resets detection back to offline.
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: Vec::new(),
+        });
+        assert!(!state.local_ollama_detected);
+        assert_eq!(
+            state.provider_status_badge(&ollama_cfg),
+            "Local · Not detected"
+        );
+    }
+
+    #[test]
+    fn volatile_secret_store_shows_session_only_badge_instead_of_keychain() {
+        let mut state = ShaleUiState::default();
+        let custom_id = ProviderId::new();
+        let custom_cfg = ProviderConfig {
+            id: custom_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            enabled: true,
+            keychain_account: "provider:groq".into(),
+        };
+        state.providers.push(custom_cfg.clone());
+        state.configured_provider_ids.push(custom_id);
+        state.models_by_provider_id.insert(
+            custom_id,
+            vec![
+                sample_model("m1", ProviderKind::OpenAiCompatible),
+                sample_model("m2", ProviderKind::OpenAiCompatible),
+                sample_model("m3", ProviderKind::OpenAiCompatible),
+                sample_model("m4", ProviderKind::OpenAiCompatible),
+            ],
+        );
+
+        // Default persistent keychain mode
+        assert_eq!(
+            state.provider_status_badge(&custom_cfg),
+            "Keychain · 4 models"
+        );
+
+        // Volatile memory fallback switches badge to "Session only"
+        let _ = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no secret service daemon".into()),
+        });
+        assert!(state.secret_store_volatile);
+        assert_eq!(
+            state.provider_status_badge(&custom_cfg),
+            "Session only · 4 models"
+        );
+
+        // Singular 1 model check in session-only mode
+        state.models_by_provider_id.insert(
+            custom_id,
+            vec![sample_model("m1", ProviderKind::OpenAiCompatible)],
+        );
+        assert_eq!(
+            state.provider_status_badge(&custom_cfg),
+            "Session only · 1 model"
+        );
+
+        // Restoring keychain mode switches back to "Keychain · 1 model"
+        let _ = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert_eq!(
+            state.provider_status_badge(&custom_cfg),
+            "Keychain · 1 model"
+        );
+    }
 }
