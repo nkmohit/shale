@@ -806,6 +806,8 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             response: "Amortized O(1) time.".into(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
         })
         .unwrap();
 
@@ -2319,6 +2321,8 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
+            usage: None,
+            latency: None,
         })
         .unwrap();
 
@@ -3785,13 +3789,24 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     .await;
     assert_eq!(cancel_status, MessageStatus::Cancelled);
 
-    // 3. Promoting the streamed Quick Ask answer persists it directly into a full conversation.
+    // 3. Promoting the streamed Quick Ask answer persists it directly into a full conversation,
+    //    preserving usage and latency metadata.
+    let expected_usage = shale_core::TokenUsage {
+        input_tokens: 18,
+        output_tokens: 42,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 0,
+    };
+    let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
     handle
         .send(AppCommand::PromoteQuickAsk {
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
+            usage: Some(expected_usage),
+            latency: Some(expected_latency),
         })
         .unwrap();
 
@@ -3805,6 +3820,14 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     assert_eq!(
         promoted.current_active_path()[1].status,
         MessageStatus::Complete
+    );
+    assert_eq!(
+        promoted.current_active_path()[1].usage.as_ref(),
+        Some(&expected_usage)
+    );
+    assert_eq!(
+        promoted.current_active_path()[1].latency,
+        Some(expected_latency)
     );
 
     drop(handle);

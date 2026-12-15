@@ -162,6 +162,8 @@ impl ShaleRootView {
                                             response: content.clone(),
                                             provider,
                                             model_id: model_id.clone(),
+                                            usage: None,
+                                            latency: None,
                                         });
                                         this.set_mode(AppMode::Chat, window, cx);
                                     })),
@@ -914,6 +916,8 @@ impl ShaleRootView {
                                                 response: col_content.clone(),
                                                 provider: col_provider,
                                                 model_id: col_model_id.clone(),
+                                                usage: None,
+                                                latency: None,
                                             });
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }

@@ -327,12 +327,14 @@ pub enum AppCommand {
     },
     /// Cancels the active in-place Quick Ask stream, if any.
     CancelQuickAsk { request_id: Option<u64> },
-    /// Promotes a Quick Ask exchange into a full persisted conversation.
+    /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
     PromoteQuickAsk {
         prompt: String,
         response: String,
         provider: ProviderKind,
         model_id: String,
+        usage: Option<TokenUsage>,
+        latency: Option<ResponseLatency>,
     },
     /// Executes an FTS5 full-text search across stored conversations.
     SearchConversations { query: String, limit: usize },

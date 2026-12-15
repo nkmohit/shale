@@ -124,6 +124,16 @@ pub struct ShaleRootView {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for ShaleRootView {
+    fn drop(&mut self) {
+        if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
+            let request_id = self.state.quick_ask.active_request_id.take();
+            self.state.quick_ask.is_streaming = false;
+            (self.on_command)(AppCommand::CancelQuickAsk { request_id });
+        }
+    }
+}
+
 impl ShaleRootView {
     /// Creates a new root view with default empty state and a no-op command sink.
     #[must_use]
@@ -402,7 +412,19 @@ impl ShaleRootView {
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.state.quick_ask.prompt = state.read(cx).value().to_string();
+                    let live = state.read(cx).value().to_string();
+                    this.state.quick_ask.prompt = live;
+                    if !this.state.quick_ask.is_streaming
+                        && this
+                            .state
+                            .quick_ask
+                            .answered_prompt
+                            .as_deref()
+                            .map(str::trim)
+                            != Some(this.state.quick_ask.prompt.trim())
+                    {
+                        this.state.quick_ask.clear_answer();
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, .. } => {
@@ -1772,10 +1794,9 @@ impl ShaleRootView {
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
+        self.state.quick_ask.clear_answer();
         self.state.quick_ask.prompt = prompt.clone();
-        self.state.quick_ask.response.clear();
-        self.state.quick_ask.error = None;
-        self.state.quick_ask.latency = None;
+        self.state.quick_ask.answered_prompt = Some(prompt.clone());
         self.state.quick_ask.is_streaming = true;
         self.state.quick_ask.active_request_id = Some(request_id);
 
@@ -1795,12 +1816,13 @@ impl ShaleRootView {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
+            self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
             self.emit_command(AppCommand::CancelQuickAsk { request_id });
             cx.notify();
         }
     }
 
-    /// Promotes Quick Ask into Chat mode (and triggers generation when response is empty) (#29).
+    /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
@@ -1811,11 +1833,31 @@ impl ShaleRootView {
         if prompt.trim().is_empty() {
             return;
         }
+        // Only promote the in-place answer when it cleanly completed for this exact prompt.
+        // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
+        let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
-        let response = self.state.quick_ask.response.clone();
+        let response = if can_promote_answer {
+            self.state.quick_ask.response.clone()
+        } else {
+            String::new()
+        };
+        let usage = if can_promote_answer {
+            self.state.quick_ask.usage
+        } else {
+            None
+        };
+        let latency = if can_promote_answer {
+            self.state.quick_ask.latency
+        } else {
+            None
+        };
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
+
+        // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new prompt.
+        self.state.quick_ask.clear_answer();
 
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
@@ -1840,6 +1882,8 @@ impl ShaleRootView {
                 response,
                 provider,
                 model_id,
+                usage,
+                latency,
             });
         }
 
@@ -1860,6 +1904,8 @@ impl ShaleRootView {
         } else {
             typed
         };
+        self.cancel_quick_ask(cx);
+        self.state.quick_ask.clear_answer();
         if !prompt.trim().is_empty() {
             self.state.quick_ask.prompt = prompt.clone();
             self.arena_composer_input.update(cx, |s, cx| {
@@ -1875,6 +1921,7 @@ impl ShaleRootView {
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_quick_ask(cx);
+        self.state.quick_ask.clear_answer();
         if self.state.standalone_quick_ask {
             window.remove_window();
             return;
@@ -2082,6 +2129,17 @@ impl ShaleRootView {
             let live = self.quick_ask_input.read(cx).value().to_string();
             if live != self.state.quick_ask.prompt {
                 self.state.quick_ask.prompt = live;
+                if !self.state.quick_ask.is_streaming
+                    && self
+                        .state
+                        .quick_ask
+                        .answered_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        != Some(self.state.quick_ask.prompt.trim())
+                {
+                    self.state.quick_ask.clear_answer();
+                }
             }
         }
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
@@ -2228,7 +2286,13 @@ impl ShaleRootView {
 
         if self.state.mode == AppMode::QuickAsk {
             match key {
-                "enter" => {
+                "enter"
+                    if self
+                        .quick_ask_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window) =>
+                {
                     self.submit_quick_ask(window, cx);
                     cx.stop_propagation();
                 }

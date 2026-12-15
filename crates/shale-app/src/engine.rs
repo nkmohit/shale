@@ -1920,12 +1920,17 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             response,
             provider,
             model_id,
+            usage,
+            latency,
         } => {
+            // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
+            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
             dispatch_cancel_quick_ask(state, None);
             state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id).await;
+                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
+                    .await;
             });
         }
         AppCommand::SearchConversations { query, limit } => {
@@ -4725,6 +4730,29 @@ fn dispatch_run_quick_ask(
     });
 }
 
+fn resolve_active_preset_params(
+    store: &Store,
+) -> Result<Option<ModelParams>, shale_store::StoreError> {
+    let params = store
+        .get_setting(ACTIVE_PRESET_SETTING_KEY)?
+        .and_then(|raw| raw.parse::<PresetId>().ok())
+        .and_then(|pid| {
+            store
+                .list_presets()
+                .ok()?
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| {
+                    let mut params = p.default_params;
+                    if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
+                        params.system_prompt = Some(p.system_prompt);
+                    }
+                    params
+                })
+        });
+    Ok(params)
+}
+
 async fn run_quick_ask_stream(
     state: Arc<EngineState>,
     req: QuickAskStreamRequest,
@@ -4778,9 +4806,17 @@ async fn run_quick_ask_stream(
         return;
     }
 
+    let store = Arc::clone(&state.store);
+    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or(req.params);
+
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], req.params);
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {
@@ -4895,6 +4931,8 @@ async fn handle_promote_quick_ask(
     response: String,
     provider: ProviderKind,
     model_id: String,
+    usage: Option<TokenUsage>,
+    latency: Option<ResponseLatency>,
 ) {
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
@@ -4909,25 +4947,7 @@ async fn handle_promote_quick_ask(
         let u_id = tree.insert_message(user_msg.clone())?;
 
         let stream_payload = if should_stream {
-            let params = store
-                .get_setting(ACTIVE_PRESET_SETTING_KEY)?
-                .and_then(|raw| raw.parse::<PresetId>().ok())
-                .and_then(|pid| {
-                    store
-                        .list_presets()
-                        .ok()?
-                        .into_iter()
-                        .find(|p| p.id == pid)
-                        .map(|p| {
-                            let mut params = p.default_params;
-                            if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty()
-                            {
-                                params.system_prompt = Some(p.system_prompt);
-                            }
-                            params
-                        })
-                })
-                .unwrap_or_default();
+            let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
@@ -4939,14 +4959,17 @@ async fn handle_promote_quick_ask(
             tree.insert_message(assistant_msg.clone())?;
             Some((conv_id, assistant_msg, vec![user_msg], params))
         } else {
-            tree.insert_message(Message::assistant(
+            let mut assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
                 provider,
                 model_clone,
                 response,
                 MessageStatus::Complete,
-            ))?;
+            );
+            assistant_msg.usage = usage;
+            assistant_msg.latency = latency;
+            tree.insert_message(assistant_msg)?;
             None
         };
 
