@@ -1,12 +1,14 @@
 //! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, citations, and MCP cards.
 
+use std::ops::Range;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::text::TextViewStyle;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
@@ -15,12 +17,13 @@ use gpui_kit::{
     IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString, StyleRefinement,
     Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
+use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
     ToolCallRecord, estimate_cost_for_model,
 };
 
-use crate::state::{estimate_tokens, strip_markdown_plain, word_count};
+use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
     ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow,
     provider_dot_color, provider_short_badge, tabular_mono_features,
@@ -230,6 +233,21 @@ fn render_message_row(
         let copied = root.state.copied_message_id == Some(msg.id);
         let copied_plain = root.state.copied_plain_message_id == Some(msg.id);
         let highlighted = root.state.highlighted_message_id == Some(msg.id);
+        let find_active =
+            root.state.in_chat_find_open && !root.state.in_chat_find_query.trim().is_empty();
+        let active_find_ix = root.state.in_chat_find_current;
+        let content_find_matches = if find_active {
+            root.state
+                .in_chat_find_matches_for_message(msg.id, InChatFindField::Content)
+        } else {
+            Vec::new()
+        };
+        let reasoning_find_matches = if find_active {
+            root.state
+                .in_chat_find_matches_for_message(msg.id, InChatFindField::Reasoning)
+        } else {
+            Vec::new()
+        };
         let compact = root.state.compact_density;
         let show_timestamps = root.state.show_timestamps;
         let sparkline_samples = if matches!(
@@ -256,6 +274,9 @@ fn render_message_row(
             copied,
             copied_plain,
             highlighted,
+            active_find_ix,
+            content_find_matches,
+            reasoning_find_matches,
             compact,
             show_timestamps,
             sparkline_samples,
@@ -278,6 +299,9 @@ fn render_message_row(
         copied,
         copied_plain,
         highlighted,
+        active_find_ix,
+        content_find_matches,
+        reasoning_find_matches,
         compact,
         show_timestamps,
         sparkline_samples,
@@ -583,6 +607,27 @@ fn render_message_row(
                     .child(tok_hint),
             )
             .when(reasoning_open, |this| {
+                let reasoning_body = if reasoning_find_matches.is_empty() {
+                    div().child(reasoning_text).into_any_element()
+                } else {
+                    let highlights = build_in_chat_highlight_styles(
+                        &reasoning_find_matches,
+                        active_find_ix,
+                        reasoning_text.len(),
+                        p,
+                    );
+                    div()
+                        .id(SharedString::from(format!(
+                            "msg-reasoning-find-highlights-{ix}"
+                        )))
+                        .test_support()
+                        .aria_label(format!(
+                            "{} reasoning matches highlighted",
+                            reasoning_find_matches.len()
+                        ))
+                        .child(StyledText::new(reasoning_text).with_highlights(highlights))
+                        .into_any_element()
+                };
                 this.child(
                     div()
                         .pl(px(12.))
@@ -591,21 +636,36 @@ fn render_message_row(
                         .text_size(px(12.5))
                         .line_height(px(19.))
                         .text_color(p.muted_foreground)
-                        .child(reasoning_text),
+                        .child(reasoning_body),
                 )
             })
     });
 
-    // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams
-    let body_el = crate::views::rich_blocks::render_rich_message_body(
-        msg_id,
-        ix,
-        &msg.content,
-        is_assistant,
-        is_streaming,
-        p,
-        cx,
-    );
+    // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
+    // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
+    let body_el = if content_find_matches.is_empty() {
+        crate::views::rich_blocks::render_rich_message_body(
+            msg_id,
+            ix,
+            &msg.content,
+            is_assistant,
+            is_streaming,
+            p,
+            cx,
+        )
+    } else {
+        render_highlighted_message_body(
+            msg_id,
+            ix,
+            &msg.content,
+            &content_find_matches,
+            active_find_ix,
+            is_assistant,
+            is_streaming,
+            p,
+            cx,
+        )
+    };
 
     // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
     let sources_block = (!citations.is_empty()).then(|| {
@@ -1864,4 +1924,481 @@ fn title_case_model_id(model_id: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Builds GPUI [`HighlightStyle`] runs for In-Chat Find occurrences within a text slice.
+///
+/// Inactive occurrences receive a warm translucent highlight; the active occurrence
+/// (`global_ix == active_match_ix`) receives a stronger primary accent fill and contrasting text.
+pub(crate) fn build_in_chat_highlight_styles(
+    matches: &[(usize, Range<usize>)],
+    active_match_ix: usize,
+    text_len: usize,
+    p: ShalePalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut highlights = Vec::with_capacity(matches.len());
+    for (global_ix, range) in matches {
+        if range.start >= range.end || range.end > text_len {
+            continue;
+        }
+        let style = if *global_ix == active_match_ix {
+            HighlightStyle {
+                background_color: Some(p.primary.opacity(0.85)),
+                color: Some(p.primary_foreground),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            }
+        } else {
+            HighlightStyle {
+                background_color: Some(p.warning.opacity(0.32)),
+                ..Default::default()
+            }
+        };
+        highlights.push((range.clone(), style));
+    }
+    highlights
+}
+
+/// Projects message-wide match byte ranges into a block slice `block_start..block_end`.
+pub(crate) fn slice_block_matches(
+    matches: &[(usize, Range<usize>)],
+    block_start: usize,
+    block_end: usize,
+) -> Vec<(usize, Range<usize>)> {
+    let mut out = Vec::new();
+    for (global_ix, range) in matches {
+        if range.end <= block_start || range.start >= block_end {
+            continue;
+        }
+        let local_start = range.start.saturating_sub(block_start);
+        let local_end = range.end.min(block_end).saturating_sub(block_start);
+        if local_start < local_end {
+            out.push((*global_ix, local_start..local_end));
+        }
+    }
+    out
+}
+
+/// Strips opening and closing Markdown code fence delimiter lines if no match falls
+/// inside those delimiter lines, translating match offsets into the inner code slice.
+fn strip_code_fence_if_safe<'a>(
+    raw: &'a str,
+    closed: bool,
+    matches: &[(usize, Range<usize>)],
+) -> (&'a str, Vec<(usize, Range<usize>)>) {
+    let Some(first_nl) = raw.find('\n') else {
+        return (raw, matches.to_vec());
+    };
+    let inner_start = first_nl + 1;
+    let inner_end = if closed {
+        let without_trailing_nl = raw.strip_suffix('\n').unwrap_or(raw);
+        without_trailing_nl
+            .rfind('\n')
+            .map(|pos| pos.max(inner_start))
+            .unwrap_or(inner_start)
+    } else {
+        raw.len()
+    };
+
+    if inner_start > inner_end
+        || !raw.is_char_boundary(inner_start)
+        || !raw.is_char_boundary(inner_end)
+    {
+        return (raw, matches.to_vec());
+    }
+
+    let all_inside = matches
+        .iter()
+        .all(|(_, r)| r.start >= inner_start && r.end <= inner_end);
+    if !all_inside {
+        return (raw, matches.to_vec());
+    }
+
+    let Some(inner) = raw.get(inner_start..inner_end) else {
+        return (raw, matches.to_vec());
+    };
+    let shifted = matches
+        .iter()
+        .map(|(ix, r)| (*ix, (r.start - inner_start)..(r.end - inner_start)))
+        .collect();
+    (inner, shifted)
+}
+
+/// Strips leading ATX heading `#` markers and whitespace if no match falls inside that prefix.
+fn strip_heading_prefix_if_safe<'a>(
+    raw: &'a str,
+    matches: &[(usize, Range<usize>)],
+) -> (&'a str, Vec<(usize, Range<usize>)>) {
+    let trimmed_hashes = raw.trim_start_matches('#');
+    let trimmed = trimmed_hashes.trim_start_matches([' ', '\t']);
+    let prefix_len = raw.len().saturating_sub(trimmed.len());
+    if prefix_len == 0 || !raw.is_char_boundary(prefix_len) {
+        return (raw, matches.to_vec());
+    }
+    let all_after_prefix = matches.iter().all(|(_, r)| r.start >= prefix_len);
+    if !all_after_prefix {
+        return (raw, matches.to_vec());
+    }
+    let shifted = matches
+        .iter()
+        .map(|(ix, r)| (*ix, (r.start - prefix_len)..(r.end - prefix_len)))
+        .collect();
+    (trimmed, shifted)
+}
+
+/// Renders a message body with visible `StyledText::with_highlights` spans on every
+/// block containing In-Chat Find matches, while keeping non-matching blocks on the
+/// standard rich Markdown/Math/Mermaid renderer.
+#[allow(clippy::too_many_arguments)]
+fn render_highlighted_message_body(
+    msg_id: MessageId,
+    row_ix: usize,
+    content: &str,
+    matches: &[(usize, Range<usize>)],
+    active_match_ix: usize,
+    is_assistant: bool,
+    is_streaming: bool,
+    p: ShalePalette,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
+    let md_style = build_markdown_style(p);
+    let bq_style = build_blockquote_style(p);
+    let blocks = split_rich_blocks(content);
+
+    // Verify every match falls inside at least one parsed block; otherwise fall back
+    // to highlighting the full message string so no counted occurrence is ever dropped.
+    let all_covered = !blocks.is_empty()
+        && matches.iter().all(|(_, r)| {
+            blocks.iter().any(|b| {
+                let (bs, be) = match b {
+                    RichBlock::Markdown(mb) => (mb.start, mb.end),
+                    RichBlock::MathDisplay { start, end, .. }
+                    | RichBlock::Mermaid { start, end, .. } => (*start, *end),
+                };
+                r.start >= bs && r.end <= be
+            })
+        });
+
+    if !all_covered {
+        let highlights = build_in_chat_highlight_styles(matches, active_match_ix, content.len(), p);
+        return div()
+            .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+            .test_support()
+            .aria_label(format!("{} matches highlighted", matches.len()))
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .line_height(px(21.))
+            .child(StyledText::new(content.to_owned()).with_highlights(highlights))
+            .into_any_element();
+    }
+
+    let mut children: Vec<gpui_kit::AnyElement> = Vec::with_capacity(blocks.len());
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            RichBlock::Markdown(mb) => {
+                let raw = mb.as_str(content);
+                let block_matches = slice_block_matches(matches, mb.start, mb.end);
+                if block_matches.is_empty() {
+                    if raw.trim().is_empty() {
+                        continue;
+                    }
+                    let id: SharedString =
+                        format!("msg-md-find-{}-{block_idx}", msg_id.as_uuid()).into();
+                    children.push(
+                        TextView::markdown(id, raw.to_owned())
+                            .style(md_style.clone())
+                            .blockquote_style(bq_style.clone())
+                            .selectable(true)
+                            .stream_fade(is_assistant && is_streaming)
+                            .code_block_actions(code_block_copy_actions)
+                            .into_any_element(),
+                    );
+                    continue;
+                }
+
+                match mb.kind {
+                    MarkdownBlockKind::CodeFence {
+                        language, closed, ..
+                    } => {
+                        let (code_text, shifted) =
+                            strip_code_fence_if_safe(raw, closed, &block_matches);
+                        let highlights = build_in_chat_highlight_styles(
+                            &shifted,
+                            active_match_ix,
+                            code_text.len(),
+                            p,
+                        );
+                        let lang_label = language
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("code")
+                            .to_lowercase();
+                        children.push(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.muted)
+                                .overflow_hidden()
+                                .child(
+                                    h_flex()
+                                        .px(px(12.))
+                                        .pt(px(6.))
+                                        .pb(px(2.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_family(mono.clone())
+                                                .text_color(p.muted_foreground)
+                                                .child(lang_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("msg-find-code", row_ix * 64 + block_idx))
+                                        .w_full()
+                                        .overflow_x_scroll()
+                                        .px(px(12.))
+                                        .pb(px(8.))
+                                        .font_family(mono.clone())
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.))
+                                        .child(
+                                            StyledText::new(code_text.to_owned())
+                                                .with_highlights(highlights),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlockKind::Heading { level } => {
+                        let (heading_text, shifted) =
+                            strip_heading_prefix_if_safe(raw, &block_matches);
+                        let highlights = build_in_chat_highlight_styles(
+                            &shifted,
+                            active_match_ix,
+                            heading_text.len(),
+                            p,
+                        );
+                        let size = match level {
+                            1 => px(16.),
+                            2 => px(15.),
+                            3 => px(14.),
+                            _ => px(13.),
+                        };
+                        children.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(size)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(22.))
+                                .child(
+                                    StyledText::new(heading_text.to_owned())
+                                        .with_highlights(highlights),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlockKind::Blockquote => {
+                        let highlights = build_in_chat_highlight_styles(
+                            &block_matches,
+                            active_match_ix,
+                            raw.len(),
+                            p,
+                        );
+                        children.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .border_l_2()
+                                .border_color(p.primary.opacity(0.55))
+                                .pl(px(14.))
+                                .ml(px(-2.))
+                                .text_color(p.muted_foreground)
+                                .whitespace_normal()
+                                .line_height(px(21.))
+                                .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
+                                .into_any_element(),
+                        );
+                    }
+                    MarkdownBlockKind::Paragraph
+                    | MarkdownBlockKind::List { .. }
+                    | MarkdownBlockKind::Table { .. }
+                    | MarkdownBlockKind::ThematicBreak => {
+                        let highlights = build_in_chat_highlight_styles(
+                            &block_matches,
+                            active_match_ix,
+                            raw.len(),
+                            p,
+                        );
+                        children.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(px(21.))
+                                .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            RichBlock::MathDisplay { start, end, .. } | RichBlock::Mermaid { start, end, .. } => {
+                let raw = content.get(start..end).unwrap_or("");
+                let block_matches = slice_block_matches(matches, start, end);
+                if block_matches.is_empty() {
+                    children.push(crate::views::rich_blocks::render_rich_message_body(
+                        msg_id,
+                        row_ix,
+                        raw,
+                        is_assistant,
+                        is_streaming,
+                        p,
+                        cx,
+                    ));
+                } else {
+                    let highlights = build_in_chat_highlight_styles(
+                        &block_matches,
+                        active_match_ix,
+                        raw.len(),
+                        p,
+                    );
+                    children.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.muted)
+                            .font_family(mono.clone())
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .whitespace_normal()
+                            .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+
+    v_flex()
+        .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+        .test_support()
+        .aria_label(format!("{} matches highlighted", matches.len()))
+        .w_full()
+        .min_w_0()
+        .gap(px(8.))
+        .children(children)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod in_chat_find_highlight_tests {
+    use gpui_kit::rgb;
+
+    use super::*;
+
+    fn test_palette() -> ShalePalette {
+        let primary: Hsla = rgb(0x7C_8C_FF).into();
+        let primary_fg: Hsla = rgb(0x0F_10_13).into();
+        let warning: Hsla = rgb(0xE8_B0_4B).into();
+        let bg: Hsla = rgb(0x0F_10_13).into();
+        ShalePalette {
+            is_dark: true,
+            background: bg,
+            surface: bg,
+            sidebar_hover: bg,
+            elevated: bg,
+            popover: bg,
+            muted: bg,
+            border: bg,
+            border_subtle: bg,
+            input_border: bg,
+            foreground: primary_fg,
+            muted_foreground: primary_fg,
+            tertiary: primary_fg,
+            primary,
+            primary_hover: primary,
+            primary_foreground: primary_fg,
+            ring: primary,
+            selection: primary,
+            success: primary,
+            warning,
+            danger: warning,
+            info: primary,
+            syntax_key: primary,
+            syntax_string: primary,
+            syntax_number: primary,
+            syntax_punct: primary,
+        }
+    }
+
+    #[test]
+    fn build_in_chat_highlight_styles_distinguishes_active_and_inactive_matches() {
+        let p = test_palette();
+        let matches = vec![(0, 0..8), (1, 14..22), (2, 100..120)];
+        let styles = build_in_chat_highlight_styles(&matches, 1, 30, p);
+        assert_eq!(styles.len(), 2, "out-of-bounds range must be skipped");
+
+        // Inactive match 0: translucent warning fill, no foreground override
+        assert_eq!(styles[0].0, 0..8);
+        assert_eq!(styles[0].1.background_color, Some(p.warning.opacity(0.32)));
+        assert_eq!(styles[0].1.color, None);
+        assert_eq!(styles[0].1.font_weight, None);
+
+        // Active match 1: strong primary accent fill + contrasting foreground + semibold
+        assert_eq!(styles[1].0, 14..22);
+        assert_eq!(styles[1].1.background_color, Some(p.primary.opacity(0.85)));
+        assert_eq!(styles[1].1.color, Some(p.primary_foreground));
+        assert_eq!(styles[1].1.font_weight, Some(FontWeight::SEMIBOLD));
+    }
+
+    #[test]
+    fn slice_block_matches_and_fence_stripping_preserve_all_occurrences() {
+        let code_block = "```rust\nlet verified = true;\n// verified\n```";
+        let ranges = crate::state::find_case_insensitive_ranges(code_block, "verified");
+        assert_eq!(ranges.len(), 2);
+        let indexed: Vec<_> = ranges.into_iter().enumerate().collect();
+
+        let (inner, shifted) = strip_code_fence_if_safe(code_block, true, &indexed);
+        assert_eq!(inner, "let verified = true;\n// verified");
+        assert_eq!(shifted.len(), 2);
+        for (_, r) in &shifted {
+            assert_eq!(&inner[r.clone()], "verified");
+        }
+
+        // When a match falls inside the opening fence line (e.g. searching "rust"), keep fence intact
+        let fence_ranges = crate::state::find_case_insensitive_ranges(code_block, "rust");
+        let fence_indexed: Vec<_> = fence_ranges.into_iter().enumerate().collect();
+        let (kept, kept_ranges) = strip_code_fence_if_safe(code_block, true, &fence_indexed);
+        assert_eq!(kept, code_block);
+        assert_eq!(&kept[kept_ranges[0].1.clone()], "rust");
+
+        // Heading prefix stripping preserves matches after `# ` and keeps `#` when searching `#`
+        let heading = "## Verified summary";
+        let h_ranges: Vec<_> = crate::state::find_case_insensitive_ranges(heading, "verified")
+            .into_iter()
+            .enumerate()
+            .collect();
+        let (h_text, h_shifted) = strip_heading_prefix_if_safe(heading, &h_ranges);
+        assert_eq!(h_text, "Verified summary");
+        assert_eq!(&h_text[h_shifted[0].1.clone()], "Verified");
+
+        // Block slicing translates message-level offsets into block-local offsets
+        let projected = slice_block_matches(&[(0, 5..10), (1, 15..20), (2, 30..35)], 12, 25);
+        assert_eq!(projected, vec![(1, 3..8)]);
+    }
 }

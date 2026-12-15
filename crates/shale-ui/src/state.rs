@@ -4,6 +4,7 @@
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -380,6 +381,38 @@ pub struct CoreEventEffect {
     pub flush_pending_send: Option<ConversationId>,
 }
 
+/// Which text field of a message an In-Chat Find occurrence belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InChatFindField {
+    /// The message's collapsible reasoning block (`Message::reasoning`).
+    Reasoning,
+    /// The message's primary body (`Message::content`).
+    Content,
+}
+
+/// A single case-insensitive occurrence matched by In-Chat Find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InChatFindMatch {
+    /// Row index in the active branch path (`active_messages()`).
+    pub row_ix: usize,
+    /// Stable message identifier for the matching row.
+    pub message_id: MessageId,
+    /// Whether the occurrence lives in `reasoning` or `content`.
+    pub field: InChatFindField,
+    /// Inclusive UTF-8 start byte offset in the original field string.
+    pub start: usize,
+    /// Exclusive UTF-8 end byte offset in the original field string.
+    pub end: usize,
+}
+
+impl InChatFindMatch {
+    /// Returns the half-open byte range `start..end` in the original field string.
+    #[must_use]
+    pub const fn byte_range(&self) -> Range<usize> {
+        self.start..self.end
+    }
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -403,7 +436,7 @@ pub struct ShaleUiState {
     pub slash_menu_selected: usize,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
-    pub in_chat_find_matches: Vec<usize>,
+    pub in_chat_find_matches: Vec<InChatFindMatch>,
     pub in_chat_find_current: usize,
     pub sidebar_search_query: String,
     pub search_query: String,
@@ -1329,30 +1362,45 @@ impl ShaleUiState {
             .collect()
     }
 
-    /// Recomputes matching message row indices along the active branch for In-Chat Find.
+    /// Recomputes every case-insensitive occurrence along the active branch for In-Chat Find.
+    ///
+    /// Scans each message's collapsible `reasoning` (if present) followed by `content`,
+    /// preserving top-to-bottom visual reading order so `1 / N` counts every occurrence
+    /// across all messages rather than just matching message rows.
     pub fn recompute_in_chat_find_matches(&mut self) {
-        let needle = self.in_chat_find_query.trim().to_lowercase();
-        if needle.is_empty() {
+        let query = self.in_chat_find_query.trim();
+        if query.is_empty() {
             self.in_chat_find_matches.clear();
             self.in_chat_find_current = 0;
             self.highlighted_message_id = None;
             return;
         }
-        let matches: Vec<(usize, MessageId)> = self
-            .active_messages()
-            .iter()
-            .enumerate()
-            .filter(|(_, msg)| {
-                msg.content.to_lowercase().contains(&needle)
-                    || msg
-                        .reasoning
-                        .as_deref()
-                        .is_some_and(|r| r.to_lowercase().contains(&needle))
-            })
-            .map(|(ix, msg)| (ix, msg.id))
-            .collect();
 
-        self.in_chat_find_matches = matches.iter().map(|(ix, _)| *ix).collect();
+        let mut matches = Vec::new();
+        for (row_ix, msg) in self.active_messages().iter().enumerate() {
+            if let Some(reasoning) = msg.reasoning.as_deref() {
+                for range in find_case_insensitive_ranges(reasoning, query) {
+                    matches.push(InChatFindMatch {
+                        row_ix,
+                        message_id: msg.id,
+                        field: InChatFindField::Reasoning,
+                        start: range.start,
+                        end: range.end,
+                    });
+                }
+            }
+            for range in find_case_insensitive_ranges(&msg.content, query) {
+                matches.push(InChatFindMatch {
+                    row_ix,
+                    message_id: msg.id,
+                    field: InChatFindField::Content,
+                    start: range.start,
+                    end: range.end,
+                });
+            }
+        }
+
+        self.in_chat_find_matches = matches;
         if self.in_chat_find_matches.is_empty() {
             self.in_chat_find_current = 0;
             self.highlighted_message_id = None;
@@ -1360,8 +1408,35 @@ impl ShaleUiState {
             if self.in_chat_find_current >= self.in_chat_find_matches.len() {
                 self.in_chat_find_current = 0;
             }
-            self.highlighted_message_id = matches.get(self.in_chat_find_current).map(|(_, id)| *id);
+            self.highlighted_message_id = self
+                .in_chat_find_matches
+                .get(self.in_chat_find_current)
+                .map(|m| m.message_id);
         }
+    }
+
+    /// Returns the currently active In-Chat Find occurrence, if any.
+    #[must_use]
+    pub fn current_in_chat_find_match(&self) -> Option<InChatFindMatch> {
+        self.in_chat_find_matches
+            .get(self.in_chat_find_current)
+            .copied()
+    }
+
+    /// Returns `(global_match_index, byte_range)` for every In-Chat Find occurrence
+    /// inside `msg_id`'s specified text `field`, in ascending byte order.
+    #[must_use]
+    pub fn in_chat_find_matches_for_message(
+        &self,
+        msg_id: MessageId,
+        field: InChatFindField,
+    ) -> Vec<(usize, Range<usize>)> {
+        self.in_chat_find_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.message_id == msg_id && m.field == field)
+            .map(|(ix, m)| (ix, m.byte_range()))
+            .collect()
     }
 
     /// Computes live estimated tokens for the composer draft plus all attached files/images.
@@ -1770,6 +1845,69 @@ pub fn strip_markdown_plain(md: &str) -> String {
 #[must_use]
 pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
+}
+
+/// Finds all non-overlapping, case-insensitive occurrences of `query` in `haystack`,
+/// returning valid UTF-8 byte ranges in the original `haystack` string.
+///
+/// Handles Unicode case mappings that change byte length (e.g., `'İ'` → `"i\u{307}"`)
+/// by tracking each lowercased byte back to its originating character span in `haystack`.
+#[must_use]
+pub fn find_case_insensitive_ranges(haystack: &str, query: &str) -> Vec<Range<usize>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+
+    if haystack.is_ascii() && trimmed.is_ascii() {
+        let lower_haystack = haystack.to_ascii_lowercase();
+        let lower_needle = trimmed.to_ascii_lowercase();
+        return lower_haystack
+            .match_indices(&lower_needle)
+            .map(|(start, matched)| start..(start + matched.len()))
+            .collect();
+    }
+
+    let lower_needle = trimmed.to_lowercase();
+    if lower_needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lower_haystack = String::with_capacity(haystack.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            let before = lower_haystack.len();
+            lower_haystack.push(lc);
+            let added = lower_haystack.len() - before;
+            for _ in 0..added {
+                byte_map.push((orig_start, orig_end));
+            }
+        }
+    }
+
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (lo_start, matched) in lower_haystack.match_indices(&lower_needle) {
+        let lo_end = lo_start + matched.len();
+        let Some(&(orig_start, _)) = byte_map.get(lo_start) else {
+            continue;
+        };
+        let Some(&(_, orig_end)) = lo_end.checked_sub(1).and_then(|idx| byte_map.get(idx)) else {
+            continue;
+        };
+        if orig_start >= orig_end
+            || !haystack.is_char_boundary(orig_start)
+            || !haystack.is_char_boundary(orig_end)
+        {
+            continue;
+        }
+        if ranges.last().is_some_and(|prev| orig_start < prev.end) {
+            continue;
+        }
+        ranges.push(orig_start..orig_end);
+    }
+    ranges
 }
 
 /// Returns `true` if a [`SearchHit`] contains code markers in its snippet or backing message.
@@ -2822,6 +2960,112 @@ mod tests {
         assert_eq!(
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
+        );
+    }
+
+    #[test]
+    fn find_case_insensitive_ranges_counts_multiple_occurrences_and_handles_unicode() {
+        let text = "Verified once, VERIFIED twice, verified thrice.";
+        let ranges = find_case_insensitive_ranges(text, "verified");
+        assert_eq!(ranges.len(), 3);
+        let slices: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(slices, vec!["Verified", "VERIFIED", "verified"]);
+
+        // Non-overlapping matches
+        assert_eq!(find_case_insensitive_ranges("aaaa", "aa"), vec![0..2, 2..4]);
+
+        // Unicode case-folding that changes UTF-8 byte length ('İ' = 2 bytes -> "i\u{307}" = 3 bytes)
+        let unicode = "İstanbul café ÉCLAIR — istanbul";
+        let ist_ranges = find_case_insensitive_ranges(unicode, "istanbul");
+        // Lowercase of 'İ' is "i\u{307}", so ASCII "istanbul" matches the second occurrence cleanly
+        // and every returned range must be a valid UTF-8 boundary.
+        assert_eq!(ist_ranges.len(), 1);
+        assert_eq!(&unicode[ist_ranges[0].clone()], "istanbul");
+
+        let ist_dotted = find_case_insensitive_ranges(unicode, "İSTANBUL");
+        assert_eq!(ist_dotted.len(), 1);
+        assert_eq!(&unicode[ist_dotted[0].clone()], "İstanbul");
+
+        let eclair = find_case_insensitive_ranges(unicode, "éclair");
+        assert_eq!(eclair.len(), 1);
+        assert_eq!(&unicode[eclair[0].clone()], "ÉCLAIR");
+
+        // Empty / whitespace query produces no matches
+        assert!(find_case_insensitive_ranges(text, "   ").is_empty());
+    }
+
+    #[test]
+    fn recompute_in_chat_find_matches_counts_every_occurrence_across_messages_and_reasoning() {
+        let conv = Conversation::new("Find occurrence count test");
+        let conv_id = conv.id;
+        let m0 = Message::user(
+            conv_id,
+            None,
+            "First verified item and second VERIFIED item.",
+        );
+        let mut m1 = Message::assistant(
+            conv_id,
+            Some(m0.id),
+            ProviderKind::Anthropic,
+            DEFAULT_MODEL_ID,
+            "Body verified #1, verified #2, and VERIFIED #3.",
+            MessageStatus::Complete,
+        );
+        m1.reasoning = Some("Thought step: verified in reasoning.".into());
+        let m2 = Message::user(conv_id, Some(m1.id), "Final verified check.");
+
+        let m0_id = m0.id;
+        let m1_id = m1.id;
+        let tree = ConversationTree::from_messages(conv, vec![m0, m1, m2])
+            .expect("valid conversation tree");
+
+        let mut state = ShaleUiState::default();
+        state.active_tree = Some(tree);
+        state.in_chat_find_open = true;
+        state.in_chat_find_query = "verified".into();
+        state.recompute_in_chat_find_matches();
+
+        // 2 (m0 content) + 1 (m1 reasoning) + 3 (m1 content) + 1 (m2 content) = 7 occurrences across 3 messages
+        assert_eq!(state.in_chat_find_matches.len(), 7);
+        assert_eq!(state.in_chat_find_current, 0);
+        assert_eq!(state.highlighted_message_id, Some(m0_id));
+
+        assert_eq!(state.in_chat_find_matches[0].row_ix, 0);
+        assert_eq!(
+            state.in_chat_find_matches[0].field,
+            InChatFindField::Content
+        );
+        assert_eq!(state.in_chat_find_matches[1].row_ix, 0);
+        assert_eq!(
+            state.in_chat_find_matches[1].field,
+            InChatFindField::Content
+        );
+        assert!(state.in_chat_find_matches[0].end <= state.in_chat_find_matches[1].start);
+
+        assert_eq!(state.in_chat_find_matches[2].row_ix, 1);
+        assert_eq!(
+            state.in_chat_find_matches[2].field,
+            InChatFindField::Reasoning
+        );
+        assert_eq!(state.in_chat_find_matches[3].row_ix, 1);
+        assert_eq!(
+            state.in_chat_find_matches[3].field,
+            InChatFindField::Content
+        );
+        assert_eq!(state.in_chat_find_matches[4].row_ix, 1);
+        assert_eq!(state.in_chat_find_matches[5].row_ix, 1);
+        assert_eq!(state.in_chat_find_matches[6].row_ix, 2);
+
+        let m1_reasoning =
+            state.in_chat_find_matches_for_message(m1_id, InChatFindField::Reasoning);
+        assert_eq!(m1_reasoning.len(), 1);
+        assert_eq!(m1_reasoning[0].0, 2);
+
+        let m1_content = state.in_chat_find_matches_for_message(m1_id, InChatFindField::Content);
+        assert_eq!(m1_content.len(), 3);
+        assert_eq!(
+            m1_content.iter().map(|(ix, _)| *ix).collect::<Vec<_>>(),
+            vec![3, 4, 5]
         );
     }
 }

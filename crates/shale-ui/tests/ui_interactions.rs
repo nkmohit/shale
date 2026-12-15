@@ -898,6 +898,138 @@ fn in_chat_find_bar_match_counting_and_next_prev_navigation(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn in_chat_find_counts_all_occurrences_steps_within_and_across_messages_and_highlights_spans(
+    cx: &mut TestAppContext,
+) {
+    let conv = shale_core::Conversation::new("Issue 155 Multi-Occurrence Find");
+    let conv_id = conv.id;
+    let m0 = shale_core::Message::user(
+        conv_id,
+        None,
+        "Please check verified status: first verified mention, second VERIFIED mention.",
+    );
+    let mut m1 = shale_core::Message::assistant(
+        conv_id,
+        Some(m0.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-5.5",
+        "## Verified Report\n\nParagraph verified once, verified twice.\n\n```rust\nlet verified = true;\n```",
+        shale_core::MessageStatus::Complete,
+    );
+    m1.reasoning = Some("Internal note: verified in reasoning block.".into());
+    let m1_id = m1.id;
+    let m2 = shale_core::Message::user(conv_id, Some(m1_id), "Thanks, verified!");
+
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![m0, m1, m2])
+        .expect("valid conversation tree");
+
+    let mut state = demo_showcase_state();
+    state.active_tree = Some(tree);
+    state.expanded_reasoning.clear();
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open In-Chat Find and search for "verified"
+        window.press(&mod_shortcut("f"), cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
+        find_input.update(cx, |s, cx| {
+            s.set_value("verified", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        // 3 (m0: "verified", "verified", "VERIFIED")
+        // + 1 (m1 reasoning)
+        // + 4 (m1 content: heading "Verified", "verified", "verified", code "verified")
+        // + 1 (m2 content)
+        // = 9 occurrences across 3 messages (NOT 3!)
+        assert_eq!(view.read(cx).state().in_chat_find_matches.len(), 9);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("1 / 9"));
+
+        // Visible StyledText highlight containers are rendered for matching messages
+        assert_eq!(
+            window.find("msg-find-highlights-0").label(),
+            Some("3 matches highlighted")
+        );
+        assert_eq!(
+            window.find("msg-find-highlights-1").label(),
+            Some("4 matches highlighted")
+        );
+
+        // Occurrence 1 -> 2 stays inside message 0 at a later byte offset
+        let first_match = view
+            .read(cx)
+            .state()
+            .current_in_chat_find_match()
+            .expect("first match");
+        assert_eq!(first_match.row_ix, 0);
+        assert_eq!(first_match.field, shale_ui::InChatFindField::Content);
+
+        window.click("in-chat-find-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("2 / 9"));
+        let second_match = view
+            .read(cx)
+            .state()
+            .current_in_chat_find_match()
+            .expect("second match");
+        assert_eq!(second_match.row_ix, 0);
+        assert!(second_match.start > first_match.start);
+
+        // Occurrence 2 -> 3 stays inside message 0
+        window.click("in-chat-find-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("3 / 9"));
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .current_in_chat_find_match()
+                .map(|m| m.row_ix),
+            Some(0)
+        );
+
+        // Occurrence 3 -> 4 steps into message 1's reasoning block and auto-expands it
+        window.click("in-chat-find-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("4 / 9"));
+        let fourth_match = view
+            .read(cx)
+            .state()
+            .current_in_chat_find_match()
+            .expect("fourth match");
+        assert_eq!(fourth_match.row_ix, 1);
+        assert_eq!(fourth_match.field, shale_ui::InChatFindField::Reasoning);
+        assert!(view.read(cx).state().expanded_reasoning.contains(&m1_id));
+        assert_eq!(
+            window.find("msg-reasoning-find-highlights-1").label(),
+            Some("1 reasoning matches highlighted")
+        );
+
+        // Step prev returns to occurrence 3 in message 0
+        window.click("in-chat-find-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("in-chat-find-counter").label(), Some("3 / 9"));
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .current_in_chat_find_match()
+                .map(|m| m.row_ix),
+            Some(0)
+        );
+
+        // Closing Find bar removes highlight containers cleanly
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().in_chat_find_open);
+        assert!(window.try_find("msg-find-highlights-0").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sidebar_keyboard_arrow_navigation_and_enter_opens_thread(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
