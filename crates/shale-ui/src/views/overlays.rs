@@ -25,6 +25,7 @@ pub(crate) struct PaletteEntry {
     pub(crate) label: String,
     pub(crate) subtitle: Option<String>,
     pub(crate) shortcut: Option<&'static str>,
+    pub(crate) search_terms: Vec<String>,
     pub(crate) action: PaletteAction,
 }
 
@@ -43,7 +44,105 @@ pub(crate) enum PaletteAction {
     SelectPreset(shale_core::PresetId),
 }
 
+fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut needle_chars = needle.chars().filter(|c| !c.is_whitespace()).peekable();
+    if needle_chars.peek().is_none() {
+        return false;
+    }
+    let mut matched = 0usize;
+    for ch in haystack.chars() {
+        if let Some(&target) = needle_chars.peek()
+            && ch == target
+        {
+            needle_chars.next();
+            matched += 1;
+            if needle_chars.peek().is_none() {
+                return matched >= 2;
+            }
+        }
+    }
+    false
+}
+
+fn palette_match_score(entry: &PaletteEntry, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label_l = entry.label.to_lowercase();
+    let terms_l: Vec<String> = entry
+        .search_terms
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    if label_l.contains(query) || terms_l.iter().any(|t| t.contains(query)) {
+        return Some(0);
+    }
+    let group_l = entry.group.to_lowercase();
+    let subtitle_l = entry
+        .subtitle
+        .as_deref()
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    if subtitle_l.contains(query) || group_l.contains(query) {
+        return Some(1);
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.len() > 1
+        && tokens.iter().all(|tok| {
+            label_l.contains(tok)
+                || subtitle_l.contains(tok)
+                || group_l.contains(tok)
+                || terms_l.iter().any(|t| t.contains(tok))
+        })
+    {
+        return Some(2);
+    }
+    if is_fuzzy_subsequence(query, &label_l)
+        || terms_l.iter().any(|t| is_fuzzy_subsequence(query, t))
+    {
+        return Some(3);
+    }
+    None
+}
+
 impl ShaleRootView {
+    fn palette_provider_names_for_model(
+        &self,
+        model: &shale_core::ModelInfo,
+    ) -> (String, Vec<String>) {
+        let kind_name = model.provider_kind.display_name().to_owned();
+        let mut names = Vec::new();
+
+        for cfg in &self.state.providers {
+            let matches_by_id = self
+                .state
+                .models_by_provider_id
+                .get(&cfg.id)
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|m| m.id == model.id && m.provider_kind == model.provider_kind)
+                });
+            if matches_by_id && !names.iter().any(|n| n == &cfg.display_name) {
+                names.push(cfg.display_name.clone());
+            }
+        }
+
+        if names.is_empty() {
+            for cfg in &self.state.providers {
+                if cfg.kind == model.provider_kind && !names.iter().any(|n| n == &cfg.display_name)
+                {
+                    names.push(cfg.display_name.clone());
+                }
+            }
+        }
+
+        let primary = names.first().cloned().unwrap_or_else(|| kind_name.clone());
+        if !names.iter().any(|n| n == &kind_name) {
+            names.push(kind_name);
+        }
+        (primary, names)
+    }
+
     pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
         let query = self.palette_input.read(cx).value().trim().to_lowercase();
 
@@ -54,6 +153,7 @@ impl ShaleRootView {
                 label: "New chat".into(),
                 subtitle: Some("Start a fresh branched conversation".into()),
                 shortcut: Some(platform_shortcut("⌘N", "Ctrl+N")),
+                search_terms: Vec::new(),
                 action: PaletteAction::NewChat,
             },
             PaletteEntry {
@@ -62,6 +162,7 @@ impl ShaleRootView {
                 label: "Open 4-Model Arena".into(),
                 subtitle: Some("Compare Claude, GPT, Gemini, and Ollama side-by-side".into()),
                 shortcut: Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
+                search_terms: Vec::new(),
                 action: PaletteAction::OpenArena,
             },
             PaletteEntry {
@@ -70,6 +171,7 @@ impl ShaleRootView {
                 label: "Search conversations".into(),
                 subtitle: Some("Instant full-text search across all chats".into()),
                 shortcut: None,
+                search_terms: Vec::new(),
                 action: PaletteAction::OpenGlobalSearch,
             },
             PaletteEntry {
@@ -78,6 +180,7 @@ impl ShaleRootView {
                 label: "Open Quick Ask".into(),
                 subtitle: Some("Spotlight floating prompt".into()),
                 shortcut: Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
+                search_terms: Vec::new(),
                 action: PaletteAction::OpenQuickAsk,
             },
             PaletteEntry {
@@ -86,6 +189,7 @@ impl ShaleRootView {
                 label: "Keyboard Shortcuts".into(),
                 subtitle: Some("Show two-column shortcut reference".into()),
                 shortcut: Some(platform_shortcut("⌘/", "Ctrl+/")),
+                search_terms: Vec::new(),
                 action: PaletteAction::OpenKeyboardCheatSheet,
             },
             PaletteEntry {
@@ -94,6 +198,7 @@ impl ShaleRootView {
                 label: "Toggle Sidebar".into(),
                 subtitle: None,
                 shortcut: Some(platform_shortcut("⌘B", "Ctrl+B")),
+                search_terms: Vec::new(),
                 action: PaletteAction::ToggleSidebar,
             },
             PaletteEntry {
@@ -102,39 +207,53 @@ impl ShaleRootView {
                 label: "Usage & Cost Analytics".into(),
                 subtitle: Some("Per-model token breakdown & spend".into()),
                 shortcut: Some(platform_shortcut("⌘,", "Ctrl+,")),
+                search_terms: Vec::new(),
                 action: PaletteAction::OpenSettings(SettingsTab::UsageCost),
             },
         ];
 
-        for conv in self.state.conversations.iter().take(4) {
+        for conv in &self.state.conversations {
             entries.push(PaletteEntry {
                 group: "CONVERSATIONS",
                 icon: IconName::FileText,
                 label: conv.title.clone(),
                 subtitle: Some(relative_time_short(conv.updated_at)),
                 shortcut: None,
+                search_terms: Vec::new(),
                 action: PaletteAction::SelectConversation(conv.id),
             });
         }
 
-        for model in self.state.models.iter().take(4) {
+        for model in &self.state.models {
+            let (primary_provider, provider_names) = self.palette_provider_names_for_model(model);
+            let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
+                primary_provider
+            } else {
+                format!("{primary_provider} · {}", model.id)
+            };
+            let mut search_terms = Vec::with_capacity(provider_names.len() + 2);
+            search_terms.push(model.id.clone());
+            search_terms.push(model.display_name.clone());
+            search_terms.extend(provider_names);
             entries.push(PaletteEntry {
                 group: "MODELS",
                 icon: IconName::Bot,
                 label: format!("Model: {}", model.display_name),
-                subtitle: Some(model.provider_kind.display_name().into()),
+                subtitle: Some(subtitle),
                 shortcut: None,
+                search_terms,
                 action: PaletteAction::SelectModel(model.provider_kind, model.id.clone()),
             });
         }
 
-        for preset in self.state.presets.iter().take(4) {
+        for preset in &self.state.presets {
             entries.push(PaletteEntry {
                 group: "PRESETS",
                 icon: IconName::Cpu,
                 label: format!("Preset: {}", preset.name),
                 subtitle: Some(preset.description.clone()),
                 shortcut: None,
+                search_terms: vec![preset.name.clone()],
                 action: PaletteAction::SelectPreset(preset.id),
             });
         }
@@ -162,6 +281,7 @@ impl ShaleRootView {
                 label: format!("Theme: {}", theme.name),
                 subtitle: Some(subtitle.into()),
                 shortcut: None,
+                search_terms: Vec::new(),
                 action: PaletteAction::ApplyTheme(theme),
             });
         }
@@ -172,22 +292,23 @@ impl ShaleRootView {
                 label: format!("Theme: {}", theme.name),
                 subtitle: Some("Imported Zed theme".into()),
                 shortcut: None,
+                search_terms: Vec::new(),
                 action: PaletteAction::ApplyTheme(theme.clone()),
             });
         }
 
-        let limit = if query.is_empty() { 10 } else { 14 };
-        entries
+        let limit = if query.is_empty() { 10 } else { 20 };
+        let mut matched: Vec<(u8, PaletteEntry)> = entries
             .into_iter()
-            .filter(|e| {
-                query.is_empty()
-                    || e.label.to_lowercase().contains(&query)
-                    || e.group.to_lowercase().contains(&query)
-                    || e.subtitle
-                        .as_deref()
-                        .is_some_and(|s| s.to_lowercase().contains(&query))
-            })
+            .filter_map(|e| palette_match_score(&e, &query).map(|score| (score, e)))
+            .collect();
+        if !query.is_empty() {
+            matched.sort_by_key(|(score, _)| *score);
+        }
+        matched
+            .into_iter()
             .take(limit)
+            .map(|(_, entry)| entry)
             .collect()
     }
 
@@ -210,8 +331,12 @@ impl ShaleRootView {
     ) {
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
+            self.state.command_palette_query = self.palette_input.read(cx).value().to_string();
+            self.state.command_palette_no_match_feedback = true;
+            cx.notify();
             return;
         }
+        self.state.command_palette_no_match_feedback = false;
         let idx = self.state.command_palette_selected.min(entries.len() - 1);
         if let Some(entry) = entries.get(idx) {
             self.run_palette_action(entry.action.clone(), window, cx);
@@ -293,15 +418,68 @@ impl ShaleRootView {
         let mut last_group: Option<&'static str> = None;
 
         if filtered.is_empty() {
-            list = list.child(
-                div()
+            let no_match_feedback = self.state.command_palette_no_match_feedback
+                && self.palette_input.read(cx).value().as_ref() == self.state.command_palette_query;
+            list = list.child(if no_match_feedback {
+                v_flex()
+                    .id("palette-no-match-feedback")
+                    .test_support()
+                    .aria_label("No matching command to run")
+                    .mx(px(14.))
+                    .my(px(14.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(p.warning.opacity(0.12))
+                    .border_1()
+                    .border_color(p.warning.opacity(0.45))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .text_color(p.warning),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.warning)
+                                    .child("No matching command to run."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child("Edit your search query or press Esc to close."),
+                    )
+            } else {
+                v_flex()
+                    .id("palette-empty-state")
+                    .test_support()
+                    .aria_label("No matching commands")
                     .py(px(28.))
                     .w_full()
-                    .text_center()
-                    .text_size(px(13.))
-                    .text_color(p.muted_foreground)
-                    .child("No matching commands."),
-            );
+                    .gap(px(4.))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(p.muted_foreground)
+                            .child("No matching commands."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.tertiary)
+                            .child("Try another keyword or press Esc to close."),
+                    )
+            });
         } else {
             for (idx, entry) in filtered.into_iter().enumerate() {
                 if last_group != Some(entry.group) {
@@ -405,7 +583,7 @@ impl ShaleRootView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.state.command_palette_open = false;
+                    this.close_command_palette(window, cx);
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 }),
@@ -1113,7 +1291,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.command_palette_open = false;
+        self.close_command_palette(window, cx);
         match action {
             PaletteAction::NewChat => self.create_new_chat(window, cx),
             PaletteAction::OpenArena => self.set_mode(AppMode::Arena, window, cx),
