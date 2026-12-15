@@ -1,5 +1,7 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
+use std::collections::HashMap;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -25,7 +27,6 @@ pub(crate) struct PaletteEntry {
     pub(crate) label: String,
     pub(crate) subtitle: Option<String>,
     pub(crate) shortcut: Option<&'static str>,
-    pub(crate) search_terms: Vec<String>,
     pub(crate) action: PaletteAction,
 }
 
@@ -44,6 +45,38 @@ pub(crate) enum PaletteAction {
     SelectPreset(shale_core::PresetId),
 }
 
+const PALETTE_GROUP_COUNT: usize = 7;
+
+fn palette_group_rank(group: &str) -> u8 {
+    match group {
+        "SUGGESTED" => 0,
+        "ACTIONS" => 1,
+        "CONVERSATIONS" => 2,
+        "MODELS" => 3,
+        "PRESETS" => 4,
+        "THEMES" => 5,
+        _ => 6,
+    }
+}
+
+struct PaletteQuery<'a> {
+    raw: &'a str,
+    tokens: Vec<&'a str>,
+    allow_fuzzy: bool,
+}
+
+impl<'a> PaletteQuery<'a> {
+    fn new(raw: &'a str) -> Self {
+        let tokens = raw.split_whitespace().collect();
+        let allow_fuzzy = raw.chars().filter(|c| !c.is_whitespace()).count() >= 3;
+        Self {
+            raw,
+            tokens,
+            allow_fuzzy,
+        }
+    }
+}
+
 fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
     let mut needle_chars = needle.chars().filter(|c| !c.is_whitespace()).peekable();
     if needle_chars.peek().is_none() {
@@ -57,38 +90,38 @@ fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
             needle_chars.next();
             matched += 1;
             if needle_chars.peek().is_none() {
-                return matched >= 2;
+                return matched >= 3;
             }
         }
     }
     false
 }
 
-fn palette_match_score(entry: &PaletteEntry, query: &str) -> Option<u8> {
-    if query.is_empty() {
+fn palette_match_score(
+    group: &str,
+    label: &str,
+    subtitle: Option<&str>,
+    search_terms: &[&str],
+    query: &PaletteQuery<'_>,
+) -> Option<u8> {
+    if query.raw.is_empty() {
         return Some(0);
     }
-    let label_l = entry.label.to_lowercase();
-    let terms_l: Vec<String> = entry
-        .search_terms
-        .iter()
-        .map(|s| s.to_lowercase())
-        .collect();
-    if label_l.contains(query) || terms_l.iter().any(|t| t.contains(query)) {
+    let label_l = label.to_lowercase();
+    if label_l.contains(query.raw) {
         return Some(0);
     }
-    let group_l = entry.group.to_lowercase();
-    let subtitle_l = entry
-        .subtitle
-        .as_deref()
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-    if subtitle_l.contains(query) || group_l.contains(query) {
+    let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
+    if terms_l.iter().any(|t| t.contains(query.raw)) {
+        return Some(0);
+    }
+    let group_l = group.to_lowercase();
+    let subtitle_l = subtitle.map(str::to_lowercase).unwrap_or_default();
+    if subtitle_l.contains(query.raw) || group_l.contains(query.raw) {
         return Some(1);
     }
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    if tokens.len() > 1
-        && tokens.iter().all(|tok| {
+    if query.tokens.len() > 1
+        && query.tokens.iter().all(|tok| {
             label_l.contains(tok)
                 || subtitle_l.contains(tok)
                 || group_l.contains(tok)
@@ -97,219 +130,309 @@ fn palette_match_score(entry: &PaletteEntry, query: &str) -> Option<u8> {
     {
         return Some(2);
     }
-    if is_fuzzy_subsequence(query, &label_l)
-        || terms_l.iter().any(|t| is_fuzzy_subsequence(query, t))
+    if query.allow_fuzzy
+        && (is_fuzzy_subsequence(query.raw, &label_l)
+            || terms_l.iter().any(|t| is_fuzzy_subsequence(query.raw, t)))
     {
         return Some(3);
     }
     None
 }
 
-impl ShaleRootView {
-    fn palette_provider_names_for_model(
-        &self,
-        model: &shale_core::ModelInfo,
-    ) -> (String, Vec<String>) {
-        let kind_name = model.provider_kind.display_name().to_owned();
-        let mut names = Vec::new();
+fn rank_and_group_palette_matches(
+    mut matched: Vec<(u8, PaletteEntry)>,
+    is_empty_query: bool,
+    limit: usize,
+) -> Vec<PaletteEntry> {
+    if is_empty_query {
+        return matched
+            .into_iter()
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect();
+    }
 
-        for cfg in &self.state.providers {
-            let matches_by_id = self
-                .state
-                .models_by_provider_id
-                .get(&cfg.id)
-                .is_some_and(|list| {
-                    list.iter()
-                        .any(|m| m.id == model.id && m.provider_kind == model.provider_kind)
-                });
-            if matches_by_id && !names.iter().any(|n| n == &cfg.display_name) {
-                names.push(cfg.display_name.clone());
+    // 1) Pick the top `limit` entries globally by match quality (tie-breaking by canonical group order).
+    matched.sort_by_key(|(score, entry)| (*score, palette_group_rank(entry.group)));
+    matched.truncate(limit);
+
+    // 2) Keep every group contiguous so no section header can ever render twice,
+    //    ordering groups by their best match score (then canonical group order),
+    //    and entries within each group by match score.
+    let mut best_group_score = [u8::MAX; PALETTE_GROUP_COUNT];
+    for (score, entry) in &matched {
+        let rank = palette_group_rank(entry.group) as usize;
+        if let Some(slot) = best_group_score.get_mut(rank) {
+            *slot = (*slot).min(*score);
+        }
+    }
+    matched.sort_by_key(|(score, entry)| {
+        let rank = palette_group_rank(entry.group);
+        let group_best = best_group_score
+            .get(rank as usize)
+            .copied()
+            .unwrap_or(u8::MAX);
+        (group_best, rank, *score)
+    });
+
+    matched.into_iter().map(|(_, entry)| entry).collect()
+}
+
+impl ShaleRootView {
+    pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
+        let query_str = self.palette_input.read(cx).value().trim().to_lowercase();
+        let query = PaletteQuery::new(&query_str);
+        let is_empty_query = query.raw.is_empty();
+        let limit = if is_empty_query { 10 } else { 20 };
+
+        let mut matched: Vec<(u8, PaletteEntry)> = Vec::new();
+
+        let static_entries = [
+            (
+                "SUGGESTED",
+                IconName::Plus,
+                "New chat",
+                Some("Start a fresh branched conversation"),
+                Some(platform_shortcut("⌘N", "Ctrl+N")),
+                PaletteAction::NewChat,
+            ),
+            (
+                "SUGGESTED",
+                IconName::LayoutDashboard,
+                "Open 4-Model Arena",
+                Some("Compare Claude, GPT, Gemini, and Ollama side-by-side"),
+                Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
+                PaletteAction::OpenArena,
+            ),
+            (
+                "SUGGESTED",
+                IconName::Search,
+                "Search conversations",
+                Some("Instant full-text search across all chats"),
+                None,
+                PaletteAction::OpenGlobalSearch,
+            ),
+            (
+                "ACTIONS",
+                IconName::SquareTerminal,
+                "Open Quick Ask",
+                Some("Spotlight floating prompt"),
+                Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
+                PaletteAction::OpenQuickAsk,
+            ),
+            (
+                "ACTIONS",
+                IconName::Info,
+                "Keyboard Shortcuts",
+                Some("Show two-column shortcut reference"),
+                Some(platform_shortcut("⌘/", "Ctrl+/")),
+                PaletteAction::OpenKeyboardCheatSheet,
+            ),
+            (
+                "ACTIONS",
+                IconName::PanelLeft,
+                "Toggle Sidebar",
+                None,
+                Some(platform_shortcut("⌘B", "Ctrl+B")),
+                PaletteAction::ToggleSidebar,
+            ),
+            (
+                "ACTIONS",
+                IconName::Settings,
+                "Usage & Cost Analytics",
+                Some("Per-model token breakdown & spend"),
+                Some(platform_shortcut("⌘,", "Ctrl+,")),
+                PaletteAction::OpenSettings(SettingsTab::UsageCost),
+            ),
+        ];
+
+        for (group, icon, label, subtitle, shortcut, action) in static_entries {
+            if let Some(score) = palette_match_score(group, label, subtitle, &[], &query) {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group,
+                        icon,
+                        label: label.into(),
+                        subtitle: subtitle.map(str::to_owned),
+                        shortcut,
+                        action,
+                    },
+                ));
             }
         }
 
-        if names.is_empty() {
+        for conv in &self.state.conversations {
+            if is_empty_query && matched.len() >= limit {
+                break;
+            }
+            if let Some(score) =
+                palette_match_score("CONVERSATIONS", &conv.title, None, &[], &query)
+            {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "CONVERSATIONS",
+                        icon: IconName::FileText,
+                        label: conv.title.clone(),
+                        subtitle: Some(relative_time_short(conv.updated_at)),
+                        shortcut: None,
+                        action: PaletteAction::SelectConversation(conv.id),
+                    },
+                ));
+            }
+        }
+
+        if !is_empty_query || matched.len() < limit {
+            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
+                HashMap::new();
             for cfg in &self.state.providers {
-                if cfg.kind == model.provider_kind && !names.iter().any(|n| n == &cfg.display_name)
+                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
+                    for m in list {
+                        let names = provider_names_by_model
+                            .entry((m.provider_kind, m.id.as_str()))
+                            .or_default();
+                        if !names.contains(&cfg.display_name.as_str()) {
+                            names.push(cfg.display_name.as_str());
+                        }
+                    }
+                }
+            }
+
+            for model in &self.state.models {
+                if is_empty_query && matched.len() >= limit {
+                    break;
+                }
+                let kind_name = model.provider_kind.display_name();
+                let mapped_names = provider_names_by_model
+                    .get(&(model.provider_kind, model.id.as_str()))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
+                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
+                search_terms.push(model.id.as_str());
+                search_terms.push(model.display_name.as_str());
+                search_terms.extend_from_slice(mapped_names);
+                if !mapped_names.contains(&kind_name) {
+                    search_terms.push(kind_name);
+                }
+
+                let label = format!("Model: {}", model.display_name);
+                let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
+                    primary_provider.to_owned()
+                } else {
+                    format!("{primary_provider} · {}", model.id)
+                };
+
+                if let Some(score) =
+                    palette_match_score("MODELS", &label, Some(&subtitle), &search_terms, &query)
                 {
-                    names.push(cfg.display_name.clone());
+                    matched.push((
+                        score,
+                        PaletteEntry {
+                            group: "MODELS",
+                            icon: IconName::Bot,
+                            label,
+                            subtitle: Some(subtitle),
+                            shortcut: None,
+                            action: PaletteAction::SelectModel(
+                                model.provider_kind,
+                                model.id.clone(),
+                            ),
+                        },
+                    ));
                 }
             }
         }
 
-        let primary = names.first().cloned().unwrap_or_else(|| kind_name.clone());
-        if !names.iter().any(|n| n == &kind_name) {
-            names.push(kind_name);
-        }
-        (primary, names)
-    }
-
-    pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
-        let query = self.palette_input.read(cx).value().trim().to_lowercase();
-
-        let mut entries = vec![
-            PaletteEntry {
-                group: "SUGGESTED",
-                icon: IconName::Plus,
-                label: "New chat".into(),
-                subtitle: Some("Start a fresh branched conversation".into()),
-                shortcut: Some(platform_shortcut("⌘N", "Ctrl+N")),
-                search_terms: Vec::new(),
-                action: PaletteAction::NewChat,
-            },
-            PaletteEntry {
-                group: "SUGGESTED",
-                icon: IconName::LayoutDashboard,
-                label: "Open 4-Model Arena".into(),
-                subtitle: Some("Compare Claude, GPT, Gemini, and Ollama side-by-side".into()),
-                shortcut: Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
-                search_terms: Vec::new(),
-                action: PaletteAction::OpenArena,
-            },
-            PaletteEntry {
-                group: "SUGGESTED",
-                icon: IconName::Search,
-                label: "Search conversations".into(),
-                subtitle: Some("Instant full-text search across all chats".into()),
-                shortcut: None,
-                search_terms: Vec::new(),
-                action: PaletteAction::OpenGlobalSearch,
-            },
-            PaletteEntry {
-                group: "ACTIONS",
-                icon: IconName::SquareTerminal,
-                label: "Open Quick Ask".into(),
-                subtitle: Some("Spotlight floating prompt".into()),
-                shortcut: Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
-                search_terms: Vec::new(),
-                action: PaletteAction::OpenQuickAsk,
-            },
-            PaletteEntry {
-                group: "ACTIONS",
-                icon: IconName::Info,
-                label: "Keyboard Shortcuts".into(),
-                subtitle: Some("Show two-column shortcut reference".into()),
-                shortcut: Some(platform_shortcut("⌘/", "Ctrl+/")),
-                search_terms: Vec::new(),
-                action: PaletteAction::OpenKeyboardCheatSheet,
-            },
-            PaletteEntry {
-                group: "ACTIONS",
-                icon: IconName::PanelLeft,
-                label: "Toggle Sidebar".into(),
-                subtitle: None,
-                shortcut: Some(platform_shortcut("⌘B", "Ctrl+B")),
-                search_terms: Vec::new(),
-                action: PaletteAction::ToggleSidebar,
-            },
-            PaletteEntry {
-                group: "ACTIONS",
-                icon: IconName::Settings,
-                label: "Usage & Cost Analytics".into(),
-                subtitle: Some("Per-model token breakdown & spend".into()),
-                shortcut: Some(platform_shortcut("⌘,", "Ctrl+,")),
-                search_terms: Vec::new(),
-                action: PaletteAction::OpenSettings(SettingsTab::UsageCost),
-            },
-        ];
-
-        for conv in &self.state.conversations {
-            entries.push(PaletteEntry {
-                group: "CONVERSATIONS",
-                icon: IconName::FileText,
-                label: conv.title.clone(),
-                subtitle: Some(relative_time_short(conv.updated_at)),
-                shortcut: None,
-                search_terms: Vec::new(),
-                action: PaletteAction::SelectConversation(conv.id),
-            });
-        }
-
-        for model in &self.state.models {
-            let (primary_provider, provider_names) = self.palette_provider_names_for_model(model);
-            let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
-                primary_provider
-            } else {
-                format!("{primary_provider} · {}", model.id)
-            };
-            let mut search_terms = Vec::with_capacity(provider_names.len() + 2);
-            search_terms.push(model.id.clone());
-            search_terms.push(model.display_name.clone());
-            search_terms.extend(provider_names);
-            entries.push(PaletteEntry {
-                group: "MODELS",
-                icon: IconName::Bot,
-                label: format!("Model: {}", model.display_name),
-                subtitle: Some(subtitle),
-                shortcut: None,
-                search_terms,
-                action: PaletteAction::SelectModel(model.provider_kind, model.id.clone()),
-            });
-        }
-
         for preset in &self.state.presets {
-            entries.push(PaletteEntry {
-                group: "PRESETS",
-                icon: IconName::Cpu,
-                label: format!("Preset: {}", preset.name),
-                subtitle: Some(preset.description.clone()),
-                shortcut: None,
-                search_terms: vec![preset.name.clone()],
-                action: PaletteAction::SelectPreset(preset.id),
-            });
+            if is_empty_query && matched.len() >= limit {
+                break;
+            }
+            let label = format!("Preset: {}", preset.name);
+            if let Some(score) = palette_match_score(
+                "PRESETS",
+                &label,
+                Some(&preset.description),
+                &[preset.name.as_str()],
+                &query,
+            ) {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "PRESETS",
+                        icon: IconName::Cpu,
+                        label,
+                        subtitle: Some(preset.description.clone()),
+                        shortcut: None,
+                        action: PaletteAction::SelectPreset(preset.id),
+                    },
+                ));
+            }
         }
 
         // All 6 built-in themes + any user-imported Zed themes
-        for theme in builtin_all_themes() {
-            let is_dark = theme.appearance == ThemeAppearance::Dark;
-            let subtitle = match theme.name.as_str() {
-                "Shale Dark" => "Cool slate + Shale Indigo",
-                "Shale Light" => "Unified warm paper stone",
-                "Catppuccin Mocha" => "Cozy dark violet-slate",
-                "Gruvbox Dark" => "Warm retro espresso",
-                "Tokyo Night" => "Midnight neon slate",
-                "Rosé Pine Dawn" => "Soft warm morning light",
-                _ if is_dark => "Dark palette",
-                _ => "Light palette",
-            };
-            entries.push(PaletteEntry {
-                group: "THEMES",
-                icon: if is_dark {
-                    IconName::Moon
-                } else {
-                    IconName::Sun
-                },
-                label: format!("Theme: {}", theme.name),
-                subtitle: Some(subtitle.into()),
-                shortcut: None,
-                search_terms: Vec::new(),
-                action: PaletteAction::ApplyTheme(theme),
-            });
-        }
-        for theme in &self.state.custom_themes {
-            entries.push(PaletteEntry {
-                group: "THEMES",
-                icon: IconName::Palette,
-                label: format!("Theme: {}", theme.name),
-                subtitle: Some("Imported Zed theme".into()),
-                shortcut: None,
-                search_terms: Vec::new(),
-                action: PaletteAction::ApplyTheme(theme.clone()),
-            });
+        if !is_empty_query || matched.len() < limit {
+            for theme in builtin_all_themes() {
+                if is_empty_query && matched.len() >= limit {
+                    break;
+                }
+                let is_dark = theme.appearance == ThemeAppearance::Dark;
+                let subtitle = match theme.name.as_str() {
+                    "Shale Dark" => "Cool slate + Shale Indigo",
+                    "Shale Light" => "Unified warm paper stone",
+                    "Catppuccin Mocha" => "Cozy dark violet-slate",
+                    "Gruvbox Dark" => "Warm retro espresso",
+                    "Tokyo Night" => "Midnight neon slate",
+                    "Rosé Pine Dawn" => "Soft warm morning light",
+                    _ if is_dark => "Dark palette",
+                    _ => "Light palette",
+                };
+                let label = format!("Theme: {}", theme.name);
+                if let Some(score) =
+                    palette_match_score("THEMES", &label, Some(subtitle), &[], &query)
+                {
+                    matched.push((
+                        score,
+                        PaletteEntry {
+                            group: "THEMES",
+                            icon: if is_dark {
+                                IconName::Moon
+                            } else {
+                                IconName::Sun
+                            },
+                            label,
+                            subtitle: Some(subtitle.into()),
+                            shortcut: None,
+                            action: PaletteAction::ApplyTheme(theme),
+                        },
+                    ));
+                }
+            }
+            for theme in &self.state.custom_themes {
+                if is_empty_query && matched.len() >= limit {
+                    break;
+                }
+                let label = format!("Theme: {}", theme.name);
+                if let Some(score) =
+                    palette_match_score("THEMES", &label, Some("Imported Zed theme"), &[], &query)
+                {
+                    matched.push((
+                        score,
+                        PaletteEntry {
+                            group: "THEMES",
+                            icon: IconName::Palette,
+                            label,
+                            subtitle: Some("Imported Zed theme".into()),
+                            shortcut: None,
+                            action: PaletteAction::ApplyTheme(theme.clone()),
+                        },
+                    ));
+                }
+            }
         }
 
-        let limit = if query.is_empty() { 10 } else { 20 };
-        let mut matched: Vec<(u8, PaletteEntry)> = entries
-            .into_iter()
-            .filter_map(|e| palette_match_score(&e, &query).map(|score| (score, e)))
-            .collect();
-        if !query.is_empty() {
-            matched.sort_by_key(|(score, _)| *score);
-        }
-        matched
-            .into_iter()
-            .take(limit)
-            .map(|(_, entry)| entry)
-            .collect()
+        rank_and_group_palette_matches(matched, is_empty_query, limit)
     }
 
     pub(crate) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -481,11 +604,19 @@ impl ShaleRootView {
                     )
             });
         } else {
+            let mut header_idx = 0usize;
             for (idx, entry) in filtered.into_iter().enumerate() {
                 if last_group != Some(entry.group) {
                     last_group = Some(entry.group);
+                    let group_header_id = header_idx;
+                    header_idx += 1;
                     list = list.child(
                         div()
+                            .id(SharedString::from(format!(
+                                "palette-group-header-{group_header_id}"
+                            )))
+                            .test_support()
+                            .aria_label(entry.group)
                             .px(px(14.))
                             .pt(if idx == 0 { px(4.) } else { px(10.) })
                             .pb(px(4.))
@@ -1450,4 +1581,71 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
         }
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
+        PaletteEntry {
+            group,
+            icon: IconName::Search,
+            label: label.into(),
+            subtitle: None,
+            shortcut: None,
+            action: PaletteAction::NewChat,
+        }
+    }
+
+    #[test]
+    fn rank_and_group_never_splits_group_headers() {
+        // Reproduces the exact "chat" query scenario where SUGGESTED has tier-0 & tier-1
+        // and CONVERSATIONS has tier-0.
+        let matched = vec![
+            (0, dummy_entry("SUGGESTED", "New chat")),
+            (1, dummy_entry("SUGGESTED", "Search conversations")),
+            (0, dummy_entry("CONVERSATIONS", "Rust chat notes")),
+            (3, dummy_entry("MODELS", "Claude Haiku")),
+            (2, dummy_entry("SUGGESTED", "Open 4-Model Arena")),
+        ];
+
+        let ranked = rank_and_group_palette_matches(matched, false, 20);
+        let mut seen = HashSet::new();
+        let mut prev: Option<&str> = None;
+        for entry in &ranked {
+            if prev != Some(entry.group) {
+                assert!(
+                    seen.insert(entry.group),
+                    "duplicate group header rendered for {}",
+                    entry.group
+                );
+                prev = Some(entry.group);
+            }
+        }
+        assert_eq!(ranked[0].group, "SUGGESTED");
+        assert_eq!(ranked[0].label, "New chat");
+        assert_eq!(ranked[1].group, "SUGGESTED");
+        assert_eq!(ranked[1].label, "Search conversations");
+        assert_eq!(ranked[2].group, "SUGGESTED");
+        assert_eq!(ranked[3].group, "CONVERSATIONS");
+        assert_eq!(ranked[4].group, "MODELS");
+    }
+
+    #[test]
+    fn fuzzy_subsequence_requires_at_least_three_chars() {
+        assert!(!is_fuzzy_subsequence("ab", "alpha beta"));
+        assert!(is_fuzzy_subsequence("alp", "alpha beta"));
+        assert!(is_fuzzy_subsequence("mcklph10", "mock-alpha-10"));
+
+        let q2 = PaletteQuery::new("ab");
+        assert!(palette_match_score("MODELS", "Alpha Beta", None, &[], &q2).is_none());
+
+        let q3 = PaletteQuery::new("alb");
+        assert_eq!(
+            palette_match_score("MODELS", "Alpha Beta", None, &[], &q3),
+            Some(3)
+        );
+    }
 }

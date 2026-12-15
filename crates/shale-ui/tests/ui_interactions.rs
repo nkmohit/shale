@@ -3497,11 +3497,17 @@ fn command_palette_clears_query_on_reopen_and_shows_no_match_feedback_on_enter(
         assert!(view.read(cx).state().command_palette_no_match_feedback);
         assert!(window.try_find("palette-no-match-feedback").is_some());
 
-        // Typing/editing query clears no-match feedback immediately.
-        window.press("a", cx);
+        // Non-editing navigation keys keep the no-match feedback visible.
+        window.press("left", cx);
         window.render_frame(cx);
-        assert!(!view.read(cx).state().command_palette_no_match_feedback);
+        assert!(view.read(cx).state().command_palette_no_match_feedback);
+        assert!(window.try_find("palette-no-match-feedback").is_some());
+
+        // Editing the query hides no-match feedback immediately.
+        pal_input.update(cx, |s, cx| s.set_value("zzzz-no-match-999a", window, cx));
+        window.render_frame(cx);
         assert!(window.try_find("palette-no-match-feedback").is_none());
+        assert!(window.try_find("palette-empty-state").is_some());
 
         // Switching to a matching query shows results and executes on Enter.
         pal_input.update(cx, |s, cx| s.set_value("Shale Light", window, cx));
@@ -3518,6 +3524,115 @@ fn command_palette_clears_query_on_reopen_and_shows_no_match_feedback_on_enter(
         assert!(view.read(cx).state().command_palette_open);
         assert_eq!(pal_input.read(cx).value().as_ref(), "");
         assert!(!view.read(cx).state().command_palette_no_match_feedback);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+
+    // Repro for duplicate SUGGESTED header on query "chat":
+    // SUGGESTED has tier-0 ("New chat") and tier-1 ("Search conversations" subtitle "...chats"),
+    // while CONVERSATIONS has tier-0 ("New chat review").
+    let chat_conv = Conversation::new("New chat review");
+    state.conversations.insert(
+        0,
+        shale_core::ConversationSummary {
+            id: chat_conv.id,
+            title: chat_conv.title,
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: chat_conv.created_at,
+            updated_at: chat_conv.updated_at,
+            message_count: 2,
+            preview: None,
+        },
+    );
+
+    // Two OpenAI-compatible providers: Groq and OpenRouter.
+    // The unlisted model is NOT in Groq's models_by_provider_id list and must not match "Groq".
+    let mut groq = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    groq.display_name = "Groq".into();
+    let mut openrouter = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    openrouter.display_name = "OpenRouter".into();
+    state.providers.push(groq);
+    state.providers.push(openrouter);
+    state.models.push(shale_core::ModelInfo {
+        id: "unlisted-compat-model".into(),
+        provider_kind: ProviderKind::OpenAiCompatible,
+        display_name: "Unlisted Compat".into(),
+        context_window: 128_000,
+        max_output_tokens: 4096,
+        supports_vision: false,
+        supports_tools: true,
+        supports_reasoning: false,
+        pricing: None,
+    });
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        let pal_input = view.read(cx).palette_input().clone();
+
+        // 1) Query "chat" must never render any section header twice.
+        pal_input.update(cx, |s, cx| s.set_value("chat", window, cx));
+        window.render_frame(cx);
+
+        let mut headers = Vec::new();
+        for idx in 0..16 {
+            let id = gpui_kit::SharedString::from(format!("palette-group-header-{idx}"));
+            match window.try_find(id) {
+                Some(el) => {
+                    if let Some(label) = el.label() {
+                        headers.push(label.to_owned());
+                    }
+                }
+                None => break,
+            }
+        }
+        assert!(
+            headers.iter().any(|h| h == "SUGGESTED"),
+            "expected SUGGESTED header in {headers:?}"
+        );
+        assert!(
+            headers.iter().any(|h| h == "CONVERSATIONS"),
+            "expected CONVERSATIONS header in {headers:?}"
+        );
+        let unique: std::collections::HashSet<&str> = headers.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            headers.len(),
+            "duplicate command palette section headers rendered: {headers:?}"
+        );
+
+        // 2) Searching "Groq" must NOT match an unlisted OpenAI-compatible model.
+        pal_input.update(cx, |s, cx| s.set_value("Groq", window, cx));
+        window.render_frame(cx);
+        for idx in 0..20 {
+            let id = gpui_kit::SharedString::from(format!("palette-row-{idx}"));
+            let Some(el) = window.try_find(id) else {
+                break;
+            };
+            assert_ne!(
+                el.label(),
+                Some("Model: Unlisted Compat"),
+                "unlisted OpenAI-compatible model should not inherit Groq provider name"
+            );
+        }
+
+        // 3) Searching the unlisted model's ID still finds it directly.
+        pal_input.update(cx, |s, cx| s.set_value("unlisted-compat-model", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Unlisted Compat")
+        );
     })
     .unwrap();
 }

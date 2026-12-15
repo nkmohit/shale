@@ -2083,12 +2083,13 @@ impl ShaleRootView {
                     cx.stop_propagation();
                     cx.notify();
                 }
-                _ => {
-                    if self.state.command_palette_no_match_feedback {
-                        self.state.command_palette_no_match_feedback = false;
-                        cx.notify();
-                    }
+                _ if (matches!(key, "backspace" | "delete") || ks.key_char.is_some())
+                    && self.state.command_palette_no_match_feedback =>
+                {
+                    self.state.command_palette_no_match_feedback = false;
+                    cx.notify();
                 }
+                _ => {}
             }
             return;
         }
