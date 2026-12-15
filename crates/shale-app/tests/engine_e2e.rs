@@ -3211,6 +3211,7 @@ async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
         output_tokens: 0,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     });
     a1.latency = Some(shale_core::ResponseLatency::from_metrics(110, 1_400, 100));
     let a1_id = tree.insert_message(a1).expect("insert assistant message");

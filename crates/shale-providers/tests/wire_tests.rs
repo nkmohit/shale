@@ -476,10 +476,11 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
     let pstate = pstate.expect("thinking replay state");
     assert_eq!(pstate["thinking_blocks"][0]["signature"], "EqQB_sig_123");
 
-    // Critical cache accounting check: input_tokens = 100 + 50 + 250 = 400; cached = 250
+    // Critical cache accounting check: input_tokens = 100 + 50 + 250 = 400; cached = 250; cache_creation = 50
     let usage = usage.expect("usage");
     assert_eq!(usage.input_tokens, 400);
     assert_eq!(usage.cached_tokens, 250);
+    assert_eq!(usage.cache_creation_tokens, 50);
     assert_eq!(usage.output_tokens, 88);
     assert_eq!(finish, Some(FinishReason::ToolCalls));
 
@@ -1634,4 +1635,126 @@ async fn openai_list_models_excludes_responses_only_models() {
             "o4-mini",
         ]
     );
+}
+
+#[tokio::test]
+async fn anthropic_cache_write_and_opus_4_8_coalesced_cost_billing() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let sse = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cw\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-8\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_creation_input_tokens\":400000,\"cache_read_input_tokens\":200000,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cached.\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":50000}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            );
+            sse_response(vec![Bytes::from_static(sse.as_bytes())])
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-cache-write-test")),
+    )
+    .expect("build anthropic");
+
+    let conv_id = ConversationId::new();
+    let req = ChatRequest::new(
+        "claude-opus-4-8",
+        vec![Message::user(conv_id, None, "Summarize.")],
+        ModelParams::default(),
+    );
+    let raw = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut coalesced = coalesce_stream(
+        raw,
+        CoalesceConfig::new(ProviderKind::Anthropic, "claude-opus-4-8"),
+    );
+
+    let mut summary = None;
+    while let Some(ev) = coalesced.next().await {
+        if let CoalescedEvent::Finished(s) = ev.expect("coalesced event") {
+            summary = Some(s);
+        }
+    }
+
+    let summary = summary.expect("finished summary");
+    let usage = summary.usage.expect("usage");
+    assert_eq!(usage.input_tokens, 700_000);
+    assert_eq!(usage.cached_tokens, 200_000);
+    assert_eq!(usage.cache_creation_tokens, 400_000);
+    assert_eq!(usage.output_tokens, 50_000);
+
+    // Opus 4.8: 100k uncached ($5/M = $0.50) + 200k cache-read ($0.50/M = $0.10)
+    //         + 400k cache-write ($6.25/M = $2.50) + 50k output ($25/M = $1.25) = $4.35.
+    let cost = summary.cost_usd.expect("cost_usd");
+    assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
+}
+
+#[tokio::test]
+async fn openrouter_usage_maps_cache_write_tokens_and_bills_cache_write_rate() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            sse_response(vec![
+                Bytes::from_static(
+                    b"data: {\"id\":\"or-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Cached\"},\"finish_reason\":null}]}\n\n",
+                ),
+                Bytes::from_static(
+                    b"data: {\"id\":\"or-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":700000,\"completion_tokens\":50000,\"prompt_tokens_details\":{\"cached_tokens\":200000,\"cache_write_tokens\":400000}}}\n\n",
+                ),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ])
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenRouter, format!("{base}/v1")),
+        Some(SecretKey::new("sk-or-cache-write-test")),
+    )
+    .expect("build openrouter");
+
+    let conv_id = ConversationId::new();
+    let req = ChatRequest::new(
+        "anthropic/claude-opus-4.8",
+        vec![Message::user(conv_id, None, "Summarize.")],
+        ModelParams::default(),
+    );
+    let raw = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut coalesced = coalesce_stream(
+        raw,
+        CoalesceConfig::new(ProviderKind::OpenRouter, "anthropic/claude-opus-4.8"),
+    );
+
+    let mut summary = None;
+    while let Some(ev) = coalesced.next().await {
+        if let CoalescedEvent::Finished(s) = ev.expect("coalesced event") {
+            summary = Some(s);
+        }
+    }
+
+    let summary = summary.expect("finished summary");
+    let usage = summary.usage.expect("usage");
+    assert_eq!(usage.input_tokens, 700_000);
+    assert_eq!(usage.cached_tokens, 200_000);
+    assert_eq!(usage.cache_creation_tokens, 400_000);
+    assert_eq!(usage.output_tokens, 50_000);
+
+    let cost = summary.cost_usd.expect("cost_usd");
+    assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
 }

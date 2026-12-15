@@ -322,6 +322,7 @@ mod tests {
             output_tokens: 50_000,
             reasoning_tokens: 0,
             cached_tokens: 0,
+            cache_creation_tokens: 0,
         });
         a1_msg.latency = Some(ResponseLatency::from_metrics(150, 2_400, 120));
         let a1 = tree.insert_message(a1_msg).unwrap();
@@ -366,6 +367,7 @@ mod tests {
             output_tokens: 10_000,
             reasoning_tokens: 2_000,
             cached_tokens: 50_000,
+            cache_creation_tokens: 0,
         };
         // Uncached input: 50k * $3.00 / 1M = $0.15
         // Cached input:   50k * $0.30 / 1M = $0.015
@@ -381,6 +383,7 @@ mod tests {
             output_tokens: 1_000_000,
             reasoning_tokens: 0,
             cached_tokens: 0,
+            cache_creation_tokens: 0,
         };
         let or_cost = or_pricing.estimate_cost_usd(&simple_usage);
         assert!((or_cost - 0.75).abs() < 1e-9, "got {or_cost}");
@@ -531,11 +534,13 @@ mod tests {
                 provider_kind: ProviderKind::OpenAi,
                 model_id: "gpt-4.1".into(),
                 request_count: 3,
+                unpriced_requests: 0,
                 usage: TokenUsage {
                     input_tokens: 1000,
                     output_tokens: 500,
                     reasoning_tokens: 0,
                     cached_tokens: 0,
+                    cache_creation_tokens: 0,
                 },
                 cost_usd: 0.006,
             },
@@ -543,11 +548,13 @@ mod tests {
                 provider_kind: ProviderKind::Anthropic,
                 model_id: "claude-opus-4-20250514".into(),
                 request_count: 1,
+                unpriced_requests: 0,
                 usage: TokenUsage {
                     input_tokens: 2000,
                     output_tokens: 1000,
                     reasoning_tokens: 400,
                     cached_tokens: 500,
+                    cache_creation_tokens: 0,
                 },
                 cost_usd: 0.10,
             },
@@ -611,6 +618,7 @@ mod tests {
                 output_tokens: 5,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cache_creation_tokens: 0,
             });
             let id = tree.insert_message(msg).unwrap();
             if i == 500 {

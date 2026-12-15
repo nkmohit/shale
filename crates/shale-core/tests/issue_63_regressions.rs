@@ -3,8 +3,8 @@
 use chrono::{Duration, TimeZone, Utc};
 use shale_core::{
     Conversation, ConversationTree, CoreError, Message, MessageId, MessageStatus, ModelPricing,
-    ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance, default_model_pricing,
-    import_zed_theme_json,
+    ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance, TokenUsage, default_model_pricing,
+    estimate_cost_for_model, import_zed_theme_json,
 };
 use uuid::Uuid;
 
@@ -392,8 +392,16 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
         default_model_pricing("o3")
     );
     assert_eq!(
-        default_model_pricing("gpt-5.2"),
+        default_model_pricing("gpt-5.1"),
         default_model_pricing("gpt-5")
+    );
+    assert_eq!(
+        default_model_pricing("gpt-5.2"),
+        Some(ModelPricing::with_cached(1.75, 14.00, 0.175))
+    );
+    assert_eq!(
+        default_model_pricing("gpt-5.2-2025-12-11"),
+        default_model_pricing("gpt-5.2")
     );
     assert_eq!(
         default_model_pricing("deepseek-r1:free"),
@@ -424,7 +432,16 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
         );
     }
 
-    // Local open-weight model families continue to resolve as free.
+    // Bare open-weight model ids are NOT assumed free on cloud providers; they resolve
+    // as $0 only when running on local providers (Ollama / LmStudio) or with an explicit
+    // local runtime prefix.
+    let probe_usage = TokenUsage {
+        input_tokens: 10_000,
+        output_tokens: 2_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    };
     for local in [
         "llama",
         "llama3.2:3b",
@@ -439,8 +456,28 @@ fn default_model_pricing_enforces_delimiter_boundaries_and_prices_o1_pro() {
     ] {
         assert_eq!(
             default_model_pricing(local),
+            None,
+            "bare open-weight id {local:?} must not silently bill $0 on cloud providers"
+        );
+        assert_eq!(
+            default_model_pricing(&format!("ollama/{local}")),
             Some(ModelPricing::free()),
-            "expected free pricing for local model {local:?}"
+            "explicit ollama prefix for {local:?} must be free"
+        );
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::Ollama, local, &probe_usage),
+            Some(0.0),
+            "expected free pricing for Ollama model {local:?}"
+        );
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::LmStudio, local, &probe_usage),
+            Some(0.0),
+            "expected free pricing for LmStudio model {local:?}"
+        );
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::OpenAiCompatible, local, &probe_usage),
+            None,
+            "hosted OpenAiCompatible model {local:?} must be unpriced"
         );
     }
 }

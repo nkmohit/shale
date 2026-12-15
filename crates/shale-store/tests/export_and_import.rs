@@ -66,6 +66,7 @@ fn export_markdown_and_json_roundtrip_with_branches_and_metadata() {
         output_tokens: 24,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     });
     tree.insert_message(a2).unwrap();
 

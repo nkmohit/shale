@@ -308,6 +308,7 @@ mod tests {
                 output_tokens: 500,
                 reasoning_tokens: 100,
                 cached_tokens: 0,
+                cache_creation_tokens: 0,
             })),
             Ok(StreamPart::Finish(FinishReason::ToolCalls)),
         ];

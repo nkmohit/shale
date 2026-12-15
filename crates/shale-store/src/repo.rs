@@ -1521,9 +1521,9 @@ impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
     /// from the usage recorded on stored messages.
     ///
-    /// Cost is priced per message with
-    /// [`shale_core::estimate_cost_for_model`]; models without known pricing
-    /// contribute tokens but `0.0` USD.
+    /// Cost is priced per message with [`shale_core::estimate_cost_for_model`];
+    /// models without known pricing contribute tokens and increment
+    /// `unpriced_requests` instead of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -1531,7 +1531,8 @@ impl Store {
                  WHERE usage_json IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL",
             )?;
             let mut rows = stmt.query([])?;
-            let mut acc: HashMap<(ProviderKind, String), (u64, TokenUsage, f64)> = HashMap::new();
+            let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
+                HashMap::new();
             while let Some(row) = rows.next()? {
                 let provider: String = row.get(0)?;
                 let model: String = row.get(1)?;
@@ -1543,20 +1544,27 @@ impl Store {
                 let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
                     continue;
                 };
-                let cost = estimate_cost_for_model(kind, &model, &usage).unwrap_or(0.0);
+                let cost = estimate_cost_for_model(kind, &model, &usage);
                 let entry = acc.entry((kind, model)).or_default();
                 entry.0 += 1;
-                entry.1 += usage;
-                entry.2 += cost;
+                match cost {
+                    Some(usd) => entry.3 += usd,
+                    None => entry.1 += 1,
+                }
+                entry.2 += usage;
             }
             let breakdowns = acc
                 .into_iter()
                 .map(
-                    |((provider_kind, model_id), (request_count, usage, cost_usd))| {
+                    |(
+                        (provider_kind, model_id),
+                        (request_count, unpriced_requests, usage, cost_usd),
+                    )| {
                         ModelCostBreakdown {
                             provider_kind,
                             model_id,
                             request_count,
+                            unpriced_requests,
                             usage,
                             cost_usd,
                         }

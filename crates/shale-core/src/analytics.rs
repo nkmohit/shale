@@ -24,6 +24,8 @@ pub struct ModelCostBreakdown {
     pub provider_kind: ProviderKind,
     pub model_id: String,
     pub request_count: u64,
+    #[serde(default)]
+    pub unpriced_requests: u64,
     pub usage: TokenUsage,
     pub cost_usd: f64,
 }
@@ -33,6 +35,8 @@ pub struct ModelCostBreakdown {
 pub struct CostSummary {
     pub total_cost_usd: f64,
     pub total_requests: u64,
+    #[serde(default)]
+    pub unpriced_requests: u64,
     pub total_usage: TokenUsage,
     pub by_model: Vec<ModelCostBreakdown>,
 }
@@ -51,17 +55,20 @@ impl CostSummary {
 
         let mut total_cost_usd = 0.0;
         let mut total_requests = 0u64;
+        let mut unpriced_requests = 0u64;
         let mut total_usage = TokenUsage::default();
 
         for item in &by_model {
             total_cost_usd += item.cost_usd;
             total_requests = total_requests.saturating_add(item.request_count);
+            unpriced_requests = unpriced_requests.saturating_add(item.unpriced_requests);
             total_usage += item.usage;
         }
 
         Self {
             total_cost_usd,
             total_requests,
+            unpriced_requests,
             total_usage,
             by_model,
         }

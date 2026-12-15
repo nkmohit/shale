@@ -138,6 +138,7 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
         output_tokens: 80,
         reasoning_tokens: 20,
         cached_tokens: 50,
+        cache_creation_tokens: 0,
     });
     a1.latency = Some(ResponseLatency::from_metrics(180, 980, 80));
     let mut tc = ToolCallRecord::pending(
@@ -328,6 +329,7 @@ fn conversation_listing_pinning_folders_and_message_updates() {
                 output_tokens: 20,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cache_creation_tokens: 0,
             }),
         )
         .unwrap();
@@ -456,18 +458,21 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         output_tokens: 50_000,
         reasoning_tokens: 0,
         cached_tokens: 20_000,
+        cache_creation_tokens: 0,
     };
     let u_claude = TokenUsage {
         input_tokens: 200_000,
         output_tokens: 100_000,
         reasoning_tokens: 10_000,
         cached_tokens: 50_000,
+        cache_creation_tokens: 0,
     };
     let u_local = TokenUsage {
         input_tokens: 500_000,
         output_tokens: 100_000,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     };
 
     let mut msgs = Vec::new();
@@ -575,6 +580,7 @@ fn fork_from_does_not_double_count_usage_or_cost() {
         output_tokens: 0,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     });
     a1.latency = Some(ResponseLatency::from_metrics(120, 1_500, 90));
     let a1_id = tree.insert_message(a1).unwrap();
@@ -628,6 +634,7 @@ fn fork_from_does_not_double_count_usage_or_cost() {
         output_tokens: 0,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     });
     store.insert_message(&a2).unwrap();
 
@@ -635,4 +642,152 @@ fn fork_from_does_not_double_count_usage_or_cost() {
     assert_eq!(after_new_turn.total_requests, 2);
     assert_eq!(after_new_turn.total_usage.input_tokens, 1_500_000);
     assert!((after_new_turn.total_cost_usd - 3.75).abs() < 1e-9);
+}
+
+#[test]
+fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() {
+    let store = mem_store();
+    let conv = Conversation::new("Issue 129 Cost Tracking");
+    store.create_conversation(&conv).unwrap();
+
+    // 1. Opus 4.7 with cache writes: 100k uncached ($0.50) + 200k cache-read ($0.10)
+    //    + 400k cache-write ($2.50 @ 1.25x = $6.25/M) + 20k output ($0.50) = $3.60.
+    let mut opus47 = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-opus-4-7",
+        "opus 4.7 reply",
+        MessageStatus::Complete,
+    );
+    opus47.usage = Some(TokenUsage {
+        input_tokens: 700_000,
+        output_tokens: 20_000,
+        reasoning_tokens: 0,
+        cached_tokens: 200_000,
+        cache_creation_tokens: 400_000,
+    });
+    store.insert_message(&opus47).unwrap();
+
+    // 2. Unpriced cloud model: must increment unpriced_requests instead of counting as $0.
+    let mut unpriced = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-experimental-unpriced",
+        "unpriced reply",
+        MessageStatus::Complete,
+    );
+    unpriced.usage = Some(TokenUsage {
+        input_tokens: 50_000,
+        output_tokens: 10_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&unpriced).unwrap();
+
+    // 3. Local model: genuinely free ($0.00), NOT unpriced.
+    let mut local = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Ollama,
+        "my-custom-local-gguf",
+        "local reply",
+        MessageStatus::Complete,
+    );
+    local.usage = Some(TokenUsage {
+        input_tokens: 10_000,
+        output_tokens: 5_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&local).unwrap();
+
+    // 4. Legacy SQLite JSON without `cache_creation_tokens` still deserializes cleanly.
+    let mut legacy = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Google,
+        "gemini-3-flash-preview",
+        "gemini 3 flash reply",
+        MessageStatus::Complete,
+    );
+    let legacy_usage: TokenUsage = serde_json::from_str(
+        r#"{"input_tokens":1000000,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_usage.cache_creation_tokens, 0);
+    legacy.usage = Some(legacy_usage);
+    store.insert_message(&legacy).unwrap();
+
+    // 5. Hosted open-weight models on cloud providers (OpenRouter / Groq / Cerebras)
+    //    must NOT silently bill $0 as free local models; they count as unpriced_requests.
+    let mut or_llama = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "meta-llama/llama-3.3-70b-instruct",
+        "openrouter llama reply",
+        MessageStatus::Complete,
+    );
+    or_llama.usage = Some(TokenUsage {
+        input_tokens: 25_000,
+        output_tokens: 5_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&or_llama).unwrap();
+
+    let mut groq_llama = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAiCompatible,
+        "llama-3.3-70b-versatile",
+        "groq llama reply",
+        MessageStatus::Complete,
+    );
+    groq_llama.usage = Some(TokenUsage {
+        input_tokens: 30_000,
+        output_tokens: 4_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&groq_llama).unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 6);
+    assert_eq!(summary.unpriced_requests, 3);
+    assert_eq!(summary.total_usage.cache_creation_tokens, 400_000);
+    // $3.60 (opus 4.7) + $0.50 (gemini-3-flash-preview) = $4.10
+    assert!(
+        (summary.total_cost_usd - 4.10).abs() < 1e-9,
+        "expected $4.10, got {}",
+        summary.total_cost_usd
+    );
+
+    for unpriced_model in [
+        "claude-experimental-unpriced",
+        "meta-llama/llama-3.3-70b-instruct",
+        "llama-3.3-70b-versatile",
+    ] {
+        let row = summary
+            .by_model
+            .iter()
+            .find(|r| r.model_id == unpriced_model)
+            .unwrap_or_else(|| panic!("missing row for {unpriced_model}"));
+        assert_eq!(row.unpriced_requests, 1, "model {unpriced_model}");
+        assert!((row.cost_usd - 0.0).abs() < 1e-9, "model {unpriced_model}");
+    }
+
+    let local_row = summary
+        .by_model
+        .iter()
+        .find(|r| r.model_id == "my-custom-local-gguf")
+        .expect("local row");
+    assert_eq!(local_row.unpriced_requests, 0);
+    assert!((local_row.cost_usd - 0.0).abs() < 1e-9);
 }
