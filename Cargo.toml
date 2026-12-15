@@ -52,7 +52,7 @@ axum = "0.8"
 # Persistence & OS secret storage
 rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
-dirs = "6"
+dirs = "7"
 
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
