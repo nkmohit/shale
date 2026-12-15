@@ -66,9 +66,14 @@ pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     meta(128_000, 4_096, false, reasoning)
 }
 
-/// Keeps OpenAI chat-capable model ids.
+/// Keeps OpenAI model ids supported by `/v1/chat/completions`.
+///
+/// Excludes non-chat modalities (embeddings, audio/TTS/ASR, image generation,
+/// moderation, realtime, legacy completions) as well as Responses-API-only
+/// model families (`*-pro`, `*-codex`, `*-deep-research`, `computer-use`) that
+/// fail unconditionally on `/v1/chat/completions`.
 pub(crate) fn is_openai_chat_model(id: &str) -> bool {
-    let id = id.to_ascii_lowercase();
+    let id = id.trim().to_ascii_lowercase();
     let chat_family =
         id.starts_with("gpt-") || id.starts_with("chatgpt-") || is_openai_reasoning_model(&id);
     const EXCLUDE: &[&str] = &[
@@ -85,8 +90,12 @@ pub(crate) fn is_openai_chat_model(id: &str) -> bool {
         "davinci",
         "babbage",
         "instruct",
+        "codex",
+        "deep-research",
+        "computer-use",
     ];
-    chat_family && !EXCLUDE.iter().any(|x| id.contains(x))
+    let is_responses_pro = id.split('-').any(|segment| segment == "pro");
+    chat_family && !is_responses_pro && !EXCLUDE.iter().any(|x| id.contains(x))
 }
 
 /// Excludes obvious non-chat models (ASR, TTS, embeddings, image generation,
@@ -317,7 +326,7 @@ mod tests {
 
     use super::{
         anthropic_fallback_catalog, anthropic_max_output, gemini_fallback_catalog,
-        gemini_supports_thinking,
+        gemini_supports_thinking, is_openai_chat_model,
     };
 
     #[test]
@@ -344,5 +353,90 @@ mod tests {
                 .iter()
                 .any(|model| model.id == "gemini-4-hydrogen")
         );
+    }
+
+    #[test]
+    fn openai_chat_model_filter_keeps_chat_completions_models() {
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4o-2024-11-20",
+            "chatgpt-4o-latest",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.1-nano",
+            "gpt-4-turbo",
+            "gpt-3.5-turbo",
+            "o1",
+            "o1-2024-12-17",
+            "o1-mini",
+            "o3",
+            "o3-2025-04-16",
+            "o3-mini",
+            "o4-mini",
+            "o4-mini-2025-04-16",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5-chat-latest",
+            "gpt-5.2",
+            "gpt-6.2-sol",
+            "GPT-4o-Mini",
+        ] {
+            assert!(
+                is_openai_chat_model(model),
+                "expected valid /v1/chat/completions model `{model}` to be kept"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_chat_model_filter_excludes_responses_only_and_non_chat_models() {
+        for model in [
+            // Responses-API-only `-pro` models (issue #130)
+            "o1-pro",
+            "o1-pro-2025-03-19",
+            "o3-pro",
+            "o3-pro-2025-06-10",
+            "gpt-5-pro",
+            "gpt-5-pro-2025-10-06",
+            "gpt-5.2-pro",
+            "GPT-5-PRO",
+            // Responses-API-only `*-codex` models (issue #130)
+            "gpt-5-codex",
+            "gpt-5-codex-2025-09-15",
+            "gpt-5.1-codex",
+            "gpt-5.1-codex-mini",
+            "gpt-5.1-codex-max",
+            "gpt-5.2-codex",
+            "codex-mini-latest",
+            // Responses-API-only `*-deep-research` models (issue #130)
+            "o3-deep-research",
+            "o3-deep-research-2025-06-26",
+            "o4-mini-deep-research",
+            "o4-mini-deep-research-2025-06-26",
+            // Responses-API-only computer-use models
+            "computer-use-preview",
+            "gpt-5-computer-use",
+            // Non-chat modalities & legacy completions
+            "text-embedding-3-large",
+            "whisper-1",
+            "tts-1-hd",
+            "dall-e-3",
+            "omni-moderation-latest",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-audio-preview",
+            "gpt-4o-transcribe",
+            "gpt-image-1",
+            "gpt-4o-search-preview",
+            "davinci-002",
+            "babbage-002",
+            "gpt-3.5-turbo-instruct",
+        ] {
+            assert!(
+                !is_openai_chat_model(model),
+                "expected Responses-only or non-chat model `{model}` to be excluded"
+            );
+        }
     }
 }
