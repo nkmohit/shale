@@ -2922,3 +2922,260 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Helpful empty state + docs link + import card visible when zero MCP servers exist
+        assert!(window.try_find("settings-mcp-empty-state").is_some());
+        assert!(window.try_find("settings-mcp-docs-link").is_some());
+        assert!(window.try_find("settings-mcp-server-list").is_none());
+        assert!(window.try_find("settings-mcp-import-card").is_some());
+
+        // 2. Add Stdio server with command, args, and keychain env secrets
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let args_in = view.read(cx).new_mcp_args_input().clone();
+        let secrets_in = view.read(cx).new_mcp_secrets_input().clone();
+
+        name_in.update(cx, |s, cx| s.set_value("Filesystem", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("npx", window, cx));
+        args_in.update(cx, |s, cx| {
+            s.set_value(
+                "-y @modelcontextprotocol/server-filesystem '/tmp/my dir'",
+                window,
+                cx,
+            )
+        });
+        secrets_in.update(cx, |s, cx| {
+            s.set_value("GITHUB_TOKEN=ghp_secret_123\nLOG_LEVEL=debug", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        // Empty state disappears; UI state holds ONLY redacted secrets (never plaintext)
+        assert!(window.try_find("settings-mcp-empty-state").is_none());
+        assert!(window.try_find("settings-mcp-server-list").is_some());
+        assert_eq!(secrets_in.read(cx).value(), "");
+        {
+            let servers = &view.read(cx).state().mcp_servers;
+            assert_eq!(servers.len(), 1);
+            assert!(matches!(
+                &servers[0].0.transport,
+                shale_core::McpTransport::Stdio { env, .. }
+                    if env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                        && env.get("LOG_LEVEL").map(String::as_str) == Some("")
+            ));
+        }
+
+        // 3. Edit existing Stdio server: preserve GITHUB_TOKEN (leave blank), drop LOG_LEVEL, add EXTRA_SECRET
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(name_in.read(cx).value(), "Filesystem");
+        assert_eq!(cmd_in.read(cx).value(), "npx");
+        assert!(secrets_in.read(cx).value().contains("GITHUB_TOKEN="));
+        assert!(secrets_in.read(cx).value().contains("LOG_LEVEL="));
+
+        name_in.update(cx, |s, cx| s.set_value("Filesystem Local", window, cx));
+        secrets_in.update(cx, |s, cx| {
+            s.set_value("GITHUB_TOKEN=\nEXTRA_SECRET=fresh_val", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        {
+            let servers = &view.read(cx).state().mcp_servers;
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].0.name, "Filesystem Local");
+            assert!(matches!(
+                &servers[0].0.transport,
+                shale_core::McpTransport::Stdio { env, .. }
+                    if env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                        && env.get("EXTRA_SECRET").map(String::as_str) == Some("")
+                        && !env.contains_key("LOG_LEVEL")
+            ));
+        }
+
+        // 4. Add HTTP server with header secrets, then enter Edit and Cancel
+        window.click("settings-mcp-transport-http", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert!(window.try_find("settings-mcp-args-input").is_none());
+
+        name_in.update(cx, |s, cx| s.set_value("GitHub MCP", window, cx));
+        cmd_in.update(cx, |s, cx| {
+            s.set_value("https://api.githubcopilot.com/mcp", window, cx)
+        });
+        secrets_in.update(cx, |s, cx| {
+            s.set_value(
+                "Authorization: Bearer ghp_hdr_tok\nX-Custom=val1",
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 2);
+
+        window.click("settings-mcp-edit-1", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("github-mcp"));
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert!(secrets_in.read(cx).value().contains("Authorization: "));
+        window.click("settings-mcp-cancel-edit-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        assert_eq!(name_in.read(cx).value(), "");
+
+        // 5. Delete while editing clears edit mode; deleting last server restores empty state
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
+        window.click("settings-mcp-delete-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 1);
+
+        window.click("settings-mcp-delete-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(window.try_find("settings-mcp-empty-state").is_some());
+
+        // 6. Direct Import buttons (Claude Desktop, Cursor, VS Code, Zed) + Custom path
+        window.click("settings-mcp-import-claude-btn", cx);
+        window.click("settings-mcp-import-cursor-btn", cx);
+        window.click("settings-mcp-import-vscode-btn", cx);
+        window.click("settings-mcp-import-zed-btn", cx);
+
+        let ext_in = view.read(cx).external_config_path_input().clone();
+        ext_in.update(cx, |s, cx| s.set_value("/tmp/custom-mcp.json", window, cx));
+        window.render_frame(cx);
+        window.click("settings-mcp-import-custom-btn", cx);
+
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ExternalConfigImported {
+                    source_app: "Claude Desktop".into(),
+                    mcp_servers_imported: 2,
+                    providers_imported: 0,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-mcp-import-summary").is_some());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+
+    // Verify Add Stdio command carried real env secrets
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "filesystem"
+                && config.name == "Filesystem"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Stdio { command, args, env }
+                        if command == "npx"
+                            && args == &vec![
+                                "-y".to_owned(),
+                                "@modelcontextprotocol/server-filesystem".to_owned(),
+                                "/tmp/my dir".to_owned(),
+                            ]
+                            && env.get("GITHUB_TOKEN").map(String::as_str) == Some("ghp_secret_123")
+                            && env.get("LOG_LEVEL").map(String::as_str) == Some("debug")
+                )
+    )));
+
+    // Verify Edit Stdio command preserved blank GITHUB_TOKEN (keychain preservation) & added EXTRA_SECRET
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "filesystem"
+                && config.name == "Filesystem Local"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Stdio { env, .. }
+                        if env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                            && env.get("EXTRA_SECRET").map(String::as_str) == Some("fresh_val")
+                            && !env.contains_key("LOG_LEVEL")
+                )
+    )));
+
+    // Verify Add HTTP command carried header secrets
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "github-mcp"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Http { url, headers }
+                        if url == "https://api.githubcopilot.com/mcp"
+                            && headers.get("Authorization").map(String::as_str) == Some("Bearer ghp_hdr_tok")
+                            && headers.get("X-Custom").map(String::as_str) == Some("val1")
+                )
+    )));
+
+    // Verify Delete commands
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::DeleteMcpServer { server_id } if server_id == "filesystem"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::DeleteMcpServer { server_id } if server_id == "github-mcp"
+    )));
+
+    // Verify Direct External Config Import commands
+    let import_paths: Vec<&str> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::ImportExternalConfig { source_path } => Some(source_path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        import_paths
+            .iter()
+            .any(|p| p.ends_with("claude_desktop_config.json")),
+        "missing Claude Desktop import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.contains(".cursor")),
+        "missing Cursor import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.contains("Code")),
+        "missing VS Code import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.ends_with("settings.json")),
+        "missing Zed import path: {import_paths:?}"
+    );
+    assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
+}

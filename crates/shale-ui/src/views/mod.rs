@@ -54,6 +54,25 @@ use crate::theme::{
 /// Viewport width threshold below which the Inspector auto-collapses to keep the chat pane roomy.
 const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
 
+/// Selected transport mode in the `Settings → MCP Servers` add/edit form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpFormTransport {
+    /// Local child process speaking MCP over stdio.
+    #[default]
+    Stdio,
+    /// Remote or local HTTP / SSE MCP server.
+    Http,
+}
+
+/// External AI tools supported for direct one-click MCP config import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpExternalImportSource {
+    ClaudeDesktop,
+    Cursor,
+    VsCode,
+    Zed,
+}
+
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -88,6 +107,10 @@ pub struct ShaleRootView {
     pub(crate) new_preset_prompt_input: Entity<TextareaState>,
     pub(crate) new_mcp_name_input: Entity<InputState>,
     pub(crate) new_mcp_cmd_input: Entity<InputState>,
+    pub(crate) new_mcp_args_input: Entity<InputState>,
+    pub(crate) new_mcp_secrets_input: Entity<TextareaState>,
+    pub(crate) mcp_form_transport: McpFormTransport,
+    pub(crate) editing_mcp_server_id: Option<String>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
     _subscriptions: Vec<Subscription>,
@@ -280,6 +303,16 @@ impl ShaleRootView {
         let new_mcp_cmd_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Command or URL (e.g. npx -y @modelcontextprotocol/server-memory)")
+        });
+        let new_mcp_args_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Arguments (optional, e.g. -y @modelcontextprotocol/server-memory)")
+        });
+        let new_mcp_secrets_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("KEY=VALUE per line (stored in OS keychain; leave value blank on edit to preserve)")
+                .auto_grow(2, 5)
+                .soft_wrap(true)
         });
 
         let mut subscriptions = Vec::new();
@@ -615,6 +648,10 @@ impl ShaleRootView {
             new_preset_prompt_input,
             new_mcp_name_input,
             new_mcp_cmd_input,
+            new_mcp_args_input,
+            new_mcp_secrets_input,
+            mcp_form_transport: McpFormTransport::Stdio,
+            editing_mcp_server_id: None,
             approval_preview_cache: RefCell::default(),
             _subscriptions: subscriptions,
         }
@@ -1185,10 +1222,114 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Adds a new MCP server from `new_mcp_name_input` + `new_mcp_cmd_input` via [`AppCommand::SaveMcpServer`].
+    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form.
+    pub(crate) fn set_mcp_form_transport(
+        &mut self,
+        transport: McpFormTransport,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_form_transport = transport;
+        cx.notify();
+    }
+
+    /// Loads an existing MCP server into the Add/Edit form for editing.
+    ///
+    /// Existing env var or HTTP header keys are pre-populated with empty values (`KEY=` / `Header: `)
+    /// so leaving them blank preserves their existing OS keychain secrets on save while deleting a
+    /// line removes the secret.
+    pub(crate) fn begin_edit_mcp_server(
+        &mut self,
+        server_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cfg) = self
+            .state
+            .mcp_servers
+            .iter()
+            .find(|(c, _)| c.id == server_id)
+            .map(|(c, _)| c.clone())
+        else {
+            return;
+        };
+
+        self.editing_mcp_server_id = Some(cfg.id.clone());
+        self.new_mcp_name_input
+            .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
+
+        match cfg.transport {
+            McpTransport::Stdio { command, args, env } => {
+                self.mcp_form_transport = McpFormTransport::Stdio;
+                self.new_mcp_cmd_input
+                    .update(cx, |s, cx| s.set_value(command, window, cx));
+                self.new_mcp_args_input
+                    .update(cx, |s, cx| s.set_value(args.join(" "), window, cx));
+                let env_lines = env
+                    .keys()
+                    .map(|k| format!("{k}="))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.new_mcp_secrets_input
+                    .update(cx, |s, cx| s.set_value(env_lines, window, cx));
+            }
+            McpTransport::Http { url, headers } => {
+                self.mcp_form_transport = McpFormTransport::Http;
+                self.new_mcp_cmd_input
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
+                self.new_mcp_args_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                let header_lines = headers
+                    .keys()
+                    .map(|k| format!("{k}: "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.new_mcp_secrets_input
+                    .update(cx, |s, cx| s.set_value(header_lines, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancels editing an MCP server and clears all form fields.
+    pub(crate) fn cancel_edit_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_mcp_server_id = None;
+        self.mcp_form_transport = McpFormTransport::Stdio;
+        self.new_mcp_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_cmd_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_secrets_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Deletes an MCP server by ID, clearing the edit form if that server was being edited.
+    pub(crate) fn delete_mcp_server(
+        &mut self,
+        server_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mcp_servers.retain(|(c, _)| c.id != server_id);
+        if self.editing_mcp_server_id.as_deref() == Some(server_id) {
+            self.cancel_edit_mcp_server(window, cx);
+        }
+        self.emit_command(AppCommand::DeleteMcpServer {
+            server_id: server_id.to_owned(),
+        });
+        cx.notify();
+    }
+
+    /// Adds or updates an MCP server via [`AppCommand::SaveMcpServer`], routing env/header secrets
+    /// to the engine's OS keychain store and storing only a redacted copy in UI state.
     pub(crate) fn submit_add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_mcp_name_input.read(cx).value().trim().to_owned();
         let raw_target = self.new_mcp_cmd_input.read(cx).value().trim().to_owned();
+        let raw_args = self.new_mcp_args_input.read(cx).value().trim().to_owned();
+        let raw_secrets = self.new_mcp_secrets_input.read(cx).value();
+
         if name.is_empty() || raw_target.is_empty() {
             self.state.push_notification(
                 NotificationLevel::Warning,
@@ -1198,45 +1339,110 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        let id = name
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>();
-        let transport = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+
+        let is_edit = self.editing_mcp_server_id.is_some();
+        let use_http = self.mcp_form_transport == McpFormTransport::Http
+            || (!is_edit
+                && raw_args.is_empty()
+                && (raw_target.starts_with("http://") || raw_target.starts_with("https://")));
+
+        let transport = if use_http {
+            if !(raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Invalid MCP HTTP URL",
+                    "HTTP MCP server URLs must start with http:// or https://.",
+                );
+                cx.notify();
+                return;
+            }
+            let headers = parse_mcp_header_secrets(&raw_secrets);
             McpTransport::Http {
                 url: raw_target,
-                headers: BTreeMap::new(),
+                headers,
             }
         } else {
-            let mut parts = raw_target.split_whitespace();
-            let command = parts.next().unwrap_or("").to_owned();
-            let args: Vec<String> = parts.map(str::to_owned).collect();
+            let mut parts = split_mcp_args(&raw_target);
+            if parts.is_empty() {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "MCP command required",
+                    "Enter an executable command for this stdio MCP server.",
+                );
+                cx.notify();
+                return;
+            }
+            let command = parts.remove(0);
+            parts.extend(split_mcp_args(&raw_args));
+            let env = parse_mcp_env_secrets(&raw_secrets);
             McpTransport::Stdio {
                 command,
-                args,
-                env: BTreeMap::new(),
+                args: parts,
+                env,
             }
         };
+
+        let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
+            let existing_enabled = self
+                .state
+                .mcp_servers
+                .iter()
+                .find(|(c, _)| c.id == edit_id)
+                .is_none_or(|(c, _)| c.enabled);
+            (edit_id, existing_enabled)
+        } else {
+            (slugify_mcp_server_id(&name, &self.state.mcp_servers), true)
+        };
+
         let config = McpServerConfig {
-            id,
+            id: id.clone(),
             name: name.clone(),
             transport,
-            enabled: true,
+            enabled,
         };
+        let redacted = config.redacted_for_ui();
+
+        self.mcp_form_transport = McpFormTransport::Stdio;
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.new_mcp_cmd_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.state
-            .mcp_servers
-            .push((config.clone(), shale_core::McpServerStatus::Disconnected));
+        self.new_mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_secrets_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        if let Some((existing_cfg, _)) = self.state.mcp_servers.iter_mut().find(|(c, _)| c.id == id)
+        {
+            *existing_cfg = redacted;
+        } else {
+            self.state
+                .mcp_servers
+                .push((redacted, shale_core::McpServerStatus::Disconnected));
+        }
+
         self.emit_command(AppCommand::SaveMcpServer { config });
         self.state.push_notification(
             NotificationLevel::Success,
-            "MCP server added",
+            if is_edit {
+                "MCP server updated"
+            } else {
+                "MCP server added"
+            },
             format!("Saved MCP server \"{name}\"."),
         );
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::ImportExternalConfig`] for a platform-standard external AI tool config
+    /// path (metadata-only path construction; zero disk I/O in `shale-ui`).
+    pub(crate) fn import_mcp_from_external_source(
+        &mut self,
+        source: McpExternalImportSource,
+        cx: &mut Context<Self>,
+    ) {
+        let source_path = default_external_config_path_for(source);
+        self.emit_command(AppCommand::ImportExternalConfig { source_path });
         cx.notify();
     }
 
@@ -1884,6 +2090,30 @@ impl ShaleRootView {
         &self.new_mcp_cmd_input
     }
 
+    /// Returns the MCP server stdio arguments [`InputState`] entity.
+    #[must_use]
+    pub fn new_mcp_args_input(&self) -> &Entity<InputState> {
+        &self.new_mcp_args_input
+    }
+
+    /// Returns the MCP server env/header secrets [`TextareaState`] entity.
+    #[must_use]
+    pub fn new_mcp_secrets_input(&self) -> &Entity<TextareaState> {
+        &self.new_mcp_secrets_input
+    }
+
+    /// Returns the currently selected transport mode in the MCP add/edit form.
+    #[must_use]
+    pub fn mcp_form_transport(&self) -> McpFormTransport {
+        self.mcp_form_transport
+    }
+
+    /// Returns the ID of the MCP server currently loaded for editing, if any.
+    #[must_use]
+    pub fn editing_mcp_server_id(&self) -> Option<&str> {
+        self.editing_mcp_server_id.as_deref()
+    }
+
     /// Returns the Inspector temperature [`SliderState`] entity.
     #[must_use]
     pub fn temp_slider(&self) -> &Entity<SliderState> {
@@ -2454,5 +2684,262 @@ impl Render for ShaleRootView {
         }
 
         root.into_any_element()
+    }
+}
+
+/// Computes the platform-standard external config path for an AI tool without performing any
+/// filesystem I/O.
+pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("~"));
+
+    let path = match source {
+        McpExternalImportSource::ClaudeDesktop => {
+            if cfg!(target_os = "macos") {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            } else if cfg!(target_os = "windows") {
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            } else {
+                home.join(".config")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            }
+        }
+        McpExternalImportSource::Cursor => home.join(".cursor").join("mcp.json"),
+        McpExternalImportSource::VsCode => {
+            if cfg!(target_os = "macos") {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json")
+            } else if cfg!(target_os = "windows") {
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json")
+            } else {
+                home.join(".config")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json")
+            }
+        }
+        McpExternalImportSource::Zed => {
+            if cfg!(target_os = "windows") {
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Zed")
+                    .join("settings.json")
+            } else {
+                home.join(".config").join("zed").join("settings.json")
+            }
+        }
+    };
+
+    path.to_string_lossy().into_owned()
+}
+
+/// Splits a stdio command/arguments string respecting single and double quotes.
+pub(crate) fn split_mcp_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut token_started = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                token_started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                token_started = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if token_started || !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                token_started = true;
+            }
+        }
+    }
+    if token_started || !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Parses multiline `KEY=VALUE` environment variable entries for a stdio MCP server.
+///
+/// Blank lines and `#` comments are skipped. A line with an empty value (`KEY=` or `KEY`) produces
+/// an empty string value so `Store::upsert_mcp_server` preserves any existing keychain secret for
+/// that key during edits.
+pub(crate) fn parse_mcp_env_secrets(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), v.trim().to_owned());
+            }
+        } else {
+            map.insert(trimmed.to_owned(), String::new());
+        }
+    }
+    map
+}
+
+/// Parses multiline `Header-Name: Value` or `Header-Name=Value` entries for an HTTP MCP server.
+///
+/// Blank lines and `#` comments are skipped. A line with an empty value (`Authorization:` or
+/// `Authorization`) produces an empty string value so `Store::upsert_mcp_server` preserves any
+/// existing keychain secret for that header during edits.
+pub(crate) fn parse_mcp_header_secrets(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let colon_pos = trimmed.find(':');
+        let eq_pos = trimmed.find('=');
+        let sep_pos = match (colon_pos, eq_pos) {
+            (Some(c), Some(e)) => Some(c.min(e)),
+            (Some(c), None) => Some(c),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        if let Some(pos) = sep_pos {
+            let key = trimmed[..pos].trim();
+            let val = trimmed[pos + 1..].trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        } else {
+            map.insert(trimmed.to_owned(), String::new());
+        }
+    }
+    map
+}
+
+/// Generates a stable, unique lowercase slug ID for a newly added MCP server.
+pub(crate) fn slugify_mcp_server_id(
+    name: &str,
+    existing: &[(McpServerConfig, shale_core::McpServerStatus)],
+) -> String {
+    let mut base = String::new();
+    let mut last_dash = false;
+    for ch in name.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch);
+            last_dash = false;
+        } else if !last_dash && !base.is_empty() {
+            base.push('-');
+            last_dash = true;
+        }
+    }
+    while base.ends_with('-') {
+        base.pop();
+    }
+    if base.is_empty() {
+        base.push_str("mcp-server");
+    }
+
+    if !existing.iter().any(|(c, _)| c.id == base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.iter().any(|(c, _)| c.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+#[cfg(test)]
+mod mcp_form_tests {
+    use super::*;
+
+    #[test]
+    fn split_mcp_args_handles_whitespace_and_quotes() {
+        assert_eq!(
+            split_mcp_args("-y @modelcontextprotocol/server-filesystem '/tmp/my dir'"),
+            vec![
+                "-y",
+                "@modelcontextprotocol/server-filesystem",
+                "/tmp/my dir"
+            ]
+        );
+        assert_eq!(
+            split_mcp_args("npx \"--flag=hello world\""),
+            vec!["npx", "--flag=hello world"]
+        );
+    }
+
+    #[test]
+    fn parse_mcp_env_secrets_preserves_blank_keys_for_edit() {
+        let parsed =
+            parse_mcp_env_secrets("# comment\nGITHUB_TOKEN=\nNEW_KEY = s3cr3t=val \nBARE_KEY\n\n");
+        assert_eq!(parsed.get("GITHUB_TOKEN").map(String::as_str), Some(""));
+        assert_eq!(
+            parsed.get("NEW_KEY").map(String::as_str),
+            Some("s3cr3t=val")
+        );
+        assert_eq!(parsed.get("BARE_KEY").map(String::as_str), Some(""));
+        assert_eq!(parsed.len(), 3);
+    }
+
+    #[test]
+    fn parse_mcp_header_secrets_supports_colon_and_equals() {
+        let parsed = parse_mcp_header_secrets(
+            "Authorization: Bearer tok_123\nX-Api-Key=key_456\nKeep-Header:\n",
+        );
+        assert_eq!(
+            parsed.get("Authorization").map(String::as_str),
+            Some("Bearer tok_123")
+        );
+        assert_eq!(parsed.get("X-Api-Key").map(String::as_str), Some("key_456"));
+        assert_eq!(parsed.get("Keep-Header").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn slugify_mcp_server_id_deduplicates_collisions() {
+        let existing = vec![(
+            McpServerConfig {
+                id: "memory".into(),
+                name: "Memory".into(),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                enabled: true,
+            },
+            shale_core::McpServerStatus::Disconnected,
+        )];
+        assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
+        assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
     }
 }
