@@ -20,8 +20,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    attachment_text, call_id, inline_image, next_synthetic_call_id, object_schema,
-    parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -317,69 +317,66 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if turns.is_empty() || !assistant_has_payload(msg) {
                     continue;
                 }
-                let mut blocks = Vec::new();
-                // Replay the leading thinking block(s) before any text/tool_use block so
-                // extended-thinking assistant turns always begin with thinking, while
-                // preserving interleaved thinking blocks attached to subsequent tool_use calls.
-                let first_thinking_emitted = if let Some(first_tc) = msg.tool_calls.first() {
-                    let cid = call_id(first_tc);
-                    if let Some(arr) = req
-                        .replay_state
-                        .get(&cid)
-                        .and_then(|s| s.get("thinking_blocks"))
-                        .and_then(Value::as_array)
-                        && !arr.is_empty()
-                    {
-                        blocks.extend(arr.iter().cloned());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !msg.content.trim().is_empty() {
-                    blocks.push(json!({ "type": "text", "text": msg.content }));
-                }
-                for (idx, tc) in msg.tool_calls.iter().enumerate() {
-                    let cid = call_id(tc);
-                    if (idx > 0 || !first_thinking_emitted)
-                        && let Some(arr) = req
-                            .replay_state
-                            .get(&cid)
+                for round in assistant_replay_rounds(msg) {
+                    let mut blocks = Vec::new();
+                    // Replay the leading thinking block(s) before any text/tool_use block so
+                    // extended-thinking assistant turns always begin with thinking, while
+                    // preserving interleaved thinking blocks attached to subsequent tool_use calls.
+                    let first_thinking_emitted = if let Some(first_tc) = round.tool_calls.first() {
+                        if let Some(arr) = tool_replay_state(&req.replay_state, first_tc)
                             .and_then(|s| s.get("thinking_blocks"))
                             .and_then(Value::as_array)
-                    {
-                        blocks.extend(arr.iter().cloned());
+                            && !arr.is_empty()
+                        {
+                            blocks.extend(arr.iter().cloned());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !round.text.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": round.text }));
                     }
-                    let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": cid,
-                        "name": wire_name,
-                        "input": args_object(&tc.arguments),
-                    }));
-                }
-                if blocks.is_empty() {
-                    continue;
-                }
-                push_turn(&mut turns, "assistant", blocks);
+                    for (idx, tc) in round.tool_calls.iter().enumerate() {
+                        let cid = call_id(tc);
+                        if (idx > 0 || !first_thinking_emitted)
+                            && let Some(arr) = tool_replay_state(&req.replay_state, tc)
+                                .and_then(|s| s.get("thinking_blocks"))
+                                .and_then(Value::as_array)
+                        {
+                            blocks.extend(arr.iter().cloned());
+                        }
+                        let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": cid,
+                            "name": wire_name,
+                            "input": args_object(&tc.arguments),
+                        }));
+                    }
+                    if blocks.is_empty() {
+                        continue;
+                    }
+                    push_turn(&mut turns, "assistant", blocks);
 
-                if !msg.tool_calls.is_empty() {
-                    let result_blocks: Vec<Value> = msg
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            let (content, is_error) = tool_result(tc);
-                            json!({
-                                "type": "tool_result",
-                                "tool_use_id": call_id(tc),
-                                "content": content,
-                                "is_error": is_error,
+                    if !round.tool_calls.is_empty() {
+                        let result_blocks: Vec<Value> = round
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let (content, is_error) = tool_result(tc);
+                                json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id(tc),
+                                    "content": content,
+                                    "is_error": is_error,
+                                })
                             })
-                        })
-                        .collect();
-                    push_turn(&mut turns, "user", result_blocks);
+                            .collect();
+                        push_turn(&mut turns, "user", result_blocks);
+                    }
                 }
             }
         }

@@ -3267,6 +3267,7 @@ fn spawn_assistant_stream(
                     None,
                 );
             }
+            let round_content_start = assistant_msg.content.len();
 
             loop {
                 let item = tokio::select! {
@@ -3435,6 +3436,8 @@ fn spawn_assistant_stream(
                 }
             }
 
+            let round_content_end = assistant_msg.content.len();
+            let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             total_usage = combine_usage(total_usage, round_usage);
 
             if cancel.is_cancelled() {
@@ -3463,7 +3466,7 @@ fn spawn_assistant_stream(
                 _ => None,
             };
             if let Some(reason) = blocked_reason {
-                for (provider_call_id, wire_name, arguments, _) in pending_calls {
+                for (provider_call_id, wire_name, arguments, provider_state) in pending_calls {
                     let (server_id, tool_name) = match chat_req.resolve_tool(&wire_name) {
                         Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
                         None => ("unknown".to_owned(), wire_name),
@@ -3475,6 +3478,8 @@ fn spawn_assistant_stream(
                         server_id,
                         tool_name,
                         arguments,
+                        provider_state,
+                        (round_index, round_content_start, round_content_end),
                         reason,
                         &suppress_events,
                         &persist_lock,
@@ -3567,7 +3572,7 @@ fn spawn_assistant_stream(
 
             // Execute requested MCP tool calls behind explicit Pending -> Approved/Denied gate.
             let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
-            for (provider_call_id, wire_name, arguments, _provider_state) in pending_calls {
+            for (provider_call_id, wire_name, arguments, provider_state) in pending_calls {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -3584,6 +3589,8 @@ fn spawn_assistant_stream(
                         server_id,
                         tool_name,
                         arguments,
+                        provider_state,
+                        (round_index, round_content_start, round_content_end),
                         INVALID_TOOL_ARGUMENTS_REASON,
                         &suppress_events,
                         &persist_lock,
@@ -3597,6 +3604,10 @@ fn spawn_assistant_stream(
                     let mut failed =
                         ToolCallRecord::pending("unknown", wire_name.clone(), arguments);
                     failed.provider_call_id = Some(provider_call_id);
+                    failed.provider_state = provider_state;
+                    failed.round_index = Some(round_index);
+                    failed.round_content_start = Some(round_content_start);
+                    failed.round_content_end = Some(round_content_end);
                     failed.approval = ToolApprovalState::Denied {
                         reason: format!("unknown tool `{wire_name}`"),
                     };
@@ -3627,6 +3638,10 @@ fn spawn_assistant_stream(
                     arguments,
                 );
                 record.provider_call_id = Some(provider_call_id);
+                record.provider_state = provider_state;
+                record.round_index = Some(round_index);
+                record.round_content_start = Some(round_content_start);
+                record.round_content_end = Some(round_content_end);
 
                 match state
                     .mcp
@@ -3790,6 +3805,14 @@ fn spawn_assistant_stream(
 
             // Append this round's assistant + tool_call results into in-memory history
             // so the next provider round receives exact tool results + replay_state.
+            // `round_msg.content` holds only this round's text (not the cumulative
+            // `assistant_msg.content`), so clear cumulative content offsets while
+            // preserving `provider_state`.
+            for rec in &mut round_records {
+                rec.round_index = None;
+                rec.round_content_start = None;
+                rec.round_content_end = None;
+            }
             let mut round_msg = Message::assistant(
                 conversation_id,
                 assistant_msg.parent_id,
@@ -3815,12 +3838,18 @@ async fn record_refused_tool_call(
     server_id: String,
     tool_name: String,
     arguments: Value,
+    provider_state: Option<Value>,
+    round_span: (u32, usize, usize),
     reason: &str,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) -> ToolCallRecord {
     let mut record = ToolCallRecord::pending(server_id, tool_name, arguments);
     record.provider_call_id = Some(provider_call_id);
+    record.provider_state = provider_state;
+    record.round_index = Some(round_span.0);
+    record.round_content_start = Some(round_span.1);
+    record.round_content_end = Some(round_span.2);
     record.approval = ToolApprovalState::Denied {
         reason: reason.to_owned(),
     };
