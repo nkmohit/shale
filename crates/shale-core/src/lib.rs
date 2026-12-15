@@ -299,6 +299,52 @@ mod tests {
     }
 
     #[test]
+    fn tree_fork_from_clears_usage_and_latency_on_cloned_messages() {
+        let conv = Conversation::new("Original with Usage");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        let u1 = tree
+            .insert_message(Message::user(conv_id, None, "Explain ownership"))
+            .unwrap();
+        let mut a1_msg = Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Ownership tracks resource lifetimes.",
+            MessageStatus::Complete,
+        );
+        a1_msg.reasoning = Some("Consider stack vs heap.".into());
+        a1_msg.usage = Some(TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 50_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+        });
+        a1_msg.latency = Some(ResponseLatency::from_metrics(150, 2_400, 120));
+        let a1 = tree.insert_message(a1_msg).unwrap();
+
+        let forked = tree.fork_from(a1, "Forked").unwrap();
+        let path = forked.current_active_path();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[1].content, "Ownership tracks resource lifetimes.");
+        assert_eq!(
+            path[1].reasoning.as_deref(),
+            Some("Consider stack vs heap.")
+        );
+        assert_eq!(path[1].model_id.as_deref(), Some("gpt-4o"));
+        assert_eq!(path[1].provider_id, Some(ProviderKind::OpenAi));
+        assert_eq!(path[1].usage, None);
+        assert_eq!(path[1].latency, None);
+
+        // Original tree retains its recorded usage and latency untouched.
+        let orig_a1 = tree.get(a1).unwrap();
+        assert_eq!(orig_a1.usage.unwrap().input_tokens, 1_000_000);
+        assert!(orig_a1.latency.is_some());
+    }
+
+    #[test]
     fn tree_from_messages_detects_cycle_and_restores_order() {
         let conv = Conversation::new("Cycle Test");
         let conv_id = conv.id;

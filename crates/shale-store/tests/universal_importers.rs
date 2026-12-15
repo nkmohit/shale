@@ -1370,3 +1370,115 @@ fn file_backed_sqlite_wal_store_persists_imported_history_across_reopen() {
     let (hits, _) = reopened.search_messages("quasar_claude_token", 5).unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
+    let source_store = mem_store();
+    let conv = Conversation::new("Exported Cost Chat");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Analyze this dataset"))
+        .unwrap();
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Analysis complete.",
+        MessageStatus::Complete,
+    );
+    a1.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+    });
+    a1.latency = Some(shale_core::ResponseLatency::from_metrics(140, 1_800, 110));
+    tree.insert_message(a1).unwrap();
+    source_store.save_tree(&tree).unwrap();
+
+    let exported = export_conversation_json(&tree).unwrap();
+
+    // 1. First import into a fresh destination store preserves usage and latency.
+    let dest_store = mem_store();
+    let first = dest_store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(first.conversations_imported, 1);
+    let summary_first = dest_store.compute_cost_summary().unwrap();
+    assert_eq!(summary_first.total_requests, 1);
+    assert_eq!(summary_first.total_usage.input_tokens, 1_000_000);
+    assert!((summary_first.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // 2. Re-importing the same export with skip_existing=false remaps IDs and clears
+    //    usage/latency so cost analytics never double-count.
+    for expected_convs in [2usize, 3usize] {
+        let dup = dest_store
+            .import_auto(
+                exported.as_bytes(),
+                ImportOptions {
+                    skip_existing: false,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dup.conversations_imported, 1);
+        assert_eq!(
+            dest_store.list_conversations().unwrap().len(),
+            expected_convs
+        );
+
+        let summary_after = dest_store.compute_cost_summary().unwrap();
+        assert_eq!(summary_after.total_requests, 1);
+        assert_eq!(summary_after.total_usage.input_tokens, 1_000_000);
+        assert!((summary_after.total_cost_usd - 2.5).abs() < 1e-9);
+    }
+
+    // 3. Bulk array containing duplicate copies of the same conversation in a single
+    //    transaction with skip_existing=false counts usage only once.
+    let bulk_store = mem_store();
+    let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let bulk_json = serde_json::to_string(&json!([val.clone(), val])).unwrap();
+    let bulk_report = bulk_store
+        .import_auto(
+            bulk_json.as_bytes(),
+            ImportOptions {
+                skip_existing: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bulk_report.conversations_imported, 2);
+    let bulk_summary = bulk_store.compute_cost_summary().unwrap();
+    assert_eq!(bulk_summary.total_requests, 1);
+    assert_eq!(bulk_summary.total_usage.input_tokens, 1_000_000);
+    assert!((bulk_summary.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // 4. Message-ID collision under a different conversation ID also remaps and clears
+    //    usage/latency rather than double-counting.
+    let mut colliding_val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let new_conv_id = shale_core::ConversationId::new().to_string();
+    colliding_val["conversation"]["id"] = json!(new_conv_id);
+    if let Some(msgs) = colliding_val["messages"].as_array_mut() {
+        for m in msgs {
+            m["conversation_id"] = json!(new_conv_id);
+        }
+    }
+    let colliding_json = serde_json::to_string(&colliding_val).unwrap();
+    let collide_report = dest_store
+        .import_auto(
+            colliding_json.as_bytes(),
+            ImportOptions {
+                skip_existing: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(collide_report.conversations_imported, 1);
+    let after_collide = dest_store.compute_cost_summary().unwrap();
+    assert_eq!(after_collide.total_requests, 1);
+    assert_eq!(after_collide.total_usage.input_tokens, 1_000_000);
+    assert!((after_collide.total_cost_usd - 2.5).abs() < 1e-9);
+}
