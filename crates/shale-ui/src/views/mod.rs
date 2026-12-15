@@ -416,6 +416,7 @@ impl ShaleRootView {
                 InputEvent::Change => {
                     this.state.command_palette_query = state.read(cx).value().to_string();
                     this.state.command_palette_selected = 0;
+                    this.state.command_palette_no_match_feedback = false;
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -828,7 +829,7 @@ impl ShaleRootView {
     /// Switches the active workspace mode (`Chat`, `Arena`, `QuickAsk`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
         self.state.mode = mode;
-        self.state.command_palette_open = false;
+        self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         if mode != AppMode::Chat {
@@ -1638,7 +1639,7 @@ impl ShaleRootView {
 
     /// Toggles the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`).
     pub fn toggle_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.command_palette_open = false;
+        self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = !self.state.keyboard_cheatsheet_open;
         if !self.state.keyboard_cheatsheet_open {
@@ -1777,20 +1778,39 @@ impl ShaleRootView {
         self.focus_handle.focus(window, cx);
     }
 
-    /// Opens the Command Palette overlay and focuses its search input.
+    /// Opens the Command Palette overlay with a cleared query and focuses its search input.
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
+        self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
-        self.palette_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.state.command_palette_no_match_feedback = false;
+        self.palette_input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", window, cx);
+            }
+            input.focus(window, cx);
+        });
         cx.notify();
+    }
+
+    /// Closes the Command Palette overlay and clears its query, selection, and feedback state.
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.command_palette_open = false;
+        self.state.command_palette_query.clear();
+        self.state.command_palette_selected = 0;
+        self.state.command_palette_no_match_feedback = false;
+        self.palette_input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", window, cx);
+            }
+        });
     }
 
     /// Opens the Global Search overlay and focuses its search input.
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.command_palette_open = false;
+        self.close_command_palette(window, cx);
         self.state.keyboard_cheatsheet_open = false;
         self.state.global_search_open = true;
         self.state.global_search_selected = 0;
@@ -1801,7 +1821,7 @@ impl ShaleRootView {
 
     /// Opens the floating In-Chat Find bar (`Cmd/Ctrl-F`) and focuses its search input.
     pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.command_palette_open = false;
+        self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.in_chat_find_open = true;
@@ -2044,10 +2064,12 @@ impl ShaleRootView {
         if self.state.command_palette_open {
             match key {
                 "down" => {
+                    self.state.command_palette_no_match_feedback = false;
                     self.move_palette_selection(1, cx);
                     cx.stop_propagation();
                 }
                 "up" => {
+                    self.state.command_palette_no_match_feedback = false;
                     self.move_palette_selection(-1, cx);
                     cx.stop_propagation();
                 }
@@ -2056,9 +2078,15 @@ impl ShaleRootView {
                     cx.stop_propagation();
                 }
                 "escape" => {
-                    self.state.command_palette_open = false;
+                    self.close_command_palette(window, cx);
                     self.focus_handle.focus(window, cx);
                     cx.stop_propagation();
+                    cx.notify();
+                }
+                _ if (matches!(key, "backspace" | "delete") || ks.key_char.is_some())
+                    && self.state.command_palette_no_match_feedback =>
+                {
+                    self.state.command_palette_no_match_feedback = false;
                     cx.notify();
                 }
                 _ => {}
@@ -2657,7 +2685,7 @@ impl Render for ShaleRootView {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
-                    this.state.command_palette_open = false;
+                    this.close_command_palette(window, cx);
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else {
@@ -2782,7 +2810,7 @@ impl Render for ShaleRootView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                this.state.command_palette_open = false;
+                this.close_command_palette(window, cx);
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
                 this.state.slash_menu_open = false;

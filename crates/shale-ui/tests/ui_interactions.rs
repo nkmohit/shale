@@ -3270,3 +3270,369 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
     );
     assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
 }
+
+#[gpui_kit::test]
+fn command_palette_searches_full_model_conversation_and_preset_lists(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+
+    // Add 12 conversations so target is well past the old .take(4) cutoff.
+    state.conversations.clear();
+    let mut tenth_conv_id = None;
+    for i in 1..=12 {
+        let conv = Conversation::new(format!(
+            "Conversation #{i:02} {}",
+            if i == 10 {
+                "Tenth Architecture Review"
+            } else {
+                "Routine Note"
+            }
+        ));
+        let summary = shale_core::ConversationSummary {
+            id: conv.id,
+            title: conv.title,
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: conv.created_at,
+            updated_at: conv.updated_at,
+            message_count: i,
+            preview: None,
+        };
+        if i == 10 {
+            tenth_conv_id = Some(summary.id);
+        }
+        state.conversations.push(summary);
+    }
+    let tenth_conv_id = tenth_conv_id.expect("10th conversation id");
+
+    // Add 12 models with the 10th hosted on a custom OpenAI-compatible provider.
+    let mut custom_provider = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    custom_provider.display_name = "Mock Gateway".into();
+    let custom_provider_id = custom_provider.id;
+    state.providers.push(custom_provider);
+
+    state.models.clear();
+    let mut tenth_model = None;
+    for i in 1..=12 {
+        let model = if i == 10 {
+            shale_core::ModelInfo {
+                id: "mock-alpha-10".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                display_name: "Alpha Ten".into(),
+                context_window: 128_000,
+                max_output_tokens: 4096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }
+        } else {
+            shale_core::ModelInfo {
+                id: format!("catalog-model-{i:02}"),
+                provider_kind: ProviderKind::OpenAi,
+                display_name: format!("Catalog Model {i:02}"),
+                context_window: 128_000,
+                max_output_tokens: 4096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }
+        };
+        if i == 10 {
+            tenth_model = Some(model.clone());
+        }
+        state.models.push(model);
+    }
+    state.models_by_provider_id.insert(
+        custom_provider_id,
+        vec![tenth_model.expect("10th model info")],
+    );
+
+    // Add 10 presets so target is well past the old .take(4) cutoff.
+    state.presets.clear();
+    let mut tenth_preset_id = None;
+    for i in 1..=10 {
+        let preset = shale_core::AssistantPreset {
+            id: shale_core::PresetId::new(),
+            name: if i == 10 {
+                "Tenth Preset Auditor".into()
+            } else {
+                format!("Generic Preset {i}")
+            },
+            description: format!("Preset #{i} description"),
+            icon: "cpu".into(),
+            system_prompt: "You are helpful.".into(),
+            default_provider: None,
+            default_model: None,
+            default_params: ModelParams::default(),
+            enabled_mcp_servers: Vec::new(),
+            hotkey_slot: None,
+        };
+        if i == 10 {
+            tenth_preset_id = Some(preset.id);
+        }
+        state.presets.push(preset);
+    }
+    let tenth_preset_id = tenth_preset_id.expect("10th preset id");
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1) Search 10th model by model ID and select via Enter.
+        window.press(&mod_shortcut("k"), cx);
+        let pal_input = view.read(cx).palette_input().clone();
+        pal_input.update(cx, |s, cx| s.set_value("mock-alpha-10", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Alpha Ten")
+        );
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(view.read(cx).state().active_model_id, "mock-alpha-10");
+        assert_eq!(
+            view.read(cx).state().active_provider,
+            ProviderKind::OpenAiCompatible
+        );
+
+        // 2) Reopen (starts empty) and search 10th model by custom provider name.
+        window.press(&mod_shortcut("k"), cx);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+        pal_input.update(cx, |s, cx| s.set_value("Mock Gateway", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Alpha Ten")
+        );
+
+        // 3) Fuzzy search on model ID finds 10th model.
+        pal_input.update(cx, |s, cx| s.set_value("mcklph10", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Alpha Ten")
+        );
+
+        // 4) Search 10th conversation and execute via Enter.
+        pal_input.update(cx, |s, cx| {
+            s.set_value("Tenth Architecture Review", window, cx)
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("palette-row-0")
+                .label()
+                .is_some_and(|l| l.contains("Tenth Architecture Review"))
+        );
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().command_palette_open);
+
+        // 5) Reopen, search 10th preset, execute via Enter.
+        window.press(&mod_shortcut("k"), cx);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+        pal_input.update(cx, |s, cx| s.set_value("Tenth Preset Auditor", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Preset: Tenth Preset Auditor")
+        );
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(
+            view.read(cx).state().active_preset_id,
+            Some(tenth_preset_id)
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SelectConversation { conversation_id } if *conversation_id == tenth_conv_id
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SelectPreset { preset_id } if *preset_id == tenth_preset_id
+    )));
+}
+
+#[gpui_kit::test]
+fn command_palette_clears_query_on_reopen_and_shows_no_match_feedback_on_enter(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pal_input = view.read(cx).palette_input().clone();
+
+        // Open, type a query, dismiss with Escape -> query clears.
+        window.press(&mod_shortcut("k"), cx);
+        pal_input.update(cx, |s, cx| s.set_value("alpha", window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+        assert_eq!(view.read(cx).state().command_palette_query, "");
+
+        // Reopen -> query starts empty and selection is 0.
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+        assert_eq!(view.read(cx).state().command_palette_selected, 0);
+
+        // Type a non-matching query -> empty state shown, no-match warning not shown yet.
+        pal_input.update(cx, |s, cx| s.set_value("zzzz-no-match-999", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-empty-state").is_some());
+        assert!(window.try_find("palette-no-match-feedback").is_none());
+
+        // Press Enter with zero matches -> stays open and displays explicit feedback banner.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert!(view.read(cx).state().command_palette_no_match_feedback);
+        assert!(window.try_find("palette-no-match-feedback").is_some());
+
+        // Non-editing navigation keys keep the no-match feedback visible.
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().command_palette_no_match_feedback);
+        assert!(window.try_find("palette-no-match-feedback").is_some());
+
+        // Editing the query hides no-match feedback immediately.
+        pal_input.update(cx, |s, cx| s.set_value("zzzz-no-match-999a", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-no-match-feedback").is_none());
+        assert!(window.try_find("palette-empty-state").is_some());
+
+        // Switching to a matching query shows results and executes on Enter.
+        pal_input.update(cx, |s, cx| s.set_value("Shale Light", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-no-match-feedback").is_none());
+
+        // Executing with Enter closes palette and clears query for next open.
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+
+        // Reopen a third time -> still starts clean and empty.
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert_eq!(pal_input.read(cx).value().as_ref(), "");
+        assert!(!view.read(cx).state().command_palette_no_match_feedback);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+
+    // Repro for duplicate SUGGESTED header on query "chat":
+    // SUGGESTED has tier-0 ("New chat") and tier-1 ("Search conversations" subtitle "...chats"),
+    // while CONVERSATIONS has tier-0 ("New chat review").
+    let chat_conv = Conversation::new("New chat review");
+    state.conversations.insert(
+        0,
+        shale_core::ConversationSummary {
+            id: chat_conv.id,
+            title: chat_conv.title,
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: chat_conv.created_at,
+            updated_at: chat_conv.updated_at,
+            message_count: 2,
+            preview: None,
+        },
+    );
+
+    // Two OpenAI-compatible providers: Groq and OpenRouter.
+    // The unlisted model is NOT in Groq's models_by_provider_id list and must not match "Groq".
+    let mut groq = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    groq.display_name = "Groq".into();
+    let mut openrouter = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    openrouter.display_name = "OpenRouter".into();
+    state.providers.push(groq);
+    state.providers.push(openrouter);
+    state.models.push(shale_core::ModelInfo {
+        id: "unlisted-compat-model".into(),
+        provider_kind: ProviderKind::OpenAiCompatible,
+        display_name: "Unlisted Compat".into(),
+        context_window: 128_000,
+        max_output_tokens: 4096,
+        supports_vision: false,
+        supports_tools: true,
+        supports_reasoning: false,
+        pricing: None,
+    });
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+        let pal_input = view.read(cx).palette_input().clone();
+
+        // 1) Query "chat" must never render any section header twice.
+        pal_input.update(cx, |s, cx| s.set_value("chat", window, cx));
+        window.render_frame(cx);
+
+        let mut headers = Vec::new();
+        for idx in 0..16 {
+            let id = gpui_kit::SharedString::from(format!("palette-group-header-{idx}"));
+            match window.try_find(id) {
+                Some(el) => {
+                    if let Some(label) = el.label() {
+                        headers.push(label.to_owned());
+                    }
+                }
+                None => break,
+            }
+        }
+        assert!(
+            headers.iter().any(|h| h == "SUGGESTED"),
+            "expected SUGGESTED header in {headers:?}"
+        );
+        assert!(
+            headers.iter().any(|h| h == "CONVERSATIONS"),
+            "expected CONVERSATIONS header in {headers:?}"
+        );
+        let unique: std::collections::HashSet<&str> = headers.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            headers.len(),
+            "duplicate command palette section headers rendered: {headers:?}"
+        );
+
+        // 2) Searching "Groq" must NOT match an unlisted OpenAI-compatible model.
+        pal_input.update(cx, |s, cx| s.set_value("Groq", window, cx));
+        window.render_frame(cx);
+        for idx in 0..20 {
+            let id = gpui_kit::SharedString::from(format!("palette-row-{idx}"));
+            let Some(el) = window.try_find(id) else {
+                break;
+            };
+            assert_ne!(
+                el.label(),
+                Some("Model: Unlisted Compat"),
+                "unlisted OpenAI-compatible model should not inherit Groq provider name"
+            );
+        }
+
+        // 3) Searching the unlisted model's ID still finds it directly.
+        pal_input.update(cx, |s, cx| s.set_value("unlisted-compat-model", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Model: Unlisted Compat")
+        );
+    })
+    .unwrap();
+}
