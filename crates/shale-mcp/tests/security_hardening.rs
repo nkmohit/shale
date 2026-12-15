@@ -20,10 +20,10 @@ use shale_mcp::stdio::StdioTransport;
 use shale_mcp::{
     ApprovalError, ApprovalGate, ClientOptions, MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH,
     MAX_BATCH_SIZE, MAX_CONSECUTIVE_FAILURES, MAX_JSON_DEPTH, MAX_MESSAGE_BYTES, McpClient,
-    McpError, McpManager, Transport,
+    McpError, McpManager, TRANSPORT_EVENT_QUEUE_CAP, Transport, transport_event_channel,
 };
 use support::{StdioFixture, http_config};
-use tokio::sync::{Barrier, mpsc};
+use tokio::sync::Barrier;
 
 fn nested_json_object(depth: usize) -> Value {
     let mut val = json!({ "leaf": 1 });
@@ -41,7 +41,7 @@ fn nested_json_object(depth: usize) -> Value {
 
 #[test]
 fn http_mcp_rejects_ssrf_metadata_link_local_and_unspecified_ips() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let none = BTreeMap::new();
     let blocked = [
         "http://169.254.169.254/mcp",
@@ -85,7 +85,7 @@ fn http_mcp_rejects_ssrf_metadata_link_local_and_unspecified_ips() {
 
 #[test]
 fn http_mcp_rejects_userinfo_credentials_and_url_control_chars() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let none = BTreeMap::new();
     let canary = "CANARY_URL_SECRET_7766";
     let bad_urls = [
@@ -107,7 +107,7 @@ fn http_mcp_rejects_userinfo_credentials_and_url_control_chars() {
 
 #[test]
 fn http_mcp_rejects_crlf_and_control_char_header_injection() {
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let canary = "CANARY_HEADER_VALUE_5544";
     let bad_cases = [
         ("X-Bad\r\nName".to_owned(), "ok".to_owned()),
@@ -679,7 +679,7 @@ async fn debug_redaction_audit_across_all_mcp_structs_and_errors() {
         enabled: true,
     };
 
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let http_transport = HttpTransport::new(
         &format!("https://mcp.example.com/v1?api_key={canary_query}"),
         &BTreeMap::from([(

@@ -1598,9 +1598,11 @@ async fn bootstrap(state: &Arc<EngineState>) {
 
     // 4. Spawn live MCP status/tool watcher, then register and connect persisted MCP servers.
     {
+        const MCP_SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
         let watch_state = Arc::clone(state);
         let mut mcp_rx = watch_state.mcp.subscribe_changes();
         tokio::spawn(async move {
+            let mut last_emitted: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = watch_state.shutdown.cancelled() => break,
@@ -1608,7 +1610,21 @@ async fn bootstrap(state: &Arc<EngineState>) {
                         if res.is_err() {
                             break;
                         }
+                        if let Some(prev) = last_emitted {
+                            let elapsed = prev.elapsed();
+                            if elapsed < MCP_SNAPSHOT_MIN_INTERVAL {
+                                let remaining = MCP_SNAPSHOT_MIN_INTERVAL.saturating_sub(elapsed);
+                                tokio::select! {
+                                    _ = watch_state.shutdown.cancelled() => break,
+                                    () = tokio::time::sleep(remaining) => {}
+                                }
+                                // Mark any additional changes that arrived during the
+                                // rate-limit window as seen before emitting one snapshot.
+                                let _ = mcp_rx.borrow_and_update();
+                            }
+                        }
                         watch_state.emit_mcp_snapshot();
+                        last_emitted = Some(std::time::Instant::now());
                     }
                 }
             }

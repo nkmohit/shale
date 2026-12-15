@@ -16,12 +16,11 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
 use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
-use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEvent};
+use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -363,7 +362,7 @@ pub struct HttpTransport {
     url: Url,
     base_headers: HeaderMap,
     state: Mutex<SessionState>,
-    events: mpsc::UnboundedSender<TransportEvent>,
+    events: TransportEventSender,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -388,7 +387,7 @@ impl HttpTransport {
     pub fn new(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
-        events: mpsc::UnboundedSender<TransportEvent>,
+        events: TransportEventSender,
     ) -> McpResult<Self> {
         Self::build(
             raw_url,
@@ -408,7 +407,7 @@ impl HttpTransport {
     pub fn new_with_resolver(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
-        events: mpsc::UnboundedSender<TransportEvent>,
+        events: TransportEventSender,
         resolver: Arc<dyn Resolve>,
     ) -> McpResult<Self> {
         Self::build(raw_url, headers, events, resolver, None, true)
@@ -424,7 +423,7 @@ impl HttpTransport {
     pub fn new_with_resolver_and_proxy(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
-        events: mpsc::UnboundedSender<TransportEvent>,
+        events: TransportEventSender,
         resolver: Arc<dyn Resolve>,
         proxy: &str,
     ) -> McpResult<Self> {
@@ -434,7 +433,7 @@ impl HttpTransport {
     fn build(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
-        events: mpsc::UnboundedSender<TransportEvent>,
+        events: TransportEventSender,
         resolver: Arc<dyn Resolve>,
         explicit_proxy: Option<&str>,
         hermetic_direct: bool,
@@ -713,9 +712,7 @@ impl HttpTransport {
                 None
             }
             Incoming::Notification { method, params } => {
-                let _ = self
-                    .events
-                    .send(TransportEvent::Notification { method, params });
+                self.events.send_notification(method, params);
                 None
             }
         }
@@ -865,9 +862,7 @@ impl Transport for HttpTransport {
         }
         if let Err(err) = self.ensure_target_resolved(DELETE_TIMEOUT).await {
             tracing::debug!(error = %err, "mcp session DELETE blocked by DNS policy");
-            let _ = self
-                .events
-                .send(TransportEvent::Closed("disconnected".into()));
+            self.events.send_closed("disconnected".into());
             return;
         }
         // Restore the session id just for the DELETE request.
@@ -888,15 +883,14 @@ impl Transport for HttpTransport {
         if let Err(err) = builder.headers(headers).send().await {
             tracing::debug!(error = %err.without_url(), "mcp session DELETE failed");
         }
-        let _ = self
-            .events
-            .send(TransportEvent::Closed("disconnected".into()));
+        self.events.send_closed("disconnected".into());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{TRANSPORT_EVENT_QUEUE_CAP, transport_event_channel};
     use std::collections::BTreeMap;
 
     fn events(parser: &mut SseParser, chunks: &[&[u8]]) -> Vec<String> {
@@ -938,7 +932,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_urls_and_headers() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let none = BTreeMap::new();
         for url in [
             "file:///etc/passwd",

@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -10,14 +12,17 @@ use serde_json::{Value, json};
 use shale_core::{
     McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
 use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::stdio::StdioTransport;
-use crate::transport::{Transport, TransportEvent};
+use crate::transport::{
+    TOOLS_LIST_CHANGED_METHOD, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
+    TransportEventReceiver, transport_event_channel,
+};
 
 /// Protocol revision requested during `initialize`.
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -38,6 +43,8 @@ pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default coalescing debounce window applied to `notifications/tools/list_changed`.
+pub const DEFAULT_LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(150);
 
 fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -93,11 +100,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Timeouts applied to protocol requests made by the client itself.
+/// Timeouts and coalescing parameters applied to protocol requests made by the client itself.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientOptions {
     pub initialize_timeout: Duration,
     pub list_timeout: Duration,
+    pub list_changed_debounce: Duration,
 }
 
 impl Default for ClientOptions {
@@ -105,6 +113,7 @@ impl Default for ClientOptions {
         Self {
             initialize_timeout: Duration::from_secs(10),
             list_timeout: Duration::from_secs(10),
+            list_changed_debounce: DEFAULT_LIST_CHANGED_DEBOUNCE,
         }
     }
 }
@@ -154,7 +163,7 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
             McpTransport::Stdio { command, args, env } => {
                 StdioTransport::spawn(command, args, env, events_tx)?
@@ -170,7 +179,7 @@ impl McpClient {
     pub async fn from_transport(
         server_id: String,
         transport: Arc<dyn Transport>,
-        events: mpsc::UnboundedReceiver<TransportEvent>,
+        events: TransportEventReceiver,
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
         let (changes, _) = watch::channel(0);
@@ -204,7 +213,11 @@ impl McpClient {
                 _ => McpError::Protocol(message),
             });
         }
-        tokio::spawn(event_loop(Arc::downgrade(&client), events));
+        tokio::spawn(event_loop(
+            Arc::downgrade(&client),
+            events,
+            options.list_changed_debounce,
+        ));
         Ok(client)
     }
 
@@ -491,8 +504,18 @@ impl McpClient {
                 }
             }
         }
-        lock(&self.state).tools.clone_from(&tools);
-        self.bump();
+        let changed = {
+            let mut state = lock(&self.state);
+            if state.tools == tools {
+                false
+            } else {
+                state.tools.clone_from(&tools);
+                true
+            }
+        };
+        if changed {
+            self.bump();
+        }
         Ok(tools)
     }
 
@@ -559,29 +582,89 @@ impl McpClient {
     }
 }
 
+type RefreshFuture = Pin<Box<dyn Future<Output = McpResult<Vec<McpToolSpec>>> + Send>>;
+
 async fn event_loop(
-    client: std::sync::Weak<McpClient>,
-    mut events: mpsc::UnboundedReceiver<TransportEvent>,
+    weak_client: std::sync::Weak<McpClient>,
+    mut events: TransportEventReceiver,
+    debounce: Duration,
 ) {
-    while let Some(event) = events.recv().await {
-        let Some(client) = client.upgrade() else {
+    let mut tools_dirty = false;
+    let mut debounce_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut refresh_fut: Option<RefreshFuture> = None;
+
+    loop {
+        if let Some(reason) = events.try_take_closed() {
+            drop(refresh_fut);
+            if let Some(client) = weak_client.upgrade() {
+                client.mark_closed(&reason);
+            }
             return;
-        };
-        match event {
-            TransportEvent::Notification { method, params } => match method.as_str() {
-                "notifications/tools/list_changed" => {
-                    if let Err(err) = client.refresh_tools().await {
+        }
+
+        tokio::select! {
+            maybe_event = events.recv() => {
+                let Some(event) = maybe_event else {
+                    return;
+                };
+                let Some(client) = weak_client.upgrade() else {
+                    return;
+                };
+                match event {
+                    TransportEvent::Closed(reason) => {
+                        drop(refresh_fut);
+                        client.mark_closed(&reason);
+                        return;
+                    }
+                    TransportEvent::Notification { method, params } => match method.as_str() {
+                        TOOLS_LIST_CHANGED_METHOD => {
+                            tools_dirty = true;
+                            if refresh_fut.is_none() && debounce_sleep.is_none() {
+                                debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                            }
+                        }
+                        "notifications/message" => {
+                            tracing::debug!(server = %client.server_id, ?params, "mcp server log");
+                        }
+                        _ => {}
+                    },
+                }
+            }
+
+            () = async {
+                if let Some(sleep) = debounce_sleep.as_mut() {
+                    sleep.as_mut().await;
+                }
+            }, if debounce_sleep.is_some() && refresh_fut.is_none() => {
+                debounce_sleep = None;
+                if !tools_dirty {
+                    continue;
+                }
+                tools_dirty = false;
+                let Some(client) = weak_client.upgrade() else {
+                    return;
+                };
+                refresh_fut = Some(Box::pin(async move { client.refresh_tools().await }));
+            }
+
+            res = async {
+                if let Some(fut) = refresh_fut.as_mut() {
+                    fut.as_mut().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if refresh_fut.is_some() => {
+                refresh_fut = None;
+                if let Err(err) = res {
+                    if let Some(client) = weak_client.upgrade() {
                         tracing::warn!(server = %client.server_id, error = %err, "tool refresh failed");
+                    } else {
+                        return;
                     }
                 }
-                "notifications/message" => {
-                    tracing::debug!(server = %client.server_id, ?params, "mcp server log");
+                if tools_dirty && debounce_sleep.is_none() {
+                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                 }
-                _ => {}
-            },
-            TransportEvent::Closed(reason) => {
-                client.mark_closed(&reason);
-                return;
             }
         }
     }
