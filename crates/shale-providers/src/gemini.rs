@@ -306,10 +306,16 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 }
                 for round in assistant_replay_rounds(msg) {
                     let has_any_sig = round.tool_calls.iter().any(|tc| {
-                        tool_replay_state(&req.replay_state, tc)
-                            .and_then(|s| s.get("thoughtSignature"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
+                        tool_replay_state(
+                            &req.replay_state,
+                            msg,
+                            tc,
+                            ProviderKind::Google,
+                            &req.model,
+                        )
+                        .and_then(|s| s.get("thoughtSignature"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
                     });
 
                     // Gemini 3 rejects replayed functionCall turns that lack a thoughtSignature.
@@ -351,10 +357,16 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".into(), Value::Object(fc));
-                        if let Some(sig) = tool_replay_state(&req.replay_state, tc)
-                            .and_then(|s| s.get("thoughtSignature"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
+                        if let Some(sig) = tool_replay_state(
+                            &req.replay_state,
+                            msg,
+                            tc,
+                            ProviderKind::Google,
+                            &req.model,
+                        )
+                        .and_then(|s| s.get("thoughtSignature"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         {
                             part.insert("thoughtSignature".into(), Value::String(sig.to_owned()));
                         }

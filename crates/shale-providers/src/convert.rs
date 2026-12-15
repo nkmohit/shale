@@ -8,7 +8,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
-use shale_core::provider::ModelParams;
+use shale_core::provider::{ModelParams, ProviderKind};
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
 use crate::error::ProviderError;
@@ -452,13 +452,40 @@ pub(crate) fn assistant_replay_rounds(msg: &Message) -> Vec<AssistantReplayRound
     rounds
 }
 
+/// Returns `true` when `msg` was produced by the same `provider` and `model`
+/// as the active request, so persisted provider-specific replay metadata
+/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`) is compatible with
+/// the target endpoint.
+pub(crate) fn message_matches_provider_model(
+    msg: &Message,
+    provider: ProviderKind,
+    model: &str,
+) -> bool {
+    msg.provider_id == Some(provider)
+        && msg
+            .model_id
+            .as_deref()
+            .is_some_and(|m| bare_model(m) == bare_model(model))
+}
+
 /// Looks up provider-specific replay metadata (Anthropic `thinking_blocks`,
 /// Gemini `thoughtSignature`) for `tc`, preferring metadata persisted directly
 /// on the [`ToolCallRecord`] and falling back to `replay_state`.
+///
+/// Replay metadata is strictly gated on `msg` matching both `provider` and
+/// `model` so foreign or cross-model state (e.g., Claude 4.x thinking blocks
+/// sent to Claude 3.5, or Gemini `thoughtSignature` replayed across models or
+/// providers) is never emitted.
 pub(crate) fn tool_replay_state<'a>(
     replay_state: &'a HashMap<String, Value>,
+    msg: &Message,
     tc: &'a ToolCallRecord,
+    provider: ProviderKind,
+    model: &str,
 ) -> Option<&'a Value> {
+    if !message_matches_provider_model(msg, provider, model) {
+        return None;
+    }
     if let Some(state) = tc.provider_state.as_ref() {
         return Some(state);
     }
