@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,8 +26,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
+    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -48,6 +48,7 @@ pub struct OpenAiProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
+    discovered_max_output: RwLock<HashMap<String, u32>>,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -137,6 +138,7 @@ impl OpenAiProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            discovered_max_output: RwLock::new(HashMap::new()),
         })
     }
 
@@ -145,6 +147,34 @@ impl OpenAiProvider {
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
+    }
+
+    /// Returns the discovered output token limit cached from model discovery for `model`, if any.
+    #[must_use]
+    pub fn discovered_max_output(&self, model: &str) -> Option<u32> {
+        let cache = self
+            .discovered_max_output
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(model)
+            .copied()
+            .or_else(|| cache.get(&bare_model(model)).copied())
+    }
+
+    fn record_discovered_models(&self, models: &[ModelInfo]) {
+        if models.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .discovered_max_output
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for model in models {
+            if model.max_output_tokens > 0 {
+                cache.insert(model.id.clone(), model.max_output_tokens);
+            }
+        }
     }
 
     fn label(&self) -> &'static str {
@@ -228,7 +258,7 @@ impl OpenAiProvider {
 
         if is_reasoning_family {
             if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_completion_tokens".into(), json!(max_tokens));
+                body.insert("max_completion_tokens".into(), json!(max_tokens.max(1)));
             }
             if opts.include_reasoning_effort
                 && let Some(effort) = req.params.reasoning_effort
@@ -247,7 +277,7 @@ impl OpenAiProvider {
                 body.insert("top_p".into(), json!(top_p));
             }
             if let Some(max_tokens) = req.params.max_tokens {
-                body.insert("max_tokens".into(), json!(max_tokens));
+                body.insert("max_tokens".into(), json!(max_tokens.max(1)));
             }
             // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
             // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
@@ -427,19 +457,23 @@ impl LlmProvider for OpenAiProvider {
             )
             .await
             {
-                return Ok(parse_ollama_tags(&json));
+                let models = parse_ollama_tags(&json);
+                self.record_discovered_models(&models);
+                return Ok(models);
             }
         }
 
         let url = join_url(&self.api_base(), "models");
         let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
-        Ok(match self.kind {
+        let models = match self.kind {
             ProviderKind::OpenAi => parse_openai_models(&json),
             ProviderKind::OpenRouter => parse_openrouter_models(&json),
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
             _ => parse_compat_models(self.kind, &json),
-        })
+        };
+        self.record_discovered_models(&models);
+        Ok(models)
     }
 
     async fn stream_chat(
@@ -1006,12 +1040,20 @@ fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
                 return None;
             }
             let m = openai_meta(id);
+            let context_window = positive_u32_field(
+                item,
+                &["context_window", "context_length", "max_context_length"],
+            )
+            .unwrap_or(m.context_window);
+            let max_output_tokens =
+                positive_u32_field(item, &["max_completion_tokens", "max_output_tokens"])
+                    .unwrap_or(m.max_output_tokens);
             Some(ModelInfo {
                 id: id.to_owned(),
                 provider_kind: ProviderKind::OpenAi,
                 display_name: id.to_owned(),
-                context_window: m.context_window,
-                max_output_tokens: m.max_output_tokens,
+                context_window,
+                max_output_tokens,
                 supports_vision: m.vision,
                 supports_tools: true,
                 supports_reasoning: m.reasoning,
@@ -1040,17 +1082,18 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(id)
                 .to_owned();
-            let context_window = item
-                .get("context_length")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(128_000);
+            let fallback = compat_meta(id);
+            let context_window = positive_u32_field(item, &["context_length", "context_window"])
+                .unwrap_or(fallback.context_window);
             let max_output_tokens = item
                 .get("top_provider")
-                .and_then(|tp| tp.get("max_completion_tokens"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or_else(|| context_window.min(16_384));
+                .and_then(|tp| {
+                    positive_u32_field(tp, &["max_completion_tokens", "max_output_tokens"])
+                })
+                .or_else(|| {
+                    positive_u32_field(item, &["max_completion_tokens", "max_output_tokens"])
+                })
+                .unwrap_or_else(|| fallback.max_output_tokens.min(context_window));
             let supports_vision = item
                 .get("architecture")
                 .and_then(|a| a.get("input_modalities"))

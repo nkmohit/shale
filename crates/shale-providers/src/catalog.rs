@@ -63,7 +63,8 @@ pub(crate) fn openai_meta(id: &str) -> ModelMeta {
         }
     }
     let reasoning = is_openai_reasoning_model(&id);
-    meta(128_000, 4_096, false, reasoning)
+    let max_out = if reasoning { 65_536 } else { 16_384 };
+    meta(128_000, max_out, false, reasoning)
 }
 
 /// Keeps OpenAI model ids supported by `/v1/chat/completions`.
@@ -191,7 +192,19 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
         || (bare.starts_with("claude-") && anthropic_supports_thinking(&bare))
         || (bare.starts_with("gemini-") && gemini_supports_thinking(&bare));
 
-    meta(128_000, 8_192, vision, reasoning)
+    if bare.starts_with("claude-") {
+        return meta(
+            anthropic_context_window(&bare),
+            anthropic_max_output(&bare),
+            vision,
+            reasoning,
+        );
+    }
+    if bare.starts_with("gemini-") {
+        return meta(1_048_576, gemini_max_output(&bare), vision, reasoning);
+    }
+
+    meta(128_000, 16_384, vision, reasoning)
 }
 
 /// Extended thinking wire protocol supported by an Anthropic model family.
@@ -292,10 +305,6 @@ fn claude_4_minor_version(id: &str) -> Option<u32> {
     None
 }
 
-fn is_legacy_claude_4(id: &str) -> bool {
-    claude_4_minor_version(id).is_some_and(|minor| minor <= 5)
-}
-
 /// Returns wire-level thinking, sampling, and effort capabilities for an Anthropic model id.
 ///
 /// Only known adaptive Claude families (4.6+, 5.x, Fable) are classified as adaptive.
@@ -331,12 +340,17 @@ pub fn anthropic_supports_thinking(id: &str) -> bool {
     anthropic_capabilities(id).thinking_mode != AnthropicThinkingMode::None
 }
 
-/// Anthropic context window by family. Claude 5 and Fable are 1M; earlier models stay at 200K.
+/// Anthropic context window by family.
+///
+/// Claude 4.6+, 5.x, and Fable support 1M context; Claude 2.0/Instant are 100K;
+/// other earlier families stay at 200K.
 #[must_use]
 pub fn anthropic_context_window(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) {
+    if is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6) {
         1_000_000
+    } else if id.starts_with("claude-2.0") || id.starts_with("claude-instant") {
+        100_000
     } else {
         200_000
     }
@@ -349,28 +363,44 @@ fn is_claude_5_family(id: &str) -> bool {
         || id.starts_with("claude-haiku-5")
 }
 
+/// Generous default output limit for unrecognized / future Anthropic models
+/// when `/v1/models` has not reported a model-specific limit.
+const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
+
 /// Anthropic maximum output tokens by family.
+///
+/// - Claude 5.x, Fable, and Opus 4.6+ (including 4.6, 4.7, 4.8): 128,000.
+/// - Claude Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7: 64,000.
+/// - Claude Opus 4.0 and 4.1: 32,000.
+/// - Legacy Claude 3.5: 8,192.
+/// - Legacy Claude 3.0, 2.x, and Instant: 4,096.
+/// - Unknown / future models: generous 64,000 default rather than truncating at 8K.
 #[must_use]
 pub fn anthropic_max_output(id: &str) -> u32 {
     let id = bare_model(id);
     if is_claude_5_family(&id) {
         128_000
-    } else if id.starts_with("claude-opus-4-5") || id.starts_with("claude-opus-4.5") {
-        64_000
     } else if id.starts_with("claude-opus-4") {
-        if is_legacy_claude_4(&id) {
-            32_000
-        } else {
-            128_000
+        match claude_4_minor_version(&id) {
+            Some(0..=1) => 32_000,
+            Some(2..=5) => 64_000,
+            Some(_) => 128_000,
+            None => DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT,
         }
     } else if id.starts_with("claude-sonnet-4")
-        || id.starts_with("claude-3-7")
-        || id.starts_with("claude-3.7")
         || id.starts_with("claude-haiku-4")
+        || is_claude_3_7(&id)
     {
         64_000
-    } else {
+    } else if id.starts_with("claude-3-5") || id.starts_with("claude-3.5") {
         8_192
+    } else if id.starts_with("claude-3")
+        || id.starts_with("claude-2")
+        || id.starts_with("claude-instant")
+    {
+        4_096
+    } else {
+        DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT
     }
 }
 
@@ -413,6 +443,19 @@ pub fn gemini_supports_thinking(id: &str) -> bool {
         || id.starts_with("gemini-3")
         || id.starts_with("gemini-4")
         || id.contains("thinking")
+}
+
+/// Gemini maximum output tokens by family when `/models` omits `outputTokenLimit`.
+#[must_use]
+pub fn gemini_max_output(id: &str) -> u32 {
+    let id = bare_model(id);
+    if id.starts_with("gemini-1.0") {
+        2_048
+    } else if id.starts_with("gemini-1.5") || id.starts_with("gemini-2.0") {
+        8_192
+    } else {
+        65_536
+    }
 }
 
 /// Built-in Gemini catalog used when listing is unavailable.
@@ -727,5 +770,101 @@ mod tests {
         // Structured thinking variants are still marked as reasoning in compat_meta.
         assert!(compat_meta("anthropic/claude-3.7-sonnet:thinking").reasoning);
         assert!(compat_meta("google/gemini-2.0-flash-thinking-exp").reasoning);
+    }
+
+    #[test]
+    fn anthropic_max_output_and_context_window_cover_current_and_future_families() {
+        use super::{anthropic_context_window, compat_meta, gemini_max_output, openai_meta};
+
+        // Claude 5.x, Fable, and Opus 4.6-4.8+ all get 128K output and 1M context.
+        for model in [
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-fable-6-1",
+            "anthropic/claude-opus-5-5",
+            "claude-opus-4-6",
+            "claude-opus-4.6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-4.8",
+            "claude-opus-4-10",
+        ] {
+            assert_eq!(anthropic_max_output(model), 128_000, "{model}");
+            assert_eq!(anthropic_context_window(model), 1_000_000, "{model}");
+        }
+
+        // Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7 get 64K output.
+        for model in [
+            "claude-opus-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-opus-4.5",
+            "claude-sonnet-4-20250514",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-3-7-sonnet-20250219",
+            "claude-3.7-sonnet",
+        ] {
+            assert_eq!(anthropic_max_output(model), 64_000, "{model}");
+        }
+        assert_eq!(anthropic_context_window("claude-sonnet-4-6"), 1_000_000);
+        assert_eq!(
+            anthropic_context_window("claude-sonnet-4-5-20250929"),
+            200_000
+        );
+
+        // Opus 4.0 and 4.1 stay at 32K.
+        for model in [
+            "claude-opus-4",
+            "claude-opus-4-20250514",
+            "claude-opus-4-1-20250805",
+        ] {
+            assert_eq!(anthropic_max_output(model), 32_000, "{model}");
+            assert_eq!(anthropic_context_window(model), 200_000, "{model}");
+        }
+
+        // Legacy Claude 3.5 -> 8K; Claude 3.0 / 2.x / Instant -> 4K.
+        assert_eq!(anthropic_max_output("claude-3-5-sonnet-20241022"), 8_192);
+        assert_eq!(anthropic_max_output("claude-3.5-haiku"), 8_192);
+        assert_eq!(anthropic_max_output("claude-3-opus-20240229"), 4_096);
+        assert_eq!(anthropic_max_output("claude-2.1"), 4_096);
+        assert_eq!(anthropic_max_output("claude-instant-1.2"), 4_096);
+        assert_eq!(anthropic_context_window("claude-2.0"), 100_000);
+        assert_eq!(anthropic_context_window("claude-instant-1.2"), 100_000);
+
+        // Unknown / future models default to generous 64K rather than 8K.
+        for future in [
+            "claude-opus-6",
+            "claude-sonnet-6-0",
+            "claude-nova-1",
+            "my-custom-anthropic-model",
+        ] {
+            assert_eq!(anthropic_max_output(future), 64_000, "{future}");
+        }
+
+        // Gemini family limits.
+        assert_eq!(gemini_max_output("gemini-4-carbon"), 65_536);
+        assert_eq!(gemini_max_output("gemini-3-pro"), 65_536);
+        assert_eq!(gemini_max_output("gemini-2.5-pro"), 65_536);
+        assert_eq!(gemini_max_output("gemini-5-future"), 65_536);
+        assert_eq!(gemini_max_output("gemini-2.0-flash"), 8_192);
+        assert_eq!(gemini_max_output("gemini-1.5-pro"), 8_192);
+        assert_eq!(gemini_max_output("gemini-1.0-pro"), 2_048);
+
+        // OpenAI and compat family limits.
+        assert_eq!(openai_meta("gpt-6.2-sol").max_output_tokens, 128_000);
+        assert_eq!(openai_meta("gpt-5").max_output_tokens, 128_000);
+        assert_eq!(openai_meta("o3").max_output_tokens, 100_000);
+        assert_eq!(openai_meta("o5-preview").max_output_tokens, 65_536);
+        assert_eq!(openai_meta("gpt-7-chat").max_output_tokens, 16_384);
+
+        let claude_compat = compat_meta("anthropic/claude-opus-5-5");
+        assert_eq!(claude_compat.context_window, 1_000_000);
+        assert_eq!(claude_compat.max_output_tokens, 128_000);
+        let gemini_compat = compat_meta("google/gemini-4-carbon");
+        assert_eq!(gemini_compat.max_output_tokens, 65_536);
     }
 }
