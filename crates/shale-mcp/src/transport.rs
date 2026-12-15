@@ -339,13 +339,19 @@ pub trait Transport: Send + Sync + 'static {
     }
 }
 
+/// Maximum number of leading bytes retained from an oversized line so callers
+/// (such as the stdio reader) can inspect the header (e.g. JSON-RPC `id`)
+/// without buffering the entire line.
+pub(crate) const OVERSIZED_PREFIX_BYTES: usize = 512;
+
 /// Outcome of a bounded line read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LineRead {
     /// A complete line (without the trailing newline).
     Line(Vec<u8>),
-    /// A line longer than the cap; its bytes were discarded. Holds the length.
-    Oversized(usize),
+    /// A line longer than the cap; its body was discarded. Holds the total
+    /// byte length and up to `cap.min(OVERSIZED_PREFIX_BYTES)` leading bytes.
+    Oversized { total: usize, prefix: Vec<u8> },
     /// End of stream with no pending bytes.
     Eof,
 }
@@ -368,7 +374,7 @@ where
                 return Ok(LineRead::Eof);
             }
             return Ok(if overflow {
-                LineRead::Oversized(total)
+                LineRead::Oversized { total, prefix: buf }
             } else {
                 LineRead::Line(buf)
             });
@@ -379,7 +385,14 @@ where
         if !overflow {
             if buf.len() + chunk_len > cap {
                 overflow = true;
-                buf = Vec::new();
+                let prefix_cap = cap.min(OVERSIZED_PREFIX_BYTES);
+                if buf.len() < prefix_cap {
+                    let take = (prefix_cap - buf.len()).min(chunk_len);
+                    buf.extend_from_slice(&available[..take]);
+                } else {
+                    buf.truncate(prefix_cap);
+                }
+                buf.shrink_to_fit();
             } else {
                 buf.extend_from_slice(&available[..chunk_len]);
             }
@@ -388,7 +401,7 @@ where
         reader.consume(consumed);
         if newline.is_some() {
             return Ok(if overflow {
-                LineRead::Oversized(total)
+                LineRead::Oversized { total, prefix: buf }
             } else {
                 LineRead::Line(buf)
             });
@@ -426,10 +439,34 @@ mod tests {
         let mut r = BufReader::with_capacity(8, &data[..]);
         assert_eq!(
             read_line_capped(&mut r, 10).await.unwrap(),
-            LineRead::Oversized(100)
+            LineRead::Oversized {
+                total: 100,
+                prefix: vec![b'x'; 10],
+            }
         );
         assert_eq!(
             read_line_capped(&mut r, 10).await.unwrap(),
+            LineRead::Line(b"ok".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_line_prefix_is_capped_at_oversized_prefix_bytes() {
+        let mut data = Vec::with_capacity(2048);
+        data.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"result":""#);
+        data.extend(std::iter::repeat_n(b'a', 2000));
+        data.extend_from_slice(b"\"}\nok\n");
+        let mut r = BufReader::with_capacity(64, &data[..]);
+        match read_line_capped(&mut r, 1024).await.unwrap() {
+            LineRead::Oversized { total, prefix } => {
+                assert_eq!(total, data.len() - b"\nok\n".len());
+                assert_eq!(prefix.len(), OVERSIZED_PREFIX_BYTES);
+                assert!(prefix.starts_with(br#"{"jsonrpc":"2.0","id":7,"result":""#));
+            }
+            other => panic!("expected Oversized, got {other:?}"),
+        }
+        assert_eq!(
+            read_line_capped(&mut r, 1024).await.unwrap(),
             LineRead::Line(b"ok".to_vec())
         );
     }
