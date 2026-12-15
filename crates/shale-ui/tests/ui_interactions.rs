@@ -1642,7 +1642,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
             .to_string();
         assert_eq!(url_val, "http://127.0.0.1:22434");
 
-        // ModelsUpdated for Ollama flips local_ollama_detected to true
+        // ModelsUpdated alone (e.g. startup fallback catalog) must NOT flip local_ollama_detected (#150)
         let ollama_model = shale_core::ModelInfo {
             id: "llama3.3:70b".into(),
             display_name: "Llama 3.3 70B".into(),
@@ -1659,7 +1659,27 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                 CoreEvent::ModelsUpdated {
                     provider_id: None,
                     provider: ProviderKind::Ollama,
-                    models: vec![ollama_model],
+                    models: vec![ollama_model.clone()],
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(!view.read(cx).state().local_ollama_detected);
+
+        // Only a real LocalRuntimesDiscovered probe result flips local_ollama_detected to true
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalRuntimesDiscovered {
+                    runtimes: vec![shale_core::DiscoveredRuntimeSummary {
+                        preset_id: "ollama".into(),
+                        display_name: "Ollama".into(),
+                        kind: ProviderKind::Ollama,
+                        base_url: "http://127.0.0.1:22434".into(),
+                        online: true,
+                        models: vec![ollama_model],
+                        detected_server: Some("Ollama".into()),
+                    }],
                 },
                 window,
                 cx,
@@ -2719,4 +2739,186 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
         cmds.iter()
             .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
     );
+}
+
+#[gpui_kit::test]
+fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // 1. Default state + static fallback ModelsUpdated must NOT show Ollama as detected.
+        let fallback_ollama = shale_core::ModelInfo {
+            id: "llama3.3:70b".into(),
+            display_name: "Llama 3.3 70B".into(),
+            provider_kind: ProviderKind::Ollama,
+            context_window: 131_072,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider_id: None,
+                    provider: ProviderKind::Ollama,
+                    models: vec![fallback_ollama.clone()],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert!(!view.read(cx).state().local_ollama_detected);
+        assert!(
+            window.try_find("empty-card-local-dot").is_none(),
+            "offline Ollama must not render an online green dot on the empty-state card"
+        );
+        assert_eq!(
+            window.find("empty-card-local-desc").label(),
+            Some("Auto-discover Ollama, LM Studio, vLLM & llama.cpp")
+        );
+
+        // 2. Settings -> Providers must show "Local · Not detected" (never "Local · 1 models").
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("provider-status-Ollama").label(),
+            Some("Local · Not detected")
+        );
+
+        // 3. Real LocalRuntimesDiscovered with 1 online Ollama model shows exact "Local · 1 model".
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalRuntimesDiscovered {
+                    runtimes: vec![shale_core::DiscoveredRuntimeSummary {
+                        preset_id: "ollama".into(),
+                        display_name: "Ollama".into(),
+                        kind: ProviderKind::Ollama,
+                        base_url: "http://127.0.0.1:11434".into(),
+                        online: true,
+                        models: vec![fallback_ollama.clone()],
+                        detected_server: Some("Ollama".into()),
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().local_ollama_detected);
+        assert_eq!(
+            window.find("provider-status-Ollama").label(),
+            Some("Local · 1 model")
+        );
+
+        // Returning to empty state now shows the online dot and honest runtime count.
+        window.click("mode-chat", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("empty-card-local-dot").is_some());
+        assert_eq!(
+            window.find("empty-card-local-desc").label(),
+            Some("1 local runtime online — ready to chat")
+        );
+
+        // 4. Volatile secret store shows "Session only" instead of "Keychain" on provider badges.
+        window.click("sidebar-settings", cx);
+        let custom_id = shale_core::ProviderId::new();
+        let mut providers = shale_core::ProviderConfig::default_configs();
+        let custom_idx = providers.len();
+        providers.push(shale_core::ProviderConfig {
+            id: custom_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "OpenRouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            enabled: true,
+            keychain_account: "provider:openrouter".into(),
+        });
+        let custom_models: Vec<shale_core::ModelInfo> = (1..=4)
+            .map(|n| shale_core::ModelInfo {
+                id: format!("model-{n}"),
+                display_name: format!("Model {n}"),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 128_000,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            })
+            .collect();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ProvidersUpdated {
+                    providers,
+                    configured_keys: vec![ProviderKind::OpenAiCompatible],
+                    configured_provider_ids: vec![custom_id],
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider_id: Some(custom_id),
+                    provider: ProviderKind::OpenAiCompatible,
+                    models: custom_models,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: true,
+                    reason: Some("secret service unavailable".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let status_id =
+            gpui_kit::SharedString::from(format!("provider-status-OpenRouter-{custom_idx}"));
+        let storage_id =
+            gpui_kit::SharedString::from(format!("provider-storage-OpenRouter-{custom_idx}"));
+        assert_eq!(
+            window.find(status_id.clone()).label(),
+            Some("Session only · 4 models")
+        );
+        assert_eq!(
+            window.find(storage_id).label(),
+            Some("Session only (volatile memory)")
+        );
+
+        // Switching to 1 model confirms exact singular "Session only · 1 model".
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider_id: Some(custom_id),
+                    provider: ProviderKind::OpenAiCompatible,
+                    models: vec![shale_core::ModelInfo {
+                        id: "only-model".into(),
+                        display_name: "Only Model".into(),
+                        provider_kind: ProviderKind::OpenAiCompatible,
+                        context_window: 128_000,
+                        max_output_tokens: 4_096,
+                        supports_vision: false,
+                        supports_tools: true,
+                        supports_reasoning: false,
+                        pricing: None,
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(status_id).label(),
+            Some("Session only · 1 model")
+        );
+    })
+    .unwrap();
 }

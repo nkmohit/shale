@@ -121,6 +121,9 @@ impl ShaleRootView {
                                 .when(status_dot, |this| {
                                     this.child(
                                         div()
+                                            .id(gpui_kit::SharedString::from(format!("{id}-dot")))
+                                            .test_support()
+                                            .aria_label("Online")
                                             .size(px(6.))
                                             .rounded_full()
                                             .bg(p.success)
@@ -130,7 +133,10 @@ impl ShaleRootView {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .id(gpui_kit::SharedString::from(format!("{id}-desc")))
+                                .test_support()
+                                .aria_label(desc.clone())
+                                .text_size(px(12.))
                                 .text_color(p.muted_foreground)
                                 .line_height(px(16.))
                                 .child(desc),

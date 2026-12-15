@@ -605,6 +605,12 @@ pub enum CoreEvent {
     CostSummaryUpdated { summary: CostSummary },
     /// Successfully parsed Zed themes ready to apply in the UI.
     ThemesImported { themes: Vec<ShaleThemeTokens> },
+    /// Resolved secret store backend mode (OS keychain vs volatile session-only fallback).
+    SecretStoreStatusChanged {
+        volatile: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// User-facing status toast notification.
     Notification {
         level: NotificationLevel,

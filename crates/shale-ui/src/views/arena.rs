@@ -107,7 +107,7 @@ impl ShaleRootView {
                                     .font_family(mono.clone())
                                     .font_features(tabular_mono_features())
                                     .whitespace_nowrap()
-                                    .child(format!("{col_count} models")),
+                                    .child(crate::state::format_model_count(col_count)),
                             ),
                     ),
             )

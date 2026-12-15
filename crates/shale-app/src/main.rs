@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
-use shale_app::cli::{adjust_event_for_secret_status, open_store_with_recovery};
+use shale_app::cli::{
+    adjust_event_for_secret_status, open_store_with_recovery, secret_store_status_event,
+};
 use shale_app::{
     CliAction, CliConfig, EngineConfig, EngineHandle, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
@@ -358,8 +360,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     }
                 };
 
-                // Monitor background OS keychain probe and surface an explicit
-                // warning notification if we fell back to volatile memory.
+                // Monitor background OS keychain probe, inform the UI of the
+                // resolved backend mode (keychain vs volatile session-only), and
+                // surface an explicit warning notification if we fell back to
+                // volatile memory.
                 let probe_view = view.clone();
                 let probe_secrets = Arc::clone(&deferred_secrets);
                 cx.spawn(async move |cx| {
@@ -367,13 +371,18 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                         .background_executor()
                         .spawn(async move { probe_secrets.wait_status() })
                         .await;
-                    if let Some(warning) = status.warning_message() {
+                    let status_event = secret_store_status_event(&status);
+                    let warning = status.warning_message();
+                    if warning.is_some() {
                         tracing::warn!(
                             backend = status.label(),
                             "running with volatile in-memory secret store"
                         );
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            probe_view.update(cx, |v, cx| {
+                    }
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        probe_view.update(cx, |v, cx| {
+                            v.apply_core_event(status_event, window, cx);
+                            if let Some(warning) = warning {
                                 v.apply_core_event(
                                     CoreEvent::Notification {
                                         level: NotificationLevel::Warning,
@@ -383,9 +392,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                                     window,
                                     cx,
                                 );
-                            });
+                            }
                         });
-                    }
+                    });
                 })
                 .detach();
 

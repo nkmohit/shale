@@ -440,15 +440,21 @@ impl ShaleRootView {
                 let kind = cfg.kind;
                 let provider_id = cfg.id;
                 let has_key = self.state.is_provider_configured(cfg);
-                let model_count = self.state.provider_model_count(cfg);
-                let status_color = if has_key { p.success } else { p.tertiary };
-                let status_text = if kind.is_local() {
-                    format!("Local · {model_count} models")
-                } else if has_key {
-                    format!("Keychain · {model_count} models")
+                let is_active = if kind.is_local() {
+                    self.state.is_local_provider_online(kind)
                 } else {
-                    "Not configured".into()
+                    has_key
                 };
+                let status_color = if is_active {
+                    if !kind.is_local() && self.state.secret_store_volatile {
+                        p.warning
+                    } else {
+                        p.success
+                    }
+                } else {
+                    p.tertiary
+                };
+                let status_text = self.state.provider_status_badge(cfg);
                 let keychain_account = cfg.keychain_account.clone();
                 let keychain_account_del = cfg.keychain_account.clone();
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
@@ -495,6 +501,9 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
+                                    .id(SharedString::from(format!("provider-status-{id_slug}")))
+                                    .test_support()
+                                    .aria_label(status_text.clone())
                                     .gap(px(5.))
                                     .items_center()
                                     .flex_shrink_0()
@@ -507,17 +516,18 @@ impl ShaleRootView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .font_family(mono.clone())
                                             .font_features(tabular_mono_features())
-                                            .text_color(if has_key {
-                                                p.success
-                                            } else {
-                                                p.tertiary
-                                            })
+                                            .text_color(status_color)
                                             .whitespace_nowrap()
                                             .child(status_text),
                                     ),
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
+                        let key_storage_label = if self.state.secret_store_volatile {
+                            "Session only (volatile memory)"
+                        } else {
+                            "Stored in OS Keychain"
+                        };
                         this.child(
                             v_flex()
                                 .gap(px(5.))
@@ -532,11 +542,20 @@ impl ShaleRootView {
                                         )
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "provider-storage-{id_slug}"
+                                                )))
+                                                .test_support()
+                                                .aria_label(key_storage_label)
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.tertiary)
+                                                .text_color(if self.state.secret_store_volatile {
+                                                    p.warning
+                                                } else {
+                                                    p.tertiary
+                                                })
                                                 .whitespace_nowrap()
-                                                .child("Stored in OS Keychain"),
+                                                .child(key_storage_label),
                                         ),
                                 )
                                 .when_some(key_input.clone(), |el, input_state| {
