@@ -138,13 +138,9 @@ impl ShaleRootView {
         });
 
         let enter_sends = state.send_mode == SendMode::EnterSends;
-        let composer_placeholder = format!(
-            "Ask anything — / for slash commands, {} for palette",
-            crate::theme::platform_shortcut("⌘K", "Ctrl+K")
-        );
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(composer_placeholder)
+                .placeholder("Ask anything")
                 .auto_grow(1, 8)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)

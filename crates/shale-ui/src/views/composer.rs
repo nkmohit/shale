@@ -1,14 +1,15 @@
-//! Sticky detached floating chat composer with slash-command picker, knowledge pill, attachments, and toolbar.
+//! Docked hairline chat composer with slash-command picker, knowledge pill, attachments, and toolbar.
+//!
+//! The field follows the GPUI `input` example (flat inset, border chrome). Send uses the
+//! gpui.rs counter's inverted button. Shortcut text lives in tooltips.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px, rgba,
+    SharedString, Styled as _, Window, div, prelude::*, px,
 };
 
 use shale_core::AppCommand;
@@ -16,7 +17,7 @@ use shale_core::AppCommand;
 use crate::state::{SendMode, filtered_slash_commands, short_preset_label};
 use crate::theme::{
     ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot, tabular_mono_features,
+    popover_shadow, provider_dot, tabular_mono_features, text_tooltip,
 };
 use crate::views::ShaleRootView;
 
@@ -48,20 +49,34 @@ impl ShaleRootView {
             .active_preset()
             .map(|pr| short_preset_label(&pr.name))
             .unwrap_or_else(|| "General".into());
-        let preset_slot = (!compact_toolbar)
-            .then(|| {
-                self.state
-                    .active_preset()
-                    .and_then(|pr| pr.hotkey_slot)
-                    .map(|s| {
-                        if cfg!(target_os = "macos") {
-                            format!("⌘{s}")
-                        } else {
-                            format!("Ctrl+{s}")
-                        }
-                    })
-            })
-            .flatten();
+        let preset_slot = self
+            .state
+            .active_preset()
+            .and_then(|pr| pr.hotkey_slot)
+            .map(|s| {
+                if cfg!(target_os = "macos") {
+                    format!("⌘{s}")
+                } else {
+                    format!("Ctrl+{s}")
+                }
+            });
+        let preset_tip = match &preset_slot {
+            Some(slot) => format!("{preset_name} ({slot})"),
+            None => preset_name.clone(),
+        };
+        let send_hint = match self.state.send_mode {
+            SendMode::EnterSends => format!(
+                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
+                platform_shortcut("⌘.", "Ctrl+."),
+                platform_shortcut("⌘/", "Ctrl+/"),
+            ),
+            SendMode::ModEnterSends => format!(
+                "{} send  ·  ↵ newline  ·  / commands  ·  {} stop  ·  {} shortcuts",
+                platform_shortcut("⌘↵", "Ctrl+↵"),
+                platform_shortcut("⌘.", "Ctrl+."),
+                platform_shortcut("⌘/", "Ctrl+/"),
+            ),
+        };
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_enabled = self.state.mcp_enabled_in_composer;
         let rag_enabled = self.state.knowledge_rag_enabled;
@@ -217,21 +232,15 @@ impl ShaleRootView {
             .w_full()
             .max_w(px(760.))
             .mx_auto()
-            .rounded(px(10.))
-            .bg(p.popover)
+            .rounded_md()
+            .bg(p.background)
             .border_1()
             .border_color(if is_focused || editing_id.is_some() {
                 p.primary
             } else {
-                p.input_border
+                p.border
             })
-            .when(is_focused, |this| this.shadow(focus_ring_shadow(p)))
-            .when(!is_focused && !p.is_dark, |this| {
-                this.shadow(vec![
-                    box_shadow(0., 1., 2., 0., rgba(0x28_2F_66_0D).into()),
-                    box_shadow(0., 8., 24., 0., rgba(0x28_2F_66_0F).into()),
-                ])
-            });
+            .when(is_focused, |this| this.shadow(focus_ring_shadow(p)));
 
         if editing_id.is_some() {
             card = card.child(
@@ -405,17 +414,24 @@ impl ShaleRootView {
 
         card = card
             .child(
-                div().px(px(12.)).pt(px(10.)).pb(px(4.)).child(
-                    Textarea::new(&self.composer_input)
-                        .appearance(false)
-                        .aria_label("Message composer"),
-                ),
+                div()
+                    .id("composer-input-wrap")
+                    .test_support()
+                    .aria_label(send_hint.clone())
+                    .tooltip(text_tooltip(send_hint.clone()))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        Textarea::new(&self.composer_input)
+                            .appearance(false)
+                            .aria_label("Message composer"),
+                    ),
             )
             .child(
                 h_flex()
-                    .h(px(38.))
-                    .px(px(8.))
-                    .pb(px(4.))
+                    .h(px(32.))
+                    .px_2()
+                    .pb_1()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -432,13 +448,16 @@ impl ShaleRootView {
                                 div()
                                     .id("composer-model-picker")
                                     .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
+                                    .tab_stop(true)
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_md()
                                     .bg(p.elevated.opacity(0.75))
                                     .border_1()
                                     .border_color(p.border_subtle)
                                     .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
+                                    .active(|s| s.bg(p.elevated))
+                                    .focus_visible(|s| s.border_color(p.primary))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -478,15 +497,19 @@ impl ShaleRootView {
                                     .test_support()
                                     .aria_label(format!("Preset: {preset_name}"))
                                     .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
+                                    .tab_stop(true)
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .text_sm()
                                     .border_1()
                                     .border_color(p.border)
                                     .hover(|s| s.bg(p.sidebar_hover))
+                                    .active(|s| s.bg(p.elevated))
+                                    .focus_visible(|s| s.border_color(p.primary))
+                                    .tooltip(text_tooltip(preset_tip))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -494,24 +517,11 @@ impl ShaleRootView {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
                                             .whitespace_nowrap()
                                             .child(preset_name),
-                                    )
-                                    .when_some(preset_slot, |this, slot| {
-                                        this.child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .font_family(mono.clone())
-                                                .font_features(tabular_mono_features())
-                                                .text_color(p.tertiary)
-                                                .whitespace_nowrap()
-                                                .child(slot),
-                                        )
-                                    }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -523,9 +533,10 @@ impl ShaleRootView {
                                         "MCP tools disabled".into()
                                     })
                                     .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
+                                    .tab_stop(true)
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded_md()
                                     .border_1()
                                     .border_color(if mcp_enabled {
                                         p.primary.opacity(0.35)
@@ -534,6 +545,8 @@ impl ShaleRootView {
                                     })
                                     .when(mcp_enabled, |this| this.bg(p.primary.opacity(0.10)))
                                     .hover(|s| s.bg(p.sidebar_hover))
+                                    .active(|s| s.bg(p.elevated))
+                                    .focus_visible(|s| s.border_color(p.primary))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
@@ -606,9 +619,10 @@ impl ShaleRootView {
                                             "Knowledge RAG disabled".into()
                                         })
                                         .cursor_pointer()
-                                        .h(px(26.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
+                                        .tab_stop(true)
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded_md()
                                         .border_1()
                                         .border_color(if active_rag {
                                             p.primary.opacity(0.35)
@@ -617,6 +631,8 @@ impl ShaleRootView {
                                         })
                                         .when(active_rag, |el| el.bg(p.primary.opacity(0.10)))
                                         .hover(|s| s.bg(p.sidebar_hover))
+                                        .active(|s| s.bg(p.elevated))
+                                        .focus_visible(|s| s.border_color(p.primary))
                                         .flex()
                                         .items_center()
                                         .gap(px(5.))
@@ -708,10 +724,17 @@ impl ShaleRootView {
                                     .test_support()
                                     .aria_label("Stop generation")
                                     .cursor_pointer()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(6.))
+                                    .tab_stop(true)
+                                    .size(px(28.))
+                                    .rounded_md()
                                     .bg(p.foreground)
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.72))
+                                    .focus_visible(|s| s.shadow(focus_ring_shadow(p)))
+                                    .tooltip(text_tooltip(format!(
+                                        "Stop generation ({})",
+                                        platform_shortcut("⌘.", "Ctrl+.")
+                                    )))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -731,10 +754,19 @@ impl ShaleRootView {
                                     .test_support()
                                     .aria_label("Send message")
                                     .cursor_pointer()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(6.))
-                                    .bg(if has_text { p.primary } else { p.elevated })
+                                    .tab_stop(true)
+                                    .size(px(28.))
+                                    .rounded_md()
+                                    .bg(if has_text { p.foreground } else { p.elevated })
+                                    .when(has_text, |this| {
+                                        this.hover(|s| s.opacity(0.88)).active(|s| s.opacity(0.72))
+                                    })
+                                    .when(!has_text, |this| {
+                                        this.hover(|s| s.bg(p.sidebar_hover))
+                                            .active(|s| s.bg(p.border))
+                                    })
+                                    .focus_visible(|s| s.shadow(focus_ring_shadow(p)))
+                                    .tooltip(text_tooltip(send_hint))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -743,53 +775,23 @@ impl ShaleRootView {
                                         this.submit_composer(window, cx);
                                     }))
                                     .child(Icon::new(IconName::ArrowUp).xsmall().text_color(
-                                        if has_text {
-                                            p.primary_foreground
-                                        } else {
-                                            p.tertiary
-                                        },
+                                        if has_text { p.background } else { p.tertiary },
                                     ))
                                     .into_any_element()
                             }),
                     ),
             );
 
-        let send_hint = match self.state.send_mode {
-            SendMode::EnterSends => format!(
-                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  {} shortcuts",
-                platform_shortcut("⌘/", "Ctrl+/"),
-            ),
-            SendMode::ModEnterSends => format!(
-                "{} send  ·  ↵ newline  ·  / commands  ·  {} shortcuts",
-                platform_shortcut("⌘↵", "Ctrl+↵"),
-                platform_shortcut("⌘/", "Ctrl+/"),
-            ),
-        };
-
         v_flex()
             .w_full()
-            .px(px(24.))
-            .pt(px(10.))
-            .pb(px(12.))
-            .gap(px(5.))
+            .px_4()
+            .pt_1()
+            .pb_2()
             .flex_shrink_0()
             .bg(p.background)
             .border_t_1()
             .border_color(p.border_subtle)
             .when_some(slash_menu, |this, menu| this.child(menu))
             .child(card)
-            .child(
-                div()
-                    .id("composer-footer-hint")
-                    .test_support()
-                    .aria_label(send_hint.clone())
-                    .w_full()
-                    .text_center()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.tertiary)
-                    .truncate()
-                    .child(send_hint),
-            )
     }
 }

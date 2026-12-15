@@ -1,9 +1,13 @@
-//! Elevated Raycast-style empty state with Indigo-glow strata mark, 3 1-click onboarding cards, and preset chips.
+//! Compact empty-conversation welcome: header, quick actions, and preset chips.
+//!
+//! Density follows Zed's panel chrome and the official GPUI examples:
+//! `hello_world` (centered column, `gap_3`), the gpui.rs card (`px_3` `py_2` `gap_3`
+//! `rounded_md` hover fill), `active_state_bug` (pressed fill), `focus_visible`
+//! (keyboard border), and gpui-kit `EmptyHeader`. Shortcut text lives in tooltips.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, box_shadow, h_flex, v_flex,
-};
+use gpui_kit::component::empty::{EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px,
@@ -11,9 +15,7 @@ use gpui_kit::{
 use shale_core::AppCommand;
 
 use crate::state::{AppMode, SettingsTab, short_preset_label};
-use crate::theme::{
-    ShalePalette, kbd_chip, platform_shortcut, shale_strata_mark, tabular_mono_features,
-};
+use crate::theme::{ShalePalette, platform_shortcut, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
 
 type CardClickHandler = Box<dyn Fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>)>;
@@ -57,92 +59,80 @@ impl ShaleRootView {
                           status_dot: bool,
                           on_click: CardClickHandler,
                           cx: &mut Context<Self>| {
-            v_flex()
+            let tip = if let Some(sc) = shortcut {
+                format!("{title} ({sc})")
+            } else if status_dot {
+                format!("{title} (online)")
+            } else {
+                title.to_string()
+            };
+            h_flex()
                 .id(id)
                 .test_support()
                 .aria_label(title)
                 .cursor_pointer()
+                .tab_stop(true)
                 .flex_1()
-                .min_w(px(196.))
-                .min_h(px(104.))
-                .p(px(14.))
-                .gap(px(10.))
-                .rounded(px(10.))
-                .bg(p.surface)
+                .min_w_0()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(p.background)
                 .border_1()
                 .border_color(p.border)
                 .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
+                .active(|s| s.bg(p.elevated))
+                .focus_visible(|s| s.border_color(p.primary))
+                .tooltip(text_tooltip(tip))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_click(this, window, cx);
                 }))
                 .child(
-                    h_flex()
-                        .w_full()
+                    div()
+                        .size(px(24.))
+                        .rounded_md()
+                        .bg(p.primary.opacity(0.12))
+                        .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(Icon::new(icon).xsmall().text_color(p.primary)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
                         .child(
-                            div()
-                                .w(px(30.))
-                                .h(px(30.))
-                                .rounded(px(7.))
-                                .bg(p.primary.opacity(0.12))
-                                .border_1()
-                                .border_color(p.primary.opacity(0.28))
-                                .flex()
+                            h_flex()
                                 .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(Icon::new(icon).small().text_color(p.primary)),
-                        )
-                        .when_some(shortcut, |this, sc| this.child(kbd_chip(sc, cx)))
-                        .when(shortcut.is_none() && status_dot, |this| {
-                            this.child(
-                                h_flex()
-                                    .gap(px(5.))
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded_full()
-                                    .bg(p.success.opacity(0.14))
-                                    .border_1()
-                                    .border_color(p.success.opacity(0.35))
-                                    .items_center()
-                                    .child(
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.foreground)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .when(status_dot, |this| {
+                                    this.child(
                                         div()
-                                            .w(px(6.))
-                                            .h(px(6.))
+                                            .size(px(6.))
                                             .rounded_full()
                                             .bg(p.success)
                                             .flex_shrink_0(),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.success)
-                                            .whitespace_nowrap()
-                                            .child("Online"),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    v_flex()
-                        .gap(px(3.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .truncate()
-                                .child(title),
+                                }),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_xs()
                                 .text_color(p.muted_foreground)
-                                .line_height(px(17.))
+                                .line_height(px(16.))
                                 .child(desc),
                         ),
                 )
@@ -190,7 +180,7 @@ impl ShaleRootView {
             cx,
         );
 
-        let mut preset_row = h_flex().gap(px(8.)).flex_wrap().justify_center();
+        let mut preset_row = h_flex().gap_2().flex_wrap().justify_center();
         for preset in presets.into_iter().take(5) {
             let preset_id = preset.id;
             let is_active = active_preset_id == Some(preset_id);
@@ -202,32 +192,40 @@ impl ShaleRootView {
                 }
             });
             let name = short_preset_label(&preset.name);
+            let tip = match &slot_label {
+                Some(slot) => format!("{name} ({slot})"),
+                None => name.clone(),
+            };
             let preset_clone = preset;
 
             preset_row = preset_row.child(
                 div()
                     .id(("empty-preset", preset_id.as_uuid().as_u128() as usize))
                     .cursor_pointer()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded_full()
+                    .tab_stop(true)
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_sm()
                     .border_1()
                     .whitespace_nowrap()
                     .flex_shrink_0()
+                    .tooltip(text_tooltip(tip))
                     .when(is_active, |this| {
                         this.bg(p.primary.opacity(0.14))
                             .border_color(p.primary.opacity(0.45))
                             .text_color(p.primary)
                     })
                     .when(!is_active, |this| {
-                        this.bg(p.surface)
+                        this.bg(p.background)
                             .border_color(p.border)
                             .text_color(p.muted_foreground)
                             .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
+                            .active(|s| s.bg(p.elevated))
                     })
+                    .focus_visible(|s| s.border_color(p.primary))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_preset_and_sync(&preset_clone, window, cx);
                         this.emit_command(AppCommand::SelectPreset { preset_id });
@@ -235,31 +233,17 @@ impl ShaleRootView {
                     }))
                     .child(
                         div()
-                            .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
                             .child(name),
-                    )
-                    .when_some(slot_label, |this, sc| {
-                        this.child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .font_features(tabular_mono_features())
-                                .text_color(if is_active { p.primary } else { p.tertiary })
-                                .whitespace_nowrap()
-                                .child(sc),
-                        )
-                    }),
+                    ),
             );
         }
 
         let cards_row = if stack_cards {
             v_flex()
                 .w_full()
-                .pt(px(10.))
-                .gap(px(10.))
+                .gap_3()
                 .child(card_import)
                 .child(card_local)
                 .child(card_arena)
@@ -267,42 +251,13 @@ impl ShaleRootView {
         } else {
             h_flex()
                 .w_full()
-                .pt(px(10.))
-                .gap(px(12.))
+                .gap_3()
                 .items_stretch()
                 .child(card_import)
                 .child(card_local)
                 .child(card_arena)
                 .into_any_element()
         };
-
-        let glow_badge = div()
-            .w(px(68.))
-            .h(px(68.))
-            .rounded(px(18.))
-            .bg(p.primary.opacity(if p.is_dark { 0.10 } else { 0.08 }))
-            .border_1()
-            .border_color(p.primary.opacity(if p.is_dark { 0.30 } else { 0.24 }))
-            .shadow(vec![
-                box_shadow(
-                    0.,
-                    0.,
-                    32.,
-                    2.,
-                    p.primary.opacity(if p.is_dark { 0.24 } else { 0.14 }),
-                ),
-                box_shadow(
-                    0.,
-                    6.,
-                    16.,
-                    -4.,
-                    p.primary.opacity(if p.is_dark { 0.18 } else { 0.10 }),
-                ),
-            ])
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(shale_strata_mark(36., p.primary, p.muted_foreground));
 
         v_flex()
             .id("shale-empty-state")
@@ -320,39 +275,37 @@ impl ShaleRootView {
                     .min_w_0()
                     .items_center()
                     .justify_center()
-                    .px(px(24.))
-                    .pb(px(24.))
+                    .px_4()
                     .child(
                         v_flex()
-                            .max_w(px(740.))
+                            .max_w(px(640.))
                             .w_full()
                             .min_w_0()
                             .items_center()
-                            .gap(px(14.))
-                            .child(glow_badge)
+                            .gap_3()
                             .child(
-                                v_flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
+                                EmptyHeader::new()
+                                    .media(
+                                        EmptyMedia::new().child(shale_strata_mark(
+                                            28.,
+                                            p.primary,
+                                            p.muted_foreground,
+                                        )),
+                                    )
+                                    .title(
+                                        EmptyTitle::new()
+                                            .text_size(px(15.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.foreground)
                                             .child("What are we building?"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(p.muted_foreground)
-                                            .text_center()
-                                            .child(
-                                                "Local-first. Any model. Your keys stay in the OS keychain.",
-                                            ),
+                                    .description(
+                                        EmptyDescription::new().text_center().child(
+                                            "Local-first. Any model. Your keys stay in the OS keychain.",
+                                        ),
                                     ),
                             )
                             .child(cards_row)
-                            .child(div().pt(px(6.)).w_full().child(preset_row)),
+                            .child(preset_row),
                     ),
             )
             .child(self.render_composer(window, cx))
