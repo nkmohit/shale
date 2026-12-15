@@ -28,10 +28,19 @@ use crate::transport::{
     LineRead, MAX_MESSAGE_BYTES, Transport, TransportEventSender, read_line_capped,
 };
 
-/// Grace period between closing stdin and killing the child.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
-/// Maximum wait after `SIGKILL` to reap a child before giving up.
+/// Grace period after closing stdin before escalating to `SIGTERM` (Unix) or
+/// forceful termination (Windows).
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Grace period after sending `SIGTERM` to the child process group before
+/// escalating to `SIGKILL`.
+pub const SHUTDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
+/// Maximum wait after `SIGKILL` / job termination to reap the direct child
+/// before giving up.
 const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
+/// Poll interval when waiting for remaining process-group descendants after
+/// the direct child has already exited.
+#[cfg(unix)]
+const PROCESS_GROUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Short window after child exit to let `stderr_task` flush final error lines.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
 /// Capacity of the client-initiated writer command channel.
@@ -253,6 +262,350 @@ impl StderrRing {
     }
 }
 
+#[cfg(unix)]
+mod unix_pg {
+    pub(super) const SIGTERM: i32 = 15;
+    pub(super) const SIGKILL: i32 = 9;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// Converts a child PID into a safe negative process-group target
+    /// (`-pgid`) for `kill(2)`, rejecting values `<= 1` or exceeding
+    /// `i32::MAX` so we never accidentally signal PID `0`, `-1`, or `1`.
+    pub(super) fn pgid_target(pgid: u32) -> Option<i32> {
+        let pid = i32::try_from(pgid).ok()?;
+        if pid <= 1 {
+            return None;
+        }
+        pid.checked_neg()
+    }
+
+    /// Sends `sig` to every process in process group `pgid`.
+    pub(super) fn signal_process_group(pgid: u32, sig: i32) -> bool {
+        let Some(target) = pgid_target(pgid) else {
+            return false;
+        };
+        // SAFETY: `target` is strictly `< -1`, so POSIX `kill(target, sig)`
+        // addresses only the dedicated process group `-target` created via
+        // `Command::process_group(0)`.
+        unsafe { kill(target, sig) == 0 }
+    }
+
+    /// Returns `true` if at least one process still exists in process group `pgid`.
+    pub(super) fn is_process_group_alive(pgid: u32) -> bool {
+        signal_process_group(pgid, 0)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+mod windows_job_abi {
+    /// Win32 `IO_COUNTERS` layout from `<winnt.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    /// Win32 `JOBOBJECT_BASIC_LIMIT_INFORMATION` layout from `<winnt.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    /// Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout from `<winnt.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[cfg(windows)]
+    pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    #[cfg(windows)]
+    pub(super) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::windows_job_abi::{
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectBasicLimitInformation, JobObjectExtendedLimitInformation,
+    };
+
+    type Handle = *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    /// Owns a Windows Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing or dropping it
+    /// terminates the direct child and all of its descendants.
+    pub(super) struct WindowsJobObject {
+        handle: Handle,
+    }
+
+    // SAFETY: Windows kernel Job Object handles are thread-safe and may be
+    // transferred across threads and closed from any thread.
+    unsafe impl Send for WindowsJobObject {}
+    unsafe impl Sync for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        /// Creates a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
+        /// assigns `process_handle` to it.
+        pub(super) fn assign_process(process_handle: Handle) -> std::io::Result<Self> {
+            if process_handle.is_null() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "null child process handle",
+                ));
+            }
+            // SAFETY: Passing null security attributes and null name creates an
+            // anonymous Job Object owned by this process.
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = Self { handle };
+
+            let info = JobObjectExtendedLimitInformation {
+                basic_limit_information: JobObjectBasicLimitInformation {
+                    limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..JobObjectBasicLimitInformation::default()
+                },
+                ..JobObjectExtendedLimitInformation::default()
+            };
+            let info_len = u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>())
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "job info struct size overflow",
+                    )
+                })?;
+
+            // SAFETY: `job.handle` is a valid Job Object handle and `info`
+            // matches Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` ABI.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    info_len,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // SAFETY: `job.handle` is a valid Job Object handle and
+            // `process_handle` is the live handle of the spawned child.
+            let assigned = unsafe { AssignProcessToJobObject(job.handle, process_handle) };
+            if assigned == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            Ok(job)
+        }
+
+        /// Forcefully terminates all processes in the job.
+        pub(super) fn terminate(&self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is a valid Job Object handle owned by `self`.
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is a valid, exclusively owned handle.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Owns the spawned stdio child along with its OS-level process-tree handle so
+/// wrappers (`npx`, `uvx`, `docker`, etc.) never orphan grandchild processes.
+struct ManagedChild {
+    child: Child,
+    /// Process group ID on Unix (equal to the child's PID when spawned with
+    /// `process_group(0)`), captured at spawn time so grandchildren can still
+    /// be signalled even after the direct child exits.
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    /// Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows so
+    /// closing/dropping the handle terminates the entire process tree.
+    #[cfg(windows)]
+    job: Option<windows_job::WindowsJobObject>,
+}
+
+impl ManagedChild {
+    #[cfg(unix)]
+    async fn wait_for_process_group_exit(pgid: u32, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if !unix_pg::is_process_group_alive(pgid) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let sleep_for = (deadline - now).min(PROCESS_GROUP_POLL_INTERVAL);
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+
+    /// Gracefully shuts down and reaps the child and its entire process tree:
+    ///
+    /// * Unix: wait `SHUTDOWN_GRACE` after stdin EOF -> `SIGTERM` to `-pgid` ->
+    ///   wait `SHUTDOWN_TERM_GRACE` -> `SIGKILL` to `-pgid` -> reap.
+    /// * Windows: wait `SHUTDOWN_GRACE` after stdin EOF -> terminate & close
+    ///   Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) -> reap.
+    async fn shutdown_and_reap(mut self) {
+        let mut child_reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !child_reaped
+            && tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait())
+                .await
+                .is_ok()
+        {
+            child_reaped = true;
+        }
+
+        #[cfg(unix)]
+        {
+            if !child_reaped {
+                let term_deadline = tokio::time::Instant::now() + SHUTDOWN_TERM_GRACE;
+                if let Some(pgid) = self.pgid {
+                    unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
+                }
+                if tokio::time::timeout(SHUTDOWN_TERM_GRACE, self.child.wait())
+                    .await
+                    .is_ok()
+                {
+                    child_reaped = true;
+                    // Direct child exited on SIGTERM; wait for any remaining
+                    // grandchildren up to the same deadline, then SIGKILL.
+                    if let Some(pgid) = self.pgid {
+                        let remaining =
+                            term_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if !Self::wait_for_process_group_exit(pgid, remaining).await {
+                            unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                            let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
+                        }
+                    }
+                } else {
+                    if let Some(pgid) = self.pgid {
+                        unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                    }
+                    let _ = self.child.kill().await;
+                    let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
+                    if let Some(pgid) = self.pgid {
+                        let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
+                    }
+                }
+            } else if let Some(pgid) = self.pgid
+                && unix_pg::is_process_group_alive(pgid)
+            {
+                // Direct child already exited, but one or more grandchildren
+                // are still running in its process group.
+                unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
+                if !Self::wait_for_process_group_exit(pgid, SHUTDOWN_TERM_GRACE).await {
+                    unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                    let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
+                }
+            }
+            let _ = child_reaped;
+        }
+
+        #[cfg(windows)]
+        {
+            if !child_reaped {
+                if let Some(job) = self.job.as_ref() {
+                    job.terminate();
+                }
+                let _ = self.child.kill().await;
+                let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
+            }
+            // Dropping `self.job` closes the Job Object handle and terminates
+            // any remaining descendants via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            drop(self.job.take());
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            if !child_reaped {
+                let _ = self.child.kill().await;
+                let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
+            }
+        }
+    }
+
+    /// Synchronous best-effort process-tree termination used by `Drop`.
+    fn kill_on_drop(mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.as_ref() {
+                job.terminate();
+            }
+            drop(self.job.take());
+        }
+        let _ = self.child.start_kill();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut child = self.child;
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+            });
+        }
+    }
+}
+
 type PendingSender = oneshot::Sender<McpResult<Value>>;
 
 #[derive(Default)]
@@ -265,7 +618,7 @@ struct Shared {
     pending: Mutex<PendingState>,
     stderr: Mutex<StderrRing>,
     redactions: Vec<String>,
-    child: tokio::sync::Mutex<Option<Child>>,
+    child: tokio::sync::Mutex<Option<ManagedChild>>,
 }
 
 impl Shared {
@@ -314,23 +667,15 @@ impl Shared {
         }
     }
 
-    /// Waits for the child process to exit (killing it after `SHUTDOWN_GRACE`)
-    /// so exited or hung subprocesses are always reaped without leaving zombies.
+    /// Shuts down and reaps the child process tree (stdin EOF -> `SIGTERM` ->
+    /// `SIGKILL` on Unix; Job Object close on Windows) so exited or hung
+    /// subprocesses and grandchildren are never orphaned or left as zombies.
     async fn reap_child(&self) {
         let mut guard = self.child.lock().await;
-        let Some(mut child) = guard.take() else {
+        let Some(managed) = guard.take() else {
             return;
         };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
-        }
+        managed.shutdown_and_reap().await;
     }
 }
 
@@ -385,14 +730,9 @@ impl Drop for StdioTransport {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.shared.child.try_lock()
-            && let Some(mut child) = guard.take()
+            && let Some(managed) = guard.take()
         {
-            let _ = child.start_kill();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
-                });
-            }
+            managed.kill_on_drop();
         }
     }
 }
@@ -435,6 +775,8 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -442,6 +784,23 @@ impl StdioTransport {
             command: command.to_owned(),
             message: e.to_string(),
         })?;
+        #[cfg(unix)]
+        let pgid = child.id();
+        #[cfg(windows)]
+        let job =
+            child.raw_handle().and_then(
+                |handle| match windows_job::WindowsJobObject::assign_process(handle) {
+                    Ok(job) => Some(job),
+                    Err(err) => {
+                        tracing::warn!(
+                            command = %command,
+                            error = %err,
+                            "failed to assign MCP stdio child to Windows Job Object"
+                        );
+                        None
+                    }
+                },
+            );
         let stdin = child.stdin.take().ok_or_else(|| McpError::Spawn {
             command: command.to_owned(),
             message: "stdin unavailable".into(),
@@ -455,11 +814,19 @@ impl StdioTransport {
             message: "stderr unavailable".into(),
         })?;
 
+        let managed = ManagedChild {
+            child,
+            #[cfg(unix)]
+            pgid,
+            #[cfg(windows)]
+            job,
+        };
+
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState::default()),
             stderr: Mutex::new(StderrRing::default()),
             redactions: collect_secret_redactions(config_env),
-            child: tokio::sync::Mutex::new(Some(child)),
+            child: tokio::sync::Mutex::new(Some(managed)),
         });
         let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
         let (reply_tx, reply_rx) = mpsc::channel::<String>(SERVER_REPLY_QUEUE_CAP);
@@ -795,5 +1162,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("command not found"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pgid_target_rejects_invalid_and_negates_valid() {
+        assert_eq!(unix_pg::pgid_target(0), None);
+        assert_eq!(unix_pg::pgid_target(1), None);
+        assert_eq!(unix_pg::pgid_target(u32::MAX), None);
+        assert_eq!(unix_pg::pgid_target(i32::MAX as u32 + 1), None);
+        assert_eq!(unix_pg::pgid_target(2), Some(-2));
+        assert_eq!(unix_pg::pgid_target(42_424), Some(-42_424));
+    }
+
+    #[test]
+    fn windows_job_abi_sizes_match_win32_contract() {
+        use windows_job_abi::{
+            IoCounters, JobObjectBasicLimitInformation, JobObjectExtendedLimitInformation,
+        };
+        assert_eq!(std::mem::size_of::<IoCounters>(), 48);
+        let expected_basic = if std::mem::size_of::<usize>() == 8 {
+            64
+        } else {
+            48
+        };
+        let expected_extended = if std::mem::size_of::<usize>() == 8 {
+            144
+        } else {
+            112
+        };
+        assert_eq!(
+            std::mem::size_of::<JobObjectBasicLimitInformation>(),
+            expected_basic
+        );
+        assert_eq!(
+            std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+            expected_extended
+        );
     }
 }
