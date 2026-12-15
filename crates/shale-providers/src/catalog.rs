@@ -124,6 +124,30 @@ pub(crate) fn is_compat_chat_model(id: &str) -> bool {
     !EXCLUDE.iter().any(|x| lower.contains(x))
 }
 
+/// Returns `true` when `id` belongs to a model family known to emit inline
+/// `<think>…</think>` reasoning blocks in text content (e.g. DeepSeek-R1,
+/// DeepSeek-Reasoner, QwQ, Qwen3, `*-think*` models outside Claude/Gemini).
+///
+/// Claude and Gemini thinking variants (`claude-*:thinking`, `gemini-*-thinking-*`)
+/// are excluded because they report reasoning via structured fields rather than
+/// inline `<think>` tags.
+pub(crate) fn emits_inline_think(id: &str) -> bool {
+    let bare = bare_model(id);
+    if bare.starts_with("claude-") || bare.starts_with("gemini-") {
+        return false;
+    }
+    const INLINE_THINK_NEEDLES: &[&str] = &[
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "-r1",
+        "qwq",
+        "qwen3",
+        "qwen-3",
+        "think",
+    ];
+    INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
 /// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
@@ -160,20 +184,10 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
         || bare.starts_with("claude-haiku-5")
         || bare.starts_with("gemini-");
 
-    let reasoning = [
-        "deepseek-reasoner",
-        "deepseek-r1",
-        "-r1",
-        "qwq",
-        "qwen3",
-        "qwen-3",
-        "magistral",
-        "gpt-oss",
-        "grok-3-mini",
-        "think",
-    ]
-    .iter()
-    .any(|k| bare.contains(k))
+    let reasoning = emits_inline_think(&bare)
+        || ["magistral", "gpt-oss", "grok-3-mini"]
+            .iter()
+            .any(|k| bare.contains(k))
         || (bare.starts_with("claude-") && anthropic_supports_thinking(&bare))
         || (bare.starts_with("gemini-") && gemini_supports_thinking(&bare));
 
@@ -457,8 +471,8 @@ mod tests {
 
     use super::{
         AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
-        anthropic_max_output, anthropic_supports_thinking, gemini_fallback_catalog,
-        gemini_supports_thinking, is_openai_chat_model,
+        anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
+        gemini_fallback_catalog, gemini_supports_thinking, is_openai_chat_model,
     };
 
     #[test]
@@ -676,5 +690,42 @@ mod tests {
                 "{legacy_or_unknown}"
             );
         }
+    }
+
+    #[test]
+    fn emits_inline_think_excludes_claude_and_gemini_thinking_variants() {
+        for inline in [
+            "deepseek/deepseek-r1",
+            "deepseek/deepseek-r1:free",
+            "deepseek/deepseek-reasoner",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            "qwen/qwq-32b",
+            "qwen/qwen3-235b-a22b",
+            "qwen-3-32b",
+            "moonshotai/kimi-k2-thinking",
+            "perplexity/r1-1776",
+        ] {
+            assert!(emits_inline_think(inline), "{inline}");
+            assert!(compat_meta(inline).reasoning, "compat_meta({inline})");
+        }
+
+        for structured_or_non_think in [
+            "openai/gpt-4.1",
+            "openai/o3",
+            "anthropic/claude-sonnet-4",
+            "anthropic/claude-3.7-sonnet:thinking",
+            "google/gemini-2.5-pro",
+            "google/gemini-2.0-flash-thinking-exp",
+            "meta-llama/llama-3.3-70b-instruct",
+        ] {
+            assert!(
+                !emits_inline_think(structured_or_non_think),
+                "{structured_or_non_think}"
+            );
+        }
+
+        // Structured thinking variants are still marked as reasoning in compat_meta.
+        assert!(compat_meta("anthropic/claude-3.7-sonnet:thinking").reasoning);
+        assert!(compat_meta("google/gemini-2.0-flash-thinking-exp").reasoning);
     }
 }
