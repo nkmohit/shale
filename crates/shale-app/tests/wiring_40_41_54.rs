@@ -1387,6 +1387,7 @@ for raw in sys.stdin:
             env: BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 
@@ -1514,6 +1515,7 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
                     headers,
                 },
                 enabled: false,
+                tool_timeout_secs: None,
             },
         })
         .unwrap();

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use shale_core::mcp::REDACTED_PLACEHOLDER;
+use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::{
     ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreError, CostSummary, Folder, FolderId,
@@ -1182,7 +1182,7 @@ impl Store {
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
         let rows = self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, transport_json, enabled FROM mcp_servers ORDER BY sort_order, name, id",
+                "SELECT id, name, transport_json, enabled, tool_timeout_secs FROM mcp_servers ORDER BY sort_order, name, id",
             )?;
             Ok(stmt
                 .query_map([], |r| {
@@ -1191,12 +1191,15 @@ impl Store {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, bool>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
         rows.into_iter()
-            .map(|(id, name, json, enabled)| self.rehydrate_mcp(id, name, &json, enabled))
+            .map(|(id, name, json, enabled, timeout)| {
+                self.rehydrate_mcp(id, name, &json, enabled, timeout)
+            })
             .collect()
     }
 
@@ -1205,7 +1208,7 @@ impl Store {
         let row = self.with_conn(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, name, transport_json, enabled FROM mcp_servers WHERE id = ?1",
+                    "SELECT id, name, transport_json, enabled, tool_timeout_secs FROM mcp_servers WHERE id = ?1",
                     params![id],
                     |r| {
                         Ok((
@@ -1213,14 +1216,15 @@ impl Store {
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, bool>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
                         ))
                     },
                 )
                 .optional()?)
         })?;
-        let (id, name, json, enabled) =
+        let (id, name, json, enabled, timeout) =
             row.ok_or_else(|| StoreError::not_found("mcp server", id))?;
-        self.rehydrate_mcp(id, name, &json, enabled)
+        self.rehydrate_mcp(id, name, &json, enabled, timeout)
     }
 
     fn rehydrate_mcp(
@@ -1229,6 +1233,7 @@ impl Store {
         name: String,
         json: &str,
         enabled: bool,
+        tool_timeout_secs: Option<i64>,
     ) -> StoreResult<McpServerConfig> {
         let mut transport: McpTransport = parse_json("mcp transport", json)?;
         let secrets = self.secrets();
@@ -1264,6 +1269,9 @@ impl Store {
             name,
             transport,
             enabled,
+            tool_timeout_secs: tool_timeout_secs
+                .and_then(|v| u64::try_from(v).ok())
+                .map(|v| v.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)),
         })
     }
 
@@ -1282,6 +1290,9 @@ impl Store {
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
         let (stripped, secrets) = strip_transport(&server.id, &server.transport)?;
         let transport_json = serde_json::to_string(&stripped)?;
+        let persisted_timeout = server.tool_timeout_secs.and_then(|secs| {
+            i64::try_from(secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)).ok()
+        });
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1303,17 +1314,18 @@ impl Store {
 
             let order = next_sort(&tx, "mcp_servers")?;
             tx.execute(
-                "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order, tool_timeout_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                      name = excluded.name, transport_json = excluded.transport_json,
-                     enabled = excluded.enabled",
+                     enabled = excluded.enabled, tool_timeout_secs = excluded.tool_timeout_secs",
                 params![
                     server.id,
                     server.name,
                     transport_json,
                     server.enabled,
-                    order
+                    order,
+                    persisted_timeout
                 ],
             )?;
 

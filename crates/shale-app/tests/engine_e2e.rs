@@ -1099,6 +1099,7 @@ for raw in sys.stdin:
             env: std::collections::BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 
@@ -1210,6 +1211,7 @@ for raw in sys.stdin:
             env: std::collections::BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 
@@ -3177,6 +3179,7 @@ for raw in sys.stdin:
             env: std::collections::BTreeMap::new(),
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 

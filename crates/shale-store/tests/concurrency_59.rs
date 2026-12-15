@@ -208,6 +208,7 @@ fn concurrent_immediate_write_transactions_across_connections_never_busy() {
                         env,
                     },
                     enabled: true,
+                    tool_timeout_secs: None,
                 };
                 store.upsert_mcp_server(&mcp)?;
 
@@ -380,6 +381,7 @@ fn mcp_delete_and_upsert_preserve_secrets_when_sqlite_fails() {
             env,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
     store.upsert_mcp_server(&original).unwrap();
 
@@ -430,6 +432,7 @@ fn mcp_delete_and_upsert_preserve_secrets_when_sqlite_fails() {
             env: new_env,
         },
         enabled: false,
+        tool_timeout_secs: None,
     };
     let upsert_err = store.upsert_mcp_server(&updated).unwrap_err();
     assert!(matches!(upsert_err, StoreError::Sqlite(_)));
@@ -493,6 +496,7 @@ fn mcp_upsert_and_delete_roll_back_both_stores_when_secret_store_fails() {
             env,
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
     store.upsert_mcp_server(&original).unwrap();
 
@@ -510,6 +514,7 @@ fn mcp_upsert_and_delete_roll_back_both_stores_when_secret_store_fails() {
             env: updated_env,
         },
         enabled: false,
+        tool_timeout_secs: None,
     };
     let err = store.upsert_mcp_server(&attempted).unwrap_err();
     assert!(matches!(

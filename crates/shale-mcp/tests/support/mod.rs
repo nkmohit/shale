@@ -59,6 +59,7 @@ impl StdioFixture {
                 env,
             },
             enabled: true,
+            tool_timeout_secs: None,
         }
     }
 
@@ -91,6 +92,7 @@ pub fn http_config(id: &str, url: &str, headers: BTreeMap<String, String>) -> Mc
             headers,
         },
         enabled: true,
+        tool_timeout_secs: None,
     }
 }
 

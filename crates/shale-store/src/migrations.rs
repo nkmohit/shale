@@ -193,6 +193,11 @@ CREATE TRIGGER knowledge_chunks_fts_update AFTER UPDATE OF content, relative_pat
 END;
 "#;
 
+/// Schema version 3: optional per-server MCP tool-call timeout override.
+const V3_MCP_TOOL_TIMEOUT: &str = r#"
+ALTER TABLE mcp_servers ADD COLUMN tool_timeout_secs INTEGER;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -204,6 +209,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "local_knowledge_base",
         sql: V2_LOCAL_KNOWLEDGE,
+    },
+    Migration {
+        version: 3,
+        name: "mcp_tool_timeout",
+        sql: V3_MCP_TOOL_TIMEOUT,
     },
 ];
 

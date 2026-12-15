@@ -925,6 +925,7 @@ impl ShaleRootView {
                 let server_id_edit = cfg.id.clone();
                 let server_id_del = cfg.id.clone();
                 let enabled = cfg.enabled;
+                let timeout_badge = cfg.tool_timeout_secs.map(|s| format!("{s}s"));
                 let row_is_editing = editing_id.as_deref() == Some(cfg.id.as_str());
 
                 list = list.child(
@@ -969,6 +970,20 @@ impl ShaleRootView {
                                 .when_some(secret_badge, |this, badge| {
                                     this.child(
                                         Tag::custom(p.elevated, p.primary, p.border)
+                                            .outline()
+                                            .small()
+                                            .child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(10.5))
+                                                    .whitespace_nowrap()
+                                                    .child(badge),
+                                            ),
+                                    )
+                                })
+                                .when_some(timeout_badge, |this, badge| {
+                                    this.child(
+                                        Tag::custom(p.elevated, p.muted_foreground, p.border)
                                             .outline()
                                             .small()
                                             .child(
@@ -1242,6 +1257,30 @@ impl ShaleRootView {
                         .aria_label("MCP stdio arguments"),
                 )
             })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(
+                                Input::new(&self.new_mcp_timeout_input)
+                                    .id("settings-mcp-timeout-input")
+                                    .small()
+                                    .aria_label("MCP tool timeout in seconds"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child("Optional per-server tool timeout in seconds (1–600; blank uses 60s default)."),
+                    ),
+            )
             .child(
                 v_flex()
                     .w_full()

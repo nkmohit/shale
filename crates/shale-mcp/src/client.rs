@@ -1,6 +1,6 @@
 //! MCP client: handshake, tool discovery and `tools/call` over any transport.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_core::{
-    McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
+    MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
+    USER_CANCELLED_REASON,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
@@ -135,6 +136,21 @@ struct ClientState {
     supports_tools: bool,
 }
 
+const MAX_PROGRESS_EXTENDED_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
+
+/// Removes a request's progress notifier when the in-flight request completes,
+/// times out, or is cancelled on drop.
+struct ProgressWaiterGuard<'a> {
+    notifiers: &'a Mutex<HashMap<u64, Arc<Notify>>>,
+    id: u64,
+}
+
+impl Drop for ProgressWaiterGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.notifiers).remove(&self.id);
+    }
+}
+
 /// A connected MCP server.
 pub struct McpClient {
     server_id: String,
@@ -142,6 +158,7 @@ pub struct McpClient {
     next_id: AtomicU64,
     options: ClientOptions,
     state: Mutex<ClientState>,
+    progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
     session_generation: AtomicU64,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
@@ -189,6 +206,7 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             options,
             state: Mutex::new(ClientState::default()),
+            progress_notifiers: Mutex::new(HashMap::new()),
             session_generation: AtomicU64::new(0),
             reinit: tokio::sync::Mutex::new(()),
             changes,
@@ -273,6 +291,13 @@ impl McpClient {
         self.changes.send_modify(|v| *v += 1);
     }
 
+    fn notify_progress(&self, token: u64) {
+        let notifier = lock(&self.progress_notifiers).get(&token).cloned();
+        if let Some(notify) = notifier {
+            notify.notify_one();
+        }
+    }
+
     async fn handshake(&self) -> McpResult<()> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -284,6 +309,7 @@ impl McpClient {
                 "initialize",
                 Some(params),
                 self.options.initialize_timeout,
+                false,
                 false,
             )
             .await?;
@@ -317,12 +343,17 @@ impl McpClient {
     /// `notifications/cancelled` with reason [`USER_CANCELLED_REASON`]. A
     /// timeout still sends reason `"timeout"` and does not also emit the
     /// user-cancel notification.
+    ///
+    /// When `track_progress` is `true`, a `_meta.progressToken` matching the
+    /// JSON-RPC request id is attached and each matching `notifications/progress`
+    /// resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
     async fn request_once(
         &self,
         method: &str,
-        params: Option<Value>,
+        mut params: Option<Value>,
         timeout: Duration,
         cancellable: bool,
+        track_progress: bool,
     ) -> McpResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut cancel_on_drop = cancellable.then(|| CancelNotifyOnDrop {
@@ -331,14 +362,56 @@ impl McpClient {
             reason: USER_CANCELLED_REASON,
             armed: true,
         });
-        match tokio::time::timeout(timeout, self.transport.request(id, method, params)).await {
+
+        let outcome = if track_progress {
+            if let Some(Value::Object(ref mut map)) = params {
+                match map.get_mut("_meta") {
+                    Some(Value::Object(meta)) => {
+                        meta.entry("progressToken").or_insert_with(|| json!(id));
+                    }
+                    _ => {
+                        map.insert("_meta".to_owned(), json!({ "progressToken": id }));
+                    }
+                }
+            }
+            let progress_notify = Arc::new(Notify::new());
+            lock(&self.progress_notifiers).insert(id, Arc::clone(&progress_notify));
+            let _progress_guard = ProgressWaiterGuard {
+                notifiers: &self.progress_notifiers,
+                id,
+            };
+            let hard_deadline =
+                tokio::time::Instant::now() + MAX_PROGRESS_EXTENDED_TIMEOUT.max(timeout);
+            let mut req_fut = self.transport.request(id, method, params);
+            let mut deadline = Box::pin(tokio::time::sleep(timeout));
+            let mut at_cap = deadline.deadline() >= hard_deadline;
+            loop {
+                tokio::select! {
+                    result = &mut req_fut => break Ok(result),
+                    () = &mut deadline => break Err(()),
+                    () = progress_notify.notified(), if !at_cap => {
+                        let next = (tokio::time::Instant::now() + timeout).min(hard_deadline);
+                        if next >= hard_deadline {
+                            at_cap = true;
+                        }
+                        deadline.as_mut().reset(next);
+                    }
+                }
+            }
+        } else {
+            tokio::time::timeout(timeout, self.transport.request(id, method, params))
+                .await
+                .map_err(|_| ())
+        };
+
+        match outcome {
             Ok(result) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
                 }
                 result
             }
-            Err(_) => {
+            Err(()) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
                 }
@@ -363,15 +436,17 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
+        track_progress: bool,
     ) -> McpResult<Value> {
         let generation = self.session_generation.load(Ordering::Acquire);
         match self
-            .request_once(method, params.clone(), timeout, true)
+            .request_once(method, params.clone(), timeout, true, track_progress)
             .await
         {
             Err(McpError::SessionExpired) => {
                 self.reinitialize(generation).await?;
-                self.request_once(method, params, timeout, true).await
+                self.request_once(method, params, timeout, true, track_progress)
+                    .await
             }
             other => other,
         }
@@ -402,6 +477,7 @@ impl McpClient {
                     "tools/list",
                     Some(params.unwrap_or_else(|| json!({}))),
                     self.options.list_timeout,
+                    false,
                 )
                 .await?;
             let page = result
@@ -536,7 +612,10 @@ impl McpClient {
             arguments
         };
         let params = json!({"name": name, "arguments": arguments});
-        match self.request("tools/call", Some(params), timeout).await {
+        match self
+            .request("tools/call", Some(params), timeout, true)
+            .await
+        {
             Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
             Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
             Err(McpError::Timeout(after)) => {
@@ -623,6 +702,19 @@ async fn event_loop(
                                 debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                             }
                         }
+                        "notifications/progress" => {
+                            if let Some(token) = params
+                                .as_ref()
+                                .and_then(|p| p.get("progressToken"))
+                                .and_then(|v| {
+                                    v.as_u64().or_else(|| {
+                                        v.as_str().and_then(|s| s.parse::<u64>().ok())
+                                    })
+                                })
+                            {
+                                client.notify_progress(token);
+                            }
+                        }
                         "notifications/message" => {
                             tracing::debug!(server = %client.server_id, ?params, "mcp server log");
                         }
@@ -667,5 +759,131 @@ async fn event_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::TransportEventSender;
+    use async_trait::async_trait;
+
+    struct ProgressMockTransport {
+        events_tx: TransportEventSender,
+        emit_progress: bool,
+        ticks: usize,
+        tick_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Transport for ProgressMockTransport {
+        async fn request(&self, _id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
+            match method {
+                "initialize" => Ok(json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "progress-mock" },
+                })),
+                "tools/list" => Ok(json!({
+                    "tools": [{
+                        "name": "long_job",
+                        "description": "Long running job",
+                        "inputSchema": { "type": "object", "properties": {} },
+                    }]
+                })),
+                "tools/call" => {
+                    let token = params
+                        .as_ref()
+                        .and_then(|p| p.pointer("/_meta/progressToken"))
+                        .cloned();
+                    for step in 1..=self.ticks {
+                        tokio::time::sleep(self.tick_delay).await;
+                        if self.emit_progress
+                            && let Some(ref tok) = token
+                        {
+                            self.events_tx.send_notification(
+                                "notifications/progress".to_owned(),
+                                Some(json!({
+                                    "progressToken": tok,
+                                    "progress": step,
+                                    "total": self.ticks,
+                                })),
+                            );
+                        }
+                    }
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": "completed with progress" }],
+                        "isError": false,
+                    }))
+                }
+                other => Err(McpError::Protocol(format!("unexpected method {other}"))),
+            }
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> McpResult<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_extend_tool_call_deadline() {
+        let (tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport: Arc<dyn Transport> = Arc::new(ProgressMockTransport {
+            events_tx: tx,
+            emit_progress: true,
+            ticks: 4,
+            tick_delay: Duration::from_millis(80),
+        });
+        let client = McpClient::from_transport(
+            "progress-srv".to_owned(),
+            transport,
+            rx,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+
+        // Total runtime is ~320ms (> 150ms timeout), but each 80ms progress
+        // notification resets the 150ms inactivity deadline so it succeeds.
+        let (out, health) = client
+            .call_tool_checked("long_job", json!({}), Duration::from_millis(150))
+            .await;
+        assert!(!out.is_error, "expected success, got: {}", out.content);
+        assert_eq!(out.content, "completed with progress");
+        assert!(matches!(health, CallHealth::Healthy));
+        assert!(lock(&client.progress_notifiers).is_empty());
+
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn tool_call_without_progress_times_out_at_configured_duration() {
+        let (tx, rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport: Arc<dyn Transport> = Arc::new(ProgressMockTransport {
+            events_tx: tx,
+            emit_progress: false,
+            ticks: 4,
+            tick_delay: Duration::from_millis(80),
+        });
+        let client = McpClient::from_transport(
+            "silent-srv".to_owned(),
+            transport,
+            rx,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+
+        let (out, health) = client
+            .call_tool_checked("long_job", json!({}), Duration::from_millis(120))
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("timed out"));
+        assert!(matches!(health, CallHealth::TransientFailure(_)));
+        assert!(lock(&client.progress_notifiers).is_empty());
+
+        client.close().await;
     }
 }

@@ -43,6 +43,7 @@ async fn mcp_transport_and_server_config_debug_redacts_url_tokens_and_credential
             env: BTreeMap::from([("SECRET_API_KEY".to_owned(), canary_env.to_owned())]),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let http_cfg = McpServerConfig {
@@ -61,6 +62,7 @@ async fn mcp_transport_and_server_config_debug_redacts_url_tokens_and_credential
             ]),
         },
         enabled: true,
+        tool_timeout_secs: None,
     };
 
     let manager = McpManager::new();
@@ -272,6 +274,7 @@ async fn manager_status_scrubs_secrets_from_connection_errors() {
                 env: BTreeMap::from([("LEAKED_ENV".to_owned(), canary_env.to_owned())]),
             },
             enabled: true,
+            tool_timeout_secs: None,
         };
         manager.upsert_server(bad_stdio).await;
         assert!(manager.connect("failing-stdio").await.is_err());
