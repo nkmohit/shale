@@ -153,7 +153,9 @@ async fn openrouter_non_think_models_preserve_literal_think_tags() {
     for model in [
         "openai/gpt-4.1",
         "anthropic/claude-sonnet-4",
+        "anthropic/claude-3.7-sonnet:thinking",
         "google/gemini-2.5-pro",
+        "google/gemini-2.0-flash-thinking-exp",
         "meta-llama/llama-3.3-70b-instruct",
     ] {
         let (text, reasoning, finish) = run_stream(
@@ -211,6 +213,19 @@ async fn openrouter_and_compat_reasoning_models_split_leading_think_only() {
             ProviderKind::OpenAiCompatible,
             None,
             "deepseek-r1-distill-qwen-32b",
+        ),
+        // Self-hosted vLLM/llama.cpp/TGI custom model aliases and non-allowlisted
+        // reasoning families must still split leading `<think>` while preserving
+        // mid-response literal `<think>` in prose and code blocks.
+        (ProviderKind::OpenAiCompatible, None, "prod-reasoner"),
+        (ProviderKind::OpenAiCompatible, None, "my-custom-alias"),
+        (ProviderKind::OpenAiCompatible, None, "glm-z1-32b"),
+        (ProviderKind::OpenAiCompatible, None, "minimax-m1"),
+        (ProviderKind::OpenAiCompatible, None, "phi-4-reasoning"),
+        (
+            ProviderKind::OpenAiCompatible,
+            None,
+            "nemotron-49b-reasoning",
         ),
     ] {
         let (text, reasoning, finish) =

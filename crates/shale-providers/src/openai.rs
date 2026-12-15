@@ -21,13 +21,13 @@ use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    compat_meta, is_compat_chat_model, is_openai_chat_model, is_openai_reasoning_model,
-    local_model, openai_meta,
+    compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
+    is_openai_reasoning_model, local_model, openai_meta,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -764,34 +764,24 @@ impl ToolCallAccumulator {
 /// Returns `true` when inline `<think>…</think>` splitting should be enabled
 /// for responses from `kind` and `model`.
 ///
-/// Local runtimes (`Ollama`, `LmStudio`) frequently serve reasoning models (or
-/// custom aliases) that emit inline `<think>` blocks, so splitting is enabled
-/// for them. Official `OpenAi` models never emit inline `<think>` tags. For
-/// `OpenRouter` and `OpenAiCompatible` gateways, splitting is enabled only for
-/// model families known to emit inline `<think>` tags (e.g. DeepSeek-R1,
-/// DeepSeek-Reasoner, QwQ, Qwen3, `*-think*`), so standard cloud models
-/// (`gpt-*`, `claude-*`, `gemini-*`, `llama-*`, etc.) preserve literal `<think>`
-/// text verbatim.
+/// Local runtimes (`Ollama`, `LmStudio`) and self-hosted `OpenAiCompatible`
+/// endpoints (vLLM, TGI, llama.cpp, LocalAI, etc.) frequently serve reasoning
+/// models under custom aliases or model families that emit raw leading
+/// `<think>` blocks, so leading-only splitting stays enabled for them.
+/// Official `OpenAi` models never emit inline `<think>` tags. For `OpenRouter`,
+/// splitting is restricted to model families matched by
+/// [`emits_inline_think`] (e.g. DeepSeek-R1, DeepSeek-Reasoner, QwQ, Qwen3,
+/// `*-think*` outside Claude/Gemini), so standard cloud models (`gpt-*`,
+/// `claude-*`, `gemini-*`, `llama-*`, etc.) preserve literal `<think>` text
+/// verbatim.
 fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
     if kind == ProviderKind::OpenAi {
         return false;
     }
-    if kind.is_local() {
+    if kind.is_local() || kind == ProviderKind::OpenAiCompatible {
         return true;
     }
-    let bare = bare_model(model);
-    [
-        "deepseek-reasoner",
-        "deepseek-r1",
-        "-r1",
-        "qwq",
-        "qwen3",
-        "qwen-3",
-        "think",
-    ]
-    .iter()
-    .any(|needle| bare.contains(needle))
-        || bare.starts_with("r1-")
+    emits_inline_think(model)
 }
 
 struct OpenAiSseDecoder {
@@ -1215,9 +1205,25 @@ mod tests {
             );
         }
 
-        // Local runtimes always allow leading inline `<think>` splitting.
-        for kind in [ProviderKind::Ollama, ProviderKind::LmStudio] {
-            for model in ["deepseek-r1:8b", "qwq:32b", "llama3.2", "custom-local"] {
+        // Local runtimes and OpenAiCompatible endpoints always allow leading
+        // inline `<think>` splitting (covers custom served-model aliases and
+        // reasoning families like GLM-Z1, MiniMax-M1, Phi-4-reasoning, Nemotron).
+        for kind in [
+            ProviderKind::Ollama,
+            ProviderKind::LmStudio,
+            ProviderKind::OpenAiCompatible,
+        ] {
+            for model in [
+                "deepseek-r1:8b",
+                "qwq:32b",
+                "llama3.2",
+                "custom-local",
+                "prod-reasoner",
+                "glm-z1-32b",
+                "minimax-m1",
+                "phi-4-reasoning",
+                "nemotron-49b-reasoning",
+            ] {
                 assert!(
                     should_split_inline_think(kind, model),
                     "{kind:?} must allow inline <think> for {model}"
@@ -1225,40 +1231,41 @@ mod tests {
             }
         }
 
-        // OpenRouter & OpenAiCompatible: disabled for non-think-tag cloud models.
-        for kind in [ProviderKind::OpenRouter, ProviderKind::OpenAiCompatible] {
-            for model in [
-                "openai/gpt-4.1",
-                "openai/o3",
-                "anthropic/claude-sonnet-4",
-                "google/gemini-2.5-pro",
-                "meta-llama/llama-3.3-70b-instruct",
-                "mistralai/mistral-large-latest",
-                "gpt-4.1",
-            ] {
-                assert!(
-                    !should_split_inline_think(kind, model),
-                    "{kind:?} must not split inline <think> for {model}"
-                );
-            }
+        // OpenRouter: disabled for non-inline-think cloud models, including
+        // Claude and Gemini thinking variants that emit structured reasoning.
+        for model in [
+            "openai/gpt-4.1",
+            "openai/o3",
+            "anthropic/claude-sonnet-4",
+            "anthropic/claude-3.7-sonnet:thinking",
+            "google/gemini-2.5-pro",
+            "google/gemini-2.0-flash-thinking-exp",
+            "meta-llama/llama-3.3-70b-instruct",
+            "mistralai/mistral-large-latest",
+            "gpt-4.1",
+        ] {
+            assert!(
+                !should_split_inline_think(ProviderKind::OpenRouter, model),
+                "OpenRouter must not split inline <think> for {model}"
+            );
+        }
 
-            // Enabled for models known to emit inline `<think>` tags.
-            for model in [
-                "deepseek/deepseek-r1",
-                "deepseek/deepseek-r1:free",
-                "deepseek/deepseek-reasoner",
-                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-                "qwen/qwq-32b",
-                "qwen/qwen3-235b-a22b",
-                "qwen-3-32b",
-                "moonshotai/kimi-k2-thinking",
-                "perplexity/r1-1776",
-            ] {
-                assert!(
-                    should_split_inline_think(kind, model),
-                    "{kind:?} must allow inline <think> for {model}"
-                );
-            }
+        // OpenRouter: enabled for models known to emit inline `<think>` tags.
+        for model in [
+            "deepseek/deepseek-r1",
+            "deepseek/deepseek-r1:free",
+            "deepseek/deepseek-reasoner",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            "qwen/qwq-32b",
+            "qwen/qwen3-235b-a22b",
+            "qwen-3-32b",
+            "moonshotai/kimi-k2-thinking",
+            "perplexity/r1-1776",
+        ] {
+            assert!(
+                should_split_inline_think(ProviderKind::OpenRouter, model),
+                "OpenRouter must allow inline <think> for {model}"
+            );
         }
     }
 }
