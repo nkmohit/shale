@@ -115,11 +115,12 @@ exec sleep 60
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(2), transport.shutdown())
+    let max_shutdown = shale_mcp::stdio::SHUTDOWN_GRACE + Duration::from_secs(2);
+    tokio::time::timeout(max_shutdown, transport.shutdown())
         .await
         .expect("StdioTransport::shutdown() deadlocked on server-request burst");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < max_shutdown,
         "shutdown took too long: {:?}",
         started.elapsed()
     );

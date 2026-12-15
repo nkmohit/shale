@@ -417,9 +417,7 @@ impl McpManager {
             .iter()
             .map(|s| s.config.id.clone())
             .collect();
-        for id in ids {
-            self.disconnect(&id).await;
-        }
+        futures::future::join_all(ids.iter().map(|id| self.disconnect(id))).await;
     }
 
     fn forward_changes(&self, server_id: String, client: &Arc<McpClient>) {

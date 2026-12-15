@@ -192,3 +192,235 @@ async fn failed_connection_surfaces_error_status() {
         matches!(manager.status("bad"), Some(McpServerStatus::Error(m)) if m.contains("command not found"))
     );
 }
+
+#[cfg(unix)]
+mod process_group_regression {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use shale_mcp::stdio::{SHUTDOWN_GRACE, SHUTDOWN_TERM_GRACE, StdioTransport};
+    use shale_mcp::{
+        TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, transport_event_channel,
+    };
+
+    use crate::support::eventually;
+
+    fn process_exists(pid: u32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid <= 1 {
+            return false;
+        }
+        // SAFETY: `sig == 0` performs an existence check only and sends no signal.
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    }
+
+    async fn read_pid_file(path: &std::path::Path) -> u32 {
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_some()
+            })
+            .await,
+            "pid file {} was not populated",
+            path.display()
+        );
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stdio_shutdown_terminates_grandchild_and_closes_reader_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let gc_pid_file = dir.path().join("grandchild.pid");
+        let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
+
+        // Wrapper shell spawns a sleeping grandchild (inheriting stdout, just
+        // like `npx` -> `node`) and waits on it.
+        let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
+        let (tx, mut rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let gc_pid = read_pid_file(&gc_pid_file).await;
+        assert!(
+            process_exists(gc_pid),
+            "grandchild {gc_pid} should be running before shutdown"
+        );
+
+        let max_wait = SHUTDOWN_GRACE + SHUTDOWN_TERM_GRACE + Duration::from_secs(2);
+        tokio::time::timeout(max_wait, transport.shutdown())
+            .await
+            .expect("shutdown timed out");
+
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
+            "grandchild {gc_pid} was orphaned after shutdown()"
+        );
+
+        // Because the grandchild was also terminated, stdout hit EOF and
+        // `reader_task` emitted `TransportEvent::Closed` instead of leaking.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, TransportEvent::Closed(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("reader_task leaked instead of seeing EOF after grandchild termination");
+        assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn stdio_shutdown_sends_sigterm_before_sigkill_allowing_graceful_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let marker_file = dir.path().join("sigterm_cleaned");
+        let ready_path = ready_file.to_string_lossy().into_owned();
+        let marker_path = marker_file.to_string_lossy().into_owned();
+
+        // Ignores stdin EOF, traps SIGTERM to flush state to disk, and exits 0.
+        let script = format!(
+            "trap 'echo cleaned > \"{marker_path}\"; exit 0' TERM\n\
+             echo ready > '{ready_path}'\n\
+             while :; do sleep 1; done"
+        );
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        assert!(
+            eventually(Duration::from_secs(3), || ready_file.exists()).await,
+            "child did not install SIGTERM trap in time"
+        );
+
+        let max_wait = SHUTDOWN_GRACE + SHUTDOWN_TERM_GRACE + Duration::from_secs(2);
+        tokio::time::timeout(max_wait, transport.shutdown())
+            .await
+            .expect("shutdown timed out");
+
+        assert!(
+            marker_file.exists(),
+            "SIGTERM handler did not run before SIGKILL"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_shutdown_escalates_sigterm_to_sigkill_for_trapped_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let gc_pid_file = dir.path().join("stubborn_grandchild.pid");
+        let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
+
+        // Both wrapper and grandchild ignore SIGTERM; only SIGKILL to the
+        // process group can terminate the grandchild.
+        let script = format!(
+            "trap '' TERM\n\
+             sh -c \"trap '' TERM; echo \\$\\$ > '{gc_pid_path}'; exec sleep 60\" &\n\
+             wait"
+        );
+        let (tx, mut rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let gc_pid = read_pid_file(&gc_pid_file).await;
+        assert!(
+            process_exists(gc_pid),
+            "stubborn grandchild {gc_pid} should be running before shutdown"
+        );
+
+        let max_wait = SHUTDOWN_GRACE + SHUTDOWN_TERM_GRACE + Duration::from_secs(3);
+        tokio::time::timeout(max_wait, transport.shutdown())
+            .await
+            .expect("shutdown timed out waiting for SIGKILL escalation");
+
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
+            "SIGTERM-ignoring grandchild {gc_pid} survived shutdown()"
+        );
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, TransportEvent::Closed(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("reader_task did not close after SIGKILL escalation");
+        assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn stdio_drop_without_shutdown_terminates_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let gc_pid_file = dir.path().join("drop_grandchild.pid");
+        let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
+
+        let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let gc_pid = read_pid_file(&gc_pid_file).await;
+        assert!(
+            process_exists(gc_pid),
+            "grandchild {gc_pid} should be running before drop"
+        );
+
+        drop(transport);
+
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
+            "grandchild {gc_pid} was orphaned after dropping StdioTransport"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_shutdown_terminates_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let gc_pid_file = dir.path().join("cancelled_grandchild.pid");
+        let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
+
+        let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let gc_pid = read_pid_file(&gc_pid_file).await;
+        assert!(
+            process_exists(gc_pid),
+            "grandchild {gc_pid} should be running before shutdown"
+        );
+
+        // Cancel shutdown() partway through SHUTDOWN_GRACE (simulating app
+        // quit's drain timeout dropping the shutdown future).
+        let timed_out = tokio::time::timeout(Duration::from_millis(150), transport.shutdown())
+            .await
+            .is_err();
+        assert!(
+            timed_out,
+            "shutdown should still be waiting in SHUTDOWN_GRACE at 150ms"
+        );
+        drop(transport);
+
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
+            "grandchild {gc_pid} was orphaned after cancelling shutdown()"
+        );
+    }
+}
