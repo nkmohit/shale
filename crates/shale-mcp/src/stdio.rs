@@ -30,13 +30,16 @@ use crate::transport::{
 
 /// Grace period after closing stdin before escalating to `SIGTERM` (Unix) or
 /// forceful termination (Windows).
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+///
+/// Sized together with [`SHUTDOWN_TERM_GRACE`] and `REAP_KILL_WAIT` so
+/// worst-case escalation completes within the desktop app's 2s drain budget.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// Grace period after sending `SIGTERM` to the child process group before
 /// escalating to `SIGKILL`.
-pub const SHUTDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
+pub const SHUTDOWN_TERM_GRACE: Duration = Duration::from_millis(750);
 /// Maximum wait after `SIGKILL` / job termination to reap the direct child
-/// before giving up.
-const REAP_KILL_WAIT: Duration = Duration::from_secs(2);
+/// and process group before giving up.
+const REAP_KILL_WAIT: Duration = Duration::from_millis(500);
 /// Poll interval when waiting for remaining process-group descendants after
 /// the direct child has already exited.
 #[cfg(unix)]
@@ -294,8 +297,24 @@ mod unix_pg {
     }
 
     /// Returns `true` if at least one process still exists in process group `pgid`.
+    ///
+    /// Treats `EPERM` (`ErrorKind::PermissionDenied`) as alive because a process
+    /// in the group may have changed credentials (e.g. a setuid helper); only
+    /// `ESRCH` (or an invalid PGID target) indicates the group is gone.
+    /// Note: zombie members still count as alive until reaped, so callers polling
+    /// this helper may wait up to `REAP_KILL_WAIT` in containers whose PID 1
+    /// does not reap orphaned zombies.
     pub(super) fn is_process_group_alive(pgid: u32) -> bool {
-        signal_process_group(pgid, 0)
+        let Some(target) = pgid_target(pgid) else {
+            return false;
+        };
+        // SAFETY: `target` is strictly `< -1`, so `kill(target, 0)` probes
+        // whether any process remains in process group `-target` without
+        // delivering a signal.
+        if unsafe { kill(target, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
     }
 }
 
@@ -376,6 +395,12 @@ mod windows_job {
     /// Owns a Windows Job Object configured with
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing or dropping it
     /// terminates the direct child and all of its descendants.
+    ///
+    /// Note: `std::process::Command` does not expose the child's primary thread
+    /// handle for `CREATE_SUSPENDED` + `ResumeThread`, so `AssignProcessToJobObject`
+    /// runs immediately after `spawn()`. There is a narrow race window where a
+    /// wrapper that forks immediately before assignment could spawn a grandchild
+    /// outside the job.
     pub(super) struct WindowsJobObject {
         handle: Handle,
     }
@@ -469,7 +494,11 @@ mod windows_job {
 /// Owns the spawned stdio child along with its OS-level process-tree handle so
 /// wrappers (`npx`, `uvx`, `docker`, etc.) never orphan grandchild processes.
 struct ManagedChild {
-    child: Child,
+    child: Option<Child>,
+    /// Set to `true` only once `shutdown_and_reap` has completed reaping the
+    /// child and its process tree, so `Drop` knows whether a fallback
+    /// process-group `SIGKILL` / Job Object termination is still required.
+    tree_reaped: bool,
     /// Process group ID on Unix (equal to the child's PID when spawned with
     /// `process_group(0)`), captured at spawn time so grandchildren can still
     /// be signalled even after the direct child exits.
@@ -498,93 +527,114 @@ impl ManagedChild {
         }
     }
 
+    #[cfg(unix)]
+    async fn finish_unix_shutdown(child: &mut Child, pgid: Option<u32>, child_reaped: bool) {
+        if !child_reaped {
+            let term_deadline = tokio::time::Instant::now() + SHUTDOWN_TERM_GRACE;
+            if let Some(pgid) = pgid {
+                unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
+            }
+            if tokio::time::timeout(SHUTDOWN_TERM_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
+                // Direct child exited on SIGTERM; wait for any remaining
+                // grandchildren up to the same deadline, then SIGKILL.
+                if let Some(pgid) = pgid {
+                    let remaining =
+                        term_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !Self::wait_for_process_group_exit(pgid, remaining).await {
+                        unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                        let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
+                    }
+                }
+            } else {
+                let kill_deadline = tokio::time::Instant::now() + REAP_KILL_WAIT;
+                if let Some(pgid) = pgid {
+                    unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                }
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+                if let Some(pgid) = pgid {
+                    let remaining =
+                        kill_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let _ = Self::wait_for_process_group_exit(pgid, remaining).await;
+                }
+            }
+        } else if let Some(pgid) = pgid
+            && unix_pg::is_process_group_alive(pgid)
+        {
+            // Direct child already exited, but one or more grandchildren
+            // are still running in its process group.
+            unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
+            if !Self::wait_for_process_group_exit(pgid, SHUTDOWN_TERM_GRACE).await {
+                unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
+                let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn finish_windows_shutdown(
+        child: &mut Child,
+        job: &mut Option<windows_job::WindowsJobObject>,
+        child_reaped: bool,
+    ) {
+        if !child_reaped {
+            if let Some(job) = job.as_ref() {
+                job.terminate();
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+        }
+        // Dropping `job` closes the Job Object handle and terminates
+        // any remaining descendants via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        drop(job.take());
+    }
+
     /// Gracefully shuts down and reaps the child and its entire process tree:
     ///
     /// * Unix: wait `SHUTDOWN_GRACE` after stdin EOF -> `SIGTERM` to `-pgid` ->
     ///   wait `SHUTDOWN_TERM_GRACE` -> `SIGKILL` to `-pgid` -> reap.
     /// * Windows: wait `SHUTDOWN_GRACE` after stdin EOF -> terminate & close
     ///   Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) -> reap.
+    ///
+    /// If this future is cancelled mid-escalation (e.g. during app quit's drain
+    /// timeout), `ManagedChild::drop` immediately sends `SIGKILL` to `-pgid`
+    /// (or terminates and closes the Windows Job Object) so grandchildren are
+    /// never orphaned.
     async fn shutdown_and_reap(mut self) {
-        let mut child_reaped = matches!(self.child.try_wait(), Ok(Some(_)));
-        if !child_reaped
-            && tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait())
+        let Some(child) = self.child.as_mut() else {
+            self.tree_reaped = true;
+            return;
+        };
+
+        let child_reaped = matches!(child.try_wait(), Ok(Some(_)))
+            || tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
                 .await
-                .is_ok()
-        {
-            child_reaped = true;
-        }
+                .is_ok();
 
         #[cfg(unix)]
-        {
-            if !child_reaped {
-                let term_deadline = tokio::time::Instant::now() + SHUTDOWN_TERM_GRACE;
-                if let Some(pgid) = self.pgid {
-                    unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
-                }
-                if tokio::time::timeout(SHUTDOWN_TERM_GRACE, self.child.wait())
-                    .await
-                    .is_ok()
-                {
-                    child_reaped = true;
-                    // Direct child exited on SIGTERM; wait for any remaining
-                    // grandchildren up to the same deadline, then SIGKILL.
-                    if let Some(pgid) = self.pgid {
-                        let remaining =
-                            term_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if !Self::wait_for_process_group_exit(pgid, remaining).await {
-                            unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
-                            let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
-                        }
-                    }
-                } else {
-                    if let Some(pgid) = self.pgid {
-                        unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
-                    }
-                    let _ = self.child.kill().await;
-                    let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
-                    if let Some(pgid) = self.pgid {
-                        let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
-                    }
-                }
-            } else if let Some(pgid) = self.pgid
-                && unix_pg::is_process_group_alive(pgid)
-            {
-                // Direct child already exited, but one or more grandchildren
-                // are still running in its process group.
-                unix_pg::signal_process_group(pgid, unix_pg::SIGTERM);
-                if !Self::wait_for_process_group_exit(pgid, SHUTDOWN_TERM_GRACE).await {
-                    unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
-                    let _ = Self::wait_for_process_group_exit(pgid, REAP_KILL_WAIT).await;
-                }
-            }
-            let _ = child_reaped;
-        }
+        Self::finish_unix_shutdown(child, self.pgid, child_reaped).await;
 
         #[cfg(windows)]
-        {
-            if !child_reaped {
-                if let Some(job) = self.job.as_ref() {
-                    job.terminate();
-                }
-                let _ = self.child.kill().await;
-                let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
-            }
-            // Dropping `self.job` closes the Job Object handle and terminates
-            // any remaining descendants via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-            drop(self.job.take());
-        }
+        Self::finish_windows_shutdown(child, &mut self.job, child_reaped).await;
 
         #[cfg(not(any(unix, windows)))]
-        {
-            if !child_reaped {
-                let _ = self.child.kill().await;
-                let _ = tokio::time::timeout(REAP_KILL_WAIT, self.child.wait()).await;
-            }
+        if !child_reaped {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
         }
-    }
 
-    /// Synchronous best-effort process-tree termination used by `Drop`.
-    fn kill_on_drop(mut self) {
+        self.tree_reaped = true;
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if self.tree_reaped {
+            return;
+        }
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             unix_pg::signal_process_group(pgid, unix_pg::SIGKILL);
@@ -596,12 +646,13 @@ impl ManagedChild {
             }
             drop(self.job.take());
         }
-        let _ = self.child.start_kill();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let mut child = self.child;
-            handle.spawn(async move {
-                let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
-            });
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(REAP_KILL_WAIT, child.wait()).await;
+                });
+            }
         }
     }
 }
@@ -729,10 +780,8 @@ pub struct StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Ok(mut guard) = self.shared.child.try_lock()
-            && let Some(managed) = guard.take()
-        {
-            managed.kill_on_drop();
+        if let Ok(mut guard) = self.shared.child.try_lock() {
+            drop(guard.take());
         }
     }
 }
@@ -815,7 +864,8 @@ impl StdioTransport {
         })?;
 
         let managed = ManagedChild {
-            child,
+            child: Some(child),
+            tree_reaped: false,
             #[cfg(unix)]
             pgid,
             #[cfg(windows)]

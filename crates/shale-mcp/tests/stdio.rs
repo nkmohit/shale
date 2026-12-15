@@ -215,7 +215,10 @@ mod process_group_regression {
             return false;
         }
         // SAFETY: `sig == 0` performs an existence check only and sends no signal.
-        unsafe { kill(pid, 0) == 0 }
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
     }
 
     async fn read_pid_file(path: &std::path::Path) -> u32 {
@@ -383,6 +386,40 @@ mod process_group_regression {
         assert!(
             eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
             "grandchild {gc_pid} was orphaned after dropping StdioTransport"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_shutdown_terminates_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let gc_pid_file = dir.path().join("cancelled_grandchild.pid");
+        let gc_pid_path = gc_pid_file.to_string_lossy().into_owned();
+
+        let script = format!("sleep 60 &\necho $! > '{gc_pid_path}'\nwait");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let gc_pid = read_pid_file(&gc_pid_file).await;
+        assert!(
+            process_exists(gc_pid),
+            "grandchild {gc_pid} should be running before shutdown"
+        );
+
+        // Cancel shutdown() partway through SHUTDOWN_GRACE (simulating app
+        // quit's drain timeout dropping the shutdown future).
+        let timed_out = tokio::time::timeout(Duration::from_millis(150), transport.shutdown())
+            .await
+            .is_err();
+        assert!(
+            timed_out,
+            "shutdown should still be waiting in SHUTDOWN_GRACE at 150ms"
+        );
+        drop(transport);
+
+        assert!(
+            eventually(Duration::from_secs(2), || !process_exists(gc_pid)).await,
+            "grandchild {gc_pid} was orphaned after cancelling shutdown()"
         );
     }
 }
