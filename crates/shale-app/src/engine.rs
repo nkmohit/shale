@@ -3501,8 +3501,8 @@ fn spawn_assistant_stream(
                 return;
             }
 
-            // If no tool calls were requested, or we hit the round cap, finish the turn!
-            if pending_calls.is_empty() || round + 1 >= max_rounds {
+            // If no tool calls were requested, finish the turn normally.
+            if pending_calls.is_empty() {
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id)
                 {
@@ -3564,6 +3564,75 @@ fn spawn_assistant_stream(
                     },
                 );
                 if emitted {
+                    state.emit_cost_summary().await;
+                    state.emit_conversations_loaded().await;
+                }
+                return;
+            }
+
+            // Do not silently drop tool calls requested on the final allowed round
+            // or mark the turn Complete: record each unexecuted call as Denied,
+            // surface a stream error, and emit a warning notification.
+            if round + 1 >= max_rounds {
+                if suppress_events.load(Ordering::SeqCst)
+                    || state.is_conversation_deleted(conversation_id)
+                {
+                    return;
+                }
+
+                let reason = format!("max tool rounds ({max_rounds}) reached");
+                let skipped_count = pending_calls.len();
+                for (provider_call_id, wire_name, arguments, provider_state) in pending_calls {
+                    let (server_id, tool_name) = match chat_req.resolve_tool(&wire_name) {
+                        Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
+                        None => ("unknown".to_owned(), wire_name),
+                    };
+                    let _refused = record_refused_tool_call(
+                        &state,
+                        &mut assistant_msg,
+                        provider_call_id,
+                        server_id,
+                        tool_name,
+                        arguments,
+                        provider_state,
+                        (round_index, round_content_start, round_content_end),
+                        &reason,
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                }
+
+                let total_ms = overall_started.elapsed().as_millis() as u64;
+                let ttft_ms = first_token_ms.unwrap_or(total_ms);
+                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
+                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
+
+                assistant_msg.usage = total_usage;
+                assistant_msg.latency = Some(latency);
+
+                let error_msg = format!(
+                    "Tool loop stopped: {reason}; {skipped_count} tool {} not executed.",
+                    if skipped_count == 1 {
+                        "call was"
+                    } else {
+                        "calls were"
+                    }
+                );
+                let emitted = persist_and_emit_stream_error(
+                    &state,
+                    &mut assistant_msg,
+                    error_msg.clone(),
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+                if emitted {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        "Tool Round Limit Reached",
+                        error_msg,
+                    );
                     state.emit_cost_summary().await;
                     state.emit_conversations_loaded().await;
                 }
