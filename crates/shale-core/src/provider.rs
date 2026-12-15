@@ -452,7 +452,15 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
 
     // Order more-specific prefixes before general prefixes.
     const TABLE: &[(&str, ModelPricing)] = &[
-        // OpenAI
+        // OpenAI (December 2026 standard short-context rates).
+        // Full ids stay ahead of family prefixes so `gpt-6.2-sol` is not billed as `gpt-5`.
+        (
+            "gpt-6.3-astra",
+            ModelPricing::with_cached(8.00, 40.00, 0.40),
+        ),
+        ("gpt-6.2-sol", ModelPricing::with_cached(2.00, 10.00, 0.10)),
+        ("gpt-6.1-terra", ModelPricing::with_cached(1.00, 5.00, 0.05)),
+        ("gpt-6-luna", ModelPricing::with_cached(0.10, 0.50, 0.01)),
         ("gpt-5-mini", ModelPricing::with_cached(0.25, 2.00, 0.025)),
         ("gpt-5-nano", ModelPricing::with_cached(0.05, 0.40, 0.005)),
         ("gpt-5", ModelPricing::with_cached(1.25, 10.00, 0.125)),
@@ -468,7 +476,42 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("o1-pro", ModelPricing::new(150.00, 600.00)),
         ("o1-mini", ModelPricing::with_cached(1.10, 4.40, 0.55)),
         ("o1", ModelPricing::with_cached(15.00, 60.00, 7.50)),
-        // Anthropic (specific minor versions before family prefixes)
+        // Anthropic (specific minor versions before family prefixes).
+        // December 2026 Claude API ids are dateless; OpenRouter uses dots (`claude-opus-5.5`).
+        // Cache-hit rates are the published standard rates. Haiku 5.5 uses the
+        // <=100k-prompt rate; longer prompts are higher on Anthropic's price page.
+        (
+            "claude-fable-5-2",
+            ModelPricing::with_cached(8.00, 40.00, 0.20),
+        ),
+        (
+            "claude-fable-5.2",
+            ModelPricing::with_cached(8.00, 40.00, 0.20),
+        ),
+        (
+            "claude-opus-5-5",
+            ModelPricing::with_cached(4.00, 20.00, 0.20),
+        ),
+        (
+            "claude-opus-5.5",
+            ModelPricing::with_cached(4.00, 20.00, 0.20),
+        ),
+        (
+            "claude-sonnet-5-5",
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
+        ),
+        (
+            "claude-sonnet-5.5",
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
+        ),
+        (
+            "claude-haiku-5-5",
+            ModelPricing::with_cached(0.10, 0.50, 0.01),
+        ),
+        (
+            "claude-haiku-5.5",
+            ModelPricing::with_cached(0.10, 0.50, 0.01),
+        ),
         (
             "claude-opus-4-5",
             ModelPricing::with_cached(5.00, 25.00, 0.50),
@@ -537,7 +580,19 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
             "claude-3.5-haiku",
             ModelPricing::with_cached(0.80, 4.00, 0.08),
         ),
-        // Google Gemini
+        // Google Gemini (December 2026 paid standard rates, implicit cache).
+        (
+            "gemini-4-carbon",
+            ModelPricing::with_cached(4.00, 20.00, 0.20),
+        ),
+        (
+            "gemini-4-neon",
+            ModelPricing::with_cached(3.00, 15.00, 0.15),
+        ),
+        (
+            "gemini-4-hydrogen",
+            ModelPricing::with_cached(1.50, 7.50, 0.075),
+        ),
         (
             "gemini-2.5-pro",
             ModelPricing::with_cached(1.25, 10.00, 0.3125),
@@ -628,108 +683,275 @@ pub fn estimate_cost_for_model(
     default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
 }
 
-/// Returns a curated built-in catalog of commonly used models across providers.
+/// Fresh-install model. Anthropic's models overview (December 2026) recommends
+/// Claude Opus 5.5 for most workloads.
+pub const DEFAULT_MODEL_ID: &str = "claude-opus-5-5";
+
+/// Everyday OpenAI model (`developers.openai.com` GPT-6.2 Sol, December 2026).
+pub const DEFAULT_OPENAI_MODEL_ID: &str = "gpt-6.2-sol";
+
+/// Everyday Gemini model. Google's latest-models page says to start with Hydrogen.
+pub const DEFAULT_GOOGLE_MODEL_ID: &str = "gemini-4-hydrogen";
+
+/// Current Ollama library tag for Qwen 4 (`ollama.com/library/qwen4`, December 2026).
+pub const DEFAULT_LOCAL_MODEL_ID: &str = "qwen4:35b-a3b";
+
+/// Small, high-volume OpenAI model used as the Quick Ask default.
+pub const DEFAULT_QUICK_ASK_MODEL_ID: &str = "gpt-6-luna";
+
+#[allow(clippy::too_many_arguments)]
+fn curated_model(
+    id: &str,
+    provider_kind: ProviderKind,
+    display_name: &str,
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_vision: bool,
+    supports_tools: bool,
+    supports_reasoning: bool,
+) -> ModelInfo {
+    ModelInfo {
+        id: id.to_owned(),
+        provider_kind,
+        display_name: display_name.to_owned(),
+        context_window,
+        max_output_tokens,
+        supports_vision,
+        supports_tools,
+        supports_reasoning,
+        pricing: default_model_pricing(id)
+            .or_else(|| provider_kind.is_local().then(ModelPricing::free)),
+    }
+}
+
+/// Returns a curated built-in catalog of current models across providers.
+///
+/// Ids and limits are the December 2026 public model pages:
+/// Anthropic models overview, OpenAI model docs, Gemini model docs, the
+/// OpenRouter models API, and the Ollama library. Live `/models` listings
+/// replace this table once a provider key is configured.
 #[must_use]
 pub fn builtin_model_catalog() -> Vec<ModelInfo> {
     vec![
-        ModelInfo {
-            id: "gpt-4.1".into(),
-            provider_kind: ProviderKind::OpenAi,
-            display_name: "GPT-4.1".into(),
-            context_window: 1_047_576,
-            max_output_tokens: 32_768,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
-            pricing: default_model_pricing("gpt-4.1"),
-        },
-        ModelInfo {
-            id: "gpt-4o".into(),
-            provider_kind: ProviderKind::OpenAi,
-            display_name: "GPT-4o".into(),
-            context_window: 128_000,
-            max_output_tokens: 16_384,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
-            pricing: default_model_pricing("gpt-4o"),
-        },
-        ModelInfo {
-            id: "o4-mini".into(),
-            provider_kind: ProviderKind::OpenAi,
-            display_name: "o4-mini".into(),
-            context_window: 200_000,
-            max_output_tokens: 100_000,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
-            pricing: default_model_pricing("o4-mini"),
-        },
-        ModelInfo {
-            id: "claude-sonnet-4-20250514".into(),
-            provider_kind: ProviderKind::Anthropic,
-            display_name: "Claude Sonnet 4".into(),
-            context_window: 200_000,
-            max_output_tokens: 64_000,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
-            pricing: default_model_pricing("claude-sonnet-4-20250514"),
-        },
-        ModelInfo {
-            id: "claude-opus-4-20250514".into(),
-            provider_kind: ProviderKind::Anthropic,
-            display_name: "Claude Opus 4".into(),
-            context_window: 200_000,
-            max_output_tokens: 32_000,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
-            pricing: default_model_pricing("claude-opus-4-20250514"),
-        },
-        ModelInfo {
-            id: "claude-3-5-haiku-20241022".into(),
-            provider_kind: ProviderKind::Anthropic,
-            display_name: "Claude 3.5 Haiku".into(),
-            context_window: 200_000,
-            max_output_tokens: 8_192,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: false,
-            pricing: default_model_pricing("claude-3-5-haiku-20241022"),
-        },
-        ModelInfo {
-            id: "gemini-2.5-pro".into(),
-            provider_kind: ProviderKind::Google,
-            display_name: "Gemini 2.5 Pro".into(),
-            context_window: 1_048_576,
-            max_output_tokens: 65_536,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
-            pricing: default_model_pricing("gemini-2.5-pro"),
-        },
-        ModelInfo {
-            id: "gemini-2.5-flash".into(),
-            provider_kind: ProviderKind::Google,
-            display_name: "Gemini 2.5 Flash".into(),
-            context_window: 1_048_576,
-            max_output_tokens: 65_536,
-            supports_vision: true,
-            supports_tools: true,
-            supports_reasoning: true,
-            pricing: default_model_pricing("gemini-2.5-flash"),
-        },
-        ModelInfo {
-            id: "qwen2.5-coder:14b".into(),
-            provider_kind: ProviderKind::Ollama,
-            display_name: "Qwen 2.5 Coder 14B (Local)".into(),
-            context_window: 32_768,
-            max_output_tokens: 8_192,
-            supports_vision: false,
-            supports_tools: true,
-            supports_reasoning: false,
-            pricing: Some(ModelPricing::free()),
-        },
+        curated_model(
+            DEFAULT_MODEL_ID,
+            ProviderKind::Anthropic,
+            "Claude Opus 5.5",
+            1_000_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "claude-sonnet-5-5",
+            ProviderKind::Anthropic,
+            "Claude Sonnet 5.5",
+            1_000_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "claude-haiku-5-5",
+            ProviderKind::Anthropic,
+            "Claude Haiku 5.5",
+            1_000_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "claude-fable-5-2",
+            ProviderKind::Anthropic,
+            "Claude Fable 5.2",
+            1_000_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "gpt-6.3-astra",
+            ProviderKind::OpenAi,
+            "GPT-6.3 Astra",
+            1_050_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            DEFAULT_OPENAI_MODEL_ID,
+            ProviderKind::OpenAi,
+            "GPT-6.2 Sol",
+            1_050_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            DEFAULT_QUICK_ASK_MODEL_ID,
+            ProviderKind::OpenAi,
+            "GPT-6 Luna",
+            1_050_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "gemini-4-carbon",
+            ProviderKind::Google,
+            "Gemini 4 Carbon",
+            1_048_576,
+            65_536,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "gemini-4-neon",
+            ProviderKind::Google,
+            "Gemini 4 Neon",
+            1_048_576,
+            65_536,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            DEFAULT_GOOGLE_MODEL_ID,
+            ProviderKind::Google,
+            "Gemini 4 Hydrogen",
+            1_048_576,
+            65_536,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "anthropic/claude-opus-5.5",
+            ProviderKind::OpenRouter,
+            "Claude Opus 5.5",
+            1_000_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "openai/gpt-6.2-sol",
+            ProviderKind::OpenRouter,
+            "GPT-6.2 Sol",
+            1_050_000,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            "google/gemini-4-neon",
+            ProviderKind::OpenRouter,
+            "Gemini 4 Neon",
+            1_048_576,
+            128_000,
+            true,
+            true,
+            true,
+        ),
+        curated_model(
+            DEFAULT_LOCAL_MODEL_ID,
+            ProviderKind::Ollama,
+            "Qwen 4 35B A3B (Local)",
+            1_000_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
     ]
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::{DEFAULT_MODEL_ID, builtin_model_catalog, default_model_pricing};
+
+    #[test]
+    fn curated_catalog_is_current_and_every_model_is_priced() {
+        let catalog = builtin_model_catalog();
+        assert!(catalog.iter().any(|model| model.id == DEFAULT_MODEL_ID));
+
+        const STALE: &[&str] = &[
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-20250514",
+            "claude-3-5-haiku-20241022",
+            "gpt-4.1",
+            "gpt-4o",
+            "o4-mini",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "qwen2.5-coder:14b",
+        ];
+        for model in &catalog {
+            assert!(
+                model.pricing.is_some(),
+                "catalog model {} has no price",
+                model.id
+            );
+            assert!(
+                default_model_pricing(&model.id).is_some(),
+                "price table misses {}",
+                model.id
+            );
+            assert!(
+                !STALE.contains(&model.id.as_str()),
+                "stale model {} is still curated",
+                model.id
+            );
+        }
+
+        let opus = default_model_pricing("claude-opus-5-5").expect("opus 5.5");
+        assert!((opus.input_per_million_usd - 4.0).abs() < 1e-9);
+        assert!((opus.output_per_million_usd - 20.0).abs() < 1e-9);
+        let or_opus = default_model_pricing("anthropic/claude-opus-5.5").expect("openrouter opus");
+        assert_eq!(opus, or_opus);
+
+        let astra = default_model_pricing("openai/gpt-6.3-astra").expect("astra");
+        assert!((astra.input_per_million_usd - 8.0).abs() < 1e-9);
+        assert!((astra.cached_input_per_million_usd.expect("cache") - 0.40).abs() < 1e-9);
+
+        let hydrogen = default_model_pricing("gemini-4-hydrogen").expect("hydrogen");
+        assert!((hydrogen.input_per_million_usd - 1.50).abs() < 1e-9);
+        assert!((hydrogen.output_per_million_usd - 7.50).abs() < 1e-9);
+
+        // Older families keep their own rates and are not swallowed by the new prefixes.
+        assert!(
+            (default_model_pricing("claude-opus-4-20250514")
+                .expect("opus 4")
+                .input_per_million_usd
+                - 15.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (default_model_pricing("gpt-5")
+                .expect("gpt-5")
+                .input_per_million_usd
+                - 1.25)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (default_model_pricing("claude-sonnet-4-20250514")
+                .expect("sonnet 4")
+                .input_per_million_usd
+                - 3.0)
+                .abs()
+                < 1e-9
+        );
+    }
 }

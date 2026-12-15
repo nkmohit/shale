@@ -29,7 +29,8 @@ use gpui_kit::{
     prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, Folder, MAX_ARENA_COLUMNS,
+    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, DEFAULT_GOOGLE_MODEL_ID,
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, Folder, MAX_ARENA_COLUMNS,
     McpServerConfig, McpTransport, MessageId, ModelParams, NotificationLevel, PresetId,
     ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
     ToolCallId,
@@ -2074,25 +2075,25 @@ impl ShaleRootView {
                 ArenaTarget {
                     provider_id: None,
                     provider_kind: ProviderKind::Anthropic,
-                    model_id: "claude-sonnet-4-20250514".into(),
+                    model_id: DEFAULT_MODEL_ID.into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
                     provider_id: None,
                     provider_kind: ProviderKind::OpenAi,
-                    model_id: "gpt-4.1".into(),
+                    model_id: DEFAULT_OPENAI_MODEL_ID.into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
                     provider_id: None,
                     provider_kind: ProviderKind::Google,
-                    model_id: "gemini-2.5-pro".into(),
+                    model_id: DEFAULT_GOOGLE_MODEL_ID.into(),
                     params: ModelParams::default(),
                 },
                 ArenaTarget {
                     provider_id: None,
                     provider_kind: ProviderKind::Ollama,
-                    model_id: "llama3.3:70b".into(),
+                    model_id: DEFAULT_LOCAL_MODEL_ID.into(),
                     params: ModelParams::default(),
                 },
             ]

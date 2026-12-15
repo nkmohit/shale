@@ -16,7 +16,8 @@ use crate::mcp::{
 };
 use crate::preset::AssistantPreset;
 use crate::provider::{
-    ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency, SecretKey, TokenUsage,
+    DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
+    SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
@@ -91,7 +92,7 @@ impl Default for AppPreferences {
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
-            active_model_id: "claude-sonnet-4-20250514".into(),
+            active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
         }
     }

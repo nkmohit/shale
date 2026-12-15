@@ -1829,6 +1829,27 @@ pub fn build_blockquote_style(p: ShalePalette) -> StyleRefinement {
 
 fn friendly_model_name(model_id: &str) -> String {
     match model_id {
+        "claude-opus-5-5" | "claude-opus-5.5" | "anthropic/claude-opus-5.5" => {
+            "Claude Opus 5.5".into()
+        }
+        "claude-sonnet-5-5" | "claude-sonnet-5.5" | "anthropic/claude-sonnet-5.5" => {
+            "Claude Sonnet 5.5".into()
+        }
+        "claude-haiku-5-5" | "claude-haiku-5.5" | "anthropic/claude-haiku-5.5" => {
+            "Claude Haiku 5.5".into()
+        }
+        "claude-fable-5-2" | "claude-fable-5.2" | "anthropic/claude-fable-5.2" => {
+            "Claude Fable 5.2".into()
+        }
+        "gpt-6.3-astra" | "openai/gpt-6.3-astra" => "GPT-6.3 Astra".into(),
+        "gpt-6.2-sol" | "openai/gpt-6.2-sol" => "GPT-6.2 Sol".into(),
+        "gpt-6.1-terra" | "openai/gpt-6.1-terra" => "GPT-6.1 Terra".into(),
+        "gpt-6-luna" | "openai/gpt-6-luna" => "GPT-6 Luna".into(),
+        "gemini-4-carbon" | "google/gemini-4-carbon" => "Gemini 4 Carbon".into(),
+        "gemini-4-neon" | "google/gemini-4-neon" => "Gemini 4 Neon".into(),
+        "gemini-4-hydrogen" | "google/gemini-4-hydrogen" => "Gemini 4 Hydrogen".into(),
+        "qwen4:35b-a3b" => "Qwen 4 35B A3B".into(),
+        // Older ids still appear on imported and historical threads.
         "claude-sonnet-4-20250514" => "Claude Sonnet 4".into(),
         "claude-opus-4-20250514" => "Claude Opus 4".into(),
         "gpt-4.1" => "GPT-4.1".into(),
@@ -1838,6 +1859,33 @@ fn friendly_model_name(model_id: &str) -> String {
         "gemini-2.5-pro" => "Gemini 2.5 Pro".into(),
         "gemini-2.5-flash" => "Gemini 2.5 Flash".into(),
         "llama3.3:70b" => "Llama 3.3 70B".into(),
-        other => other.to_owned(),
+        other => title_case_model_id(other),
     }
+}
+
+/// Turns an unknown model id into a readable label (`claude-haiku-5-5` → `Claude Haiku 5 5`).
+fn title_case_model_id(model_id: &str) -> String {
+    let bare = model_id.rsplit('/').next().unwrap_or(model_id);
+    bare.split(['-', '_', ':'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_alphabetic() => {
+                    let mut titled = String::new();
+                    titled.push(first.to_ascii_uppercase());
+                    titled.push_str(chars.as_str());
+                    titled
+                }
+                Some(first) => {
+                    let mut titled = String::new();
+                    titled.push(first);
+                    titled.push_str(chars.as_str());
+                    titled
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

@@ -1,6 +1,8 @@
 //! Static model metadata tables and built-in fallback catalogs.
 
-use shale_core::provider::{ModelInfo, ModelPricing, ProviderKind, default_model_pricing};
+use shale_core::provider::{
+    ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
+};
 
 use crate::convert::bare_model;
 
@@ -27,11 +29,11 @@ const fn meta(
     }
 }
 
-/// Returns `true` for OpenAI reasoning families (`o1`, `o3`, `o4-mini`, `gpt-5*`).
+/// Returns `true` for OpenAI reasoning families (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`).
 #[must_use]
 pub fn is_openai_reasoning_model(id: &str) -> bool {
     let id = bare_model(id);
-    if id.starts_with("gpt-5") {
+    if id.starts_with("gpt-5") || id.starts_with("gpt-6") {
         return !id.contains("chat");
     }
     let mut chars = id.chars();
@@ -42,6 +44,7 @@ pub fn is_openai_reasoning_model(id: &str) -> bool {
 pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     let id = bare_model(id);
     let table: &[(&str, ModelMeta)] = &[
+        ("gpt-6", meta(1_050_000, 128_000, true, true)),
         ("gpt-5", meta(400_000, 128_000, true, true)),
         ("gpt-4.1", meta(1_047_576, 32_768, true, false)),
         ("gpt-4o", meta(128_000, 16_384, true, false)),
@@ -139,9 +142,13 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     .any(|k| bare.contains(k))
         || bare.starts_with("claude-3")
         || bare.starts_with("claude-4")
+        || bare.starts_with("claude-fable")
         || bare.starts_with("claude-sonnet-4")
+        || bare.starts_with("claude-sonnet-5")
         || bare.starts_with("claude-opus-4")
+        || bare.starts_with("claude-opus-5")
         || bare.starts_with("claude-haiku-4")
+        || bare.starts_with("claude-haiku-5")
         || bare.starts_with("gemini-");
 
     let reasoning = [
@@ -174,11 +181,31 @@ pub fn anthropic_supports_thinking(id: &str) -> bool {
     !(id.starts_with("claude-3") || id.starts_with("claude-2") || id.starts_with("claude-instant"))
 }
 
+/// Anthropic context window by family. Claude 5 and Fable are 1M; earlier models stay at 200K.
+#[must_use]
+pub fn anthropic_context_window(id: &str) -> u32 {
+    let id = bare_model(id);
+    if is_claude_5_family(&id) {
+        1_000_000
+    } else {
+        200_000
+    }
+}
+
+fn is_claude_5_family(id: &str) -> bool {
+    id.starts_with("claude-fable")
+        || id.starts_with("claude-opus-5")
+        || id.starts_with("claude-sonnet-5")
+        || id.starts_with("claude-haiku-5")
+}
+
 /// Anthropic maximum output tokens by family.
 #[must_use]
 pub fn anthropic_max_output(id: &str) -> u32 {
     let id = bare_model(id);
-    if id.starts_with("claude-opus-4-5") {
+    if is_claude_5_family(&id) {
+        128_000
+    } else if id.starts_with("claude-opus-4-5") || id.starts_with("claude-opus-4.5") {
         64_000
     } else if id.starts_with("claude-opus-4") {
         32_000
@@ -193,17 +220,6 @@ pub fn anthropic_max_output(id: &str) -> u32 {
     }
 }
 
-/// Anthropic fallback catalog `(id, display name)`.
-const ANTHROPIC_FALLBACK: &[(&str, &str)] = &[
-    ("claude-opus-4-1-20250805", "Claude Opus 4.1"),
-    ("claude-opus-4-20250514", "Claude Opus 4"),
-    ("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"),
-    ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
-    ("claude-3-7-sonnet-20250219", "Claude Sonnet 3.7"),
-    ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
-    ("claude-3-5-haiku-20241022", "Claude Haiku 3.5"),
-];
-
 /// Builds an Anthropic [`ModelInfo`] from id + display name.
 pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
     ModelInfo {
@@ -214,7 +230,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         } else {
             display_name.to_owned()
         },
-        context_window: 200_000,
+        context_window: anthropic_context_window(id),
         max_output_tokens: anthropic_max_output(id),
         supports_vision: true,
         supports_tools: true,
@@ -224,11 +240,14 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
 }
 
 /// Built-in Anthropic catalog used when listing is unavailable.
+///
+/// This is the Anthropic slice of [`builtin_model_catalog`], so the picker and
+/// the no-key fallback stay on the same current ids.
 #[must_use]
 pub fn anthropic_fallback_catalog() -> Vec<ModelInfo> {
-    ANTHROPIC_FALLBACK
-        .iter()
-        .map(|(id, name)| anthropic_model(id, name))
+    builtin_model_catalog()
+        .into_iter()
+        .filter(|model| model.provider_kind == ProviderKind::Anthropic)
         .collect()
 }
 
@@ -236,31 +255,21 @@ pub fn anthropic_fallback_catalog() -> Vec<ModelInfo> {
 #[must_use]
 pub fn gemini_supports_thinking(id: &str) -> bool {
     let id = bare_model(id);
-    id.starts_with("gemini-2.5") || id.starts_with("gemini-3") || id.contains("thinking")
+    id.starts_with("gemini-2.5")
+        || id.starts_with("gemini-3")
+        || id.starts_with("gemini-4")
+        || id.contains("thinking")
 }
 
 /// Built-in Gemini catalog used when listing is unavailable.
+///
+/// This is the Google slice of [`builtin_model_catalog`].
 #[must_use]
 pub fn gemini_fallback_catalog() -> Vec<ModelInfo> {
-    [
-        ("gemini-2.5-pro", "Gemini 2.5 Pro", 65_536),
-        ("gemini-2.5-flash", "Gemini 2.5 Flash", 65_536),
-        ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 65_536),
-        ("gemini-2.0-flash", "Gemini 2.0 Flash", 8_192),
-    ]
-    .iter()
-    .map(|(id, name, out)| ModelInfo {
-        id: (*id).to_owned(),
-        provider_kind: ProviderKind::Google,
-        display_name: (*name).to_owned(),
-        context_window: 1_048_576,
-        max_output_tokens: *out,
-        supports_vision: true,
-        supports_tools: true,
-        supports_reasoning: gemini_supports_thinking(id),
-        pricing: default_model_pricing(id),
-    })
-    .collect()
+    builtin_model_catalog()
+        .into_iter()
+        .filter(|model| model.provider_kind == ProviderKind::Google)
+        .collect()
 }
 
 /// Heuristic capabilities for local (Ollama / LM Studio) model names.
@@ -299,5 +308,41 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         supports_tools: true,
         supports_reasoning: reasoning,
         pricing: Some(ModelPricing::free()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::DEFAULT_MODEL_ID;
+
+    use super::{
+        anthropic_fallback_catalog, anthropic_max_output, gemini_fallback_catalog,
+        gemini_supports_thinking,
+    };
+
+    #[test]
+    fn fallback_catalogs_include_the_default_model_and_are_priced() {
+        let anthropic = anthropic_fallback_catalog();
+        assert!(
+            anthropic.iter().any(|model| model.id == DEFAULT_MODEL_ID),
+            "default model {DEFAULT_MODEL_ID} missing from the Anthropic fallback"
+        );
+        for model in anthropic.iter().chain(gemini_fallback_catalog().iter()) {
+            assert!(
+                model.pricing.is_some(),
+                "fallback model {} has no price",
+                model.id
+            );
+        }
+        assert_eq!(anthropic_max_output("claude-opus-5-5"), 128_000);
+        assert_eq!(anthropic_max_output("claude-fable-5.2"), 128_000);
+        assert_eq!(anthropic_max_output("claude-opus-4-20250514"), 32_000);
+        assert_eq!(anthropic_max_output("claude-opus-4-5-20251101"), 64_000);
+        assert!(gemini_supports_thinking("gemini-4-carbon"));
+        assert!(
+            gemini_fallback_catalog()
+                .iter()
+                .any(|model| model.id == "gemini-4-hydrogen")
+        );
     }
 }
