@@ -488,12 +488,8 @@ impl ShaleRootView {
             window,
             |this, state, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
-                    this.state.in_chat_find_query = state.read(cx).value().to_string();
-                    this.state.in_chat_find_current = 0;
-                    this.state.recompute_in_chat_find_matches();
-                    this.sync_highlighted_in_chat_match();
-                    this.scroller.update(cx, |s, cx| s.remeasure(cx));
-                    this.scroll_to_current_in_chat_match(cx);
+                    let query = state.read(cx).value().to_string();
+                    this.apply_in_chat_find_query_change(query, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
@@ -868,8 +864,8 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
-        if mode != AppMode::Chat {
-            self.state.in_chat_find_open = false;
+        if mode != AppMode::Chat && self.state.in_chat_find_open {
+            self.close_in_chat_find_state(cx);
         }
         if mode == AppMode::QuickAsk {
             self.quick_ask_input
@@ -1978,10 +1974,19 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        let was_open = self.state.in_chat_find_open;
+        let old_rows = if was_open {
+            self.state.in_chat_find_matched_rows.clone()
+        } else {
+            Vec::new()
+        };
         self.state.in_chat_find_open = true;
         self.state.recompute_in_chat_find_matches();
         self.sync_highlighted_in_chat_match();
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        let new_rows = self.state.in_chat_find_matched_rows.clone();
+        if !was_open || old_rows != new_rows {
+            self.remeasure_changed_find_rows(&old_rows, &new_rows, cx);
+        }
         self.scroll_to_current_in_chat_match(cx);
         self.in_chat_find_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -1990,11 +1995,109 @@ impl ShaleRootView {
 
     /// Closes the floating In-Chat Find bar and returns keyboard focus to the root view.
     pub fn close_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.in_chat_find_open = false;
-        self.state.highlighted_message_id = None;
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.close_in_chat_find_state(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// Updates In-Chat Find query, recomputes matches, and remeasures only affected rows.
+    fn apply_in_chat_find_query_change(&mut self, query: String, cx: &mut Context<Self>) {
+        if query == self.state.in_chat_find_query {
+            return;
+        }
+        let old_rows = self.state.in_chat_find_matched_rows.clone();
+        let old_matches = self.state.in_chat_find_matches.clone();
+        self.state.in_chat_find_query = query;
+        self.state.in_chat_find_current = 0;
+        self.state.recompute_in_chat_find_matches();
+        self.sync_highlighted_in_chat_match();
+        if old_matches != self.state.in_chat_find_matches {
+            let new_rows = self.state.in_chat_find_matched_rows.clone();
+            self.remeasure_changed_find_rows(&old_rows, &new_rows, cx);
+        }
+        self.scroll_to_current_in_chat_match(cx);
+    }
+
+    /// Closes In-Chat Find state, collapses any reasoning drawers auto-expanded by Find,
+    /// and remeasures only the previously highlighted or auto-expanded rows.
+    fn close_in_chat_find_state(&mut self, cx: &mut Context<Self>) {
+        let mut affected_rows = self.state.in_chat_find_matched_rows.clone();
+        if !self.state.in_chat_find_auto_expanded_reasoning.is_empty() {
+            let auto_expanded: Vec<MessageId> = self
+                .state
+                .in_chat_find_auto_expanded_reasoning
+                .drain()
+                .collect();
+            for msg_id in &auto_expanded {
+                self.state.expanded_reasoning.remove(msg_id);
+            }
+            for (row_ix, msg) in self.state.active_messages().iter().enumerate() {
+                if auto_expanded.contains(&msg.id) {
+                    affected_rows.push(row_ix);
+                }
+            }
+            affected_rows.sort_unstable();
+            affected_rows.dedup();
+        }
+        self.state.in_chat_find_open = false;
+        self.state.highlighted_message_id = None;
+        self.remeasure_changed_find_rows(&affected_rows, &[], cx);
+    }
+
+    /// Remeasures only the union of `old_rows` and `new_rows` (both sorted and deduplicated),
+    /// coalescing adjacent row indices into contiguous `remeasure_items` ranges.
+    fn remeasure_changed_find_rows(
+        &mut self,
+        old_rows: &[usize],
+        new_rows: &[usize],
+        cx: &mut Context<Self>,
+    ) {
+        if old_rows.is_empty() && new_rows.is_empty() {
+            return;
+        }
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut push_row = |row: usize| {
+            if let Some(last) = ranges.last_mut()
+                && last.end == row
+            {
+                last.end = row + 1;
+            } else if ranges.last().is_none_or(|last| last.end < row) {
+                ranges.push(row..row + 1);
+            }
+        };
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old_rows.len() && j < new_rows.len() {
+            match old_rows[i].cmp(&new_rows[j]) {
+                std::cmp::Ordering::Less => {
+                    push_row(old_rows[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    push_row(new_rows[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    push_row(old_rows[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        for &row in &old_rows[i..] {
+            push_row(row);
+        }
+        for &row in &new_rows[j..] {
+            push_row(row);
+        }
+
+        if ranges.is_empty() {
+            return;
+        }
+        self.scroller.update(cx, |s, cx| {
+            for range in ranges {
+                s.remeasure_items(range, cx);
+            }
+        });
     }
 
     /// Advances In-Chat Find to the next occurrence and scrolls `MessageScroller` directly to it.
@@ -2037,8 +2140,12 @@ impl ShaleRootView {
         self.state.highlighted_message_id = current.map(|m| m.message_id);
         if let Some(m) = current
             && m.field == InChatFindField::Reasoning
+            && self.state.expanded_reasoning.insert(m.message_id)
         {
-            return self.state.expanded_reasoning.insert(m.message_id);
+            self.state
+                .in_chat_find_auto_expanded_reasoning
+                .insert(m.message_id);
+            return true;
         }
         false
     }
@@ -2145,12 +2252,7 @@ impl ShaleRootView {
         if self.state.in_chat_find_open {
             let live = self.in_chat_find_input.read(cx).value().to_string();
             if live != self.state.in_chat_find_query {
-                self.state.in_chat_find_query = live;
-                self.state.in_chat_find_current = 0;
-                self.state.recompute_in_chat_find_matches();
-                self.sync_highlighted_in_chat_match();
-                self.scroller.update(cx, |s, cx| s.remeasure(cx));
-                self.scroll_to_current_in_chat_match(cx);
+                self.apply_in_chat_find_query_change(live, cx);
             }
         }
         if self.state.mode == AppMode::QuickAsk {
@@ -3066,9 +3168,7 @@ impl Render for ShaleRootView {
                 this.state.renaming_conversation_id = None;
                 this.state.active_thread_menu_id = None;
                 if this.state.in_chat_find_open {
-                    this.state.in_chat_find_open = false;
-                    this.state.highlighted_message_id = None;
-                    this.scroller.update(cx, |s, cx| s.remeasure(cx));
+                    this.close_in_chat_find_state(cx);
                 }
                 if this.state.mode == AppMode::QuickAsk {
                     this.dismiss_quick_ask(window, cx);

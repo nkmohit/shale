@@ -1020,10 +1020,11 @@ fn in_chat_find_counts_all_occurrences_steps_within_and_across_messages_and_high
             Some(0)
         );
 
-        // Closing Find bar removes highlight containers cleanly
+        // Closing Find bar removes highlight containers and collapses auto-expanded reasoning
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(!view.read(cx).state().in_chat_find_open);
+        assert!(!view.read(cx).state().expanded_reasoning.contains(&m1_id));
         assert!(window.try_find("msg-find-highlights-0").is_none());
     })
     .unwrap();

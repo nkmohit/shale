@@ -613,7 +613,7 @@ fn render_message_row(
                     let highlights = build_in_chat_highlight_styles(
                         &reasoning_find_matches,
                         active_find_ix,
-                        reasoning_text.len(),
+                        &reasoning_text,
                         p,
                     );
                     div()
@@ -1933,12 +1933,18 @@ fn title_case_model_id(model_id: &str) -> String {
 pub(crate) fn build_in_chat_highlight_styles(
     matches: &[(usize, Range<usize>)],
     active_match_ix: usize,
-    text_len: usize,
+    text: &str,
     p: ShalePalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut highlights = Vec::with_capacity(matches.len());
+    let mut prev_end = 0usize;
     for (global_ix, range) in matches {
-        if range.start >= range.end || range.end > text_len {
+        if range.start >= range.end
+            || range.end > text.len()
+            || range.start < prev_end
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
             continue;
         }
         let style = if *global_ix == active_match_ix {
@@ -1954,6 +1960,7 @@ pub(crate) fn build_in_chat_highlight_styles(
                 ..Default::default()
             }
         };
+        prev_end = range.end;
         highlights.push((range.clone(), style));
     }
     highlights
@@ -2081,7 +2088,7 @@ fn render_highlighted_message_body(
         });
 
     if !all_covered {
-        let highlights = build_in_chat_highlight_styles(matches, active_match_ix, content.len(), p);
+        let highlights = build_in_chat_highlight_styles(matches, active_match_ix, content, p);
         return div()
             .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
             .test_support()
@@ -2124,12 +2131,8 @@ fn render_highlighted_message_body(
                     } => {
                         let (code_text, shifted) =
                             strip_code_fence_if_safe(raw, closed, &block_matches);
-                        let highlights = build_in_chat_highlight_styles(
-                            &shifted,
-                            active_match_ix,
-                            code_text.len(),
-                            p,
-                        );
+                        let highlights =
+                            build_in_chat_highlight_styles(&shifted, active_match_ix, code_text, p);
                         let lang_label = language
                             .as_deref()
                             .map(str::trim)
@@ -2162,7 +2165,10 @@ fn render_highlighted_message_body(
                                 )
                                 .child(
                                     div()
-                                        .id(("msg-find-code", row_ix * 64 + block_idx))
+                                        .id(SharedString::from(format!(
+                                            "msg-find-code-{}-{block_idx}",
+                                            msg_id.as_uuid()
+                                        )))
                                         .w_full()
                                         .overflow_x_scroll()
                                         .px(px(12.))
@@ -2184,7 +2190,7 @@ fn render_highlighted_message_body(
                         let highlights = build_in_chat_highlight_styles(
                             &shifted,
                             active_match_ix,
-                            heading_text.len(),
+                            heading_text,
                             p,
                         );
                         let size = match level {
@@ -2209,12 +2215,8 @@ fn render_highlighted_message_body(
                         );
                     }
                     MarkdownBlockKind::Blockquote => {
-                        let highlights = build_in_chat_highlight_styles(
-                            &block_matches,
-                            active_match_ix,
-                            raw.len(),
-                            p,
-                        );
+                        let highlights =
+                            build_in_chat_highlight_styles(&block_matches, active_match_ix, raw, p);
                         children.push(
                             div()
                                 .w_full()
@@ -2234,12 +2236,8 @@ fn render_highlighted_message_body(
                     | MarkdownBlockKind::List { .. }
                     | MarkdownBlockKind::Table { .. }
                     | MarkdownBlockKind::ThematicBreak => {
-                        let highlights = build_in_chat_highlight_styles(
-                            &block_matches,
-                            active_match_ix,
-                            raw.len(),
-                            p,
-                        );
+                        let highlights =
+                            build_in_chat_highlight_styles(&block_matches, active_match_ix, raw, p);
                         children.push(
                             div()
                                 .w_full()
@@ -2266,12 +2264,8 @@ fn render_highlighted_message_body(
                         cx,
                     ));
                 } else {
-                    let highlights = build_in_chat_highlight_styles(
-                        &block_matches,
-                        active_match_ix,
-                        raw.len(),
-                        p,
-                    );
+                    let highlights =
+                        build_in_chat_highlight_styles(&block_matches, active_match_ix, raw, p);
                     children.push(
                         div()
                             .w_full()
@@ -2349,9 +2343,24 @@ mod in_chat_find_highlight_tests {
     #[test]
     fn build_in_chat_highlight_styles_distinguishes_active_and_inactive_matches() {
         let p = test_palette();
-        let matches = vec![(0, 0..8), (1, 14..22), (2, 100..120)];
-        let styles = build_in_chat_highlight_styles(&matches, 1, 30, p);
-        assert_eq!(styles.len(), 2, "out-of-bounds range must be skipped");
+        let text = "verified café verified 🚀 end!";
+        // `café` is bytes 9..14 (`é` is bytes 12..14), `🚀` is bytes 24..28.
+        // Include a mid-codepoint range (12..13), an overlapping range (14..20 after 15..23),
+        // and an out-of-bounds range (100..120) — all must be safely skipped.
+        let matches = vec![
+            (0, 0..8),
+            (99, 12..13),  // non-char-boundary inside 'é'
+            (1, 15..23),   // active match "verified"
+            (98, 20..24),  // overlaps previous match (20 < 23)
+            (97, 25..28),  // non-char-boundary inside '🚀'
+            (2, 100..120), // out-of-bounds
+        ];
+        let styles = build_in_chat_highlight_styles(&matches, 1, text, p);
+        assert_eq!(
+            styles.len(),
+            2,
+            "malformed, overlapping, non-char-boundary, and out-of-bounds ranges must be skipped"
+        );
 
         // Inactive match 0: translucent warning fill, no foreground override
         assert_eq!(styles[0].0, 0..8);
@@ -2360,7 +2369,7 @@ mod in_chat_find_highlight_tests {
         assert_eq!(styles[0].1.font_weight, None);
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold
-        assert_eq!(styles[1].0, 14..22);
+        assert_eq!(styles[1].0, 15..23);
         assert_eq!(styles[1].1.background_color, Some(p.primary.opacity(0.85)));
         assert_eq!(styles[1].1.color, Some(p.primary_foreground));
         assert_eq!(styles[1].1.font_weight, Some(FontWeight::SEMIBOLD));

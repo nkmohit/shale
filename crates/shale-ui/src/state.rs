@@ -437,6 +437,12 @@ pub struct ShaleUiState {
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<InChatFindMatch>,
+    /// Maps each matching `MessageId` to its contiguous index range in `in_chat_find_matches`.
+    pub in_chat_find_matches_by_message: HashMap<MessageId, Range<usize>>,
+    /// Sorted, deduplicated active-branch row indices that currently contain at least one match.
+    pub in_chat_find_matched_rows: Vec<usize>,
+    /// Messages whose collapsible reasoning block was auto-expanded by In-Chat Find.
+    pub in_chat_find_auto_expanded_reasoning: HashSet<MessageId>,
     pub in_chat_find_current: usize,
     pub sidebar_search_query: String,
     pub search_query: String,
@@ -537,6 +543,9 @@ impl Default for ShaleUiState {
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
+            in_chat_find_matches_by_message: HashMap::new(),
+            in_chat_find_matched_rows: Vec::new(),
+            in_chat_find_auto_expanded_reasoning: HashSet::new(),
             in_chat_find_current: 0,
             sidebar_search_query: String::new(),
             search_query: String::new(),
@@ -1367,40 +1376,80 @@ impl ShaleUiState {
     /// Scans each message's collapsible `reasoning` (if present) followed by `content`,
     /// preserving top-to-bottom visual reading order so `1 / N` counts every occurrence
     /// across all messages rather than just matching message rows.
+    ///
+    /// Also builds an O(1) `MessageId -> Range<usize>` index and a sorted list of matched
+    /// row indices so rendering visible rows and targeted scroller remeasurement avoid
+    /// scanning the full match list or remeasuring unaffected rows.
     pub fn recompute_in_chat_find_matches(&mut self) {
         let query = self.in_chat_find_query.trim();
         if query.is_empty() {
             self.in_chat_find_matches.clear();
+            self.in_chat_find_matches_by_message.clear();
+            self.in_chat_find_matched_rows.clear();
+            self.in_chat_find_current = 0;
+            self.highlighted_message_id = None;
+            return;
+        }
+
+        let lower_needle = lowercase_find_needle(query);
+        if lower_needle.is_empty() {
+            self.in_chat_find_matches.clear();
+            self.in_chat_find_matches_by_message.clear();
+            self.in_chat_find_matched_rows.clear();
             self.in_chat_find_current = 0;
             self.highlighted_message_id = None;
             return;
         }
 
         let mut matches = Vec::new();
+        let mut by_message: HashMap<MessageId, Range<usize>> = HashMap::new();
+        let mut matched_rows: Vec<usize> = Vec::new();
+        let mut lower_buf = String::new();
+
         for (row_ix, msg) in self.active_messages().iter().enumerate() {
+            let msg_start = matches.len();
             if let Some(reasoning) = msg.reasoning.as_deref() {
-                for range in find_case_insensitive_ranges(reasoning, query) {
+                find_case_insensitive_ranges_with_needle(
+                    reasoning,
+                    query,
+                    &lower_needle,
+                    &mut lower_buf,
+                    |range| {
+                        matches.push(InChatFindMatch {
+                            row_ix,
+                            message_id: msg.id,
+                            field: InChatFindField::Reasoning,
+                            start: range.start,
+                            end: range.end,
+                        });
+                    },
+                );
+            }
+            find_case_insensitive_ranges_with_needle(
+                &msg.content,
+                query,
+                &lower_needle,
+                &mut lower_buf,
+                |range| {
                     matches.push(InChatFindMatch {
                         row_ix,
                         message_id: msg.id,
-                        field: InChatFindField::Reasoning,
+                        field: InChatFindField::Content,
                         start: range.start,
                         end: range.end,
                     });
-                }
-            }
-            for range in find_case_insensitive_ranges(&msg.content, query) {
-                matches.push(InChatFindMatch {
-                    row_ix,
-                    message_id: msg.id,
-                    field: InChatFindField::Content,
-                    start: range.start,
-                    end: range.end,
-                });
+                },
+            );
+            let msg_end = matches.len();
+            if msg_end > msg_start {
+                by_message.insert(msg.id, msg_start..msg_end);
+                matched_rows.push(row_ix);
             }
         }
 
         self.in_chat_find_matches = matches;
+        self.in_chat_find_matches_by_message = by_message;
+        self.in_chat_find_matched_rows = matched_rows;
         if self.in_chat_find_matches.is_empty() {
             self.in_chat_find_current = 0;
             self.highlighted_message_id = None;
@@ -1425,17 +1474,26 @@ impl ShaleUiState {
 
     /// Returns `(global_match_index, byte_range)` for every In-Chat Find occurrence
     /// inside `msg_id`'s specified text `field`, in ascending byte order.
+    ///
+    /// Uses the `MessageId -> Range<usize>` index for O(1) lookup on non-matching rows
+    /// and O(matches in this message) on matching rows.
     #[must_use]
     pub fn in_chat_find_matches_for_message(
         &self,
         msg_id: MessageId,
         field: InChatFindField,
     ) -> Vec<(usize, Range<usize>)> {
-        self.in_chat_find_matches
+        let Some(range) = self.in_chat_find_matches_by_message.get(&msg_id).cloned() else {
+            return Vec::new();
+        };
+        let Some(slice) = self.in_chat_find_matches.get(range.clone()) else {
+            return Vec::new();
+        };
+        slice
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.message_id == msg_id && m.field == field)
-            .map(|(ix, m)| (ix, m.byte_range()))
+            .filter(|(_, m)| m.field == field)
+            .map(|(offset, m)| (range.start + offset, m.byte_range()))
             .collect()
     }
 
@@ -1847,48 +1905,115 @@ pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-/// Finds all non-overlapping, case-insensitive occurrences of `query` in `haystack`,
-/// returning valid UTF-8 byte ranges in the original `haystack` string.
-///
-/// Handles Unicode case mappings that change byte length (e.g., `'İ'` → `"i\u{307}"`)
-/// by tracking each lowercased byte back to its originating character span in `haystack`.
-#[must_use]
-pub fn find_case_insensitive_ranges(haystack: &str, query: &str) -> Vec<Range<usize>> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || haystack.is_empty() {
-        return Vec::new();
+/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
+/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
+#[inline]
+fn normalize_lowercase_char(c: char) -> char {
+    if c == 'ς' { 'σ' } else { c }
+}
+
+/// Lowercases a trimmed search query consistently per character (matching the haystack
+/// lowercasing path) with Greek final-sigma normalization (`ς` → `σ`).
+fn lowercase_find_needle(trimmed_query: &str) -> String {
+    if trimmed_query.is_ascii() {
+        return trimmed_query.to_ascii_lowercase();
+    }
+    trimmed_query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(normalize_lowercase_char)
+        .collect()
+}
+
+/// Internal streaming matcher shared by [`find_case_insensitive_ranges`] and
+/// [`ShaleUiState::recompute_in_chat_find_matches`]. Reuses `lower_buf` across calls
+/// and avoids allocating a byte-offset map whenever every character in `haystack`
+/// preserves its UTF-8 byte length upon lowercasing (the overwhelmingly common case
+/// even for non-ASCII LLM output containing em-dashes, smart quotes, or emoji).
+fn find_case_insensitive_ranges_with_needle(
+    haystack: &str,
+    trimmed_query: &str,
+    lower_needle: &str,
+    lower_buf: &mut String,
+    mut on_match: impl FnMut(Range<usize>),
+) {
+    if trimmed_query.is_empty() || lower_needle.is_empty() || haystack.is_empty() {
+        return;
     }
 
-    if haystack.is_ascii() && trimmed.is_ascii() {
-        let lower_haystack = haystack.to_ascii_lowercase();
-        let lower_needle = trimmed.to_ascii_lowercase();
-        return lower_haystack
-            .match_indices(&lower_needle)
-            .map(|(start, matched)| start..(start + matched.len()))
-            .collect();
+    if haystack.is_ascii() && trimmed_query.is_ascii() {
+        lower_buf.clear();
+        lower_buf.reserve(haystack.len().saturating_sub(lower_buf.capacity()));
+        lower_buf.push_str(haystack);
+        lower_buf.make_ascii_lowercase();
+        for (start, matched) in lower_buf.match_indices(lower_needle) {
+            on_match(start..(start + matched.len()));
+        }
+        return;
     }
 
-    let lower_needle = trimmed.to_lowercase();
-    if lower_needle.is_empty() {
-        return Vec::new();
-    }
+    lower_buf.clear();
+    lower_buf.reserve(haystack.len().saturating_sub(lower_buf.capacity()));
 
-    let mut lower_haystack = String::with_capacity(haystack.len());
-    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    // Lazily allocated only if a character's lowercased form changes UTF-8 byte length
+    // or expands into multiple characters (e.g. `'İ'` -> `"i\u{307}"`).
+    // Stores `(orig_start, orig_end)` as `u32` pairs (half the size of `(usize, usize)`).
+    let mut byte_map: Option<Vec<(u32, u32)>> = None;
+
     for (orig_start, ch) in haystack.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
+        let orig_len = ch.len_utf8();
+        let orig_end = orig_start + orig_len;
+        let before = lower_buf.len();
+        let mut lower_count = 0usize;
         for lc in ch.to_lowercase() {
-            let before = lower_haystack.len();
-            lower_haystack.push(lc);
-            let added = lower_haystack.len() - before;
+            lower_buf.push(normalize_lowercase_char(lc));
+            lower_count += 1;
+        }
+        let added = lower_buf.len() - before;
+
+        if byte_map.is_none() && (lower_count != 1 || added != orig_len) {
+            // Backfill 1:1 char spans for the prefix `[0..orig_start]` where every
+            // prior char mapped 1:1 with identical UTF-8 byte length.
+            let mut map = Vec::with_capacity(haystack.len().max(lower_buf.len()));
+            for (prev_start, prev_ch) in haystack[..orig_start].char_indices() {
+                let prev_len = prev_ch.len_utf8();
+                let (Ok(ps), Ok(pe)) = (
+                    u32::try_from(prev_start),
+                    u32::try_from(prev_start + prev_len),
+                ) else {
+                    return;
+                };
+                for _ in 0..prev_len {
+                    map.push((ps, pe));
+                }
+            }
+            byte_map = Some(map);
+        }
+
+        if let Some(map) = byte_map.as_mut() {
+            let (Ok(os), Ok(oe)) = (u32::try_from(orig_start), u32::try_from(orig_end)) else {
+                return;
+            };
             for _ in 0..added {
-                byte_map.push((orig_start, orig_end));
+                map.push((os, oe));
             }
         }
     }
 
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (lo_start, matched) in lower_haystack.match_indices(&lower_needle) {
+    let Some(byte_map) = byte_map else {
+        // Every character mapped 1:1 with identical UTF-8 byte length, so byte offsets
+        // and char boundaries in `lower_buf` match `haystack` identically.
+        for (start, matched) in lower_buf.match_indices(lower_needle) {
+            let end = start + matched.len();
+            if start < end && haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+                on_match(start..end);
+            }
+        }
+        return;
+    };
+
+    let mut last_end = 0usize;
+    for (lo_start, matched) in lower_buf.match_indices(lower_needle) {
         let lo_end = lo_start + matched.len();
         let Some(&(orig_start, _)) = byte_map.get(lo_start) else {
             continue;
@@ -1896,17 +2021,43 @@ pub fn find_case_insensitive_ranges(haystack: &str, query: &str) -> Vec<Range<us
         let Some(&(_, orig_end)) = lo_end.checked_sub(1).and_then(|idx| byte_map.get(idx)) else {
             continue;
         };
+        let orig_start = orig_start as usize;
+        let orig_end = orig_end as usize;
         if orig_start >= orig_end
+            || orig_start < last_end
             || !haystack.is_char_boundary(orig_start)
             || !haystack.is_char_boundary(orig_end)
         {
             continue;
         }
-        if ranges.last().is_some_and(|prev| orig_start < prev.end) {
-            continue;
-        }
-        ranges.push(orig_start..orig_end);
+        last_end = orig_end;
+        on_match(orig_start..orig_end);
     }
+}
+
+/// Finds all non-overlapping, case-insensitive occurrences of `query` in `haystack`,
+/// returning valid UTF-8 byte ranges in the original `haystack` string.
+///
+/// Performs per-character lowercase matching with Greek final-sigma normalization (`ς` → `σ`),
+/// not full Unicode case folding (e.g., `ß` vs `SS`). Handles Unicode lowercase mappings that
+/// change UTF-8 byte length (e.g., `'İ'` → `"i\u{307}"`) by lazily tracking each lowercased
+/// byte back to its originating character span in `haystack`.
+#[must_use]
+pub fn find_case_insensitive_ranges(haystack: &str, query: &str) -> Vec<Range<usize>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let lower_needle = lowercase_find_needle(trimmed);
+    let mut lower_buf = String::new();
+    let mut ranges = Vec::new();
+    find_case_insensitive_ranges_with_needle(
+        haystack,
+        trimmed,
+        &lower_needle,
+        &mut lower_buf,
+        |range| ranges.push(range),
+    );
     ranges
 }
 
@@ -3019,14 +3170,25 @@ mod tests {
         let tree = ConversationTree::from_messages(conv, vec![m0, m1, m2])
             .expect("valid conversation tree");
 
-        let mut state = ShaleUiState::default();
-        state.active_tree = Some(tree);
-        state.in_chat_find_open = true;
-        state.in_chat_find_query = "verified".into();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            in_chat_find_open: true,
+            in_chat_find_query: "verified".into(),
+            ..ShaleUiState::default()
+        };
         state.recompute_in_chat_find_matches();
 
         // 2 (m0 content) + 1 (m1 reasoning) + 3 (m1 content) + 1 (m2 content) = 7 occurrences across 3 messages
         assert_eq!(state.in_chat_find_matches.len(), 7);
+        assert_eq!(state.in_chat_find_matched_rows, vec![0, 1, 2]);
+        assert_eq!(
+            state.in_chat_find_matches_by_message.get(&m0_id),
+            Some(&(0..2))
+        );
+        assert_eq!(
+            state.in_chat_find_matches_by_message.get(&m1_id),
+            Some(&(2..6))
+        );
         assert_eq!(state.in_chat_find_current, 0);
         assert_eq!(state.highlighted_message_id, Some(m0_id));
 
@@ -3067,5 +3229,34 @@ mod tests {
             m1_content.iter().map(|(ix, _)| *ix).collect::<Vec<_>>(),
             vec![3, 4, 5]
         );
+    }
+
+    #[test]
+    fn find_case_insensitive_ranges_matches_greek_final_sigma_and_non_ascii_fast_path() {
+        // Uppercase Greek "ΟΔΟΣ" must match both "ΟΔΟΣ" and lowercase final-sigma "οδος"
+        let greek = "ΟΔΟΣ και οδος και Οδος";
+        let upper_query = find_case_insensitive_ranges(greek, "ΟΔΟΣ");
+        let upper_slices: Vec<&str> = upper_query.iter().map(|r| &greek[r.clone()]).collect();
+        assert_eq!(upper_slices, vec!["ΟΔΟΣ", "οδος", "Οδος"]);
+
+        let lower_query = find_case_insensitive_ranges(greek, "οδος");
+        let lower_slices: Vec<&str> = lower_query.iter().map(|r| &greek[r.clone()]).collect();
+        assert_eq!(lower_slices, vec!["ΟΔΟΣ", "οδος", "Οδος"]);
+
+        // Exact self-match on "ΟΔΟΣ"
+        assert_eq!(
+            find_case_insensitive_ranges("ΟΔΟΣ", "ΟΔΟΣ"),
+            vec![0.."ΟΔΟΣ".len()]
+        );
+        assert_eq!(
+            find_case_insensitive_ranges("οδος", "ΟΔΟΣ"),
+            vec![0.."οδος".len()]
+        );
+
+        // Common LLM non-ASCII punctuation & emoji (1:1 same-byte-length fast path, no byte_map)
+        let llm_text = "Here’s a summary — Verified 🦀 and VERIFIED…";
+        let llm_ranges = find_case_insensitive_ranges(llm_text, "verified");
+        let llm_slices: Vec<&str> = llm_ranges.iter().map(|r| &llm_text[r.clone()]).collect();
+        assert_eq!(llm_slices, vec!["Verified", "VERIFIED"]);
     }
 }
