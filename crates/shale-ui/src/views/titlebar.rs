@@ -1,4 +1,4 @@
-//! Top 34px hairline title bar with navigation toggles, 4-mode switcher, model pill, and perf chip.
+//! Top 34px hairline title bar with the Shale brand, navigation toggles, 4-mode switcher, model pill, and perf chip.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, provider_dot, tabular_mono_features};
+use crate::theme::{ShalePalette, provider_dot, shale_strata_mark, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
@@ -92,15 +92,33 @@ impl ShaleRootView {
                     })),
             )
             .child(
+                h_flex()
+                    .id("titlebar-brand")
+                    .test_support()
+                    .aria_label("Shale")
+                    .gap(px(8.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(shale_strata_mark(14., p.primary, p.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .whitespace_nowrap()
+                            .child("Shale"),
+                    ),
+            )
+            .child(
                 div()
                     .id("titlebar-conv-title")
+                    .test_support()
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(if compact_bar { 180. } else { 260. }))
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.foreground)
+                    .text_color(p.muted_foreground)
                     .child(title),
             );
 

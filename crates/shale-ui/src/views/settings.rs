@@ -1834,7 +1834,6 @@ impl ShaleRootView {
                 "Multi-Model Arena",
                 platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
             ),
-            ("Search All Chats", platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
             ("Find in Chat", platform_shortcut("⌘F", "Ctrl+F")),
             ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
             ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),

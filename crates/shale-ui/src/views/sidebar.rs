@@ -1,4 +1,6 @@
-//! Left 240px collapsible sidebar with Shale strata brand mark, search, folder & thread CRUD, and cost meter.
+//! Left 240px collapsible sidebar with a labeled New Chat action, search, folder & thread CRUD, and cost meter.
+//!
+//! The Shale mark and name live in the title bar. This panel's first row is the new-chat action.
 
 use chrono::{Duration, Utc};
 use gpui_kit::TestSupportExt as _;
@@ -12,11 +14,9 @@ use gpui_kit::{
 };
 use shale_core::{AppCommand, ConversationSummary, FolderId};
 
+use crate::actions::NewChat;
 use crate::state::{AppMode, SettingsTab, relative_time_short};
-use crate::theme::{
-    ShalePalette, focus_ring_shadow, format_usd, kbd_chip, platform_shortcut, shale_strata_mark,
-    tabular_mono_features,
-};
+use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
@@ -52,14 +52,13 @@ impl ShaleRootView {
                     v_flex()
                         .gap(px(10.))
                         .items_center()
-                        .child(shale_strata_mark(16., p.primary, p.muted_foreground))
                         .child(
                             Button::new("rail-new-chat")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Plus)
                                 .accessibility_label("New chat")
-                                .tooltip("New chat")
+                                .tooltip_with_action("New chat", &NewChat, Some("Shale"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_new_chat(window, cx);
                                 })),
@@ -882,64 +881,65 @@ impl ShaleRootView {
             .border_r_1()
             .border_color(p.border)
             .child(
-                // Brand header (40px + bottom hairline matching Inspector)
+                // Primary action sits directly under the title-bar brand.
+                // 12px horizontal padding, 8px top padding, 6px radius — the
+                // gpui.rs example card spacing, stretched to the panel width.
                 h_flex()
-                    .h(px(40.))
                     .px(px(12.))
-                    .border_b_1()
-                    .border_color(p.border_subtle)
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .gap(px(4.))
                     .items_center()
-                    .justify_between()
                     .flex_shrink_0()
                     .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(shale_strata_mark(14., p.primary, p.muted_foreground))
+                        Button::new("sidebar-new-chat")
+                            .ghost()
+                            .small()
+                            .flex_1()
+                            .h(row_h)
+                            .rounded(px(6.))
+                            .justify_start()
+                            .accessibility_label("New chat")
+                            .tooltip_with_action("New chat", &NewChat, Some("Shale"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_new_chat(window, cx);
+                            }))
                             .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .whitespace_nowrap()
-                                    .child("Shale"),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_start()
+                                    .gap(px(8.))
+                                    .child(Icon::new(IconName::Plus).xsmall())
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .whitespace_nowrap()
+                                            .child("New Chat"),
+                                    ),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .child(
-                                Button::new("sidebar-add-folder")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Folder)
-                                    .accessibility_label("New folder")
-                                    .tooltip("New folder")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.state.creating_folder = !this.state.creating_folder;
-                                        if this.state.creating_folder {
-                                            this.new_folder_input
-                                                .update(cx, |s, cx| s.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("sidebar-new-chat")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .accessibility_label("New chat")
-                                    .tooltip("New chat")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_new_chat(window, cx);
-                                    })),
-                            ),
+                        Button::new("sidebar-add-folder")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Folder)
+                            .accessibility_label("New folder")
+                            .tooltip("New folder")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.state.creating_folder = !this.state.creating_folder;
+                                if this.state.creating_folder {
+                                    this.new_folder_input
+                                        .update(cx, |s, cx| s.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
-                // Search input locked to the same 12px left edge
+                // Search input locked to the same 12px left edge. No key chip:
+                // this field filters the list, and global search has no shortcut.
                 div()
                     .px(px(12.))
                     .pt(px(8.))
@@ -950,7 +950,6 @@ impl ShaleRootView {
                             .id("sidebar-search")
                             .small()
                             .prefix(Icon::new(IconName::Search).xsmall().text_color(p.tertiary))
-                            .suffix(kbd_chip(platform_shortcut("⌘⇧F", "Ctrl+Shift+F"), cx))
                             .aria_label("Filter conversations"),
                     ),
             )

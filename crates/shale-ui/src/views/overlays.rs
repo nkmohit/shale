@@ -69,7 +69,7 @@ impl ShaleRootView {
                 icon: IconName::Search,
                 label: "Search conversations".into(),
                 subtitle: Some("Instant full-text search across all chats".into()),
-                shortcut: Some(platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
+                shortcut: None,
                 action: PaletteAction::OpenGlobalSearch,
             },
             PaletteEntry {
@@ -966,7 +966,6 @@ impl ShaleRootView {
 
         let nav_rows = [
             ("Command Palette", platform_shortcut("⌘K", "Ctrl+K")),
-            ("Search All Chats", platform_shortcut("⌘⇧F", "Ctrl+Shift+F")),
             ("Find in Chat", platform_shortcut("⌘F", "Ctrl+F")),
             ("Toggle Sidebar", platform_shortcut("⌘B", "Ctrl+B")),
             ("Toggle Inspector", platform_shortcut("⌘I", "Ctrl+I")),

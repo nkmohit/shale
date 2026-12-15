@@ -200,7 +200,7 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
    }
    ```
    Map `command.path` → `transport.command`, `command.args` → `transport.args`, and `command.env` → `transport.env` in Shale's `McpServerConfig` (`"type": "stdio"`).
-3. **Reuse Environment Variables & Shortcuts**: Shale reads the same standard shell variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) as fallback when no OS Keychain entry is set, and shares familiar keyboard-first navigation (`⌘K` / `Ctrl+K` Command Palette, `⌘,` / `Ctrl+,` Settings, `⌘B` / `Ctrl+B` Sidebar, `⌘⇧F` / `Ctrl+Shift+F` Global Search).
+3. **Reuse Environment Variables & Shortcuts**: Shale reads the same standard shell variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) as fallback when no OS Keychain entry is set, and shares familiar keyboard-first navigation (`⌘K` / `Ctrl+K` Command Palette, `⌘,` / `Ctrl+,` Settings, `⌘B` / `Ctrl+B` Sidebar). Global search has no shortcut: open it from the sidebar search button or the Command Palette.
 
 ---
 
@@ -225,7 +225,7 @@ Continue stores models, rules, and MCP servers in `~/.continue/config.yaml` (or 
 After moving your keys, history, MCP servers, and folders into Shale, run through this quick checklist:
 
 1. **Verify OS Keychain credentials**: Open **Settings → Providers** (`⌘,` / `Ctrl+,`) and confirm configured cloud providers show `Keychain · <N> models` and local Ollama/LM Studio show `Local · <N> models`.
-2. **Test instant global search**: Press `⌘⇧F` / `Ctrl+Shift+F` to query your imported ChatGPT archive across all threads via SQLite FTS5 (`< 50 ms` p50 even at 100k messages).
+2. **Test instant global search**: Open global search from the sidebar search button or the Command Palette (there is no shortcut) and query your imported ChatGPT archive across all threads via SQLite FTS5 (`< 50 ms` p50 even at 100k messages).
 3. **Verify branch preservation**: Open an imported thread that had edited prompts or regenerated replies and confirm the `< 2/3 >` branch controls and Inspector **Branch Map** (`⌘I` / `Ctrl+I`) display every fork.
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
 5. **Confirm portable backups**: Open **Settings → Data & Portability** to export any thread as clean **Markdown** (active branch with branch labels) or lossless **JSON** (`shale.conversation` v1, preserving the entire branch tree).
