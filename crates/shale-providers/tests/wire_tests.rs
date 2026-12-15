@@ -1701,3 +1701,60 @@ async fn anthropic_cache_write_and_opus_4_8_coalesced_cost_billing() {
     let cost = summary.cost_usd.expect("cost_usd");
     assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
 }
+
+#[tokio::test]
+async fn openrouter_usage_maps_cache_write_tokens_and_bills_cache_write_rate() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            sse_response(vec![
+                Bytes::from_static(
+                    b"data: {\"id\":\"or-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Cached\"},\"finish_reason\":null}]}\n\n",
+                ),
+                Bytes::from_static(
+                    b"data: {\"id\":\"or-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":700000,\"completion_tokens\":50000,\"prompt_tokens_details\":{\"cached_tokens\":200000,\"cache_write_tokens\":400000}}}\n\n",
+                ),
+                Bytes::from_static(b"data: [DONE]\n\n"),
+            ])
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenRouter, format!("{base}/v1")),
+        Some(SecretKey::new("sk-or-cache-write-test")),
+    )
+    .expect("build openrouter");
+
+    let conv_id = ConversationId::new();
+    let req = ChatRequest::new(
+        "anthropic/claude-opus-4.8",
+        vec![Message::user(conv_id, None, "Summarize.")],
+        ModelParams::default(),
+    );
+    let raw = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut coalesced = coalesce_stream(
+        raw,
+        CoalesceConfig::new(ProviderKind::OpenRouter, "anthropic/claude-opus-4.8"),
+    );
+
+    let mut summary = None;
+    while let Some(ev) = coalesced.next().await {
+        if let CoalescedEvent::Finished(s) = ev.expect("coalesced event") {
+            summary = Some(s);
+        }
+    }
+
+    let summary = summary.expect("finished summary");
+    let usage = summary.usage.expect("usage");
+    assert_eq!(usage.input_tokens, 700_000);
+    assert_eq!(usage.cached_tokens, 200_000);
+    assert_eq!(usage.cache_creation_tokens, 400_000);
+    assert_eq!(usage.output_tokens, 50_000);
+
+    let cost = summary.cost_usd.expect("cost_usd");
+    assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
+}

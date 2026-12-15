@@ -620,6 +620,10 @@ struct WireUsage {
     #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
@@ -629,6 +633,10 @@ struct WireUsage {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -899,11 +907,20 @@ impl SseDecoder for OpenAiSseDecoder {
         }
 
         if let Some(usage) = chunk.usage {
-            let cached_tokens = usage
-                .prompt_tokens_details
+            let prompt_details = usage.prompt_tokens_details.as_ref();
+            let cached_tokens = prompt_details
                 .and_then(|d| d.cached_tokens)
                 .filter(|&n| n > 0)
                 .or(usage.prompt_cache_hit_tokens)
+                .unwrap_or(0);
+            let cache_creation_tokens = prompt_details
+                .and_then(|d| {
+                    d.cache_write_tokens
+                        .filter(|&n| n > 0)
+                        .or(d.cache_creation_input_tokens.filter(|&n| n > 0))
+                })
+                .or(usage.cache_creation_input_tokens.filter(|&n| n > 0))
+                .or(usage.cache_write_tokens.filter(|&n| n > 0))
                 .unwrap_or(0);
             self.last_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_tokens.unwrap_or(0),
@@ -913,7 +930,7 @@ impl SseDecoder for OpenAiSseDecoder {
                     .and_then(|d| d.reasoning_tokens)
                     .unwrap_or(0),
                 cached_tokens,
-                cache_creation_tokens: 0,
+                cache_creation_tokens,
             });
         }
 
@@ -1188,7 +1205,11 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
                 supports_vision,
                 supports_tools,
                 supports_reasoning: m.reasoning,
-                pricing: default_model_pricing(id),
+                pricing: if kind.is_local() {
+                    Some(ModelPricing::free())
+                } else {
+                    default_model_pricing(id)
+                },
             })
         })
         .collect()

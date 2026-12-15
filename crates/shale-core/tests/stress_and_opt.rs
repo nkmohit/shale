@@ -692,13 +692,11 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
     // Clamped to 100k cached tokens at $0.50/1M = $0.05.
     assert!((clamped_cost - 0.05).abs() < 1e-9, "got {clamped_cost}");
 
-    // Free local models & providers.
+    // Explicit local runtime prefixes always resolve as free.
     for local_id in [
         "ollama/llama3.3:70b",
         "ollama/deepseek-r1:8b",
         "lmstudio/qwen2.5-coder:14b",
-        "llama3.2:3b",
-        "qwen3:8b",
     ] {
         assert_eq!(
             default_model_pricing(local_id),
@@ -714,6 +712,22 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
         cached_tokens: 0,
         cache_creation_tokens: 0,
     };
+    // Bare open-weight ids are free on local providers, and unpriced (None) on cloud providers.
+    for bare_open_weight in ["llama3.2:3b", "qwen3:8b"] {
+        assert_eq!(default_model_pricing(bare_open_weight), None);
+        assert_eq!(
+            estimate_cost_for_model(ProviderKind::Ollama, bare_open_weight, &sample_usage),
+            Some(0.0)
+        );
+        assert_eq!(
+            estimate_cost_for_model(
+                ProviderKind::OpenAiCompatible,
+                bare_open_weight,
+                &sample_usage
+            ),
+            None
+        );
+    }
     assert_eq!(
         estimate_cost_for_model(ProviderKind::LmStudio, "custom-gguf", &sample_usage),
         Some(0.0)

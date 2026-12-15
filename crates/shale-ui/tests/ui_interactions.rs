@@ -3796,6 +3796,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                         output_tokens: 160,
                         reasoning_tokens: 0,
                         cached_tokens: 0,
+                        cache_creation_tokens: 0,
                     }),
                     latency: Some(ResponseLatency::from_metrics(180, 1500, 160)),
                     cost_usd: Some(0.005),

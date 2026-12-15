@@ -465,10 +465,14 @@ impl Default for ModelParams {
 }
 
 /// Looks up built-in default pricing for major OpenAI, Anthropic, Google, DeepSeek,
-/// Mistral, and local open-weights models. Strips provider prefixes such as `"openai/"`
-/// or `"anthropic/"` (common on OpenRouter) before matching, and treats explicit local
-/// provider prefixes (`"ollama/"`, `"lmstudio/"`, `"lm-studio/"`) and local model
-/// families (`llama`, `qwen`, `phi`, `gemma`) as zero-cost.
+/// and Mistral models. Strips provider prefixes such as `"openai/"` or `"anthropic/"`
+/// (common on OpenRouter) before matching, and treats explicit local runtime prefixes
+/// (`"ollama/"`, `"lmstudio/"`, `"lm-studio/"`, `"local/"`) as zero-cost.
+///
+/// Bare open-weight model ids (e.g. `llama-3.3-70b-versatile`, `qwen-qwq-32b`) are
+/// NOT assumed free here because cloud providers (Groq, Cerebras, OpenRouter, etc.)
+/// bill for them; local providers (`Ollama`, `LmStudio`) are priced at `$0.00` by
+/// [`estimate_cost_for_model`] via [`ProviderKind::is_local`].
 #[must_use]
 pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
     let lower = model_id.trim().to_ascii_lowercase();
@@ -502,6 +506,8 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("gpt-6.1-terra", ModelPricing::with_cached(1.00, 5.00, 0.05)),
         ("gpt-6-luna", ModelPricing::with_cached(0.10, 0.50, 0.01)),
         ("gpt-5.2-pro", ModelPricing::new(21.00, 168.00)),
+        ("gpt-5.2", ModelPricing::with_cached(1.75, 14.00, 0.175)),
+        ("gpt-5.1", ModelPricing::with_cached(1.25, 10.00, 0.125)),
         ("gpt-5-pro", ModelPricing::new(15.00, 120.00)),
         ("gpt-5-mini", ModelPricing::with_cached(0.25, 2.00, 0.025)),
         ("gpt-5-nano", ModelPricing::with_cached(0.05, 0.40, 0.005)),
@@ -777,22 +783,6 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         }
     }
 
-    // Free local open-weight model families accept either a standard delimiter
-    // (`llama-3.3`, `phi-3`) or an immediate version digit (`llama3.2:3b`,
-    // `qwen3:8b`, `qwen2.5-coder:14b`, `phi4`, `gemma2:9b`), without matching
-    // unrelated alphabetic words.
-    const LOCAL_OPEN_WEIGHT_FAMILIES: &[&str] = &["llama", "qwen", "phi", "gemma"];
-    for &family in LOCAL_OPEN_WEIGHT_FAMILIES {
-        if let Some(rest) = normalized.strip_prefix(family)
-            && rest
-                .as_bytes()
-                .first()
-                .is_none_or(|b| matches!(b, b'-' | b'.' | b':' | b'_' | b'0'..=b'9'))
-        {
-            return Some(ModelPricing::free());
-        }
-    }
-
     None
 }
 
@@ -1038,11 +1028,13 @@ mod catalog_tests {
                 "catalog model {} has no price",
                 model.id
             );
-            assert!(
-                default_model_pricing(&model.id).is_some(),
-                "price table misses {}",
-                model.id
-            );
+            if !model.provider_kind.is_local() {
+                assert!(
+                    default_model_pricing(&model.id).is_some(),
+                    "price table misses {}",
+                    model.id
+                );
+            }
             assert!(
                 !STALE.contains(&model.id.as_str()),
                 "stale model {} is still curated",
@@ -1198,7 +1190,8 @@ mod catalog_tests {
             );
         }
 
-        // gpt-5-pro and gpt-5.2-pro must not be swallowed by gpt-5 ($1.25/$10).
+        // gpt-5-pro, gpt-5.2-pro, gpt-5.2, and gpt-5.1 must resolve to their own rates
+        // and never silently fall through to gpt-5 ($1.25/$10).
         let gpt5_pro = default_model_pricing("gpt-5-pro").expect("gpt-5-pro");
         assert!((gpt5_pro.input_per_million_usd - 15.0).abs() < 1e-9);
         assert!((gpt5_pro.output_per_million_usd - 120.0).abs() < 1e-9);
@@ -1209,6 +1202,80 @@ mod catalog_tests {
         let gpt52_pro = default_model_pricing("gpt-5.2-pro").expect("gpt-5.2-pro");
         assert!((gpt52_pro.input_per_million_usd - 21.0).abs() < 1e-9);
         assert!((gpt52_pro.output_per_million_usd - 168.0).abs() < 1e-9);
+
+        let gpt52 = default_model_pricing("gpt-5.2").expect("gpt-5.2");
+        assert!((gpt52.input_per_million_usd - 1.75).abs() < 1e-9);
+        assert!((gpt52.output_per_million_usd - 14.0).abs() < 1e-9);
+        assert!((gpt52.cached_input_per_million_usd.expect("gpt-5.2 cached") - 0.175).abs() < 1e-9);
+        assert_eq!(default_model_pricing("gpt-5.2-2025-12-11"), Some(gpt52));
+        assert_eq!(default_model_pricing("openai/gpt-5.2"), Some(gpt52));
+
+        let gpt51 = default_model_pricing("gpt-5.1").expect("gpt-5.1");
+        assert!((gpt51.input_per_million_usd - 1.25).abs() < 1e-9);
+        assert!((gpt51.output_per_million_usd - 10.0).abs() < 1e-9);
+        assert!((gpt51.cached_input_per_million_usd.expect("gpt-5.1 cached") - 0.125).abs() < 1e-9);
+        assert_eq!(default_model_pricing("gpt-5.1-2025-11-13"), Some(gpt51));
+
+        // Hosted open-weight models must NOT silently bill $0 on cloud providers;
+        // only local providers (Ollama, LmStudio) receive the $0 local fallback.
+        let probe_usage = TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        for hosted_id in [
+            "llama-3.3-70b-versatile",
+            "qwen-qwq-32b",
+            "llama-3.3-70b",
+            "qwen-3-32b",
+            "meta-llama/llama-3.3-70b-instruct",
+            "phi-4",
+            "gemma-3-27b-it",
+        ] {
+            assert_eq!(
+                default_model_pricing(hosted_id),
+                None,
+                "cloud open-weight id {hosted_id} must not default to free"
+            );
+            assert_eq!(
+                super::estimate_cost_for_model(
+                    super::ProviderKind::OpenAiCompatible,
+                    hosted_id,
+                    &probe_usage,
+                ),
+                None,
+                "{hosted_id} on OpenAiCompatible must be unpriced"
+            );
+            assert_eq!(
+                super::estimate_cost_for_model(
+                    super::ProviderKind::OpenRouter,
+                    hosted_id,
+                    &probe_usage,
+                ),
+                None,
+                "{hosted_id} on OpenRouter must be unpriced"
+            );
+            assert_eq!(
+                super::estimate_cost_for_model(
+                    super::ProviderKind::Ollama,
+                    hosted_id,
+                    &probe_usage,
+                ),
+                Some(0.0),
+                "{hosted_id} on Ollama must be $0.00"
+            );
+            assert_eq!(
+                super::estimate_cost_for_model(
+                    super::ProviderKind::LmStudio,
+                    hosted_id,
+                    &probe_usage,
+                ),
+                Some(0.0),
+                "{hosted_id} on LmStudio must be $0.00"
+            );
+        }
 
         // Cache-write pricing calculation:
         // Opus 4.8: 100k uncached ($5/M = $0.50) + 200k cache-read ($0.50/M = $0.10)

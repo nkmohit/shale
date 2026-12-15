@@ -722,9 +722,45 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
     legacy.usage = Some(legacy_usage);
     store.insert_message(&legacy).unwrap();
 
+    // 5. Hosted open-weight models on cloud providers (OpenRouter / Groq / Cerebras)
+    //    must NOT silently bill $0 as free local models; they count as unpriced_requests.
+    let mut or_llama = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "meta-llama/llama-3.3-70b-instruct",
+        "openrouter llama reply",
+        MessageStatus::Complete,
+    );
+    or_llama.usage = Some(TokenUsage {
+        input_tokens: 25_000,
+        output_tokens: 5_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&or_llama).unwrap();
+
+    let mut groq_llama = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAiCompatible,
+        "llama-3.3-70b-versatile",
+        "groq llama reply",
+        MessageStatus::Complete,
+    );
+    groq_llama.usage = Some(TokenUsage {
+        input_tokens: 30_000,
+        output_tokens: 4_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&groq_llama).unwrap();
+
     let summary = store.compute_cost_summary().unwrap();
-    assert_eq!(summary.total_requests, 4);
-    assert_eq!(summary.unpriced_requests, 1);
+    assert_eq!(summary.total_requests, 6);
+    assert_eq!(summary.unpriced_requests, 3);
     assert_eq!(summary.total_usage.cache_creation_tokens, 400_000);
     // $3.60 (opus 4.7) + $0.50 (gemini-3-flash-preview) = $4.10
     assert!(
@@ -733,13 +769,19 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
         summary.total_cost_usd
     );
 
-    let unpriced_row = summary
-        .by_model
-        .iter()
-        .find(|r| r.model_id == "claude-experimental-unpriced")
-        .expect("unpriced row");
-    assert_eq!(unpriced_row.unpriced_requests, 1);
-    assert!((unpriced_row.cost_usd - 0.0).abs() < 1e-9);
+    for unpriced_model in [
+        "claude-experimental-unpriced",
+        "meta-llama/llama-3.3-70b-instruct",
+        "llama-3.3-70b-versatile",
+    ] {
+        let row = summary
+            .by_model
+            .iter()
+            .find(|r| r.model_id == unpriced_model)
+            .unwrap_or_else(|| panic!("missing row for {unpriced_model}"));
+        assert_eq!(row.unpriced_requests, 1, "model {unpriced_model}");
+        assert!((row.cost_usd - 0.0).abs() < 1e-9, "model {unpriced_model}");
+    }
 
     let local_row = summary
         .by_model
