@@ -459,3 +459,191 @@ async fn adaptive_400_retry_strips_display_and_output_config_before_dropping_thi
     assert!(recorded[2].get("temperature").is_none());
     assert!(recorded[2].get("top_p").is_none());
 }
+
+#[tokio::test]
+async fn claude_4_6_preserves_sampling_when_thinking_off_and_uses_adaptive_when_on() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies.lock().await.push(parsed);
+                ok_thinking_sse()
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-46")),
+    )
+    .expect("build anthropic");
+
+    for model in ["claude-opus-4-6", "claude-sonnet-4-6"] {
+        // Thinking off: temperature and top_p are preserved.
+        let req_off = ChatRequest::new(
+            model,
+            vec![user_msg("hello")],
+            ModelParams {
+                temperature: Some(0.65),
+                top_p: Some(0.9),
+                reasoning_effort: None,
+                ..ModelParams::default()
+            },
+        );
+        let mut stream = provider
+            .stream_chat(req_off, CancellationToken::new())
+            .await
+            .expect("4.6 thinking-off stream succeeds");
+        while let Some(part) = stream.next().await {
+            part.expect("part");
+        }
+
+        // Thinking on: adaptive thinking + output_config.effort, sampling params omitted.
+        let req_on = ChatRequest::new(
+            model,
+            vec![user_msg("think")],
+            ModelParams {
+                temperature: Some(0.65),
+                top_p: Some(0.9),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                ..ModelParams::default()
+            },
+        );
+        let mut stream = provider
+            .stream_chat(req_on, CancellationToken::new())
+            .await
+            .expect("4.6 thinking-on stream succeeds");
+        while let Some(part) = stream.next().await {
+            part.expect("part");
+        }
+    }
+
+    let recorded = bodies.lock().await;
+    assert_eq!(recorded.len(), 4);
+
+    for idx in [0, 2] {
+        assert!(recorded[idx].get("thinking").is_none());
+        assert!(recorded[idx].get("output_config").is_none());
+        let temp = recorded[idx]["temperature"].as_f64().expect("temperature");
+        let top_p = recorded[idx]["top_p"].as_f64().expect("top_p");
+        assert!((temp - 0.65).abs() < 1e-6);
+        assert!((top_p - 0.9).abs() < 1e-6);
+    }
+
+    for idx in [1, 3] {
+        assert_eq!(
+            recorded[idx]["thinking"],
+            json!({ "type": "adaptive", "display": "summarized" })
+        );
+        assert_eq!(
+            recorded[idx]["output_config"],
+            json!({ "effort": "medium" })
+        );
+        assert!(recorded[idx].get("temperature").is_none());
+        assert!(recorded[idx].get("top_p").is_none());
+    }
+}
+
+#[tokio::test]
+async fn unknown_or_proxy_model_preserves_sampling_params_and_falls_back_on_400() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+    let reject_temp = Arc::new(AtomicUsize::new(0));
+    let reject_temp_srv = Arc::clone(&reject_temp);
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_srv);
+            let reject_temp = Arc::clone(&reject_temp_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies.lock().await.push(parsed.clone());
+
+                if parsed["model"] == "future-strict-proxy-model"
+                    && parsed.get("temperature").is_some()
+                    && reject_temp.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"type":"error","error":{"type":"invalid_request_error","message":"temperature is not supported for this model"}}"#,
+                    )
+                        .into_response();
+                }
+
+                ok_thinking_sse()
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-proxy")),
+    )
+    .expect("build anthropic");
+
+    // 1. Custom / non-claude proxy model preserves temperature and top_p, and omits thinking.
+    for model in [
+        "my-custom-proxy-model",
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    ] {
+        let req = ChatRequest::new(
+            model,
+            vec![user_msg("hello proxy")],
+            ModelParams {
+                temperature: Some(0.7),
+                top_p: Some(0.85),
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..ModelParams::default()
+            },
+        );
+        let mut stream = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .expect("proxy stream succeeds");
+        while let Some(part) = stream.next().await {
+            part.expect("part");
+        }
+    }
+
+    // 2. If an unknown future model rejects temperature with HTTP 400, bounded retry strips it.
+    let req_strict = ChatRequest::new(
+        "future-strict-proxy-model",
+        vec![user_msg("hello future")],
+        ModelParams {
+            temperature: Some(0.7),
+            reasoning_effort: None,
+            ..ModelParams::default()
+        },
+    );
+    let mut stream = provider
+        .stream_chat(req_strict, CancellationToken::new())
+        .await
+        .expect("future model succeeds after 400 retry");
+    while let Some(part) = stream.next().await {
+        part.expect("part");
+    }
+
+    let recorded = bodies.lock().await;
+    assert_eq!(recorded.len(), 4);
+
+    for idx in 0..2 {
+        assert!(recorded[idx].get("thinking").is_none());
+        assert!(recorded[idx].get("output_config").is_none());
+        let temp = recorded[idx]["temperature"].as_f64().expect("temperature");
+        let top_p = recorded[idx]["top_p"].as_f64().expect("top_p");
+        assert!((temp - 0.7).abs() < 1e-6);
+        assert!((top_p - 0.85).abs() < 1e-6);
+    }
+
+    // First attempt sent temperature; retry stripped it and succeeded.
+    assert!(recorded[2].get("temperature").is_some());
+    assert!(recorded[3].get("temperature").is_none());
+}

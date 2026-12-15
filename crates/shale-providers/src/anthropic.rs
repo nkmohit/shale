@@ -161,6 +161,8 @@ impl AnthropicProvider {
         {
             match caps.thinking_mode {
                 AnthropicThinkingMode::Adaptive => {
+                    // Preserve explicit `max_tokens` as requested; adaptive thinking shares the
+                    // caller's `max_tokens` budget rather than enforcing a separate `budget_tokens`.
                     let mut thinking = Map::new();
                     thinking.insert("type".into(), Value::String("adaptive".into()));
                     if opts.allow_thinking_display {
@@ -567,6 +569,10 @@ impl LlmProvider for AnthropicProvider {
                     status: 400,
                     ref message,
                 }) => {
+                    // Best-effort matching on Anthropic's 400 error text (exact wording may
+                    // change across API revisions). The loop is strictly bounded because each
+                    // branch monotonically disables one RequestOptions flag and stops when no
+                    // flag changes.
                     let lower = message.to_ascii_lowercase();
                     let mut changed = false;
                     if sent_display && opts.allow_thinking_display && lower.contains("display") {
