@@ -3,9 +3,9 @@
 //! Credentials are sent exclusively via the sensitive `x-goog-api-key` header —
 //! never as a `?key=` query parameter.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -56,7 +56,6 @@ pub struct GeminiProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
-    discovered_max_output: RwLock<HashMap<String, u32>>,
 }
 
 impl fmt::Debug for GeminiProvider {
@@ -119,7 +118,6 @@ impl GeminiProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            discovered_max_output: RwLock::new(HashMap::new()),
         })
     }
 
@@ -128,35 +126,6 @@ impl GeminiProvider {
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
-    }
-
-    /// Returns the discovered output token limit cached from `/models` for `model`, if any.
-    #[must_use]
-    pub fn discovered_max_output(&self, model: &str) -> Option<u32> {
-        let cache = self
-            .discovered_max_output
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let trimmed = model.trim().trim_start_matches("models/");
-        cache
-            .get(trimmed)
-            .copied()
-            .or_else(|| cache.get(&bare_model(trimmed)).copied())
-    }
-
-    fn record_discovered_models(&self, models: &[ModelInfo]) {
-        if models.is_empty() {
-            return;
-        }
-        let mut cache = self
-            .discovered_max_output
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for model in models {
-            if model.max_output_tokens > 0 {
-                cache.insert(model.id.clone(), model.max_output_tokens);
-            }
-        }
     }
 
     fn label(&self) -> &'static str {
@@ -931,7 +900,6 @@ impl LlmProvider for GeminiProvider {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(error = %e, "gemini model list failed; using fallback catalog");
-                    self.record_discovered_models(&models);
                     return Ok(if models.is_empty() {
                         gemini_fallback_catalog()
                     } else {
@@ -960,8 +928,6 @@ impl LlmProvider for GeminiProvider {
                 _ => break,
             }
         }
-
-        self.record_discovered_models(&models);
 
         if models.is_empty() {
             Ok(gemini_fallback_catalog())

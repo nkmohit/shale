@@ -115,6 +115,11 @@ pub struct ChatRequest {
     /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
     /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
     pub replay_state: HashMap<String, Value>,
+    /// Optional discovered per-model output token ceiling from model discovery
+    /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit
+    /// `max_tokens` field on every wire request (such as Anthropic) prefer this
+    /// over hardcoded family heuristics when `params.max_tokens` is unset.
+    pub discovered_max_output_tokens: Option<u32>,
 }
 
 impl ChatRequest {
@@ -128,6 +133,7 @@ impl ChatRequest {
             tools: Vec::new(),
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
+            discovered_max_output_tokens: None,
         }
     }
 
@@ -143,6 +149,17 @@ impl ChatRequest {
     #[must_use]
     pub fn with_replay_state(mut self, state: HashMap<String, Value>) -> Self {
         self.replay_state = state;
+        self
+    }
+
+    /// Attaches a discovered per-model output token limit from model discovery.
+    /// Zero values are treated as unknown (`None`).
+    #[must_use]
+    pub const fn with_discovered_max_output_tokens(mut self, limit: Option<u32>) -> Self {
+        self.discovered_max_output_tokens = match limit {
+            Some(n) if n > 0 => Some(n),
+            _ => None,
+        };
         self
     }
 

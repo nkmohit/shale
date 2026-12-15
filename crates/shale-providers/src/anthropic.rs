@@ -149,9 +149,11 @@ impl AnthropicProvider {
         }
     }
 
-    fn effective_max_output(&self, model: &str) -> u32 {
-        self.discovered_max_output(model)
-            .unwrap_or_else(|| anthropic_max_output(model))
+    fn effective_max_output(&self, req: &ChatRequest) -> u32 {
+        req.discovered_max_output_tokens
+            .filter(|&n| n > 0)
+            .or_else(|| self.discovered_max_output(&req.model))
+            .unwrap_or_else(|| anthropic_max_output(&req.model))
     }
 
     fn label(&self) -> &'static str {
@@ -182,7 +184,7 @@ impl AnthropicProvider {
         opts: RequestOptions,
     ) -> Result<BuiltRequestBody, ProviderError> {
         let caps = anthropic_capabilities(&req.model);
-        let model_max = self.effective_max_output(&req.model);
+        let model_max = self.effective_max_output(req);
         let mut max_tokens = req
             .params
             .max_tokens
@@ -345,6 +347,26 @@ impl Default for RequestOptions {
     }
 }
 
+/// Parses Anthropic's reported per-model output token ceiling from HTTP 400
+/// messages such as:
+/// `max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for <model>`.
+fn parse_anthropic_max_tokens_limit(lower: &str) -> Option<u32> {
+    let idx = lower.find("max_tokens")?;
+    let after_key = &lower[idx + "max_tokens".len()..];
+    let (prefix, after_gt) = after_key.split_once('>')?;
+    // Guard against matching an unrelated `>` far away in the message.
+    if prefix.len() > 64 {
+        return None;
+    }
+    let digits: String = after_gt
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let parsed = digits.parse::<u32>().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
 /// Monotonically steps down an automatic default `max_tokens` when an upstream
 /// Anthropic-compatible server rejects a generous default with HTTP 400.
 const fn step_down_default_max_tokens(current: u32) -> Option<u32> {
@@ -354,6 +376,24 @@ const fn step_down_default_max_tokens(current: u32) -> Option<u32> {
         Some(8_192)
     } else if current > 4_096 {
         Some(4_096)
+    } else {
+        None
+    }
+}
+
+/// Chooses the next strictly smaller `max_tokens` to retry with after HTTP 400.
+/// Prefers the exact ceiling reported by Anthropic (`max_tokens: N > LIMIT`)
+/// whenever it is strictly below `current`, and falls back to the fixed ladder
+/// (`16,384 -> 8,192 -> 4,096`) for proxies that omit a numeric limit when
+/// `allow_blind_ladder` is `true`.
+fn next_step_down_max_tokens(current: u32, lower: &str, allow_blind_ladder: bool) -> Option<u32> {
+    if let Some(reported) = parse_anthropic_max_tokens_limit(lower)
+        && reported < current
+    {
+        return Some(reported);
+    }
+    if allow_blind_ladder {
+        step_down_default_max_tokens(current)
     } else {
         None
     }
@@ -758,6 +798,7 @@ impl LlmProvider for AnthropicProvider {
                         opts.allow_thinking_blocks = false;
                         changed = true;
                     }
+                    let thinking_changed = changed;
                     let mentions_temp = lower.contains("temperature");
                     let mentions_top_p = lower.contains("top_p");
                     if mentions_temp && mentions_top_p && sent_temp && sent_top_p {
@@ -776,15 +817,15 @@ impl LlmProvider for AnthropicProvider {
                             changed = true;
                         }
                     }
-                    if !changed
-                        && req.params.max_tokens.is_none()
+                    if req.params.max_tokens.is_none()
                         && lower.contains("max_tokens")
                         && let Some(cur) = built
                             .body
                             .get("max_tokens")
                             .and_then(Value::as_u64)
                             .and_then(|v| u32::try_from(v).ok())
-                        && let Some(next) = step_down_default_max_tokens(cur)
+                        && let Some(next) =
+                            next_step_down_max_tokens(cur, &lower, !thinking_changed)
                     {
                         opts.max_tokens_override = Some(next);
                         changed = true;

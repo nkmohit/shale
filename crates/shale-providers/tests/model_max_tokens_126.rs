@@ -384,9 +384,22 @@ async fn openai_and_openrouter_discover_and_respect_output_limits() {
     let gpt6 = models.iter().find(|m| m.id == "gpt-6.2-sol").expect("gpt6");
     assert_eq!(gpt6.max_output_tokens, 160_000);
     assert_eq!(gpt6.context_window, 1_200_000);
-    assert_eq!(provider.discovered_max_output("gpt-6.2-sol"), Some(160_000));
-    assert_eq!(provider.discovered_max_output("gpt-5"), Some(128_000));
-    assert_eq!(provider.discovered_max_output("o3"), Some(100_000));
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "gpt-5")
+            .expect("gpt-5")
+            .max_output_tokens,
+        128_000
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "o3")
+            .expect("o3")
+            .max_output_tokens,
+        100_000
+    );
 
     // When max_tokens is None, OpenAI omits max_completion_tokens so the server uses full capacity.
     let mut stream = provider
@@ -486,10 +499,6 @@ async fn openai_and_openrouter_discover_and_respect_output_limits() {
             .max_output_tokens,
         65_536
     );
-    assert_eq!(
-        or_provider.discovered_max_output("anthropic/claude-fable-5-2"),
-        Some(128_000)
-    );
 }
 
 #[tokio::test]
@@ -569,16 +578,6 @@ async fn gemini_discovers_output_limits_and_omits_default_cap() {
         .expect("gemini-2.0-flash");
     assert_eq!(g2.max_output_tokens, 8_192);
 
-    assert_eq!(
-        provider.discovered_max_output("gemini-4-carbon"),
-        Some(131_072)
-    );
-    assert_eq!(
-        provider.discovered_max_output("models/gemini-4-carbon"),
-        Some(131_072)
-    );
-    assert_eq!(provider.discovered_max_output("gemini-3-pro"), Some(65_536));
-
     // When max_tokens is None, Gemini omits maxOutputTokens so the server uses full capacity.
     let mut stream = provider
         .stream_chat(
@@ -625,4 +624,203 @@ async fn gemini_discovers_output_limits_and_omits_default_cap() {
         recorded[1]["generationConfig"]["maxOutputTokens"].as_u64(),
         Some(32_768)
     );
+}
+
+#[tokio::test]
+async fn anthropic_chat_request_discovered_max_output_applies_on_fresh_provider_instance() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies.lock().await.push(parsed);
+                ok_anthropic_sse()
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = format!("{base}/v1");
+    // Fresh provider instance that has NEVER called list_models().
+    let provider =
+        AnthropicProvider::new(&cfg, Some(SecretKey::new("sk-ant-fresh"))).expect("build");
+
+    let cases: &[(&str, Option<u32>, Option<u32>, u64)] = &[
+        // Request-carried discovered limit drives default max_tokens.
+        ("claude-custom-preview", Some(96_000), None, 96_000),
+        // Zero is treated as unknown and falls back to family metadata.
+        ("claude-opus-5-5", Some(0), None, 128_000),
+        // Explicit user max_tokens always wins over discovered limit.
+        ("claude-custom-preview", Some(96_000), Some(8_192), 8_192),
+    ];
+
+    for &(model, discovered, explicit, expected) in cases {
+        let req = ChatRequest::new(
+            model,
+            vec![user_msg("hello")],
+            ModelParams {
+                max_tokens: explicit,
+                ..ModelParams::default()
+            },
+        )
+        .with_discovered_max_output_tokens(discovered);
+        let mut stream = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .expect("stream succeeds");
+        while let Some(part) = stream.next().await {
+            part.expect("part");
+        }
+        let recorded = bodies.lock().await;
+        let last = recorded.last().expect("recorded");
+        assert_eq!(last["max_tokens"].as_u64(), Some(expected), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn anthropic_400_parses_reported_max_tokens_limit_and_combines_with_sampling_drop() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies.lock().await.push(parsed.clone());
+                let model = parsed["model"].as_str().unwrap_or("");
+                let max_tokens = parsed["max_tokens"].as_u64().unwrap_or(0);
+                let has_temp = parsed.get("temperature").is_some();
+
+                match model {
+                    "claude-opus-5-5" => {
+                        if has_temp && max_tokens > 64_000 {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"type":"error","error":{"type":"invalid_request_error","message":"temperature is not supported for this model; max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for claude-opus-5-5"}}"#,
+                            )
+                                .into_response();
+                        }
+                        if max_tokens > 64_000 {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for claude-opus-5-5"}}"#,
+                            )
+                                .into_response();
+                        }
+                    }
+                    "claude-custom-32k" => {
+                        if has_temp && max_tokens > 32_000 {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"type":"error","error":{"type":"invalid_request_error","message":"temperature is not supported for this model; max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-custom-32k"}}"#,
+                            )
+                                .into_response();
+                        }
+                        if max_tokens > 32_000 {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-custom-32k"}}"#,
+                            )
+                                .into_response();
+                        }
+                    }
+                    _ => {}
+                }
+                ok_anthropic_sse()
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = format!("{base}/v1");
+    let provider =
+        AnthropicProvider::new(&cfg, Some(SecretKey::new("sk-ant-hint"))).expect("build");
+
+    // Case 1: 128K default rejected with "> 64000" -> lands directly on 64,000 (not 16,384).
+    let mut stream = provider
+        .stream_chat(
+            ChatRequest::new(
+                "claude-opus-5-5",
+                vec![user_msg("hi")],
+                ModelParams {
+                    temperature: None,
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reported 64k clamp succeeds");
+    while let Some(part) = stream.next().await {
+        part.expect("part");
+    }
+    {
+        let recorded = bodies.lock().await;
+        let attempted: Vec<u64> = recorded
+            .iter()
+            .filter_map(|b| b["max_tokens"].as_u64())
+            .collect();
+        assert_eq!(attempted, vec![128_000, 64_000]);
+    }
+    bodies.lock().await.clear();
+
+    // Case 2: Unknown model (64K default) rejected with "> 32000" -> lands directly on 32,000.
+    let mut stream = provider
+        .stream_chat(
+            ChatRequest::new(
+                "claude-custom-32k",
+                vec![user_msg("hi")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reported 32k clamp succeeds");
+    while let Some(part) = stream.next().await {
+        part.expect("part");
+    }
+    {
+        let recorded = bodies.lock().await;
+        let attempted: Vec<u64> = recorded
+            .iter()
+            .filter_map(|b| b["max_tokens"].as_u64())
+            .collect();
+        assert_eq!(attempted, vec![64_000, 32_000]);
+    }
+    bodies.lock().await.clear();
+
+    // Case 3: Combined temperature + max_tokens 400 resolves in a single retry.
+    let mut stream = provider
+        .stream_chat(
+            ChatRequest::new(
+                "claude-custom-32k",
+                vec![user_msg("hi")],
+                ModelParams {
+                    temperature: Some(0.7),
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("combined drop + clamp succeeds");
+    while let Some(part) = stream.next().await {
+        part.expect("part");
+    }
+    {
+        let recorded = bodies.lock().await;
+        assert_eq!(recorded.len(), 2, "must resolve in a single retry");
+        assert_eq!(recorded[0]["max_tokens"].as_u64(), Some(64_000));
+        assert!(recorded[0].get("temperature").is_some());
+        assert_eq!(recorded[1]["max_tokens"].as_u64(), Some(32_000));
+        assert!(recorded[1].get("temperature").is_none());
+    }
 }

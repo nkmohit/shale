@@ -1147,6 +1147,42 @@ impl EngineState {
         })
     }
 
+    fn cached_max_output_tokens(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<u32> {
+        let find_limit = |models: &[ModelInfo]| -> Option<u32> {
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.max_output_tokens)
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+                    models
+                        .iter()
+                        .find(|m| m.id == bare)
+                        .map(|m| m.max_output_tokens)
+                        .filter(|&n| n > 0)
+                })
+        };
+        if let Some(pid) = provider_id
+            && let Some(limit) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_limit(map.get(&pid)?))
+        {
+            return Some(limit);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_limit(map.get(&provider)?))
+    }
+
     async fn emit_conversations_loaded(self: &Arc<Self>) -> Option<ConversationId> {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
@@ -3199,7 +3235,12 @@ fn spawn_assistant_stream(
             let tools = state.mcp.tools();
             let chat_req = ChatRequest::new(model_id.clone(), history.clone(), params.clone())
                 .with_tools(tools)
-                .with_replay_state(replay_state.clone());
+                .with_replay_state(replay_state.clone())
+                .with_discovered_max_output_tokens(state.cached_max_output_tokens(
+                    effective_provider_id,
+                    provider_kind,
+                    &model_id,
+                ));
 
             let round_started = Instant::now();
             let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
@@ -4302,7 +4343,12 @@ async fn run_arena_column(
 
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
-    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params);
+    let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
+        .with_discovered_max_output_tokens(state.cached_max_output_tokens(
+            Some(resolved_cfg.id),
+            target.provider_kind,
+            &target.model_id,
+        ));
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(req, cancel.clone()).await {

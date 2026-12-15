@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,8 +26,8 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -48,7 +48,6 @@ pub struct OpenAiProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
-    discovered_max_output: RwLock<HashMap<String, u32>>,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -138,7 +137,6 @@ impl OpenAiProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            discovered_max_output: RwLock::new(HashMap::new()),
         })
     }
 
@@ -147,34 +145,6 @@ impl OpenAiProvider {
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
         self
-    }
-
-    /// Returns the discovered output token limit cached from model discovery for `model`, if any.
-    #[must_use]
-    pub fn discovered_max_output(&self, model: &str) -> Option<u32> {
-        let cache = self
-            .discovered_max_output
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache
-            .get(model)
-            .copied()
-            .or_else(|| cache.get(&bare_model(model)).copied())
-    }
-
-    fn record_discovered_models(&self, models: &[ModelInfo]) {
-        if models.is_empty() {
-            return;
-        }
-        let mut cache = self
-            .discovered_max_output
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for model in models {
-            if model.max_output_tokens > 0 {
-                cache.insert(model.id.clone(), model.max_output_tokens);
-            }
-        }
     }
 
     fn label(&self) -> &'static str {
@@ -457,9 +427,7 @@ impl LlmProvider for OpenAiProvider {
             )
             .await
             {
-                let models = parse_ollama_tags(&json);
-                self.record_discovered_models(&models);
-                return Ok(models);
+                return Ok(parse_ollama_tags(&json));
             }
         }
 
@@ -472,7 +440,6 @@ impl LlmProvider for OpenAiProvider {
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
             _ => parse_compat_models(self.kind, &json),
         };
-        self.record_discovered_models(&models);
         Ok(models)
     }
 
