@@ -561,6 +561,7 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
                             output_tokens: 240,
                             reasoning_tokens: 0,
                             cached_tokens: 0,
+                            cache_creation_tokens: 0,
                         }),
                         latency: Some(ResponseLatency::from_metrics(
                             140 + (col_idx as u64) * 30,

@@ -1319,6 +1319,7 @@ impl SseDecoder for GeminiSseDecoder {
                 output_tokens: candidates.saturating_add(reasoning),
                 reasoning_tokens: reasoning,
                 cached_tokens: usage.cached_content_token_count.unwrap_or(0),
+                cache_creation_tokens: 0,
             });
         }
 

@@ -913,6 +913,7 @@ impl SseDecoder for OpenAiSseDecoder {
                     .and_then(|d| d.reasoning_tokens)
                     .unwrap_or(0),
                 cached_tokens,
+                cache_creation_tokens: 0,
             });
         }
 
@@ -1085,10 +1086,12 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
     let input = parse_per_million("prompt")?;
     let output = parse_per_million("completion")?;
     let cached = parse_per_million("input_cache_read");
+    let cache_write = parse_per_million("input_cache_write");
     Some(ModelPricing {
         input_per_million_usd: input,
         output_per_million_usd: output,
         cached_input_per_million_usd: cached,
+        cache_write_input_per_million_usd: cache_write,
     })
 }
 

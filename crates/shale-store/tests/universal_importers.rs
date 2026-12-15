@@ -332,6 +332,7 @@ fn sample_shale_tree_and_json() -> (ConversationTree, String) {
         output_tokens: 80,
         reasoning_tokens: 30,
         cached_tokens: 40,
+        cache_creation_tokens: 0,
     });
     a2.tool_calls.push(ToolCallRecord::pending(
         "fs",
@@ -1394,6 +1395,7 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
         output_tokens: 0,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     });
     a1.latency = Some(shale_core::ResponseLatency::from_metrics(140, 1_800, 110));
     tree.insert_message(a1).unwrap();

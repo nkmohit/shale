@@ -268,6 +268,8 @@ pub struct TokenUsage {
     pub reasoning_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
 }
 
 impl TokenUsage {
@@ -287,6 +289,9 @@ impl Add for TokenUsage {
             output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
             reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
             cached_tokens: self.cached_tokens.saturating_add(rhs.cached_tokens),
+            cache_creation_tokens: self
+                .cache_creation_tokens
+                .saturating_add(rhs.cache_creation_tokens),
         }
     }
 }
@@ -304,16 +309,19 @@ pub struct ModelPricing {
     pub output_per_million_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_per_million_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_per_million_usd: Option<f64>,
 }
 
 impl ModelPricing {
-    /// Constructs standard input/output pricing without a distinct cached rate.
+    /// Constructs standard input/output pricing without distinct cache rates.
     #[must_use]
     pub const fn new(input_per_million_usd: f64, output_per_million_usd: f64) -> Self {
         Self {
             input_per_million_usd,
             output_per_million_usd,
             cached_input_per_million_usd: None,
+            cache_write_input_per_million_usd: None,
         }
     }
 
@@ -328,6 +336,23 @@ impl ModelPricing {
             input_per_million_usd,
             output_per_million_usd,
             cached_input_per_million_usd: Some(cached_input_per_million_usd),
+            cache_write_input_per_million_usd: None,
+        }
+    }
+
+    /// Constructs pricing including both cached-read and cache-write input token rates.
+    #[must_use]
+    pub const fn with_cache_rates(
+        input_per_million_usd: f64,
+        output_per_million_usd: f64,
+        cached_input_per_million_usd: f64,
+        cache_write_input_per_million_usd: f64,
+    ) -> Self {
+        Self {
+            input_per_million_usd,
+            output_per_million_usd,
+            cached_input_per_million_usd: Some(cached_input_per_million_usd),
+            cache_write_input_per_million_usd: Some(cache_write_input_per_million_usd),
         }
     }
 
@@ -339,21 +364,36 @@ impl ModelPricing {
 
     /// Estimates the USD cost of the given [`TokenUsage`].
     ///
-    /// When `cached_input_per_million_usd` is configured, `cached_tokens` (clamped
-    /// to `input_tokens`) are billed at the cached rate while the remainder are
-    /// billed at `input_per_million_usd`. `output_tokens` represent total billed
-    /// output tokens (including reasoning tokens where billed as output).
+    /// `input_tokens` represents total input tokens inclusive of cached reads
+    /// (`cached_tokens`) and cache writes (`cache_creation_tokens`). When
+    /// `cached_input_per_million_usd` is configured, `cached_tokens` (clamped
+    /// to `input_tokens`) are billed at the cached-read rate. When
+    /// `cache_write_input_per_million_usd` is configured, `cache_creation_tokens`
+    /// (clamped to the remaining input tokens) are billed at the cache-write rate.
+    /// Any remaining input tokens are billed at `input_per_million_usd`.
+    /// `output_tokens` represent total billed output tokens (including reasoning
+    /// tokens where billed as output).
     #[must_use]
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
-        let input_cost = match self.cached_input_per_million_usd {
+        let mut remaining = usage.input_tokens;
+        let cached_cost = match self.cached_input_per_million_usd {
             Some(cached_rate) if usage.cached_tokens > 0 => {
-                let cached = usage.cached_tokens.min(usage.input_tokens);
-                let uncached = usage.input_tokens.saturating_sub(cached);
-                (uncached as f64 * self.input_per_million_usd + cached as f64 * cached_rate)
-                    / 1_000_000.0
+                let cached = usage.cached_tokens.min(remaining);
+                remaining = remaining.saturating_sub(cached);
+                cached as f64 * cached_rate
             }
-            _ => (usage.input_tokens as f64 * self.input_per_million_usd) / 1_000_000.0,
+            _ => 0.0,
         };
+        let cache_write_cost = match self.cache_write_input_per_million_usd {
+            Some(write_rate) if usage.cache_creation_tokens > 0 => {
+                let written = usage.cache_creation_tokens.min(remaining);
+                remaining = remaining.saturating_sub(written);
+                written as f64 * write_rate
+            }
+            _ => 0.0,
+        };
+        let uncached_cost = remaining as f64 * self.input_per_million_usd;
+        let input_cost = (uncached_cost + cached_cost + cache_write_cost) / 1_000_000.0;
         let output_cost = (usage.output_tokens as f64 * self.output_per_million_usd) / 1_000_000.0;
         input_cost + output_cost
     }
@@ -461,6 +501,8 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("gpt-6.2-sol", ModelPricing::with_cached(2.00, 10.00, 0.10)),
         ("gpt-6.1-terra", ModelPricing::with_cached(1.00, 5.00, 0.05)),
         ("gpt-6-luna", ModelPricing::with_cached(0.10, 0.50, 0.01)),
+        ("gpt-5.2-pro", ModelPricing::new(21.00, 168.00)),
+        ("gpt-5-pro", ModelPricing::new(15.00, 120.00)),
         ("gpt-5-mini", ModelPricing::with_cached(0.25, 2.00, 0.025)),
         ("gpt-5-nano", ModelPricing::with_cached(0.05, 0.40, 0.005)),
         ("gpt-5", ModelPricing::with_cached(1.25, 10.00, 0.125)),
@@ -478,111 +520,172 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("o1", ModelPricing::with_cached(15.00, 60.00, 7.50)),
         // Anthropic (specific minor versions before family prefixes).
         // December 2026 Claude API ids are dateless; OpenRouter uses dots (`claude-opus-5.5`).
-        // Cache-hit rates are the published standard rates. Haiku 5.5 uses the
-        // <=100k-prompt rate; longer prompts are higher on Anthropic's price page.
+        // Cache-hit rates are the published standard rates; 5-minute ephemeral cache writes
+        // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; longer
+        // prompts are higher on Anthropic's price page.
         (
             "claude-fable-5-2",
-            ModelPricing::with_cached(8.00, 40.00, 0.20),
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
         ),
         (
             "claude-fable-5.2",
-            ModelPricing::with_cached(8.00, 40.00, 0.20),
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
+        ),
+        (
+            "claude-fable",
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
         ),
         (
             "claude-opus-5-5",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
         ),
         (
             "claude-opus-5.5",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
+        ),
+        (
+            "claude-opus-5",
+            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
         ),
         (
             "claude-sonnet-5-5",
-            ModelPricing::with_cached(2.00, 10.00, 0.10),
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
         ),
         (
             "claude-sonnet-5.5",
-            ModelPricing::with_cached(2.00, 10.00, 0.10),
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
+        ),
+        (
+            "claude-sonnet-5",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
         ),
         (
             "claude-haiku-5-5",
-            ModelPricing::with_cached(0.10, 0.50, 0.01),
+            ModelPricing::with_cache_rates(0.10, 0.50, 0.01, 0.125),
         ),
         (
             "claude-haiku-5.5",
-            ModelPricing::with_cached(0.10, 0.50, 0.01),
+            ModelPricing::with_cache_rates(0.10, 0.50, 0.01, 0.125),
+        ),
+        (
+            "claude-haiku-5",
+            ModelPricing::with_cache_rates(0.10, 0.50, 0.01, 0.125),
+        ),
+        (
+            "claude-opus-4-8",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-opus-4.8",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-opus-4-7",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-opus-4.7",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-opus-4-6",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-opus-4.6",
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
         ),
         (
             "claude-opus-4-5",
-            ModelPricing::with_cached(5.00, 25.00, 0.50),
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
         ),
         (
             "claude-opus-4.5",
-            ModelPricing::with_cached(5.00, 25.00, 0.50),
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
         ),
         (
             "claude-opus-4-1",
-            ModelPricing::with_cached(15.00, 75.00, 1.50),
+            ModelPricing::with_cache_rates(15.00, 75.00, 1.50, 18.75),
         ),
         (
             "claude-opus-4.1",
-            ModelPricing::with_cached(15.00, 75.00, 1.50),
+            ModelPricing::with_cache_rates(15.00, 75.00, 1.50, 18.75),
         ),
         (
             "claude-opus-4",
-            ModelPricing::with_cached(15.00, 75.00, 1.50),
+            ModelPricing::with_cache_rates(15.00, 75.00, 1.50, 18.75),
+        ),
+        (
+            "claude-sonnet-4-6",
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
+        ),
+        (
+            "claude-sonnet-4.6",
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-sonnet-4-5",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-sonnet-4.5",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-sonnet-4",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
+        ),
+        (
+            "claude-haiku-4-6",
+            ModelPricing::with_cache_rates(1.00, 5.00, 0.10, 1.25),
+        ),
+        (
+            "claude-haiku-4.6",
+            ModelPricing::with_cache_rates(1.00, 5.00, 0.10, 1.25),
         ),
         (
             "claude-haiku-4-5",
-            ModelPricing::with_cached(1.00, 5.00, 0.10),
+            ModelPricing::with_cache_rates(1.00, 5.00, 0.10, 1.25),
         ),
         (
             "claude-haiku-4.5",
-            ModelPricing::with_cached(1.00, 5.00, 0.10),
+            ModelPricing::with_cache_rates(1.00, 5.00, 0.10, 1.25),
         ),
         (
             "claude-haiku-4",
-            ModelPricing::with_cached(0.80, 4.00, 0.08),
+            ModelPricing::with_cache_rates(0.80, 4.00, 0.08, 1.00),
         ),
         (
             "claude-3-7-sonnet",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-3.7-sonnet",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-3-5-sonnet",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-3.5-sonnet",
-            ModelPricing::with_cached(3.00, 15.00, 0.30),
+            ModelPricing::with_cache_rates(3.00, 15.00, 0.30, 3.75),
         ),
         (
             "claude-3-5-haiku",
-            ModelPricing::with_cached(0.80, 4.00, 0.08),
+            ModelPricing::with_cache_rates(0.80, 4.00, 0.08, 1.00),
         ),
         (
             "claude-3.5-haiku",
-            ModelPricing::with_cached(0.80, 4.00, 0.08),
+            ModelPricing::with_cache_rates(0.80, 4.00, 0.08, 1.00),
         ),
         // Google Gemini (December 2026 paid standard rates, implicit cache).
         (
             "gemini-4-carbon",
+            ModelPricing::with_cached(4.00, 20.00, 0.20),
+        ),
+        (
+            "gemini-4-argon",
             ModelPricing::with_cached(4.00, 20.00, 0.20),
         ),
         (
@@ -592,6 +695,39 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         (
             "gemini-4-hydrogen",
             ModelPricing::with_cached(1.50, 7.50, 0.075),
+        ),
+        (
+            "gemini-3.8-flash",
+            ModelPricing::with_cached(0.75, 3.75, 0.075),
+        ),
+        (
+            "gemini-3.6-flash",
+            ModelPricing::with_cached(0.75, 3.75, 0.075),
+        ),
+        (
+            "gemini-3.5-flash-lite",
+            ModelPricing::with_cached(0.30, 2.50, 0.03),
+        ),
+        (
+            "gemini-3.5-flash",
+            ModelPricing::with_cached(1.50, 9.00, 0.15),
+        ),
+        (
+            "gemini-3.1-pro",
+            ModelPricing::with_cached(2.00, 12.00, 0.20),
+        ),
+        (
+            "gemini-3.1-flash-lite",
+            ModelPricing::with_cached(0.25, 1.50, 0.025),
+        ),
+        ("gemini-3-pro", ModelPricing::with_cached(2.00, 12.00, 0.20)),
+        (
+            "gemini-3-flash-lite",
+            ModelPricing::with_cached(0.25, 1.50, 0.025),
+        ),
+        (
+            "gemini-3-flash",
+            ModelPricing::with_cached(0.50, 3.00, 0.05),
         ),
         (
             "gemini-2.5-pro",
@@ -953,5 +1089,170 @@ mod catalog_tests {
                 .abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
+        use super::{ModelPricing, TokenUsage};
+
+        // Opus 4.6, 4.7, 4.8 must resolve to $5/$25 ($0.50 cache-read, $6.25 cache-write),
+        // NOT fall through to Opus 4's $15/$75 rate.
+        for id in [
+            "claude-opus-4-6",
+            "claude-opus-4.6",
+            "claude-opus-4-7",
+            "claude-opus-4.7",
+            "claude-opus-4-8",
+            "claude-opus-4.8",
+            "anthropic/claude-opus-4.8",
+            "claude-opus-4-6-20260115",
+        ] {
+            let p = default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
+            assert!(
+                (p.input_per_million_usd - 5.0).abs() < 1e-9,
+                "{id}: input={}",
+                p.input_per_million_usd
+            );
+            assert!(
+                (p.output_per_million_usd - 25.0).abs() < 1e-9,
+                "{id}: output={}",
+                p.output_per_million_usd
+            );
+            assert!(
+                (p.cached_input_per_million_usd.expect("cached rate") - 0.50).abs() < 1e-9,
+                "{id}"
+            );
+            assert!(
+                (p.cache_write_input_per_million_usd
+                    .expect("cache write rate")
+                    - 6.25)
+                    .abs()
+                    < 1e-9,
+                "{id}"
+            );
+        }
+
+        // Opus 4.0 and 4.1 retain $15/$75 with $1.50 cache-read and $18.75 cache-write.
+        for id in [
+            "claude-opus-4",
+            "claude-opus-4-20250514",
+            "claude-opus-4-1",
+            "claude-opus-4.1",
+        ] {
+            let p = default_model_pricing(id).expect("opus 4/4.1");
+            assert!((p.input_per_million_usd - 15.0).abs() < 1e-9, "{id}");
+            assert!((p.output_per_million_usd - 75.0).abs() < 1e-9, "{id}");
+            assert!(
+                (p.cache_write_input_per_million_usd.expect("write") - 18.75).abs() < 1e-9,
+                "{id}"
+            );
+        }
+
+        // Claude 5.x & Fable families (both exact and family prefixes) with 1.25x cache write.
+        for (id, inp, out, read, write) in [
+            ("claude-opus-5-5", 4.00, 20.00, 0.20, 5.00),
+            ("claude-opus-5.5", 4.00, 20.00, 0.20, 5.00),
+            ("claude-opus-5-0", 4.00, 20.00, 0.20, 5.00),
+            ("claude-sonnet-5-5", 2.00, 10.00, 0.10, 2.50),
+            ("claude-sonnet-5", 2.00, 10.00, 0.10, 2.50),
+            ("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125),
+            ("claude-haiku-5", 0.10, 0.50, 0.01, 0.125),
+            ("claude-fable-5-2", 8.00, 40.00, 0.20, 10.00),
+            ("claude-fable-5.2", 8.00, 40.00, 0.20, 10.00),
+            ("claude-fable-5", 8.00, 40.00, 0.20, 10.00),
+        ] {
+            let p = default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
+            assert!((p.input_per_million_usd - inp).abs() < 1e-9, "{id}");
+            assert!((p.output_per_million_usd - out).abs() < 1e-9, "{id}");
+            assert!(
+                (p.cached_input_per_million_usd.expect("read") - read).abs() < 1e-9,
+                "{id}"
+            );
+            assert!(
+                (p.cache_write_input_per_million_usd.expect("write") - write).abs() < 1e-9,
+                "{id}"
+            );
+        }
+
+        // Gemini 3 family models must resolve to accurate rates (not None/$0).
+        for (id, inp, out, read) in [
+            ("gemini-3-pro", 2.00, 12.00, 0.20),
+            ("gemini-3-pro-preview", 2.00, 12.00, 0.20),
+            ("gemini-3.1-pro", 2.00, 12.00, 0.20),
+            ("gemini-3-flash", 0.50, 3.00, 0.05),
+            ("gemini-3-flash-preview", 0.50, 3.00, 0.05),
+            ("gemini-3-flash-lite", 0.25, 1.50, 0.025),
+            ("gemini-3.1-flash-lite", 0.25, 1.50, 0.025),
+            ("gemini-3.5-flash", 1.50, 9.00, 0.15),
+            ("gemini-3.5-flash-lite", 0.30, 2.50, 0.03),
+            ("gemini-3.6-flash", 0.75, 3.75, 0.075),
+            ("gemini-3.8-flash", 0.75, 3.75, 0.075),
+            ("google/gemini-3-pro-preview", 2.00, 12.00, 0.20),
+        ] {
+            let p = default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
+            assert!((p.input_per_million_usd - inp).abs() < 1e-9, "{id}");
+            assert!((p.output_per_million_usd - out).abs() < 1e-9, "{id}");
+            assert!(
+                (p.cached_input_per_million_usd.expect("read") - read).abs() < 1e-9,
+                "{id}"
+            );
+        }
+
+        // gpt-5-pro and gpt-5.2-pro must not be swallowed by gpt-5 ($1.25/$10).
+        let gpt5_pro = default_model_pricing("gpt-5-pro").expect("gpt-5-pro");
+        assert!((gpt5_pro.input_per_million_usd - 15.0).abs() < 1e-9);
+        assert!((gpt5_pro.output_per_million_usd - 120.0).abs() < 1e-9);
+        assert_eq!(
+            default_model_pricing("gpt-5-pro-2025-10-06"),
+            Some(gpt5_pro)
+        );
+        let gpt52_pro = default_model_pricing("gpt-5.2-pro").expect("gpt-5.2-pro");
+        assert!((gpt52_pro.input_per_million_usd - 21.0).abs() < 1e-9);
+        assert!((gpt52_pro.output_per_million_usd - 168.0).abs() < 1e-9);
+
+        // Cache-write pricing calculation:
+        // Opus 4.8: 100k uncached ($5/M = $0.50) + 200k cache-read ($0.50/M = $0.10)
+        //         + 400k cache-write ($6.25/M = $2.50) + 50k output ($25/M = $1.25) = $4.35.
+        let opus48 = default_model_pricing("claude-opus-4-8").expect("opus 4.8");
+        let usage = TokenUsage {
+            input_tokens: 700_000,
+            output_tokens: 50_000,
+            reasoning_tokens: 0,
+            cached_tokens: 200_000,
+            cache_creation_tokens: 400_000,
+        };
+        let cost = opus48.estimate_cost_usd(&usage);
+        assert!((cost - 4.35).abs() < 1e-9, "got {cost}");
+
+        // Over-large cached + cache_creation clamps cleanly without underflow.
+        let clamped = opus48.estimate_cost_usd(&TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 80_000,
+            cache_creation_tokens: 50_000,
+        });
+        // 80k cached @ $0.50/M ($0.04) + 20k cache-write @ $6.25/M ($0.125) = $0.165.
+        assert!((clamped - 0.165).abs() < 1e-9, "got {clamped}");
+
+        // Models without a distinct cache-write rate bill cache_creation_tokens at base input.
+        let no_write_rate = ModelPricing::with_cached(2.0, 10.0, 0.20);
+        let fallback_cost = no_write_rate.estimate_cost_usd(&TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 500_000,
+        });
+        assert!((fallback_cost - 2.0).abs() < 1e-9, "got {fallback_cost}");
+
+        // TokenUsage SQLite backward compatibility: JSON without cache_creation_tokens defaults to 0.
+        let legacy: TokenUsage = serde_json::from_str(
+            r#"{"input_tokens":100,"output_tokens":50,"reasoning_tokens":10,"cached_tokens":20}"#,
+        )
+        .expect("legacy TokenUsage JSON");
+        assert_eq!(legacy.cache_creation_tokens, 0);
+        let combined = legacy + usage;
+        assert_eq!(combined.cache_creation_tokens, 400_000);
     }
 }

@@ -686,6 +686,7 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
         output_tokens: 0,
         reasoning_tokens: 0,
         cached_tokens: 500_000,
+        cache_creation_tokens: 0,
     };
     let clamped_cost = opus45.estimate_cost_usd(&clamped_usage);
     // Clamped to 100k cached tokens at $0.50/1M = $0.05.
@@ -711,6 +712,7 @@ fn expanded_pricing_table_prefix_ordering_cached_math_and_local_models() {
         output_tokens: 10_000,
         reasoning_tokens: 0,
         cached_tokens: 0,
+        cache_creation_tokens: 0,
     };
     assert_eq!(
         estimate_cost_for_model(ProviderKind::LmStudio, "custom-gguf", &sample_usage),

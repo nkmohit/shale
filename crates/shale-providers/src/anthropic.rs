@@ -879,6 +879,7 @@ impl AnthropicSseDecoder {
             output_tokens: self.output_tokens,
             reasoning_tokens: 0,
             cached_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
         }
     }
 
