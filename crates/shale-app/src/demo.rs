@@ -6,6 +6,34 @@ use shale_core::{
 };
 use shale_store::{Store, StoreResult};
 
+const FLAGSHIP_ASSISTANT_RESPONSE: &str = r#"### Architecture Overview
+
+Split TCP chunks can bisect multi-byte UTF-8 sequences (such as emojis or CJK glyphs), so the parser must buffer raw bytes until a line delimiter (`\n`, `\r\n`, or `\r`) is observed:
+
+- **Byte-level framing**: accumulate into `Vec<u8>` and decode UTF-8 only on complete lines.
+- **8 ms coalescing**: flush buffered text/reasoning deltas at most once per 120 Hz vsync frame, while flushing immediately on `ToolCall`, `Usage`, or `Finish`.
+- **Zero UI-thread I/O**: stream on Tokio and deliver compact `CoreEvent::StreamDelta` batches.
+
+```rust
+pub struct FrameBatcher {
+    pending_text: String,
+    window: std::time::Duration,
+}
+
+impl FrameBatcher {
+    pub fn push(&mut self, delta: &str) {
+        self.pending_text.push_str(delta);
+    }
+}
+```
+
+| Stage | Budget | Allocation Profile |
+| --- | ---: | --- |
+| SSE byte framing | < 0.05 ms | Reused line buffer |
+| 8 ms coalescer flush | < 0.20 ms | `std::mem::take` |
+| GPUI `TextView` append | < 1.50 ms | Incremental rope push |
+"#;
+
 /// Seeds showcase conversations, folders, branching turns, code blocks, and
 /// telemetry into `store` if the database currently has no conversations.
 ///
@@ -38,27 +66,7 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
         Some(u1),
         ProviderKind::Anthropic,
         "claude-sonnet-5-5",
-        "### Architecture Overview\n\n\
-         Split TCP chunks can bisect multi-byte UTF-8 sequences (such as emojis or CJK glyphs), so the parser must buffer raw bytes until a line delimiter (`\\n`, `\\r\\n`, or `\\r`) is observed:\n\n\
-         - **Byte-level framing**: accumulate into `Vec<u8>` and decode UTF-8 only on complete lines.\n\
-         - **8 ms coalescing**: flush buffered text/reasoning deltas at most once per 120 Hz vsync frame, while flushing immediately on `ToolCall`, `Usage`, or `Finish`.\n\
-         - **Zero UI-thread I/O**: stream on Tokio and deliver compact `CoreEvent::StreamDelta` batches.\n\n\
-         ```rust\n\
-         pub struct FrameBatcher {\n\
-             pending_text: String,\n\
-             window: std::time::Duration,\n\
-         }\n\n\
-         impl FrameBatcher {\n\
-             pub fn push(&mut self, delta: &str) {\n\
-                 self.pending_text.push_str(delta);\n\
-             }\n\
-         }\n\
-         ```\n\n\
-         | Stage | Budget | Allocation Profile |\n\
-         | --- | ---: | --- |\n\
-         | SSE byte framing | < 0.05 ms | Reused line buffer |\n\
-         | 8 ms coalescer flush | < 0.20 ms | `std::mem::take` |\n\
-         | GPUI `TextView` append | < 1.50 ms | Incremental rope push |\n",
+        FLAGSHIP_ASSISTANT_RESPONSE,
         MessageStatus::Complete,
     );
     a1.reasoning = Some(
@@ -167,4 +175,99 @@ pub fn seed_demo_data(store: &Store) -> StoreResult<usize> {
     store.save_tree(&local_tree)?;
 
     Ok(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use shale_store::MemorySecretStore;
+
+    use super::*;
+
+    fn extract_fenced_code_blocks(markdown: &str) -> Vec<Vec<&str>> {
+        let mut blocks = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+
+        for line in markdown.lines() {
+            if line.trim_start().starts_with("```") {
+                if let Some(lines) = current.take() {
+                    blocks.push(lines);
+                } else {
+                    current = Some(Vec::new());
+                }
+            } else if let Some(lines) = current.as_mut() {
+                lines.push(line);
+            }
+        }
+
+        assert!(
+            current.is_none(),
+            "unclosed fenced code block in demo seed markdown"
+        );
+        blocks
+    }
+
+    #[test]
+    fn demo_seed_fenced_code_blocks_preserve_indentation() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))
+            .expect("open in-memory store");
+        let seeded = seed_demo_data(&store).expect("seed demo data");
+        assert_eq!(seeded, 2);
+
+        let conversations = store.list_conversations().expect("list conversations");
+        let mut total_blocks = 0usize;
+        let mut saw_frame_batcher = false;
+
+        for conv in conversations {
+            let tree = store.load_tree(conv.id).expect("load seeded tree");
+            for msg in tree.all_messages() {
+                let blocks = extract_fenced_code_blocks(&msg.content);
+                for block in blocks {
+                    total_blocks += 1;
+                    assert!(
+                        block.iter().any(|line| line.starts_with("  ")),
+                        "expected multi-space indentation in demo seed code block:\n{}",
+                        block.join("\n")
+                    );
+
+                    if block
+                        .iter()
+                        .any(|line| line.contains("pub struct FrameBatcher"))
+                    {
+                        saw_frame_batcher = true;
+                        assert!(
+                            block.contains(&"    pending_text: String,"),
+                            "missing 4-space indent on struct field"
+                        );
+                        assert!(
+                            block.contains(&"    window: std::time::Duration,"),
+                            "missing 4-space indent on second struct field"
+                        );
+                        assert!(
+                            block.contains(&"    pub fn push(&mut self, delta: &str) {"),
+                            "missing 4-space indent on method signature"
+                        );
+                        assert!(
+                            block.contains(&"        self.pending_text.push_str(delta);"),
+                            "missing 8-space indent on method body"
+                        );
+                        assert!(
+                            msg.content.contains(r"(`\n`, `\r\n`, or `\r`)"),
+                            "expected literal line delimiter escapes in prose"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            total_blocks > 0,
+            "expected at least one fenced code block in demo seed"
+        );
+        assert!(
+            saw_frame_batcher,
+            "expected FrameBatcher Rust code block in demo seed"
+        );
+    }
 }
