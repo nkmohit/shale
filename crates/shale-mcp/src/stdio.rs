@@ -706,15 +706,17 @@ impl Shared {
         }
     }
 
-    /// Fails all currently pending requests with an explicit oversized-response
-    /// error without permanently closing the transport so framing can recover.
-    fn fail_pending_oversized(&self) {
-        let senders: Vec<PendingSender> = {
-            let mut state = lock(&self.pending);
-            state.map.drain().map(|(_, tx)| tx).collect()
-        };
-        for tx in senders {
+    /// Fails the single pending request identified by `id` with an explicit
+    /// oversized-response error without affecting unrelated in-flight requests
+    /// or closing the transport so framing can recover. Returns `true` if a
+    /// matching pending request was found and failed.
+    fn fail_pending_oversized(&self, id: u64) -> bool {
+        let sender = lock(&self.pending).map.remove(&id);
+        if let Some(tx) = sender {
             let _ = tx.send(Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES)));
+            true
+        } else {
+            false
         }
     }
 
@@ -979,12 +981,216 @@ async fn stderr_task(stderr: ChildStderr, shared: Arc<Shared>) {
                 tracing::debug!(target: "shale_mcp::stderr", "{scrubbed}");
                 lock(&shared.stderr).push(&scrubbed);
             }
-            Ok(LineRead::Oversized(n)) => {
+            Ok(LineRead::Oversized { total: n, .. }) => {
                 lock(&shared.stderr).push(&format!("[stderr line of {n} bytes discarded]"));
             }
             Ok(LineRead::Eof) | Err(_) => break,
         }
     }
+}
+
+struct PrefixScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PrefixScanner<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Consumes the remainder of a JSON string after its opening `"` has already
+    /// been consumed. Returns `None` if the string is truncated before its closing `"`.
+    fn skip_string_body(&mut self) -> Option<()> {
+        loop {
+            match self.next()? {
+                b'\\' => {
+                    self.next()?;
+                }
+                b'"' => return Some(()),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_json_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.next() != Some(b'"') {
+            return None;
+        }
+        self.skip_string_body()?;
+        serde_json::from_slice::<String>(&self.bytes[start..self.pos]).ok()
+    }
+
+    /// Iteratively skips one complete JSON value without recursion.
+    /// Returns `None` if the value is truncated before completing in `prefix`.
+    fn skip_value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                self.next()?;
+                self.skip_string_body()
+            }
+            b'{' | b'[' => {
+                let mut depth: usize = 0;
+                while let Some(b) = self.next() {
+                    match b {
+                        b'"' => self.skip_string_body()?,
+                        b'{' | b'[' => depth = depth.checked_add(1)?,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            _ => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos > start && self.peek().is_some() {
+                    Some(())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Parses a top-level `"id"` value.
+    ///
+    /// Returns `Some(Some(id))` for a complete client id (unsigned integer or
+    /// string-echoed unsigned integer, matching [`jsonrpc::RequestId::as_client_id`]),
+    /// `Some(None)` for a complete non-client id (e.g. `null`, negative number,
+    /// non-numeric string), and `None` if truncated at the prefix boundary.
+    fn parse_client_id_value(&mut self) -> Option<Option<u64>> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let text = self.read_json_string()?;
+                Some(text.parse::<u64>().ok())
+            }
+            b'0'..=b'9' => {
+                let start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                // Require an explicit JSON delimiter after the digits so a
+                // number truncated at the prefix boundary is never misread.
+                let next = self.peek()?;
+                if matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') {
+                    let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                    if num_str.len() > 1 && num_str.starts_with('0') {
+                        return None;
+                    }
+                    Some(num_str.parse::<u64>().ok())
+                } else {
+                    self.pos = start;
+                    self.skip_value()?;
+                    Some(None)
+                }
+            }
+            _ => {
+                self.skip_value()?;
+                Some(None)
+            }
+        }
+    }
+}
+
+/// Best-effort extraction of a top-level JSON-RPC response `id` from the
+/// bounded leading prefix of an oversized stdout line.
+///
+/// Only top-level `"id"` members of a JSON object are considered:
+/// * non-object lines (stray logs, banners, batches) return `None`;
+/// * objects containing a top-level `"method"` (notifications or
+///   server-initiated requests) return `None`;
+/// * objects with a non-`"2.0"` `"jsonrpc"` version return `None`;
+/// * nested `"id"` fields inside `"result"` / `"params"` / `"error"` are ignored.
+fn extract_oversized_response_id(prefix: &[u8]) -> Option<u64> {
+    let mut scanner = PrefixScanner {
+        bytes: prefix,
+        pos: 0,
+    };
+    scanner.skip_ws();
+    if scanner.next() != Some(b'{') {
+        return None;
+    }
+
+    let mut found_id: Option<u64> = None;
+    let mut invalid_jsonrpc = false;
+
+    loop {
+        scanner.skip_ws();
+        if scanner.peek() == Some(b'}') {
+            break;
+        }
+        let Some(key) = scanner.read_json_string() else {
+            break;
+        };
+        scanner.skip_ws();
+        if scanner.next() != Some(b':') {
+            return None;
+        }
+        scanner.skip_ws();
+
+        match key.as_str() {
+            "method" => {
+                // Notification or server-initiated request; never fail a client request.
+                return None;
+            }
+            "jsonrpc" => {
+                let version = scanner.read_json_string()?;
+                if version != jsonrpc::JSONRPC_VERSION {
+                    invalid_jsonrpc = true;
+                }
+            }
+            "id" => match scanner.parse_client_id_value() {
+                Some(id) => found_id = id,
+                None => break,
+            },
+            _ => {
+                if scanner.skip_value().is_none() {
+                    break;
+                }
+            }
+        }
+
+        scanner.skip_ws();
+        match scanner.peek() {
+            Some(b',') => {
+                scanner.pos += 1;
+            }
+            Some(b'}') => break,
+            _ => break,
+        }
+    }
+
+    if invalid_jsonrpc {
+        return None;
+    }
+    found_id
 }
 
 async fn reader_task(
@@ -999,13 +1205,23 @@ async fn reader_task(
     loop {
         let line = match read_line_capped(&mut reader, MAX_MESSAGE_BYTES).await {
             Ok(LineRead::Line(line)) => line,
-            Ok(LineRead::Oversized(n)) => {
-                tracing::warn!(
-                    bytes = n,
-                    limit = MAX_MESSAGE_BYTES,
-                    "oversized mcp stdout line exceeded limit"
-                );
-                shared.fail_pending_oversized();
+            Ok(LineRead::Oversized { total: n, prefix }) => {
+                if let Some(id) = extract_oversized_response_id(&prefix) {
+                    let matched = shared.fail_pending_oversized(id);
+                    tracing::warn!(
+                        bytes = n,
+                        limit = MAX_MESSAGE_BYTES,
+                        id,
+                        matched,
+                        "oversized mcp stdout line exceeded limit"
+                    );
+                } else {
+                    tracing::warn!(
+                        bytes = n,
+                        limit = MAX_MESSAGE_BYTES,
+                        "oversized mcp stdout line exceeded limit without a parseable client response id"
+                    );
+                }
                 continue;
             }
             Ok(LineRead::Eof) => break,
@@ -1249,5 +1465,133 @@ mod tests {
             std::mem::size_of::<JobObjectExtendedLimitInformation>(),
             expected_extended
         );
+    }
+
+    #[test]
+    fn extract_oversized_response_id_handles_valid_and_edge_cases() {
+        // Standard numeric id before truncated result.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":42,"result":{"text":"abc"#),
+            Some(42)
+        );
+        // Zero id is valid.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":0,"result":"huge"#),
+            Some(0)
+        );
+        // String-echoed client id.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":"108","result":"huge"#),
+            Some(108)
+        );
+        // Leading whitespace, id before jsonrpc, pretty-printed spacing.
+        assert_eq!(
+            extract_oversized_response_id(
+                b"  \t { \"id\" : 7 , \"jsonrpc\" : \"2.0\" , \"result\" : \"huge"
+            ),
+            Some(7)
+        );
+        // Id before huge result when jsonrpc would appear at the end (outside prefix).
+        assert_eq!(
+            extract_oversized_response_id(br#"{"id":9,"result":"very_long_truncated_payload"#),
+            Some(9)
+        );
+        // Trailing partial UTF-8 sequence inside truncated result string does not break id extraction.
+        let mut partial_utf8 = br#"{"jsonrpc":"2.0","id":19,"result":"hello "#.to_vec();
+        partial_utf8.extend_from_slice(&[0xF0, 0x9F]); // incomplete 4-byte emoji
+        assert_eq!(extract_oversized_response_id(&partial_utf8), Some(19));
+
+        // Server-initiated request (has top-level `method` after `id`) must NOT match a client id.
+        assert_eq!(
+            extract_oversized_response_id(
+                br#"{"jsonrpc":"2.0","id":42,"method":"ping","params":{"pad":"aaa"#
+            ),
+            None
+        );
+        // Notification with nested `id` inside `params` must NOT match.
+        assert_eq!(
+            extract_oversized_response_id(
+                br#"{"jsonrpc":"2.0","method":"notifications/log","params":{"id":42,"data":"aaa"#
+            ),
+            None
+        );
+        // Nested `id` inside `result` must NOT be confused with top-level `id`.
+        assert_eq!(
+            extract_oversized_response_id(
+                br#"{"jsonrpc":"2.0","result":{"id":99,"blob":"truncated_before_outer_id"#
+            ),
+            None
+        );
+        // Stray non-JSON log line must NOT match.
+        assert_eq!(
+            extract_oversized_response_id(br#"WARN: {"jsonrpc":"2.0","id":42,"result":"x"#),
+            None
+        );
+        // Wrong jsonrpc version must NOT match.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"1.0","id":42,"result":"x"#),
+            None
+        );
+        // Truncated numeric id at the end of the prefix buffer must NOT be misparsed.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":42"#),
+            None
+        );
+        // Truncated string id at the end of the prefix buffer must NOT be misparsed.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":"42"#),
+            None
+        );
+        // Null, negative, floating-point, leading-zero, or non-numeric string ids return None.
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700"#),
+            None
+        );
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":-5,"result":"x"#),
+            None
+        );
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":42.5,"result":"x"#),
+            None
+        );
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":01,"result":"x"#),
+            None
+        );
+        assert_eq!(
+            extract_oversized_response_id(br#"{"jsonrpc":"2.0","id":"abc","result":"x"#),
+            None
+        );
+    }
+
+    #[test]
+    fn fail_pending_oversized_only_fails_matching_request() {
+        let shared = Shared {
+            pending: Mutex::new(PendingState::default()),
+            stderr: Mutex::new(StderrRing::default()),
+            redactions: Vec::new(),
+            child: tokio::sync::Mutex::new(None),
+        };
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let (tx3, mut rx3) = oneshot::channel();
+        {
+            let mut state = lock(&shared.pending);
+            state.map.insert(1, tx1);
+            state.map.insert(2, tx2);
+            state.map.insert(3, tx3);
+        }
+
+        assert!(shared.fail_pending_oversized(2));
+        assert!(!shared.fail_pending_oversized(999));
+
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES)))
+        ));
+        assert!(rx1.try_recv().is_err());
+        assert!(rx3.try_recv().is_err());
+        assert_eq!(lock(&shared.pending).map.len(), 2);
     }
 }

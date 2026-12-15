@@ -424,3 +424,94 @@ mod process_group_regression {
         );
     }
 }
+
+#[cfg(unix)]
+mod oversized_line_isolation {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use shale_mcp::stdio::StdioTransport;
+    use shale_mcp::{
+        MAX_MESSAGE_BYTES, McpError, TRANSPORT_EVENT_QUEUE_CAP, Transport, transport_event_channel,
+    };
+
+    #[tokio::test]
+    async fn oversized_response_fails_only_matching_inflight_request() {
+        // Wait for all 3 requests on stdin so all 3 are guaranteed in-flight
+        // simultaneously, then emit an oversized response for id=2 followed by
+        // normal responses for id=1 and id=3.
+        let blocks = (MAX_MESSAGE_BYTES / 1024) + 1;
+        let script = format!(
+            "read _r1; read _r2; read _r3\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"blob\":\"'\n\
+             dd if=/dev/zero bs=1024 count={blocks} 2>/dev/null | tr '\\0' 'a'\n\
+             printf '\"}}\\n'\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":1}}}}\\n'\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"ok\":3}}}}\\n'\n"
+        );
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let (r1, r2, r3) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                transport.request(1, "tools/call", Some(json!({"name": "first"}))),
+                transport.request(2, "tools/call", Some(json!({"name": "huge"}))),
+                transport.request(3, "tools/call", Some(json!({"name": "third"}))),
+            )
+        })
+        .await
+        .expect("requests timed out");
+
+        assert_eq!(r1.expect("request 1 should succeed"), json!({"ok": 1}));
+        assert!(
+            matches!(r2, Err(McpError::ResponseTooLarge(limit)) if limit == MAX_MESSAGE_BYTES),
+            "request 2 must fail with ResponseTooLarge, got: {r2:?}"
+        );
+        assert_eq!(r3.expect("request 3 should succeed"), json!({"ok": 3}));
+
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_notification_stray_log_and_server_request_leave_inflight_requests_intact() {
+        // Wait for both client requests on stdin, then emit:
+        // 1. an oversized notification whose nested params contain `"id": 10`,
+        // 2. an oversized non-JSON stray log line,
+        // 3. an oversized server-initiated request with `"id": 11` + `"method": "ping"`,
+        // followed by the real responses for client requests 10 and 11.
+        let blocks = (MAX_MESSAGE_BYTES / 1024) + 1;
+        let script = format!(
+            "read _r1; read _r2\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\",\"params\":{{\"id\":10,\"blob\":\"'\n\
+             dd if=/dev/zero bs=1024 count={blocks} 2>/dev/null | tr '\\0' 'n'\n\
+             printf '\"}}\\n'\n\
+             printf 'STRAY LOG LINE: '\n\
+             dd if=/dev/zero bs=1024 count={blocks} 2>/dev/null | tr '\\0' 'l'\n\
+             printf '\\n'\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"params\":{{\"pad\":\"'\n\
+             dd if=/dev/zero bs=1024 count={blocks} 2>/dev/null | tr '\\0' 'p'\n\
+             printf '\"}}\\n'\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{{\"ok\":10}}}}\\n'\n\
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{{\"ok\":11}}}}\\n'\n"
+        );
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+
+        let (r10, r11) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                transport.request(10, "tools/list", None),
+                transport.request(11, "tools/call", Some(json!({"name": "second"}))),
+            )
+        })
+        .await
+        .expect("requests timed out");
+
+        assert_eq!(r10.expect("request 10 should succeed"), json!({"ok": 10}));
+        assert_eq!(r11.expect("request 11 should succeed"), json!({"ok": 11}));
+
+        transport.shutdown().await;
+    }
+}
