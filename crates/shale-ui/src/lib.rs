@@ -25,5 +25,5 @@ pub use theme::{
     focus_ring_shadow, kbd_chip, mono_telemetry, popover_shadow, provider_dot, provider_dot_color,
     shale_dark_tokens, shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
-pub use views::ShaleRootView;
 pub use views::overlays::parse_highlighted_snippet;
+pub use views::{McpFormTransport, ShaleRootView};
