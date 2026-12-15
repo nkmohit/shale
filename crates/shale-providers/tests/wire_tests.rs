@@ -1575,3 +1575,63 @@ async fn anthropic_never_emits_empty_text_blocks_and_guards_leading_assistant_tu
     assert_eq!(c4_msgs[0]["role"], "user");
     assert_eq!(c4_msgs[0]["content"][0]["text"], "[empty message]");
 }
+
+#[tokio::test]
+async fn openai_list_models_excludes_responses_only_models() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            axum::Json(json!({
+                "object": "list",
+                "data": [
+                    { "id": "gpt-4o", "object": "model" },
+                    { "id": "gpt-4.1", "object": "model" },
+                    { "id": "gpt-5", "object": "model" },
+                    { "id": "gpt-5-mini", "object": "model" },
+                    { "id": "gpt-5-chat-latest", "object": "model" },
+                    { "id": "o3", "object": "model" },
+                    { "id": "o4-mini", "object": "model" },
+                    { "id": "o1-pro", "object": "model" },
+                    { "id": "o1-pro-2025-03-19", "object": "model" },
+                    { "id": "o3-pro", "object": "model" },
+                    { "id": "o3-pro-2025-06-10", "object": "model" },
+                    { "id": "gpt-5-pro", "object": "model" },
+                    { "id": "gpt-5-pro-2025-10-06", "object": "model" },
+                    { "id": "gpt-5.2-pro", "object": "model" },
+                    { "id": "gpt-5-codex", "object": "model" },
+                    { "id": "gpt-5.1-codex-mini", "object": "model" },
+                    { "id": "codex-mini-latest", "object": "model" },
+                    { "id": "o3-deep-research", "object": "model" },
+                    { "id": "o4-mini-deep-research-2025-06-26", "object": "model" },
+                    { "id": "computer-use-preview", "object": "model" },
+                    { "id": "gpt-image-1", "object": "model" },
+                    { "id": "gpt-4o-realtime-preview", "object": "model" },
+                    { "id": "text-embedding-3-large", "object": "model" },
+                    { "id": "whisper-1", "object": "model" }
+                ]
+            }))
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let openai = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-openai-test")),
+    )
+    .expect("build openai");
+
+    let models = openai.list_models().await.expect("list_models");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gpt-4.1",
+            "gpt-4o",
+            "gpt-5",
+            "gpt-5-chat-latest",
+            "gpt-5-mini",
+            "o3",
+            "o4-mini",
+        ]
+    );
+}
