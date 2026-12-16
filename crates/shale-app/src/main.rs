@@ -160,13 +160,12 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
         store,
     } = resources;
 
-    // 1. Signal engine cancellation without prematurely killing the Tokio runtime.
-    engine_handle.shutdown();
-
-    // 2. Allow `run_engine_loop`, active stream cancellation writes, and MCP
-    //    child teardown (`state.mcp.shutdown().await`) to complete cleanly.
+    // 1. Signal engine cancellation and await clean teardown of `run_engine_loop`,
+    //    tracked background tasks (imports/exports/refreshes/cost summaries),
+    //    active streams, and MCP child processes before checkpointing SQLite.
     let drained = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + ENGINE_DRAIN_TIMEOUT;
+        let _ = tokio::time::timeout(ENGINE_DRAIN_TIMEOUT, engine_handle.shutdown_and_wait()).await;
         loop {
             if Arc::strong_count(&store) <= 1 {
                 return true;

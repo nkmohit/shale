@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
@@ -54,6 +55,8 @@ pub struct ImportReport {
     pub skipped_existing: u64,
     /// Conversations skipped because they were malformed or had no visible messages.
     pub skipped_invalid: u64,
+    /// Whether the import stopped early due to a cancellation request.
+    pub cancelled: bool,
 }
 
 impl ImportReport {
@@ -76,6 +79,7 @@ impl ImportReport {
         self.imported_messages += other.imported_messages;
         self.skipped_existing += other.skipped_existing;
         self.skipped_invalid += other.skipped_invalid;
+        self.cancelled |= other.cancelled;
     }
 }
 
@@ -109,20 +113,51 @@ pub fn import_chatgpt_export(store: &Store, path: &Path) -> StoreResult<ImportRe
 pub fn import_chatgpt_export_with_progress(
     store: &Store,
     path: &Path,
+    progress: impl FnMut(&ImportReport),
+) -> StoreResult<ImportReport> {
+    let cancel = AtomicBool::new(false);
+    import_chatgpt_export_with_progress_cancellable(store, path, &cancel, progress)
+}
+
+/// Like [`import_chatgpt_export_with_progress`], checking `cancel` between files
+/// and conversations so long imports can stop cleanly on shutdown.
+///
+/// When cancelled, returns `Ok(report)` with `report.cancelled == true` and the
+/// running totals of already-committed conversations.
+pub fn import_chatgpt_export_with_progress_cancellable(
+    store: &Store,
+    path: &Path,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(&ImportReport),
 ) -> StoreResult<ImportReport> {
+    if cancel.load(Ordering::Acquire) {
+        let report = ImportReport {
+            cancelled: true,
+            ..Default::default()
+        };
+        progress(&report);
+        return Ok(report);
+    }
+
     let files = collect_input_files(path)?;
     let mut total = ImportReport::default();
     for file in files {
+        if cancel.load(Ordering::Acquire) {
+            total.cancelled = true;
+            break;
+        }
         let reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(&file)?);
-        let report = run_import(store, reader, &mut |partial| {
+        let report = run_import(store, reader, Some(cancel), &mut |partial| {
             let mut running = total;
             running.merge(*partial);
             progress(&running);
         })?;
         total.merge(report);
+        if total.cancelled {
+            break;
+        }
     }
-    if total.imported_messages > 0 {
+    if !total.cancelled && total.imported_messages > 0 {
         store.optimize_fts()?;
     }
     progress(&total);
@@ -131,7 +166,7 @@ pub fn import_chatgpt_export_with_progress(
 
 /// Imports from any reader producing a `conversations.json` array.
 pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<ImportReport> {
-    let report = run_import(store, reader, &mut |_| {})?;
+    let report = run_import(store, reader, None, &mut |_| {})?;
     if report.imported_messages > 0 {
         store.optimize_fts()?;
     }
@@ -239,10 +274,11 @@ fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
 fn run_import<R: Read>(
     store: &Store,
     reader: R,
+    cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&ImportReport),
 ) -> StoreResult<ImportReport> {
     let mut report = ImportReport::default();
-    stream_conversations(reader, |raw| {
+    let cancelled = stream_conversations(reader, cancel, |raw| {
         match raw {
             None => report.skipped_invalid += 1,
             Some(raw) => match import_one(store, &raw)? {
@@ -262,6 +298,7 @@ fn run_import<R: Read>(
         }
         Ok(())
     })?;
+    report.cancelled = cancelled;
     Ok(report)
 }
 
@@ -425,6 +462,8 @@ impl<'de> Deserialize<'de> for LenientConversation {
 
 struct SeqVisitor<'a, F> {
     callback: &'a mut F,
+    cancel: Option<&'a AtomicBool>,
+    cancelled: &'a mut bool,
     error: &'a mut Option<StoreError>,
 }
 
@@ -439,7 +478,18 @@ where
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(item) = seq.next_element::<LenientConversation>()? {
+        loop {
+            if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                *self.cancelled = true;
+                return Err(de::Error::custom("import cancelled"));
+            }
+            let Some(item) = seq.next_element::<LenientConversation>()? else {
+                break;
+            };
+            if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                *self.cancelled = true;
+                return Err(de::Error::custom("import cancelled"));
+            }
             if let Err(e) = (self.callback)(item.0) {
                 *self.error = Some(e);
                 return Err(de::Error::custom("import aborted"));
@@ -451,6 +501,8 @@ where
 
 struct SeqSeed<'a, F> {
     callback: &'a mut F,
+    cancel: Option<&'a AtomicBool>,
+    cancelled: &'a mut bool,
     error: &'a mut Option<StoreError>,
 }
 
@@ -463,6 +515,8 @@ where
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_seq(SeqVisitor {
             callback: self.callback,
+            cancel: self.cancel,
+            cancelled: self.cancelled,
             error: self.error,
         })
     }
@@ -470,21 +524,29 @@ where
 
 fn stream_conversations<R: Read>(
     reader: R,
+    cancel: Option<&AtomicBool>,
     mut callback: impl FnMut(Option<RawConversation>) -> StoreResult<()>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let mut error: Option<StoreError> = None;
+    let mut cancelled = false;
     let mut de = serde_json::Deserializer::from_reader(reader);
     let result = SeqSeed {
         callback: &mut callback,
+        cancel,
+        cancelled: &mut cancelled,
         error: &mut error,
     }
     .deserialize(&mut de);
     if let Some(e) = error {
         return Err(e);
     }
+    if cancelled {
+        return Ok(true);
+    }
     result.map_err(|e| StoreError::Import(format!("invalid conversations JSON: {e}")))?;
     de.end()
-        .map_err(|e| StoreError::Import(format!("trailing data after conversations array: {e}")))
+        .map_err(|e| StoreError::Import(format!("trailing data after conversations array: {e}")))?;
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -804,7 +866,7 @@ pub(crate) fn import_chatgpt_in_tx(
             .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
         process_raw(Some(single))?;
     } else {
-        stream_conversations(trimmed, process_raw)?;
+        stream_conversations(trimmed, None, process_raw)?;
     }
 
     Ok(report)
