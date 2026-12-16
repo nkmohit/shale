@@ -571,6 +571,17 @@ impl ShaleEngine {
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
 
+        let startup_max_seq = match store.max_message_seq() {
+            Ok(seq) => Some(seq),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to capture startup message seq cutoff; skipping crash recovery"
+                );
+                None
+            }
+        };
+
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -618,7 +629,7 @@ impl ShaleEngine {
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);
         rt.spawn(async move {
-            run_engine_loop(loop_state, cmd_rx).await;
+            run_engine_loop(loop_state, cmd_rx, startup_max_seq).await;
         });
 
         let handle = EngineHandle {
@@ -1592,13 +1603,17 @@ async fn run_search_worker(state: Arc<EngineState>) {
     }
 }
 
-async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>) {
+async fn run_engine_loop(
+    state: Arc<EngineState>,
+    mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
+    startup_max_seq: Option<i64>,
+) {
     if state.shutdown.is_cancelled() {
         shutdown_engine(&state).await;
         return;
     }
 
-    let bootstrap_tasks = spawn_bootstrap(&state);
+    let bootstrap_tasks = spawn_bootstrap(&state, startup_max_seq);
 
     loop {
         tokio::select! {
@@ -1639,7 +1654,7 @@ async fn shutdown_engine(state: &Arc<EngineState>) {
     state.mcp.shutdown().await;
 }
 
-async fn wait_for_bootstrap_conversations(
+async fn wait_for_bootstrap_signal(
     ready_rx: &mut watch::Receiver<bool>,
     shutdown: &CancellationToken,
 ) -> bool {
@@ -1666,25 +1681,30 @@ async fn wait_for_bootstrap_conversations(
 /// conversation tree loading, and cost analytics run in tracked background tasks
 /// or keyed FIFO lanes, emitting `CoreEvent::ConversationsLoaded` first and
 /// streaming subsequent state updates as each step finishes.
-fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>> {
+fn spawn_bootstrap(
+    state: &Arc<EngineState>,
+    startup_max_seq: Option<i64>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let (convs_ready_tx, convs_ready_rx) = watch::channel(false);
+    let (initial_models_ready_tx, initial_models_ready_rx) = watch::channel(false);
     let initial_selection_seq = state.current_selection_seq();
 
-    // 1. Recover interrupted rows from any prior crash, emit ConversationsLoaded first,
-    // publish the built-in model catalog, and (outside quick-ask mode) load the first
+    // 1. Recover interrupted rows from any prior crash (bounded to `startup_max_seq` so
+    // early live turns inserted after startup are never clobbered), emit ConversationsLoaded
+    // first, publish the built-in model catalog, and (outside quick-ask mode) load the first
     // persisted conversation tree if the user has not already selected another thread.
     {
         let conv_state = Arc::clone(state);
         tasks.push(tokio::spawn(async move {
-            let no_active_streams = conv_state
-                .streams
-                .lock()
-                .is_ok_and(|reg| reg.active.is_empty());
-            if no_active_streams {
+            if let Some(max_seq) = startup_max_seq
+                && max_seq > 0
+            {
                 let store = Arc::clone(&conv_state.store);
-                match tokio::task::spawn_blocking(move || store.recover_interrupted_messages())
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    store.recover_interrupted_messages_up_to(max_seq)
+                })
+                .await
                 {
                     Ok(Ok(repaired)) if repaired > 0 => {
                         tracing::info!(repaired, "marked interrupted messages as cancelled");
@@ -1707,12 +1727,14 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
 
             if conv_state.shutdown.is_cancelled() {
                 let _ = convs_ready_tx.send(true);
+                let _ = initial_models_ready_tx.send(true);
                 return;
             }
 
             let first_conv_id = conv_state.emit_conversations_loaded().await;
             let _ = convs_ready_tx.send(true);
             if conv_state.shutdown.is_cancelled() {
+                let _ = initial_models_ready_tx.send(true);
                 return;
             }
 
@@ -1728,6 +1750,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
                     models,
                 });
             }
+            let _ = initial_models_ready_tx.send(true);
 
             if conv_state.config.quick_ask_mode {
                 return;
@@ -1755,7 +1778,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let pref_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Preferences, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &pref_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
             let store = Arc::clone(&pref_state.store);
@@ -1798,7 +1821,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let preset_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Presets, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &preset_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &preset_state.shutdown).await {
                 return;
             }
             preset_state.emit_presets_updated().await;
@@ -1809,7 +1832,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let provider_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Providers, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &provider_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &provider_state.shutdown).await {
                 return;
             }
             provider_state.emit_providers_updated().await;
@@ -1820,7 +1843,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let knowledge_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Knowledge, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &knowledge_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &knowledge_state.shutdown).await {
                 return;
             }
             knowledge_state.emit_knowledge_folders_updated().await;
@@ -1831,7 +1854,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let theme_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Themes, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &theme_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &theme_state.shutdown).await {
                 return;
             }
             let store = Arc::clone(&theme_state.store);
@@ -1902,7 +1925,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let mcp_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Mcp, async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &mcp_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
                 return;
             }
             let store = Arc::clone(&mcp_state.store);
@@ -1912,6 +1935,9 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
                         return;
                     }
                     for cfg in servers {
+                        if mcp_state.shutdown.is_cancelled() {
+                            return;
+                        }
                         mcp_state.mcp.upsert_server(cfg).await;
                     }
                     if mcp_state.shutdown.is_cancelled() {
@@ -1962,7 +1988,7 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
         let cost_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx;
         tasks.push(tokio::spawn(async move {
-            if !wait_for_bootstrap_conversations(&mut ready_rx, &cost_state.shutdown).await {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
             }
             cost_state.emit_cost_summary().await;
@@ -1970,16 +1996,20 @@ fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>>
     }
 
     // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // Probes run immediately in parallel, while catalog updates and event emission wait until
+    // both `ConversationsLoaded` and built-in `ModelsUpdated` have been emitted so discovery
+    // never precedes `ConversationsLoaded` or gets clobbered by the built-in model snapshot.
     // Note: UpdateChecker is strictly manual/opt-in and is NEVER invoked during bootstrap.
     if state.config.auto_detect_local {
         let detect_state = Arc::clone(state);
+        let mut models_ready_rx = initial_models_ready_rx;
         tasks.push(tokio::spawn(async move {
             let report = tokio::select! {
                 biased;
                 _ = detect_state.shutdown.cancelled() => return,
                 report = detect_local_servers() => report,
             };
-            if detect_state.shutdown.is_cancelled() {
+            if !wait_for_bootstrap_signal(&mut models_ready_rx, &detect_state.shutdown).await {
                 return;
             }
             let mut online_runtimes = Vec::new();

@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
-    AppCommand, Conversation, CoreEvent, McpServerConfig, McpTransport, Message, SecretKey,
-    SecretStore,
+    AppCommand, Conversation, CoreEvent, McpServerConfig, McpTransport, Message, MessageStatus,
+    ModelParams, ProviderConfig, ProviderKind, Role, SecretKey, SecretStore,
 };
 use shale_store::{MemorySecretStore, Store};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 
 type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
@@ -412,4 +414,257 @@ async fn early_select_conversation_is_not_clobbered_by_bootstrap_first_tree_load
     );
 
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn early_send_message_does_not_clobber_or_skip_crash_recovery() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("open store"));
+
+    // Seed an orphaned streaming message from a prior crash in `conv_orphaned`.
+    let conv_orphaned = Conversation::new("Prior Crash Thread");
+    let conv_live = Conversation::new("Early Live Turn Thread");
+    store
+        .create_conversation(&conv_orphaned)
+        .expect("create conv_orphaned");
+    store
+        .create_conversation(&conv_live)
+        .expect("create conv_live");
+
+    let orphaned_msg = Message::assistant(
+        conv_orphaned.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial output before crash",
+        MessageStatus::Streaming,
+    );
+    store
+        .insert_message(&orphaned_msg)
+        .expect("insert orphaned_msg");
+
+    // Start a gated local mock OpenAI SSE server so the live stream stays active while
+    // bootstrap runs and finishes `recover_interrupted_messages_up_to`.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai server");
+    let addr = listener.local_addr().expect("local_addr");
+    let request_seen = Arc::new(Notify::new());
+    let release_stream = Arc::new(Notify::new());
+    let req_seen_srv = Arc::clone(&request_seen);
+    let release_srv = Arc::clone(&release_stream);
+    let server_task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 1024];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let Ok(n) = socket.read(&mut tmp).await else {
+                return;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_length
+            {
+                break;
+            }
+        }
+
+        // Write HTTP headers + first chunk, notify test, then wait until released.
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Cache-Control: no-cache\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"},\"finish_reason\":null}]}\n\n"
+        );
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.flush().await;
+        req_seen_srv.notify_waiters();
+
+        release_srv.notified().await;
+        let tail = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let _ = socket.write_all(tail.as_bytes()).await;
+        let _ = socket.flush().await;
+    });
+
+    let mut provider_cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    provider_cfg.display_name = "Mock OpenAI".to_owned();
+    provider_cfg.base_url = format!("http://{addr}/v1");
+    provider_cfg.enabled = true;
+    store
+        .upsert_provider_config(&provider_cfg)
+        .expect("upsert provider");
+    secrets
+        .set(
+            &provider_cfg.keychain_account,
+            &SecretKey::new("sk-test-bootstrap"),
+        )
+        .expect("set api key");
+
+    let req_waiter = request_seen.notified();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        test_engine_config(false),
+    );
+
+    // Send a live message immediately on startup before waiting for any bootstrap event.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_live.id,
+            parent_id: None,
+            content: "Early prompt".to_owned(),
+            attachments: Vec::new(),
+            provider_id: Some(provider_cfg.id),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".to_owned(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send early SendMessage");
+
+    // Wait for both bootstrap ConversationsLoaded (which runs after crash recovery)
+    // and the mock server receiving the live stream request.
+    let mut saw_convs_loaded = false;
+    let mut live_assistant_id = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        req_waiter.await;
+        while !(saw_convs_loaded && live_assistant_id.is_some()) {
+            match rx.recv().await.expect("event channel closed") {
+                CoreEvent::ConversationsLoaded { .. } => saw_convs_loaded = true,
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id,
+                    ..
+                } if conversation_id == conv_live.id => {
+                    live_assistant_id = Some(message_id);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for bootstrap recovery and active early stream");
+
+    let live_assistant_id = live_assistant_id.expect("live assistant message id");
+
+    // 1. Pre-startup orphaned row MUST be recovered to Cancelled (never skipped).
+    assert_eq!(
+        store
+            .get_message(orphaned_msg.id)
+            .expect("get orphaned")
+            .status,
+        MessageStatus::Cancelled,
+        "pre-startup orphaned streaming row must still be recovered even when an early SendMessage runs"
+    );
+
+    // 2. Post-startup live turn MUST still be Streaming in SQLite (never clobbered).
+    assert_eq!(
+        store
+            .get_message(live_assistant_id)
+            .expect("get live assistant")
+            .status,
+        MessageStatus::Streaming,
+        "bootstrap crash recovery must never clobber an active post-startup live stream"
+    );
+
+    // Release the mock stream and verify the live assistant turn completes cleanly.
+    release_stream.notify_waiters();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            ..
+        } if conversation_id == conv_live.id && message_id == live_assistant_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let completed = store
+        .get_message(live_assistant_id)
+        .expect("get completed assistant");
+    assert_eq!(completed.role, Role::Assistant);
+    assert_eq!(completed.status, MessageStatus::Complete);
+    assert_eq!(completed.content, "hello world");
+
+    handle.shutdown();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn auto_detect_local_emits_after_conversations_loaded_and_initial_models() {
+    // Run several iterations to catch any scheduling race when localhost :11434/:1234
+    // immediately return ECONNREFUSED faster than Task 1's SQLite round-trips.
+    for iter in 0..5 {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("open store"));
+        let conv = Conversation::new(format!("Auto Detect Ordering {iter}"));
+        store.create_conversation(&conv).expect("create conv");
+
+        let mut cfg = test_engine_config(false);
+        cfg.auto_detect_local = true;
+
+        let (handle, mut rx) = ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&store),
+            secrets,
+            cfg,
+        );
+
+        let first_event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for first event")
+            .expect("event channel closed");
+        assert!(
+            matches!(first_event, CoreEvent::ConversationsLoaded { .. }),
+            "iteration {iter}: expected ConversationsLoaded first even with auto_detect_local=true, got {first_event:?}"
+        );
+
+        // Confirm LocalRuntimesDiscovered arrives strictly after initial built-in ModelsUpdated.
+        let mut saw_initial_models = false;
+        let mut saw_local_runtimes = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_local_runtimes {
+                match rx.recv().await.expect("event channel closed") {
+                    CoreEvent::ModelsUpdated { .. } => saw_initial_models = true,
+                    CoreEvent::LocalRuntimesDiscovered { .. } => {
+                        assert!(
+                            saw_initial_models,
+                            "iteration {iter}: LocalRuntimesDiscovered arrived before built-in ModelsUpdated"
+                        );
+                        saw_local_runtimes = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for LocalRuntimesDiscovered");
+
+        handle.shutdown();
+    }
 }

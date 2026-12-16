@@ -1024,6 +1024,17 @@ impl Store {
         })
     }
 
+    /// Returns the highest message `seq` currently stored, or `0` if no messages exist.
+    pub fn max_message_seq(&self) -> StoreResult<i64> {
+        self.with_conn(|conn| {
+            let max_seq: i64 =
+                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM messages", [], |r| {
+                    r.get(0)
+                })?;
+            Ok(max_seq)
+        })
+    }
+
     /// Marks every `pending`/`streaming` message as `cancelled`.
     ///
     /// Call once at startup: such rows can only exist if the previous process
@@ -1034,6 +1045,25 @@ impl Store {
                 "UPDATE messages SET status_json = ?1
                  WHERE json_extract(status_json, '$.status') IN ('pending', 'streaming')",
                 params![serde_json::to_string(&MessageStatus::Cancelled)?],
+            )?)
+        })
+    }
+
+    /// Marks every `pending`/`streaming` message with `seq <= max_seq` as `cancelled`.
+    ///
+    /// Use with a `max_seq` captured via [`Self::max_message_seq`] before the engine begins
+    /// processing commands so asynchronous startup recovery repairs orphaned rows from a prior
+    /// crash without racing newly inserted live turns.
+    pub fn recover_interrupted_messages_up_to(&self, max_seq: i64) -> StoreResult<usize> {
+        if max_seq <= 0 {
+            return Ok(0);
+        }
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE messages SET status_json = ?1
+                 WHERE seq <= ?2
+                   AND json_extract(status_json, '$.status') IN ('pending', 'streaming')",
+                params![serde_json::to_string(&MessageStatus::Cancelled)?, max_seq],
             )?)
         })
     }
