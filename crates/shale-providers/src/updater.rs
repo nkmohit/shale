@@ -1419,6 +1419,26 @@ fn is_sidecar_asset(name_lower: &str) -> bool {
         || name_lower.ends_with(".sig")
         || name_lower.ends_with(".minisig")
         || name_lower.ends_with(".asc")
+        || name_lower.ends_with(".zsync")
+}
+
+fn linux_appimage_arch(target_lower: &str) -> Option<&'static str> {
+    if target_lower == TARGET_LINUX_X86_64 {
+        Some("x86_64")
+    } else if target_lower == TARGET_LINUX_ARM64 {
+        Some("aarch64")
+    } else {
+        None
+    }
+}
+
+fn matches_linux_appimage(name_lower: &str, target_lower: &str, arch: &str) -> bool {
+    if !name_lower.ends_with(".appimage") {
+        return false;
+    }
+    name_lower.contains(target_lower)
+        || name_lower.contains(&format!("-{arch}.appimage"))
+        || name_lower.contains(&format!("_{arch}.appimage"))
 }
 
 fn select_platform_asset<'a>(
@@ -1428,6 +1448,15 @@ fn select_platform_asset<'a>(
     let target_lower = target.trim().to_ascii_lowercase();
     if target_lower.is_empty() || target_lower == TARGET_UNKNOWN {
         return None;
+    }
+    if let Some(arch) = linux_appimage_arch(&target_lower)
+        && let Some(appimage) = assets.iter().find(|asset| {
+            let name_lower = asset.name.to_ascii_lowercase();
+            !is_sidecar_asset(&name_lower)
+                && matches_linux_appimage(&name_lower, &target_lower, arch)
+        })
+    {
+        return Some(appimage);
     }
     assets.iter().find(|asset| {
         let name_lower = asset.name.to_ascii_lowercase();

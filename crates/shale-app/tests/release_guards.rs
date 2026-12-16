@@ -957,3 +957,132 @@ fn render_manifests_generates_multifile_winget_synced_for_prerelease_and_final()
         "RC and final WinGet installer manifests must have distinct MSI DisplayVersions"
     );
 }
+
+#[test]
+fn linux_release_builds_on_older_glibc_with_appstream_and_zsync() {
+    let linux = job_block(RELEASE_WORKFLOW, "build-linux");
+
+    // Must target Ubuntu 22.04 (glibc 2.35) rather than ubuntu-latest (24.04 / glibc 2.39).
+    assert!(
+        linux
+            .lines()
+            .any(|line| line.trim() == "runs-on: ubuntu-22.04"),
+        "build-linux must run on ubuntu-22.04 for older glibc compatibility:\n{linux}"
+    );
+    assert!(
+        !linux
+            .lines()
+            .any(|line| line.trim() == "runs-on: ubuntu-latest"),
+        "build-linux must not run on ubuntu-latest:\n{linux}"
+    );
+
+    // Must install appstream, desktop-file-utils, and zsync so AppStream validation
+    // and .zsync generation run in release builds.
+    for pkg in ["appstream", "desktop-file-utils", "zsync"] {
+        assert!(
+            linux.lines().any(|line| {
+                let token = line.trim().trim_end_matches('\\').trim();
+                token == pkg
+            }),
+            "build-linux must install `{pkg}`:\n{linux}"
+        );
+    }
+
+    // Must ship the reverse-DNS desktop entry and target-triple AppImage + .zsync.
+    assert!(
+        linux.contains("packaging/linux/dev.shale.app.desktop"),
+        "build-linux must package dev.shale.app.desktop:\n{linux}"
+    );
+    assert!(
+        !linux.contains("shale.desktop"),
+        "build-linux must not reference legacy shale.desktop:\n{linux}"
+    );
+    assert!(
+        linux.contains("shale-${VERSION}-x86_64-unknown-linux-gnu.AppImage"),
+        "build-linux must include the target triple in the AppImage filename:\n{linux}"
+    );
+    assert!(
+        linux.contains(".zsync"),
+        "build-linux must verify the generated .zsync file:\n{linux}"
+    );
+}
+
+#[test]
+fn appimage_script_embeds_update_info_and_enforces_appstream_validation() {
+    let script = read_repo_normalized("packaging/linux/build-appimage.sh");
+
+    assert!(
+        !script.contains("--no-appstream"),
+        "build-appimage.sh must not bypass AppStream validation with --no-appstream"
+    );
+    assert!(
+        script.contains(
+            "gh-releases-zsync|nkmohit|shale|latest|shale-*-${TARGET_TRIPLE}.AppImage.zsync"
+        ),
+        "build-appimage.sh must default to GitHub Releases zsync update information"
+    );
+    assert!(
+        script.contains("-u \"${UPDATE_INFO}\""),
+        "build-appimage.sh must pass -u update information to appimagetool"
+    );
+    assert!(
+        script.contains("ZSYNC_PATH=\"${OUTPUT_ABS}.zsync\""),
+        "build-appimage.sh must verify the generated .zsync file"
+    );
+    assert!(
+        script.contains("appstreamcli validate --no-net"),
+        "build-appimage.sh must run appstreamcli validate --no-net"
+    );
+    assert!(
+        script.contains("appstreamcli validate-tree --no-net"),
+        "build-appimage.sh must run appstreamcli validate-tree --no-net"
+    );
+    assert!(
+        script.contains("dev.shale.app.desktop"),
+        "build-appimage.sh must install dev.shale.app.desktop"
+    );
+    assert!(
+        !script.contains("shale.desktop"),
+        "build-appimage.sh must not reference legacy shale.desktop"
+    );
+}
+
+#[test]
+fn linux_desktop_and_appstream_metadata_ids_match_and_ci_validates_them() {
+    let desktop_path = repo_root().join("packaging/linux/dev.shale.app.desktop");
+    let legacy_desktop_path = repo_root().join("packaging/linux/shale.desktop");
+    assert!(
+        desktop_path.is_file(),
+        "expected reverse-DNS desktop file at {}",
+        desktop_path.display()
+    );
+    assert!(
+        !legacy_desktop_path.exists(),
+        "legacy desktop file {} should be removed in favor of dev.shale.app.desktop",
+        legacy_desktop_path.display()
+    );
+
+    let metainfo = read_repo_normalized("packaging/linux/dev.shale.app.metainfo.xml");
+    assert!(
+        metainfo.contains("<id>dev.shale.app</id>"),
+        "metainfo must declare <id>dev.shale.app</id>"
+    );
+    assert!(
+        metainfo.contains("<launchable type=\"desktop-id\">dev.shale.app.desktop</launchable>"),
+        "metainfo launchable desktop-id must match dev.shale.app.desktop"
+    );
+    assert!(
+        !metainfo.contains(">shale.desktop<"),
+        "metainfo must not launch legacy shale.desktop"
+    );
+
+    let ci = read_repo_normalized(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("appstreamcli validate --no-net"),
+        "CI must run appstreamcli validate --no-net on AppStream metadata"
+    );
+    assert!(
+        ci.contains("desktop-file-validate packaging/linux/dev.shale.app.desktop"),
+        "CI must validate packaging/linux/dev.shale.app.desktop"
+    );
+}

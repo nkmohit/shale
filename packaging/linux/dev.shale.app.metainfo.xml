@@ -14,12 +14,10 @@
       tool execution.
     </p>
   </description>
-  <launchable type="desktop-id">shale.desktop</launchable>
+  <launchable type="desktop-id">dev.shale.app.desktop</launchable>
   <url type="homepage">https://github.com/nkmohit/shale</url>
   <url type="bugtracker">https://github.com/nkmohit/shale/issues</url>
-  <developer id="dev.shale">
-    <name>Shale Contributors</name>
-  </developer>
+  <developer_name>Shale Contributors</developer_name>
   <categories>
     <category>Development</category>
     <category>Network</category>
