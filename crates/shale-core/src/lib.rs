@@ -658,6 +658,157 @@ mod tests {
     }
 
     #[test]
+    fn active_path_usage_and_cost_prices_each_turn_by_its_own_model() {
+        let conv = Conversation::new("Multi-model pricing");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        // Empty tree has zero usage and zero cost.
+        assert_eq!(
+            tree.active_path_usage_and_cost(),
+            (TokenUsage::default(), 0.0)
+        );
+        assert!((tree.active_path_cost_usd() - 0.0).abs() < 1e-12);
+
+        // Turn 1: User -> Anthropic Sonnet
+        let u1_id = tree
+            .insert_message(Message::user(conv_id, None, "First question"))
+            .unwrap();
+        let sonnet_usage = TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            reasoning_tokens: 0,
+            cached_tokens: 20_000,
+            cache_creation_tokens: 0,
+        };
+        let mut a1 = Message::assistant(
+            conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "Sonnet answer",
+            MessageStatus::Complete,
+        );
+        a1.usage = Some(sonnet_usage);
+        let a1_cost = a1
+            .estimated_cost_usd()
+            .expect("Sonnet should have known pricing");
+        let a1_id = tree.insert_message(a1).unwrap();
+
+        // Turn 2: User -> OpenAI GPT-4.1 (active branch)
+        let u2_id = tree
+            .insert_message(Message::user(conv_id, Some(a1_id), "Second question"))
+            .unwrap();
+        let gpt_usage = TokenUsage {
+            input_tokens: 80_000,
+            output_tokens: 10_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let mut a2 = Message::assistant(
+            conv_id,
+            Some(u2_id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "GPT answer",
+            MessageStatus::Complete,
+        );
+        a2.usage = Some(gpt_usage);
+        let a2_cost = a2
+            .estimated_cost_usd()
+            .expect("GPT-4.1 should have known pricing");
+        let a2_id = tree.insert_message(a2).unwrap();
+
+        // Turn 3: User -> Ollama local model ($0.00)
+        let u3_id = tree
+            .insert_message(Message::user(conv_id, Some(a2_id), "Local follow-up"))
+            .unwrap();
+        let local_usage = TokenUsage {
+            input_tokens: 50_000,
+            output_tokens: 5_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let mut a3 = Message::assistant(
+            conv_id,
+            Some(u3_id),
+            ProviderKind::Ollama,
+            "llama3.3:70b",
+            "Local answer",
+            MessageStatus::Complete,
+        );
+        a3.usage = Some(local_usage);
+        assert_eq!(a3.estimated_cost_usd(), Some(0.0));
+        let a3_id = tree.insert_message(a3).unwrap();
+
+        // Turn 4: User -> Unpriced cloud model (None cost, tokens still counted)
+        let u4_id = tree
+            .insert_message(Message::user(conv_id, Some(a3_id), "Unpriced follow-up"))
+            .unwrap();
+        let unpriced_usage = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let mut a4 = Message::assistant(
+            conv_id,
+            Some(u4_id),
+            ProviderKind::OpenRouter,
+            "custom/unpriced-model",
+            "Unpriced answer",
+            MessageStatus::Complete,
+        );
+        a4.usage = Some(unpriced_usage);
+        assert_eq!(a4.estimated_cost_usd(), None);
+        let a4_id = tree.insert_message(a4).unwrap();
+
+        // Add an inactive sibling branch off u2 with an expensive Opus turn.
+        let opus_usage = TokenUsage {
+            input_tokens: 200_000,
+            output_tokens: 50_000,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let mut opus_sibling = Message::assistant(
+            conv_id,
+            Some(u2_id),
+            ProviderKind::Anthropic,
+            "claude-opus-4-20250514",
+            "Opus alt answer",
+            MessageStatus::Complete,
+        );
+        opus_sibling.usage = Some(opus_usage);
+        let opus_cost = opus_sibling
+            .estimated_cost_usd()
+            .expect("Opus should have known pricing");
+        let opus_id = tree.insert_message(opus_sibling).unwrap();
+
+        // Switch back to the multi-model branch ending at a4_id.
+        tree.switch_to_branch(a4_id).unwrap();
+        let (active_usage, active_cost) = tree.active_path_usage_and_cost();
+        assert_eq!(
+            active_usage,
+            sonnet_usage + gpt_usage + local_usage + unpriced_usage
+        );
+        assert_eq!(tree.active_path_usage(), active_usage);
+        assert!((active_cost - (a1_cost + a2_cost)).abs() < 1e-12);
+        assert!((tree.active_path_cost_usd() - active_cost).abs() < 1e-12);
+        // Must differ from pricing all tokens at Ollama ($0.00) or Opus rates.
+        assert!(active_cost > 0.0);
+
+        // Switching to the Opus sibling branch updates both usage and per-turn cost.
+        tree.switch_to_branch(opus_id).unwrap();
+        let (alt_usage, alt_cost) = tree.active_path_usage_and_cost();
+        assert_eq!(alt_usage, sonnet_usage + opus_usage);
+        assert!((alt_cost - (a1_cost + opus_cost)).abs() < 1e-12);
+    }
+
+    #[test]
     fn rgba_color_rejects_non_ascii_without_panicking() {
         // 3-, 4-, 6-, and 8-byte UTF-8 payloads that previously risked slicing inside a char
         for bad in ["#🦀ab", "#ééé", "#🦀🦀", "#éééé", "#éa", "#🦀"] {
