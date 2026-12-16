@@ -964,6 +964,22 @@ impl EngineState {
         true
     }
 
+    fn stream_persisted_lengths(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> Option<(usize, usize)> {
+        let reg = self.streams.lock().ok()?;
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return None;
+        }
+        let active = reg.active.get(&conversation_id)?;
+        if active.message_id != message_id || active.suppress_events.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some((active.persisted_content_len, active.persisted_reasoning_len))
+    }
+
     fn mark_stream_persisted(
         &self,
         conversation_id: ConversationId,
@@ -1003,7 +1019,7 @@ impl EngineState {
 
         for (cid, mid, persist_lock) in candidates {
             let _persist_guard = persist_lock.lock().await;
-            let snapshot = {
+            let delta = {
                 let Ok(reg) = self.streams.lock() else {
                     return;
                 };
@@ -1014,27 +1030,35 @@ impl EngineState {
                     if active.message_id != mid || active.suppress_events.load(Ordering::SeqCst) {
                         return None;
                     }
+                    let content_len = active.content.len();
                     let reasoning_len = active.reasoning.as_deref().map_or(0, str::len);
-                    let dirty = active.content.len() != active.persisted_content_len
-                        || reasoning_len != active.persisted_reasoning_len;
-                    dirty.then(|| {
-                        (
-                            active.content.clone(),
-                            active.reasoning.clone(),
-                            active.content.len(),
-                            reasoning_len,
-                        )
-                    })
+                    if content_len <= active.persisted_content_len
+                        && reasoning_len <= active.persisted_reasoning_len
+                    {
+                        return None;
+                    }
+                    let content_delta = active
+                        .content
+                        .get(active.persisted_content_len..)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let reasoning_delta = active
+                        .reasoning
+                        .as_deref()
+                        .and_then(|r| r.get(active.persisted_reasoning_len..))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some((content_delta, reasoning_delta, content_len, reasoning_len))
                 })
             };
 
-            let Some((content_snap, reasoning_snap, content_len, reasoning_len)) = snapshot else {
+            let Some((content_delta, reasoning_delta, content_len, reasoning_len)) = delta else {
                 continue;
             };
 
             let store = Arc::clone(&self.store);
             match tokio::task::spawn_blocking(move || {
-                store.update_message_content(mid, &content_snap, reasoning_snap.as_deref())
+                store.append_message_content(mid, &content_delta, reasoning_delta.as_deref())
             })
             .await
             {
@@ -3439,61 +3463,78 @@ fn spawn_assistant_stream(
                             let _persist_guard = persist_lock.lock().await;
                             if !suppress_events.load(Ordering::SeqCst)
                                 && !state.is_conversation_deleted(conversation_id)
+                                && let Some((persisted_content_len, persisted_reasoning_len)) =
+                                    state.stream_persisted_lengths(conversation_id, message_id)
                             {
-                                let store = Arc::clone(&state.store);
-                                let mid = message_id;
-                                let content_snap = assistant_msg.content.clone();
-                                let reasoning_snap = assistant_msg.reasoning.clone();
-                                let content_len = content_snap.len();
-                                let reasoning_len = reasoning_snap.as_deref().map_or(0, str::len);
-                                match tokio::task::spawn_blocking(move || {
-                                    store.update_message_content(
-                                        mid,
-                                        &content_snap,
-                                        reasoning_snap.as_deref(),
-                                    )
-                                })
-                                .await
+                                let content_len = assistant_msg.content.len();
+                                let reasoning_len =
+                                    assistant_msg.reasoning.as_deref().map_or(0, str::len);
+                                if content_len > persisted_content_len
+                                    || reasoning_len > persisted_reasoning_len
                                 {
-                                    Ok(Ok(())) => {
-                                        state.mark_stream_persisted(
-                                            conversation_id,
-                                            message_id,
-                                            content_len,
-                                            reasoning_len,
-                                        );
-                                    }
-                                    Ok(Err(shale_store::StoreError::NotFound { .. }))
-                                        if suppress_events.load(Ordering::SeqCst)
-                                            || state.is_conversation_deleted(conversation_id) => {}
-                                    Ok(Err(err)) => {
-                                        if !checkpoint_error_reported {
-                                            checkpoint_error_reported = true;
-                                            state.report_persistence_error(
-                                                "Failed to checkpoint streamed message",
-                                                err,
-                                            );
-                                        } else {
-                                            tracing::error!(
-                                                error = %err,
-                                                message_id = %message_id,
-                                                "failed to checkpoint streamed message"
+                                    let store = Arc::clone(&state.store);
+                                    let mid = message_id;
+                                    let content_delta = assistant_msg
+                                        .content
+                                        .get(persisted_content_len..)
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    let reasoning_delta = assistant_msg
+                                        .reasoning
+                                        .as_deref()
+                                        .and_then(|r| r.get(persisted_reasoning_len..))
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    match tokio::task::spawn_blocking(move || {
+                                        store.append_message_content(
+                                            mid,
+                                            &content_delta,
+                                            reasoning_delta.as_deref(),
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            state.mark_stream_persisted(
+                                                conversation_id,
+                                                message_id,
+                                                content_len,
+                                                reasoning_len,
                                             );
                                         }
-                                    }
-                                    Err(err) => {
-                                        if !checkpoint_error_reported {
-                                            checkpoint_error_reported = true;
-                                            state.report_persistence_error(
-                                                "Stream checkpoint persistence task failed",
-                                                err,
-                                            );
-                                        } else {
-                                            tracing::error!(
-                                                error = %err,
-                                                message_id = %message_id,
-                                                "stream checkpoint persistence task failed"
-                                            );
+                                        Ok(Err(shale_store::StoreError::NotFound { .. }))
+                                            if suppress_events.load(Ordering::SeqCst)
+                                                || state
+                                                    .is_conversation_deleted(conversation_id) => {}
+                                        Ok(Err(err)) => {
+                                            if !checkpoint_error_reported {
+                                                checkpoint_error_reported = true;
+                                                state.report_persistence_error(
+                                                    "Failed to checkpoint streamed message",
+                                                    err,
+                                                );
+                                            } else {
+                                                tracing::error!(
+                                                    error = %err,
+                                                    message_id = %message_id,
+                                                    "failed to checkpoint streamed message"
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if !checkpoint_error_reported {
+                                                checkpoint_error_reported = true;
+                                                state.report_persistence_error(
+                                                    "Stream checkpoint persistence task failed",
+                                                    err,
+                                                );
+                                            } else {
+                                                tracing::error!(
+                                                    error = %err,
+                                                    message_id = %message_id,
+                                                    "stream checkpoint persistence task failed"
+                                                );
+                                            }
                                         }
                                     }
                                 }

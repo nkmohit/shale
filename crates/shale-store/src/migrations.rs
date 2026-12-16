@@ -226,6 +226,50 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_folders_root_path
     ON knowledge_folders(root_path);
 "#;
 
+/// Schema version 5: defer FTS5 indexing for in-progress (`pending`/`streaming`)
+/// messages until they transition to a finalized state (`complete`, `cancelled`,
+/// `error`), avoiding quadratic FTS5 delete/tokenize/insert churn during
+/// streaming checkpoints while keeping finalized edits and crash recovery
+/// indexed automatically.
+const V5_DEFER_STREAMING_FTS: &str = r#"
+DROP TRIGGER IF EXISTS messages_fts_insert;
+DROP TRIGGER IF EXISTS messages_fts_update;
+DROP TRIGGER IF EXISTS messages_fts_update_to_in_progress;
+
+DELETE FROM messages_fts
+WHERE rowid IN (
+    SELECT seq FROM messages
+    WHERE json_extract(status_json, '$.status') IN ('pending', 'streaming')
+);
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+BEGIN
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, new.content, new.conversation_id, new.id);
+END;
+
+CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    COALESCE(json_extract(old.status_json, '$.status'), '') IN ('pending', 'streaming')
+    OR new.content != old.content
+    OR new.conversation_id != old.conversation_id
+ )
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, new.content, new.conversation_id, new.id);
+END;
+
+CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+END;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -247,6 +291,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "knowledge_folders_unique_root_path",
         sql: V4_KNOWLEDGE_FOLDERS_UNIQUE_ROOT_PATH,
+    },
+    Migration {
+        version: 5,
+        name: "defer_streaming_fts",
+        sql: V5_DEFER_STREAMING_FTS,
     },
 ];
 
