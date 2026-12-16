@@ -80,7 +80,7 @@ pub fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
     let mut remaining_decompressed_budget = MAX_PDF_DECOMPRESSED_DOC_BYTES;
 
     while let Some((kw_start, body_start)) = find_next_stream_keyword(bytes, pos) {
-        let dict_info = parse_preceding_stream_dict(bytes, kw_start);
+        let dict_info = parse_preceding_stream_dict(bytes, kw_start, pos);
         let Some((body_end, next_pos)) =
             find_endstream_keyword(bytes, body_start, dict_info.length)
         else {
@@ -106,15 +106,15 @@ pub fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
                 }
             }
             StreamFilter::FlateDecode => {
-                let stream_cap =
-                    remaining_decompressed_budget.min(MAX_PDF_DECOMPRESSED_STREAM_BYTES);
-                if stream_cap == 0 {
+                if remaining_decompressed_budget == 0 {
                     continue;
                 }
-                match decompress_flate_bounded(stream_bytes, stream_cap) {
+                match decompress_flate_bounded(
+                    stream_bytes,
+                    MAX_PDF_DECOMPRESSED_STREAM_BYTES,
+                    &mut remaining_decompressed_budget,
+                ) {
                     Ok(decompressed) => {
-                        remaining_decompressed_budget =
-                            remaining_decompressed_budget.saturating_sub(decompressed.len());
                         if looks_like_text_pdf_stream(&decompressed)
                             || find_subslice(&decompressed, b"BT").is_some()
                         {
@@ -165,17 +165,22 @@ fn find_next_stream_keyword(bytes: &[u8], start: usize) -> Option<(usize, usize)
         let kw_start = cursor + rel;
         let kw_end = kw_start + b"stream".len();
 
-        let preceded_ok = kw_start == 0
-            || bytes
-                .get(kw_start - 1)
-                .is_some_and(|&b| is_pdf_whitespace(b) || b == b'>');
+        let body_start = if bytes.get(kw_end..kw_end + 2) == Some(b"\r\n") {
+            Some(kw_end + 2)
+        } else if bytes.get(kw_end) == Some(&b'\n') {
+            Some(kw_end + 1)
+        } else {
+            None
+        };
 
-        if preceded_ok && !is_inside_comment_line(bytes, kw_start) {
-            if bytes.get(kw_end..kw_end + 2) == Some(b"\r\n") {
-                return Some((kw_start, kw_end + 2));
-            }
-            if bytes.get(kw_end) == Some(&b'\n') {
-                return Some((kw_start, kw_end + 1));
+        if let Some(body_start) = body_start {
+            let preceded_ok = kw_start == 0
+                || bytes
+                    .get(kw_start - 1)
+                    .is_some_and(|&b| is_pdf_whitespace(b) || b == b'>');
+
+            if preceded_ok && !is_inside_comment_line(bytes, kw_start) {
+                return Some((kw_start, body_start));
             }
         }
 
@@ -267,8 +272,12 @@ fn is_endstream_trailing_boundary(bytes: &[u8], kw_end: usize) -> bool {
 }
 
 /// Parses the PDF dictionary (`<< ... >>`) immediately preceding `stream`, if present.
-fn parse_preceding_stream_dict(bytes: &[u8], stream_kw_start: usize) -> StreamDictInfo {
-    let Some(dict_bytes) = extract_preceding_dict(bytes, stream_kw_start) else {
+fn parse_preceding_stream_dict(
+    bytes: &[u8],
+    stream_kw_start: usize,
+    min_pos: usize,
+) -> StreamDictInfo {
+    let Some(dict_bytes) = extract_preceding_dict(bytes, stream_kw_start, min_pos) else {
         return StreamDictInfo::default();
     };
 
@@ -337,19 +346,20 @@ fn parse_preceding_stream_dict(bytes: &[u8], stream_kw_start: usize) -> StreamDi
     info
 }
 
-fn extract_preceding_dict(bytes: &[u8], stream_kw_start: usize) -> Option<&[u8]> {
+fn extract_preceding_dict(bytes: &[u8], stream_kw_start: usize, min_pos: usize) -> Option<&[u8]> {
+    let floor = min_pos.min(stream_kw_start);
     let mut end = stream_kw_start;
-    while end > 0 && is_pdf_whitespace(bytes[end - 1]) {
+    while end > floor && is_pdf_whitespace(bytes[end - 1]) {
         end -= 1;
     }
-    if end < 2 || bytes.get(end - 2..end) != Some(b">>") {
+    if end < floor.saturating_add(2) || bytes.get(end - 2..end) != Some(b">>") {
         return None;
     }
 
-    let min_start = end.saturating_sub(MAX_DICT_LOOKBACK_BYTES);
+    let min_start = end.saturating_sub(MAX_DICT_LOOKBACK_BYTES).max(floor);
     let mut depth = 0usize;
     let mut i = end;
-    while i >= min_start + 2 {
+    while i >= min_start.saturating_add(2) {
         if bytes.get(i - 2..i) == Some(b">>") {
             depth += 1;
             i -= 2;
@@ -465,22 +475,34 @@ fn read_pdf_name(bytes: &[u8], start: usize) -> (&[u8], usize) {
     (&bytes[name_start..i], i)
 }
 
-fn decompress_flate_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, InflateError> {
-    if max_bytes == 0 || data.is_empty() {
+fn decompress_flate_bounded(
+    data: &[u8],
+    max_stream_bytes: usize,
+    remaining_budget: &mut usize,
+) -> Result<Vec<u8>, InflateError> {
+    if *remaining_budget == 0 || max_stream_bytes == 0 || data.is_empty() {
         return Err(InflateError::InvalidData);
     }
-    match inflate_reader_bounded(ZlibDecoder::new(data), max_bytes) {
+    match inflate_reader_bounded(ZlibDecoder::new(data), max_stream_bytes, remaining_budget) {
         Ok(out) => Ok(out),
         Err(InflateError::LimitExceeded) => Err(InflateError::LimitExceeded),
         Err(InflateError::InvalidData) => {
-            inflate_reader_bounded(DeflateDecoder::new(data), max_bytes)
+            if *remaining_budget == 0 {
+                return Err(InflateError::LimitExceeded);
+            }
+            inflate_reader_bounded(
+                DeflateDecoder::new(data),
+                max_stream_bytes,
+                remaining_budget,
+            )
         }
     }
 }
 
 fn inflate_reader_bounded<R: Read>(
     mut reader: R,
-    max_bytes: usize,
+    max_stream_bytes: usize,
+    remaining_budget: &mut usize,
 ) -> Result<Vec<u8>, InflateError> {
     let mut out = Vec::new();
     let mut buf = [0u8; INFLATE_CHUNK_BYTES];
@@ -490,9 +512,11 @@ fn inflate_reader_bounded<R: Read>(
             Ok(n) => n,
             Err(_) => return Err(InflateError::InvalidData),
         };
-        if out.len().saturating_add(n) > max_bytes {
+        if n > *remaining_budget || out.len().saturating_add(n) > max_stream_bytes {
+            *remaining_budget = 0;
             return Err(InflateError::LimitExceeded);
         }
+        *remaining_budget -= n;
         out.extend_from_slice(&buf[..n]);
     }
     if out.is_empty() {
@@ -896,4 +920,154 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    use flate2::{Compression, write::ZlibEncoder};
+
+    use super::*;
+
+    fn zlib_compress(input: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(input).expect("zlib write");
+        encoder.finish().expect("zlib finish")
+    }
+
+    fn append_flate_stream_obj(pdf: &mut Vec<u8>, obj_num: usize, stream_bytes: &[u8]) {
+        pdf.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                stream_bytes.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(stream_bytes);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    #[test]
+    fn adversarial_long_line_repeated_stream_substrings_is_linear() {
+        // Previously O(N^2) in find_next_stream_keyword (~120s at 512 KiB in debug).
+        let target_line_bytes = 512 * 1024;
+        let pattern = b" stream";
+        let mut pdf = Vec::with_capacity(target_line_bytes + 256);
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        while pdf.len() < target_line_bytes {
+            pdf.extend_from_slice(pattern);
+        }
+        pdf.extend_from_slice(
+            b"\n1 0 obj\n<< /Length 26 >>\nstream\nBT (Linear Scan OK) Tj ET\nendstream\nendobj\n%%EOF\n",
+        );
+
+        let t0 = Instant::now();
+        let text = extract_pdf_text(&pdf).expect("valid trailing stream should extract");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(text, "Linear Scan OK");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "512 KiB repeated ' stream' line took {elapsed:?} (expected linear time)"
+        );
+    }
+
+    #[test]
+    fn adversarial_unmatched_dict_close_repeated_streams_is_linear() {
+        // Previously O(N * 64 KiB) in extract_preceding_dict (~41s at 256 KiB in debug).
+        let target_bytes = 256 * 1024;
+        let pattern = b">>\nstream\nendstream\n";
+        let mut pdf = Vec::with_capacity(target_bytes + 256);
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        while pdf.len() < target_bytes {
+            pdf.extend_from_slice(pattern);
+        }
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Length 28 >>\nstream\nBT (Bounded Lookback) Tj ET\nendstream\nendobj\n%%EOF\n",
+        );
+
+        let t0 = Instant::now();
+        let text = extract_pdf_text(&pdf).expect("valid trailing stream should extract");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(text, "Bounded Lookback");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "256 KiB unmatched '>>' streams took {elapsed:?} (expected linear time)"
+        );
+    }
+
+    #[test]
+    fn adversarial_corrupt_and_truncated_flate_streams_consume_doc_budget() {
+        // Build a 3 MiB repetitive payload that compresses to a few KiB.
+        let payload = vec![b'A'; 3 * 1024 * 1024];
+        let valid_zlib = zlib_compress(&payload);
+
+        // 1. Bad Adler32 trailer: inflates full 3 MiB before failing with InvalidData.
+        let mut bad_checksum_zlib = valid_zlib.clone();
+        if let Some(last) = bad_checksum_zlib.last_mut() {
+            *last ^= 0xFF;
+        }
+
+        // 2. Truncated zlib stream: inflates nearly 3 MiB before hitting unexpected EOF.
+        let truncated_zlib = valid_zlib[..valid_zlib.len().saturating_sub(16)].to_vec();
+
+        // Direct budget accounting check on both corrupt variants.
+        let mut budget = MAX_PDF_DECOMPRESSED_DOC_BYTES;
+        let err = decompress_flate_bounded(
+            &bad_checksum_zlib,
+            MAX_PDF_DECOMPRESSED_STREAM_BYTES,
+            &mut budget,
+        )
+        .expect_err("bad checksum stream must fail");
+        assert_eq!(err, InflateError::InvalidData);
+        assert!(
+            budget < MAX_PDF_DECOMPRESSED_DOC_BYTES - 2 * 1024 * 1024,
+            "corrupt checksum stream must deduct inflated bytes from budget (remaining={budget})"
+        );
+
+        let mut trunc_budget = MAX_PDF_DECOMPRESSED_DOC_BYTES;
+        let err = decompress_flate_bounded(
+            &truncated_zlib,
+            MAX_PDF_DECOMPRESSED_STREAM_BYTES,
+            &mut trunc_budget,
+        )
+        .expect_err("truncated stream must fail");
+        assert_eq!(err, InflateError::InvalidData);
+        assert!(
+            trunc_budget < MAX_PDF_DECOMPRESSED_DOC_BYTES - 2 * 1024 * 1024,
+            "truncated stream must deduct inflated bytes from budget (remaining={trunc_budget})"
+        );
+
+        // End-to-end multi-stream document check: 6x 3 MiB corrupt streams (> 8 MiB doc cap)
+        // followed by a valid FlateDecode stream. The trailing valid stream must be skipped
+        // because the corrupt streams exhausted the 8 MiB document budget.
+        let trailing_valid = zlib_compress(b"BT (Trailing Should Be Skipped) Tj ET\n");
+        for (label, corrupt_stream) in [
+            ("bad_checksum", &bad_checksum_zlib),
+            ("truncated", &truncated_zlib),
+        ] {
+            let mut pdf = Vec::from(&b"%PDF-1.7\n"[..]);
+            for obj_num in 1..=6 {
+                append_flate_stream_obj(&mut pdf, obj_num, corrupt_stream);
+            }
+            append_flate_stream_obj(&mut pdf, 7, &trailing_valid);
+            pdf.extend_from_slice(b"%%EOF\n");
+
+            let t0 = Instant::now();
+            let extracted = extract_pdf_text(&pdf);
+            let elapsed = t0.elapsed();
+
+            assert!(
+                extracted.is_none(),
+                "{label}: corrupt streams must exhaust doc decompression budget and skip trailing stream (got {extracted:?})"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "{label}: multi-stream corrupt PDF took {elapsed:?}"
+            );
+        }
+    }
 }
