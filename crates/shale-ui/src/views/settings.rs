@@ -19,7 +19,10 @@ use shale_core::{
     ProviderKind, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
 };
 
-use crate::state::{BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, sanitized_export_filename};
+use crate::state::{
+    BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, ShaleUiState, TOAST_PROGRESS_DURATION_MS,
+    sanitized_export_filename,
+};
 use crate::theme::{
     ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, format_number,
     format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
@@ -623,14 +626,19 @@ impl ShaleRootView {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
                                                 });
-                                                this.state.push_notification(
+                                                this.state.upsert_keyed_notification(
+                                                    ShaleUiState::refresh_models_toast_key(
+                                                        provider_id,
+                                                    ),
                                                     NotificationLevel::Info,
                                                     "Refreshing models",
                                                     format!(
                                                         "Querying {} catalog",
                                                         cfg_clone.display_name
                                                     ),
+                                                    Some(TOAST_PROGRESS_DURATION_MS),
                                                 );
+                                                this.ensure_toast_timer(cx);
                                                 cx.notify();
                                             }),
                                         ),

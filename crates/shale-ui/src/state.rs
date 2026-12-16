@@ -539,13 +539,40 @@ impl Default for QuickAskState {
     }
 }
 
-/// Transient toast notification displayed at the bottom-right corner.
+/// Default auto-dismiss duration for `Info` and `Success` toasts (4 seconds).
+pub const TOAST_INFO_DURATION_MS: u64 = 4_000;
+/// Default auto-dismiss duration for `Warning` toasts (8 seconds).
+pub const TOAST_WARNING_DURATION_MS: u64 = 8_000;
+/// Default auto-dismiss duration for `Error` toasts (15 seconds).
+pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
+/// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
+pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
+
+/// Returns the default auto-dismiss duration in milliseconds for a notification level.
+#[must_use]
+pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
+    match level {
+        NotificationLevel::Info | NotificationLevel::Success => TOAST_INFO_DURATION_MS,
+        NotificationLevel::Warning => TOAST_WARNING_DURATION_MS,
+        NotificationLevel::Error => TOAST_ERROR_DURATION_MS,
+    }
+}
+
+/// Transient toast notification displayed in the floating notification stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
     pub id: u64,
+    /// Optional correlation key for progress toasts that resolve/replace in place.
+    pub key: Option<String>,
     pub level: NotificationLevel,
     pub title: String,
     pub message: String,
+    /// Number of coalesced identical occurrences (`1` for a single toast).
+    pub count: usize,
+    /// Remaining auto-dismiss time in milliseconds (`None` = sticky until dismissed).
+    pub remaining_ms: Option<u64>,
+    /// Whether the auto-dismiss timer is currently paused (e.g. while hovered).
+    pub paused: bool,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -1272,6 +1299,7 @@ impl ShaleUiState {
                 provider,
                 models,
             } => {
+                let model_count = models.len();
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
                 }
@@ -1292,6 +1320,7 @@ impl ShaleUiState {
                     self.models.extend(models);
                 }
                 self.sync_quick_ask_model();
+                self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
             }
             CoreEvent::ProvidersUpdated {
                 providers,
@@ -1470,7 +1499,16 @@ impl ShaleUiState {
                 title,
                 message,
             } => {
-                self.push_notification(level, title, message);
+                let refresh_error_provider = title
+                    .strip_suffix(" Model Refresh Failed")
+                    .or_else(|| title.strip_suffix(" Configuration Error"));
+                if let Some(provider_name) = refresh_error_provider
+                    && let Some(key) = self.find_refresh_models_toast_key_by_name(provider_name)
+                {
+                    self.resolve_keyed_notification(&key, level, title, message);
+                } else {
+                    self.push_notification(level, title, message);
+                }
             }
         }
         effect
@@ -1484,13 +1522,33 @@ impl ShaleUiState {
         self.token_rate_samples.push(tps.max(0.0));
     }
 
-    /// Appends a transient notification toast, capping visible stack to 3 items.
+    /// Returns the deterministic correlation key for a provider's model-refresh progress toast.
+    #[must_use]
+    pub fn refresh_models_toast_key(provider_id: ProviderId) -> String {
+        format!("refresh-models:{provider_id}")
+    }
+
+    /// Appends a transient notification toast, coalescing identical active toasts with a count
+    /// badge and capping the visible stack to 3 items.
     pub fn push_notification(
         &mut self,
         level: NotificationLevel,
         title: impl Into<String>,
         message: impl Into<String>,
     ) {
+        let title = title.into();
+        let message = message.into();
+        let duration = Some(default_toast_duration_ms(level));
+        if let Some(idx) = self.notifications.iter().position(|t| {
+            t.key.is_none() && t.level == level && t.title == title && t.message == message
+        }) {
+            let mut existing = self.notifications.remove(idx);
+            existing.count = existing.count.saturating_add(1);
+            existing.remaining_ms = duration;
+            existing.paused = false;
+            self.notifications.push(existing);
+            return;
+        }
         while self.notifications.len() >= 3 {
             self.notifications.remove(0);
         }
@@ -1498,10 +1556,184 @@ impl ShaleUiState {
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
             id,
+            key: None,
             level,
-            title: title.into(),
-            message: message.into(),
+            title,
+            message,
+            count: 1,
+            remaining_ms: duration,
+            paused: false,
         });
+    }
+
+    /// Inserts or replaces a keyed progress notification toast in place.
+    pub fn upsert_keyed_notification(
+        &mut self,
+        key: impl Into<String>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        duration_ms: Option<u64>,
+    ) {
+        let key = key.into();
+        let title = title.into();
+        let message = message.into();
+        if let Some(idx) = self
+            .notifications
+            .iter()
+            .position(|t| t.key.as_deref() == Some(key.as_str()))
+        {
+            let mut existing = self.notifications.remove(idx);
+            existing.level = level;
+            existing.title = title;
+            existing.message = message;
+            existing.count = 1;
+            existing.remaining_ms = duration_ms;
+            existing.paused = false;
+            self.notifications.push(existing);
+            return;
+        }
+        while self.notifications.len() >= 3 {
+            self.notifications.remove(0);
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.notifications.push(ToastMessage {
+            id,
+            key: Some(key),
+            level,
+            title,
+            message,
+            count: 1,
+            remaining_ms: duration_ms,
+            paused: false,
+        });
+    }
+
+    /// Replaces an active keyed progress toast with its final resolved notification.
+    ///
+    /// Returns `true` if a matching keyed toast was found and updated.
+    pub fn resolve_keyed_notification(
+        &mut self,
+        key: &str,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) -> bool {
+        let Some(idx) = self
+            .notifications
+            .iter()
+            .position(|t| t.key.as_deref() == Some(key))
+        else {
+            return false;
+        };
+        let mut resolved = self.notifications.remove(idx);
+        resolved.key = None;
+        resolved.level = level;
+        resolved.title = title.into();
+        resolved.message = message.into();
+        resolved.count = 1;
+        resolved.remaining_ms = Some(default_toast_duration_ms(level));
+        resolved.paused = false;
+        self.notifications.push(resolved);
+        true
+    }
+
+    fn resolve_refresh_models_toast_on_update(
+        &mut self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_count: usize,
+    ) {
+        let matched = if let Some(pid) = provider_id {
+            let key = Self::refresh_models_toast_key(pid);
+            let exists = self
+                .notifications
+                .iter()
+                .any(|t| t.key.as_deref() == Some(key.as_str()));
+            exists.then(|| {
+                let name = self
+                    .providers
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| provider.display_name().to_owned());
+                (key, name)
+            })
+        } else {
+            self.providers.iter().find_map(|p| {
+                if p.kind != provider {
+                    return None;
+                }
+                let key = Self::refresh_models_toast_key(p.id);
+                self.notifications
+                    .iter()
+                    .any(|t| t.key.as_deref() == Some(key.as_str()))
+                    .then(|| (key, p.display_name.clone()))
+            })
+        };
+
+        if let Some((key, provider_name)) = matched {
+            self.resolve_keyed_notification(
+                &key,
+                NotificationLevel::Success,
+                "Models refreshed",
+                format!("{provider_name} · {}", format_model_count(model_count)),
+            );
+        }
+    }
+
+    fn find_refresh_models_toast_key_by_name(&self, provider_name: &str) -> Option<String> {
+        let needle = format!("Querying {provider_name} catalog");
+        if let Some(key) = self.notifications.iter().find_map(|t| {
+            let k = t.key.as_deref()?;
+            (k.starts_with("refresh-models:") && t.message == needle).then(|| k.to_owned())
+        }) {
+            return Some(key);
+        }
+        self.providers.iter().find_map(|p| {
+            if p.display_name != provider_name && p.kind.display_name() != provider_name {
+                return None;
+            }
+            let key = Self::refresh_models_toast_key(p.id);
+            self.notifications
+                .iter()
+                .any(|t| t.key.as_deref() == Some(key.as_str()))
+                .then_some(key)
+        })
+    }
+
+    /// Sets whether a toast's auto-dismiss timer is paused (e.g. while hovered).
+    /// Returns `true` if the pause state changed.
+    pub fn set_notification_paused(&mut self, id: u64, paused: bool) -> bool {
+        if let Some(toast) = self.notifications.iter_mut().find(|t| t.id == id)
+            && toast.paused != paused
+        {
+            toast.paused = paused;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if any active toast has a finite auto-dismiss countdown.
+    #[must_use]
+    pub fn has_expiring_notifications(&self) -> bool {
+        self.notifications.iter().any(|t| t.remaining_ms.is_some())
+    }
+
+    /// Advances active (non-paused) toast timers by `elapsed_ms` and removes expired toasts.
+    /// Returns `true` if at least one toast was dismissed.
+    pub fn advance_notification_timers(&mut self, elapsed_ms: u64) -> bool {
+        let before = self.notifications.len();
+        for toast in &mut self.notifications {
+            if !toast.paused
+                && let Some(rem) = &mut toast.remaining_ms
+            {
+                *rem = rem.saturating_sub(elapsed_ms);
+            }
+        }
+        self.notifications.retain(|t| t.remaining_ms != Some(0));
+        self.notifications.len() != before
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
@@ -4012,5 +4244,172 @@ mod tests {
             state.quick_ask_open = false;
             assert_eq!(state.mode, mode);
         }
+    }
+
+    #[test]
+    fn toast_auto_dismiss_durations_and_hover_pause() {
+        let mut state = ShaleUiState::default();
+        state.push_notification(NotificationLevel::Success, "Saved", "Settings saved");
+        state.push_notification(NotificationLevel::Warning, "Rate limit", "Slow down");
+        state.push_notification(NotificationLevel::Error, "Stream error", "HTTP 503");
+
+        assert_eq!(state.notifications.len(), 3);
+        let success_id = state.notifications[0].id;
+        assert_eq!(
+            state.notifications[0].remaining_ms,
+            Some(TOAST_INFO_DURATION_MS)
+        );
+        assert_eq!(
+            state.notifications[1].remaining_ms,
+            Some(TOAST_WARNING_DURATION_MS)
+        );
+        assert_eq!(
+            state.notifications[2].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // Pause the Success toast (simulating pointer hover).
+        assert!(state.set_notification_paused(success_id, true));
+        assert!(!state.advance_notification_timers(4_000));
+        // Success was paused so it remains with full 4_000ms; Warning & Error ticked down.
+        assert_eq!(state.notifications.len(), 3);
+        assert_eq!(state.notifications[0].remaining_ms, Some(4_000));
+        assert_eq!(state.notifications[1].remaining_ms, Some(4_000));
+        assert_eq!(state.notifications[2].remaining_ms, Some(11_000));
+
+        // Unpause Success and advance 4_000ms -> both Success and Warning expire; Error remains.
+        assert!(state.set_notification_paused(success_id, false));
+        assert!(state.advance_notification_timers(4_000));
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].title, "Stream error");
+        assert_eq!(state.notifications[0].remaining_ms, Some(7_000));
+
+        // Advance remaining 7_000ms -> Error expires and stack is empty.
+        assert!(state.advance_notification_timers(7_000));
+        assert!(state.notifications.is_empty());
+        assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn toast_coalescing_deduplicates_identical_toasts_and_increments_count() {
+        let mut state = ShaleUiState::default();
+        for _ in 0..4 {
+            state.push_notification(
+                NotificationLevel::Error,
+                "Stream error",
+                "API key is not configured",
+            );
+        }
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].count, 4);
+        assert_eq!(
+            state.notifications[0].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // Distinct messages remain separate toasts.
+        state.push_notification(NotificationLevel::Error, "Stream error", "HTTP 502");
+        assert_eq!(state.notifications.len(), 2);
+        assert_eq!(state.notifications[0].count, 4);
+        assert_eq!(state.notifications[1].count, 1);
+
+        // Coalescing a paused toast moves it to the end and resets paused = false.
+        let first_id = state.notifications[0].id;
+        assert!(state.set_notification_paused(first_id, true));
+        assert!(state.notifications[0].paused);
+        state.push_notification(
+            NotificationLevel::Error,
+            "Stream error",
+            "API key is not configured",
+        );
+        assert_eq!(state.notifications.len(), 2);
+        assert_eq!(state.notifications[1].id, first_id);
+        assert_eq!(state.notifications[1].count, 5);
+        assert!(
+            !state.notifications[1].paused,
+            "coalescing must reset paused so a reordered toast never stays stuck"
+        );
+    }
+
+    #[test]
+    fn refresh_models_progress_toast_resolves_on_models_updated_and_on_error() {
+        let mut state = ShaleUiState::default();
+        let provider_cfg = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::OpenAi)
+            .cloned()
+            .expect("default providers include OpenAI");
+
+        // Startup ModelsUpdated without an active refresh toast must NOT push a toast.
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(provider_cfg.id),
+            provider: ProviderKind::OpenAi,
+            models: Vec::new(),
+        });
+        assert!(state.notifications.is_empty());
+
+        // Clicking Models pushes a keyed progress toast.
+        let key = ShaleUiState::refresh_models_toast_key(provider_cfg.id);
+        state.upsert_keyed_notification(
+            key.clone(),
+            NotificationLevel::Info,
+            "Refreshing models",
+            format!("Querying {} catalog", provider_cfg.display_name),
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].title, "Refreshing models");
+
+        // ModelsUpdated replaces the progress toast in place with a Success toast.
+        let sample_models: Vec<ModelInfo> = (0..4)
+            .map(|idx| ModelInfo {
+                id: format!("model-{idx}"),
+                display_name: format!("Model {idx}"),
+                provider_kind: ProviderKind::OpenAi,
+                context_window: 128_000,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            })
+            .collect();
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(provider_cfg.id),
+            provider: ProviderKind::OpenAi,
+            models: sample_models,
+        });
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].level, NotificationLevel::Success);
+        assert_eq!(state.notifications[0].title, "Models refreshed");
+        assert!(state.notifications[0].message.contains("4 models"));
+        assert_eq!(state.notifications[0].key, None);
+        assert_eq!(
+            state.notifications[0].remaining_ms,
+            Some(TOAST_INFO_DURATION_MS)
+        );
+
+        // Now test refresh failure replacing the progress toast cleanly.
+        state.notifications.clear();
+        state.upsert_keyed_notification(
+            key,
+            NotificationLevel::Info,
+            "Refreshing models",
+            format!("Querying {} catalog", provider_cfg.display_name),
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
+        let _ = state.apply_core_event(CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title: format!("{} Model Refresh Failed", provider_cfg.display_name),
+            message: "HTTP 401 Unauthorized".into(),
+        });
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].level, NotificationLevel::Warning);
+        assert_eq!(
+            state.notifications[0].title,
+            format!("{} Model Refresh Failed", provider_cfg.display_name)
+        );
+        assert_eq!(state.notifications[0].key, None);
     }
 }
