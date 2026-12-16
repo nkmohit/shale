@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tree::{AttachmentKind, Message};
+use crate::tree::{Attachment, AttachmentKind, Message};
 
 /// Approximate framing overhead per chat message (role header and turn delimiters).
 pub const MESSAGE_OVERHEAD_TOKENS: usize = 4;
@@ -15,6 +15,15 @@ pub const MESSAGE_OVERHEAD_TOKENS: usize = 4;
 /// Baseline token estimate for an attached image tile when exact provider image
 /// dimensions are not decoded in `shale-core`.
 pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
+
+/// Maximum decoded byte size of a text attachment inlined into a provider prompt (512 KiB).
+///
+/// Mirrors `shale_providers::convert::MAX_INLINE_TEXT_BYTES` so context-budget
+/// estimates never count truncated tail bytes that are never sent to the model.
+pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 512 * 1024;
+
+/// Maximum base64-encoded prefix decoded when estimating an inline text attachment.
+const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_ATTACHMENT_BYTES.div_ceil(3) * 4;
 
 /// Estimated token usage relative to a model's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -198,15 +207,65 @@ pub fn estimate_tokens(text: &str) -> usize {
     tokens.max(1)
 }
 
-/// Estimates the total token footprint of a single [`Message`], including per-message
-/// framing overhead, body text, optional reasoning text, tool call payloads, and
-/// attachment estimates.
+/// Estimates the prompt token footprint of a single [`Attachment`].
+///
+/// Mirrors what Shale providers actually transmit in a request:
+/// - [`AttachmentKind::Image`] uses a vision-tile estimate ([`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`])
+///   rather than raw file bytes.
+/// - [`AttachmentKind::File`] and [`AttachmentKind::TextSnippet`] with inline `data_base64`
+///   decode up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] and count tokens from the extracted
+///   UTF-8 text; binary payloads (containing NUL bytes or invalid UTF-8, such as PDFs or
+///   archives) are never sent verbatim by providers and contribute `0` tokens.
+/// - Metadata-only attachments (`data_base64 == None`) use a per-MIME heuristic: textual
+///   files are estimated from `size_bytes` capped at [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`],
+///   image MIME types use [`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`], and non-text binary files
+///   (such as `application/pdf`, `application/zip`, audio, video, or `application/octet-stream`)
+///   contribute `0` tokens instead of raw `size_bytes / 4`.
+#[must_use]
+pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
+    match attachment.kind {
+        AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
+        AttachmentKind::File | AttachmentKind::TextSnippet => {
+            if let Some(raw_b64) = attachment.data_base64.as_deref() {
+                return decode_inline_text_prefix(raw_b64).map_or(0, |text| {
+                    estimate_tokens(&attachment.name).saturating_add(estimate_tokens(&text))
+                });
+            }
+
+            if is_image_mime(&attachment.mime_type) {
+                return IMAGE_ATTACHMENT_ESTIMATE_TOKENS;
+            }
+
+            if !is_textual_attachment(attachment) {
+                return 0;
+            }
+
+            let name_tokens = estimate_tokens(&attachment.name);
+            let capped_bytes = attachment
+                .size_bytes
+                .min(MAX_INLINE_TEXT_ATTACHMENT_BYTES as u64);
+            let content_tokens = usize::try_from(capped_bytes / 4).unwrap_or(usize::MAX);
+            name_tokens.saturating_add(content_tokens)
+        }
+    }
+}
+
+/// Estimates the total prompt token footprint of a single [`Message`], including
+/// per-message framing overhead, body text, in-flight reasoning text, tool call
+/// payloads, and attachment estimates.
+///
+/// Prior-turn reasoning (`message.reasoning` on completed, cancelled, or errored
+/// messages) is excluded because no provider re-sends historical reasoning blocks
+/// in subsequent turns. Reasoning is only counted while a message is actively
+/// in-flight (`message.status.is_in_progress()`).
 #[must_use]
 pub fn estimate_message_tokens(message: &Message) -> usize {
     let mut total = MESSAGE_OVERHEAD_TOKENS;
     total = total.saturating_add(estimate_tokens(&message.content));
 
-    if let Some(reasoning) = message.reasoning.as_deref() {
+    if message.status.is_in_progress()
+        && let Some(reasoning) = message.reasoning.as_deref()
+    {
         total = total.saturating_add(estimate_tokens(reasoning));
     }
 
@@ -221,16 +280,7 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
     }
 
     for attachment in &message.attachments {
-        let est = match attachment.kind {
-            AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
-            AttachmentKind::File | AttachmentKind::TextSnippet => {
-                let name_tokens = estimate_tokens(&attachment.name);
-                let content_tokens =
-                    usize::try_from(attachment.size_bytes / 4).unwrap_or(usize::MAX);
-                name_tokens.saturating_add(content_tokens)
-            }
-        };
-        total = total.saturating_add(est);
+        total = total.saturating_add(estimate_attachment_tokens(attachment));
     }
 
     total
@@ -298,4 +348,205 @@ fn estimate_json_tokens(root: &Value) -> usize {
     }
 
     tokens
+}
+
+fn normalized_mime(raw: &str) -> &str {
+    raw.split(';').next().unwrap_or("").trim()
+}
+
+fn is_image_mime(mime_type: &str) -> bool {
+    normalized_mime(mime_type)
+        .split_once('/')
+        .is_some_and(|(top, sub)| top.eq_ignore_ascii_case("image") && !sub.is_empty())
+}
+
+fn is_textual_attachment(attachment: &Attachment) -> bool {
+    if attachment.kind == AttachmentKind::TextSnippet {
+        return true;
+    }
+
+    let mime = normalized_mime(&attachment.mime_type);
+    if !mime.is_empty() {
+        if let Some((top, sub)) = mime.split_once('/') {
+            if top.eq_ignore_ascii_case("text") && !sub.is_empty() {
+                return true;
+            }
+            if top.eq_ignore_ascii_case("application") {
+                let lower = sub.to_ascii_lowercase();
+                if lower.ends_with("+json")
+                    || lower.ends_with("+xml")
+                    || matches!(
+                        lower.as_str(),
+                        "json"
+                            | "xml"
+                            | "javascript"
+                            | "ecmascript"
+                            | "typescript"
+                            | "x-javascript"
+                            | "x-typescript"
+                            | "toml"
+                            | "x-toml"
+                            | "yaml"
+                            | "x-yaml"
+                            | "sql"
+                            | "graphql"
+                            | "x-sh"
+                            | "x-shellscript"
+                            | "x-python-code"
+                            | "x-httpd-php"
+                            | "x-www-form-urlencoded"
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    has_textual_extension(&attachment.name)
+}
+
+fn has_textual_extension(filename: &str) -> bool {
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "rs"
+            | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "html"
+            | "htm"
+            | "css"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "java"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+    )
+}
+
+const fn decode_base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] from a standard base64 string
+/// and returns it as UTF-8 text if it contains no NUL bytes and is valid UTF-8.
+///
+/// Mirrors `shale_providers::convert::attachment_text` so token estimates match
+/// the exact text payloads that providers inline into prompts.
+fn decode_inline_text_prefix(raw_b64: &str) -> Option<String> {
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return None;
+    }
+
+    let raw_bytes = trimmed.as_bytes();
+    let truncated = raw_bytes.len() > MAX_INLINE_TEXT_BASE64_BYTES;
+    let slice = if truncated {
+        let prefix_len = (MAX_INLINE_TEXT_BASE64_BYTES / 4) * 4;
+        raw_bytes.get(..prefix_len)?
+    } else {
+        if !raw_bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        raw_bytes
+    };
+
+    let num_chunks = slice.len() / 4;
+    let mut decoded = Vec::with_capacity((num_chunks * 3).min(MAX_INLINE_TEXT_ATTACHMENT_BYTES));
+
+    for (chunk_idx, &[c0, c1, c2, c3]) in slice.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = chunk_idx + 1 == num_chunks;
+        let v0 = decode_base64_val(c0)?;
+        let v1 = decode_base64_val(c1)?;
+
+        if c2 == b'=' {
+            if !is_last || c3 != b'=' {
+                return None;
+            }
+            let b0 = (v0 << 2) | (v1 >> 4);
+            if b0 == 0 {
+                return None;
+            }
+            decoded.push(b0);
+        } else if c3 == b'=' {
+            if !is_last {
+                return None;
+            }
+            let v2 = decode_base64_val(c2)?;
+            let b0 = (v0 << 2) | (v1 >> 4);
+            let b1 = (v1 << 4) | (v2 >> 2);
+            if b0 == 0 || b1 == 0 {
+                return None;
+            }
+            decoded.push(b0);
+            decoded.push(b1);
+        } else {
+            let v2 = decode_base64_val(c2)?;
+            let v3 = decode_base64_val(c3)?;
+            let b0 = (v0 << 2) | (v1 >> 4);
+            let b1 = (v1 << 4) | (v2 >> 2);
+            let b2 = (v2 << 6) | v3;
+            if b0 == 0 || b1 == 0 || b2 == 0 {
+                return None;
+            }
+            decoded.push(b0);
+            decoded.push(b1);
+            decoded.push(b2);
+        }
+
+        if decoded.len() >= MAX_INLINE_TEXT_ATTACHMENT_BYTES {
+            decoded.truncate(MAX_INLINE_TEXT_ATTACHMENT_BYTES);
+            break;
+        }
+    }
+
+    if truncated {
+        match std::str::from_utf8(&decoded) {
+            Ok(s) => Some(s.to_owned()),
+            Err(err) if err.error_len().is_none() => decoded
+                .get(..err.valid_up_to())
+                .and_then(|valid| std::str::from_utf8(valid).ok())
+                .map(str::to_owned),
+            Err(_) => None,
+        }
+    } else {
+        String::from_utf8(decoded).ok()
+    }
 }

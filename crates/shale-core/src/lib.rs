@@ -87,8 +87,9 @@ pub use theme::{
     builtin_community_themes, import_zed_theme_json,
 };
 pub use tokens::{
-    ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MESSAGE_OVERHEAD_TOKENS,
-    estimate_context_usage, estimate_message_tokens, estimate_tokens,
+    ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
+    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
+    estimate_message_tokens, estimate_tokens,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
