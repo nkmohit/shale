@@ -21,8 +21,8 @@ use shale_app::{
 use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
 use shale_store::secrets::{
-    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
-    checkpoint_store_wal, run_throttled_integrity_check,
+    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckCancel,
+    IntegrityCheckOutcome, checkpoint_store_wal, run_throttled_integrity_check_weak,
 };
 use shale_ui::{
     CommandCallback, ShaleRootView, ShaleUiState, apply_shale_dark, register_keybindings,
@@ -51,6 +51,7 @@ struct ShutdownResources {
 /// teardown or skipping the SQLite WAL checkpoint.
 struct ShutdownCoordinator {
     ui_stop: CancellationToken,
+    integrity_cancel: IntegrityCheckCancel,
     resources: Mutex<Option<ShutdownResources>>,
     finished: (Mutex<bool>, Condvar),
 }
@@ -59,6 +60,7 @@ impl ShutdownCoordinator {
     fn new(engine_handle: EngineHandle, runtime: Runtime, store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
             ui_stop: CancellationToken::new(),
+            integrity_cancel: IntegrityCheckCancel::new(),
             resources: Mutex::new(Some(ShutdownResources {
                 engine_handle,
                 runtime,
@@ -72,10 +74,16 @@ impl ShutdownCoordinator {
         self.ui_stop.clone()
     }
 
-    /// Signals UI tasks to stop and launches clean engine drain + WAL
-    /// checkpoint on a dedicated background thread (idempotent).
+    fn integrity_cancel_handle(&self) -> IntegrityCheckCancel {
+        self.integrity_cancel.clone()
+    }
+
+    /// Signals UI tasks to stop, interrupts any in-flight background SQLite
+    /// integrity check, and launches clean engine drain + WAL checkpoint on a
+    /// dedicated background thread (idempotent).
     fn begin_shutdown(self: &Arc<Self>) {
         self.ui_stop.cancel();
+        self.integrity_cancel.cancel();
         let taken = {
             let mut guard = self.resources.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
@@ -273,7 +281,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
-    let integrity_store = Arc::clone(&store);
+    let integrity_store = Arc::downgrade(&store);
     let integrity_db_path = db_path;
     let shutdown = ShutdownCoordinator::new(engine_handle, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
@@ -406,29 +414,36 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
                 // Run a throttled weekly SQLite integrity check off the UI
                 // thread after the window has opened so cold start never blocks
-                // on a full-DB scan. Non-fatal findings try REINDEX / FTS5
-                // rebuild; unresolved issues notify the user without moving data.
+                // on a full-DB scan. Uses a Weak<Store> + separate read-only
+                // connection + sqlite3_interrupt handle so it never blocks
+                // interactive queries or shutdown drain / WAL checkpoint.
                 let integrity_view = view.clone();
                 let integrity_stop = bridge_shutdown.ui_stop_token();
+                let integrity_cancel = bridge_shutdown.integrity_cancel_handle();
                 cx.spawn(async move |cx| {
                     let cancelled = tokio::select! {
                         biased;
                         () = integrity_stop.cancelled() => true,
                         () = cx.background_executor().timer(Duration::from_secs(2)) => false,
                     };
-                    if cancelled {
+                    if cancelled || integrity_stop.is_cancelled() || integrity_cancel.is_cancelled()
+                    {
                         return;
                     }
                     let check_result = cx
                         .background_executor()
                         .spawn(async move {
-                            run_throttled_integrity_check(
+                            run_throttled_integrity_check_weak(
                                 &integrity_store,
                                 chrono::Utc::now().timestamp(),
                                 DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+                                &integrity_cancel,
                             )
                         })
                         .await;
+                    if integrity_stop.is_cancelled() {
+                        return;
+                    }
                     match check_result {
                         Ok(outcome) => {
                             match &outcome {

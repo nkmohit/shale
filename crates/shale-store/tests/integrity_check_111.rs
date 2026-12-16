@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use shale_core::{Conversation, Message, SecretStore};
 use shale_store::secrets::{
-    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, IntegrityCheckOutcome, LAST_INTEGRITY_CHECK_SETTING_KEY,
-    checkpoint_store_wal, is_corrupt_store_error, quick_check_store, repair_store_indexes,
-    run_throttled_integrity_check,
+    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, IntegrityCheckCancel, IntegrityCheckOutcome,
+    LAST_INTEGRITY_CHECK_SETTING_KEY, checkpoint_store_wal, is_corrupt_store_error,
+    is_interrupted_store_error, quick_check_readonly_path, quick_check_store, repair_store_indexes,
+    run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 use shale_store::{MemorySecretStore, Store, StoreError};
 use tempfile::tempdir;
@@ -170,4 +171,64 @@ fn background_integrity_check_reports_needs_user_attention_without_moving_db() {
         db_path.exists(),
         "background integrity check must never delete or quarantine the database"
     );
+}
+
+#[test]
+fn run_throttled_integrity_check_weak_respects_cancel_and_does_not_pin_store() {
+    let dir = tempdir().expect("create tempdir");
+    let db_path = dir.path().join("weak_cancel.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets).expect("open file store"));
+    let weak = Arc::downgrade(&store);
+
+    // Holding a Weak<Store> must not increase Arc::strong_count (critical for
+    // ShutdownCoordinator's Arc::strong_count(&store) <= 1 drain check).
+    assert_eq!(Arc::strong_count(&store), 1);
+
+    // Pre-cancelled handle skips immediately without touching the DB or setting timestamp.
+    let pre_cancel = IntegrityCheckCancel::new();
+    pre_cancel.cancel();
+    let cancelled_outcome = run_throttled_integrity_check_weak(
+        &weak,
+        1_700_000_000,
+        DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+        &pre_cancel,
+    )
+    .expect("cancelled weak check");
+    assert_eq!(cancelled_outcome, IntegrityCheckOutcome::Skipped);
+    assert_eq!(
+        store
+            .get_setting(LAST_INTEGRITY_CHECK_SETTING_KEY)
+            .expect("read setting after cancel"),
+        None
+    );
+
+    // Cancelled direct read-only check surfaces SQLITE_INTERRUPT (not corruption).
+    let interrupted_err = quick_check_readonly_path(&db_path, Some(&pre_cancel))
+        .expect_err("cancelled quick_check_readonly_path must return interrupted error");
+    assert!(is_interrupted_store_error(&interrupted_err));
+    assert!(!is_corrupt_store_error(&interrupted_err));
+
+    // Uncancelled weak check succeeds, records timestamp, and leaves strong_count == 1.
+    let live_cancel = IntegrityCheckCancel::new();
+    let healthy = run_throttled_integrity_check_weak(
+        &weak,
+        1_700_000_000,
+        DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+        &live_cancel,
+    )
+    .expect("live weak check");
+    assert_eq!(healthy, IntegrityCheckOutcome::Healthy);
+    assert_eq!(Arc::strong_count(&store), 1);
+
+    // Once the Store is dropped during shutdown, the weak check skips cleanly.
+    drop(store);
+    let dropped_outcome = run_throttled_integrity_check_weak(
+        &weak,
+        1_700_000_000 + DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+        DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+        &live_cancel,
+    )
+    .expect("dropped store weak check");
+    assert_eq!(dropped_outcome, IntegrityCheckOutcome::Skipped);
 }
