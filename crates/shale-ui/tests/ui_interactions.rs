@@ -8505,3 +8505,139 @@ fn global_hotkey_quick_ask_triggered_opens_and_focuses_quick_ask(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Open Settings -> Keybindings.
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-Keybindings", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Keybindings);
+        assert!(window.try_find("global-hotkey-settings-card").is_some());
+        assert!(window.try_find("global-hotkey-status-badge").is_some());
+        assert!(window.try_find("global-hotkey-current-chip").is_some());
+        assert!(window.try_find("global-hotkey-record-btn").is_some());
+        assert!(window.try_find("keep-in-tray-switch").is_some());
+        assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
+        assert!(window.try_find("global-hotkey-conflict-banner").is_none());
+
+        // 1. Clicking "Re-probe portal" emits AppCommand::RefreshGlobalHotkeyStatus.
+        window.click("global-hotkey-refresh-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::RefreshGlobalHotkeyStatus)),
+            "clicking Re-probe portal must emit RefreshGlobalHotkeyStatus"
+        );
+
+        // 2. Receiving Degraded Wayland portal diagnostics updates status state cleanly.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::GlobalHotkeyStatusUpdated {
+                    status: shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Degraded,
+                        backend: "Wayland XDG GlobalShortcuts Portal".into(),
+                        shortcut: "Ctrl+Shift+Space".into(),
+                        portal_trigger_description: None,
+                        diagnostic: Some("org.freedesktop.portal.GlobalShortcuts not found".into()),
+                        fallback_instructions: Some(
+                            "Install xdg-desktop-portal-hyprland or bind `shale --quick-ask`."
+                                .into(),
+                        ),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_hotkey_status.state,
+            shale_core::GlobalHotkeyState::Degraded
+        );
+        assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
+
+        // 3. Preset button Alt+Space rebinds shortcut and persists preferences.
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-preset-alt-space", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().global_quick_ask_shortcut, "Alt+Space");
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::RebindGlobalShortcut { shortcut } if shortcut == "Alt+Space"
+            )),
+            "Alt+Space preset must emit RebindGlobalShortcut"
+        );
+
+        // 4. Interactive shortcut recorder detects conflicts with built-in shortcuts (Ctrl+K / Cmd+K).
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().recording_global_shortcut);
+        assert!(
+            view.read(cx)
+                .state()
+                .global_shortcut_conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("Command Palette"))
+        );
+        assert!(window.try_find("global-hotkey-conflict-banner").is_some());
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::RebindGlobalShortcut { .. })),
+            "conflicting shortcut must not emit RebindGlobalShortcut"
+        );
+
+        // 5. Recording a valid combination clears conflict and emits RebindGlobalShortcut.
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-q", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_shortcut_conflict.is_none());
+        assert_eq!(
+            view.read(cx).state().global_quick_ask_shortcut,
+            "Alt+Shift+Q"
+        );
+        assert!(window.try_find("global-hotkey-conflict-banner").is_none());
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::RebindGlobalShortcut { shortcut } if shortcut == "Alt+Shift+Q"
+            )),
+            "valid recorded shortcut must emit RebindGlobalShortcut"
+        );
+
+        // 6. Toggling "Keep Shale resident in system tray / menu bar" persists preference.
+        commands.lock().unwrap().clear();
+        assert!(!view.read(cx).state().keep_in_tray);
+        window.click("keep-in-tray-switch", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().keep_in_tray);
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences } if preferences.keep_in_tray
+            )),
+            "toggling keep-in-tray must emit SavePreferences with keep_in_tray=true"
+        );
+    })
+    .unwrap();
+}

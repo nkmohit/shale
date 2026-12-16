@@ -42,8 +42,9 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, ConversationSummary, CoreEvent,
-    DiscoveredRuntimeSummary, ExportFormat, ImportSummary, KnowledgeCitation,
-    KnowledgeFolderSummary, NotificationLevel, SendMode, UpdateCheckStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
+    GlobalHotkeyStatus, ImportSummary, KnowledgeCitation, KnowledgeFolderSummary,
+    NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,

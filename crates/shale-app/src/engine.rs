@@ -3662,6 +3662,49 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::RequestCostSummary { period } => {
             state.dispatch_cost_summary(period);
         }
+        AppCommand::RebindGlobalShortcut { shortcut } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                let status = tokio::task::spawn_blocking(move || {
+                    crate::hotkey::probe_default_hotkey_status(&shortcut)
+                })
+                .await
+                .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: "Global Hotkey".into(),
+                    shortcut: shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+                    portal_trigger_description: None,
+                    diagnostic: Some("Hotkey probe task failed.".into()),
+                    fallback_instructions: None,
+                });
+                s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+            });
+        }
+        AppCommand::RefreshGlobalHotkeyStatus => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                let store = Arc::clone(&s.store);
+                let status = tokio::task::spawn_blocking(move || {
+                    let configured = store
+                        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.global_quick_ask_shortcut)
+                        .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
+                    crate::hotkey::probe_default_hotkey_status(&configured)
+                })
+                .await
+                .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: "Global Hotkey".into(),
+                    shortcut: shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+                    portal_trigger_description: None,
+                    diagnostic: Some("Hotkey probe task failed.".into()),
+                    fallback_instructions: None,
+                });
+                s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+            });
+        }
     }
 }
 

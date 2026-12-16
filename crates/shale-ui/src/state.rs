@@ -14,13 +14,14 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     AssistantPreset, Attachment, AttachmentKind, Conversation, ConversationId, ConversationSummary,
-    ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    ImportSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
-    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
-    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
+    DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder,
+    FolderId, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, MAX_ARENA_COLUMNS,
+    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -1199,6 +1200,11 @@ pub struct ShaleUiState {
     pub show_timestamps: bool,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
+    pub global_quick_ask_shortcut: String,
+    pub keep_in_tray: bool,
+    pub global_hotkey_status: GlobalHotkeyStatus,
+    pub recording_global_shortcut: bool,
+    pub global_shortcut_conflict: Option<String>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
     pub collapsed_folders: HashSet<FolderId>,
@@ -1317,6 +1323,11 @@ impl Default for ShaleUiState {
             show_timestamps: true,
             update_check_status: None,
             update_check_result: None,
+            global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            keep_in_tray: false,
+            global_hotkey_status: GlobalHotkeyStatus::default(),
+            recording_global_shortcut: false,
+            global_shortcut_conflict: None,
             conversations: Vec::new(),
             folders: Vec::new(),
             collapsed_folders: HashSet::new(),
@@ -2325,6 +2336,10 @@ impl ShaleUiState {
                 self.reduced_motion = preferences.reduced_motion;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
+                self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
+                self.keep_in_tray = preferences.keep_in_tray;
+                self.global_hotkey_status.shortcut =
+                    format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -2417,6 +2432,14 @@ impl ShaleUiState {
                         format!("Update check failed: {message}")
                     }
                 });
+            }
+            CoreEvent::GlobalHotkeyStatusUpdated { status } => {
+                if status.state == GlobalHotkeyState::Error {
+                    self.global_shortcut_conflict = status.diagnostic.clone();
+                } else {
+                    self.global_shortcut_conflict = None;
+                }
+                self.global_hotkey_status = status;
             }
             CoreEvent::LocalRuntimesDiscovered { runtimes } => {
                 self.local_discovery_in_progress = false;
@@ -2970,6 +2993,8 @@ impl ShaleUiState {
             reduced_motion: self.reduced_motion,
             monthly_budget_usd: self.monthly_budget_usd,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
+            global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
+            keep_in_tray: self.keep_in_tray,
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
@@ -3973,6 +3998,219 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         trimmed
     };
     format!("{stem}.{ext}")
+}
+
+/// Validates a global shortcut accelerator string in the UI before dispatching
+/// [`AppCommand::RebindGlobalShortcut`], checking modifier safety, OS-reserved
+/// combinations, and conflicts with built-in Shale keybindings.
+pub fn validate_global_shortcut_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Shortcut cannot be empty.".to_owned());
+    }
+
+    let delimiter = if trimmed.contains('+') {
+        '+'
+    } else if trimmed.contains('-') && trimmed != "-" {
+        '-'
+    } else {
+        '+'
+    };
+
+    let mut has_cmd_or_ctrl = false;
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    let mut key_name: Option<String> = None;
+
+    for part in trimmed.split(delimiter) {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("Shortcut contains an empty segment.".to_owned());
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" | "primary" => has_cmd_or_ctrl = true,
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" | "opt" => has_alt = true,
+            "shift" => has_shift = true,
+            "super" | "meta" | "cmd" | "command" | "win" | "windows" | "logo" => has_super = true,
+            other => {
+                if key_name.is_some() {
+                    return Err(format!(
+                        "Shortcut cannot contain multiple keys ('{token}')."
+                    ));
+                }
+                let canonical = match other {
+                    "space" | "spacebar" => "Space".to_owned(),
+                    "enter" | "return" => "Enter".to_owned(),
+                    "tab" => "Tab".to_owned(),
+                    "escape" | "esc" => "Escape".to_owned(),
+                    "backspace" | "bksp" => "Backspace".to_owned(),
+                    "delete" | "del" => "Delete".to_owned(),
+                    "up" | "arrowup" => "Up".to_owned(),
+                    "down" | "arrowdown" => "Down".to_owned(),
+                    "left" | "arrowleft" => "Left".to_owned(),
+                    "right" | "arrowright" => "Right".to_owned(),
+                    "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10"
+                    | "f11" | "f12" => other.to_ascii_uppercase(),
+                    s if s.len() == 1
+                        && s.as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphanumeric()) =>
+                    {
+                        s.to_ascii_uppercase()
+                    }
+                    _ => return Err(format!("Unsupported key token '{token}'.")),
+                };
+                key_name = Some(canonical);
+            }
+        }
+    }
+
+    let key = key_name.ok_or_else(|| "Shortcut must include a non-modifier key.".to_owned())?;
+    let has_primary = has_cmd_or_ctrl || has_ctrl || has_alt || has_super;
+    let is_fn_key = key.starts_with('F') && key.len() >= 2;
+
+    if !has_primary && !is_fn_key {
+        return Err(
+            "Global shortcut requires a primary modifier (Ctrl, Alt, or Super/Cmd).".to_owned(),
+        );
+    }
+
+    let mut parts: Vec<&str> = Vec::with_capacity(6);
+    if has_cmd_or_ctrl {
+        parts.push("CmdOrCtrl");
+    }
+    if has_ctrl {
+        parts.push("Ctrl");
+    }
+    if has_alt {
+        parts.push("Alt");
+    }
+    if has_shift {
+        parts.push("Shift");
+    }
+    if has_super {
+        parts.push("Super");
+    }
+    parts.push(&key);
+    let canonical = parts.join("+");
+
+    // Check OS-reserved shortcuts.
+    let eff_ctrl = has_ctrl || (has_cmd_or_ctrl && !cfg!(target_os = "macos"));
+    let eff_super = has_super || (has_cmd_or_ctrl && cfg!(target_os = "macos"));
+
+    if eff_ctrl && has_alt && !has_shift && !eff_super && (key == "Delete" || key == "Backspace") {
+        return Err(format!("{canonical} is reserved by the operating system."));
+    }
+    if has_alt && !eff_ctrl && !has_shift && !eff_super && (key == "F4" || key == "Tab") {
+        return Err(format!("{canonical} is reserved by the operating system."));
+    }
+    if eff_super
+        && !eff_ctrl
+        && !has_alt
+        && !has_shift
+        && (key == "Q" || key == "Tab" || key == "L")
+    {
+        return Err(format!("{canonical} is reserved by the operating system."));
+    }
+    if eff_ctrl && has_shift && !has_alt && !eff_super && key == "Escape" {
+        return Err(format!("{canonical} is reserved by the operating system."));
+    }
+
+    // Check conflicts with Shale's built-in in-app shortcuts.
+    let single_primary = (has_cmd_or_ctrl
+        || (cfg!(target_os = "macos") && has_super)
+        || (!cfg!(target_os = "macos") && has_ctrl))
+        && !has_alt;
+    if single_primary && !has_shift {
+        let conflicting_action = match key.as_str() {
+            "K" => Some("Command Palette"),
+            "N" => Some("New Conversation"),
+            "F" => Some("Find in Chat"),
+            "E" => Some("Edit & Branch"),
+            "B" => Some("Toggle Sidebar"),
+            "I" => Some("Toggle Inspector"),
+            _ => None,
+        };
+        if let Some(action) = conflicting_action {
+            return Err(format!(
+                "Conflicts with Shale's built-in '{action}' shortcut ({}).",
+                format_global_shortcut_display(&canonical)
+            ));
+        }
+    }
+    if single_primary && has_shift {
+        let conflicting_action = match key.as_str() {
+            "A" => Some("Multi-Model Arena"),
+            "T" => Some("Toggle Theme"),
+            _ => None,
+        };
+        if let Some(action) = conflicting_action {
+            return Err(format!(
+                "Conflicts with Shale's built-in '{action}' shortcut ({}).",
+                format_global_shortcut_display(&canonical)
+            ));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Formats a canonical global shortcut (e.g. `"CmdOrCtrl+Shift+Space"`) for display
+/// on the current platform (`"⌘⇧Space"` on macOS, `"Ctrl+Shift+Space"` elsewhere).
+#[must_use]
+pub fn format_global_shortcut_display(canonical: &str) -> String {
+    let trimmed = canonical.trim();
+    if trimmed.is_empty() {
+        return if cfg!(target_os = "macos") {
+            "⌘⇧Space".to_owned()
+        } else {
+            "Ctrl+Shift+Space".to_owned()
+        };
+    }
+    if cfg!(target_os = "macos") {
+        let mut out = String::with_capacity(trimmed.len());
+        for part in trimmed.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "super" | "cmd" | "command" | "meta" => out.push('⌘'),
+                "ctrl" | "control" => out.push('⌃'),
+                "alt" | "option" | "opt" => out.push('⌥'),
+                "shift" => out.push('⇧'),
+                other => out.push_str(part.trim().if_empty(other)),
+            }
+        }
+        out
+    } else {
+        trimmed
+            .split('+')
+            .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "primary" | "ctrl" | "control" => "Ctrl",
+                "alt" | "option" | "opt" => "Alt",
+                "shift" => "Shift",
+                "super" | "meta" | "cmd" | "command" | "win" | "windows" => {
+                    if cfg!(target_os = "windows") {
+                        "Win"
+                    } else {
+                        "Super"
+                    }
+                }
+                _ => part.trim(),
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
+trait StrIfEmptyExt {
+    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str;
+}
+
+impl StrIfEmptyExt for str {
+    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.is_empty() { fallback } else { self }
+    }
 }
 
 /// Shortens verbose preset titles into crisp, un-truncated labels for the sticky composer pill.
@@ -7165,5 +7403,74 @@ mod tests {
         assert!(effect.open_quick_ask);
         assert!(effect.reset_scroller.is_none());
         assert!(!effect.scroll_to_end);
+    }
+
+    #[test]
+    fn global_shortcut_validator_detects_conflicts_and_reserved_keys() {
+        assert_eq!(
+            validate_global_shortcut_input("Alt+Space"),
+            Ok("Alt+Space".to_owned())
+        );
+        assert_eq!(
+            validate_global_shortcut_input("CmdOrCtrl+Shift+Space"),
+            Ok("CmdOrCtrl+Shift+Space".to_owned())
+        );
+        assert_eq!(
+            validate_global_shortcut_input("ctrl-alt-q"),
+            Ok("Ctrl+Alt+Q".to_owned())
+        );
+
+        // Missing modifier rejected.
+        assert!(validate_global_shortcut_input("Space").is_err());
+        assert!(validate_global_shortcut_input("Shift+A").is_err());
+
+        // OS-reserved shortcuts rejected.
+        let cad_err = validate_global_shortcut_input("Ctrl+Alt+Delete").unwrap_err();
+        assert!(cad_err.contains("reserved"));
+        let alt_f4_err = validate_global_shortcut_input("Alt+F4").unwrap_err();
+        assert!(alt_f4_err.contains("reserved"));
+
+        // Built-in Shale shortcuts rejected with specific conflict label.
+        let palette_err = validate_global_shortcut_input("CmdOrCtrl+K").unwrap_err();
+        assert!(palette_err.contains("Command Palette"));
+        let arena_err = validate_global_shortcut_input("CmdOrCtrl+Shift+A").unwrap_err();
+        assert!(arena_err.contains("Multi-Model Arena"));
+    }
+
+    #[test]
+    fn global_hotkey_status_event_and_preferences_roundtrip() {
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.global_quick_ask_shortcut,
+            DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT
+        );
+        assert!(!state.keep_in_tray);
+
+        state.apply_core_event(CoreEvent::GlobalHotkeyStatusUpdated {
+            status: GlobalHotkeyStatus {
+                state: GlobalHotkeyState::Degraded,
+                backend: "Wayland XDG GlobalShortcuts Portal".into(),
+                shortcut: "Ctrl+Shift+Space".into(),
+                portal_trigger_description: None,
+                diagnostic: Some("portal unavailable".into()),
+                fallback_instructions: Some("Install xdg-desktop-portal-hyprland".into()),
+            },
+        });
+        assert_eq!(
+            state.global_hotkey_status.state,
+            GlobalHotkeyState::Degraded
+        );
+        assert!(state.global_shortcut_conflict.is_none());
+
+        state.global_quick_ask_shortcut = "Alt+Space".into();
+        state.keep_in_tray = true;
+        let prefs = state.to_preferences();
+        assert_eq!(prefs.global_quick_ask_shortcut, "Alt+Space");
+        assert!(prefs.keep_in_tray);
+
+        let mut restored = ShaleUiState::default();
+        restored.apply_core_event(CoreEvent::PreferencesLoaded { preferences: prefs });
+        assert_eq!(restored.global_quick_ask_shortcut, "Alt+Space");
+        assert!(restored.keep_in_tray);
     }
 }

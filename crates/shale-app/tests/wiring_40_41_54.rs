@@ -801,6 +801,8 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
             reduced_motion: true,
             monthly_budget_usd: 42.5,
             knowledge_rag_enabled: false,
+            global_quick_ask_shortcut: "Alt+Space".into(),
+            keep_in_tray: true,
             // Include a bare tool name to verify server-scoped sanitization.
             always_allow_tools: vec![
                 "bare_tool_must_drop".into(),
