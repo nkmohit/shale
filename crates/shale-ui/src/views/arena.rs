@@ -15,12 +15,12 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, build_side_by_side, compute_line_diff};
-use shale_core::{
-    AppCommand, ArenaColumn, MAX_ARENA_COLUMNS, MessageStatus, ModelParams, NotificationLevel,
-    ProviderKind,
-};
+use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
 
-use crate::state::{AppMode, SettingsTab, compute_arena_badges, short_model_label};
+use crate::state::{
+    AppMode, MIN_ARENA_COLUMNS, ModelPickerTarget, SettingsTab, compute_arena_badges,
+    short_model_label,
+};
 use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
@@ -44,7 +44,11 @@ impl ShaleRootView {
         let sync_scroll = self.state.arena_sync_scroll;
         let diff_mode = self.state.arena_diff_mode;
         let session = self.state.arena_session.clone();
-        let col_count = session.as_ref().map_or(4, |s| s.columns.len().max(1));
+        let slots = self.state.resolved_arena_targets();
+        let col_count = session
+            .as_ref()
+            .map_or_else(|| slots.len().max(1), |s| s.columns.len().max(1));
+        let can_remove_col = col_count > MIN_ARENA_COLUMNS;
         let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
         let compact_col = col_w < 240.0;
         let compact_topbar = vw < 1180.0;
@@ -214,20 +218,9 @@ impl ShaleRootView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label(if compact_topbar { "Add" } else { "Add model" })
-                            .disabled(
-                                session
-                                    .as_ref()
-                                    .is_some_and(|s| s.columns.len() >= MAX_ARENA_COLUMNS),
-                            )
+                            .disabled(col_count >= MAX_ARENA_COLUMNS)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(sess) = &mut this.state.arena_session
-                                    && sess.columns.len() < MAX_ARENA_COLUMNS
-                                {
-                                    sess.columns.push(ArenaColumn::new(
-                                        ProviderKind::OpenAi,
-                                        "o4-mini",
-                                        ModelParams::default(),
-                                    ));
+                                if this.state.add_arena_slot() {
                                     cx.notify();
                                 }
                             })),
@@ -420,7 +413,7 @@ impl ShaleRootView {
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
                                     .test_support()
-                                    .aria_label(format!("Cycle model for column {}", idx + 1))
+                                    .aria_label(format!("Choose model for column {}", idx + 1))
                                     .cursor_pointer()
                                     .h(px(26.))
                                     .px(px(6.))
@@ -430,9 +423,12 @@ impl ShaleRootView {
                                     .items_center()
                                     .min_w_0()
                                     .flex_1()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.cycle_arena_column_model(idx);
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_model_picker(
+                                            ModelPickerTarget::ArenaSlot(idx),
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(provider_dot(col.provider_kind, cx))
                                     .child(
@@ -453,7 +449,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .items_center()
                                     .flex_shrink_0()
                                     .when(is_winner, |this| {
@@ -463,7 +459,29 @@ impl ShaleRootView {
                                                 .text_color(p.primary),
                                         )
                                     })
-                                    .child(status_badge),
+                                    .child(status_badge)
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "arena-remove-col-{idx}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .disabled(!can_remove_col)
+                                        .accessibility_label(format!("Remove column {}", idx + 1))
+                                        .tooltip(if can_remove_col {
+                                            "Remove model column"
+                                        } else {
+                                            "Minimum 2 models required"
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.state.remove_arena_slot(idx) {
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .when(any_column_has_badges, |this| {
@@ -931,26 +949,190 @@ impl ShaleRootView {
                 cols_row = cols_row.child(col_el);
             }
         } else {
-            for idx in 0..4 {
+            for (idx, slot) in slots.iter().enumerate() {
+                let model_label = self.state.arena_model_short_name(
+                    slot.provider_id,
+                    slot.provider_kind,
+                    &slot.model_id,
+                );
+                let is_ready = self
+                    .state
+                    .is_provider_ready(slot.provider_id, slot.provider_kind);
+                let status_label = self
+                    .state
+                    .provider_readiness_label(slot.provider_id, slot.provider_kind);
+                let status_color = if is_ready {
+                    p.success
+                } else if slot.provider_kind.is_local() {
+                    p.tertiary
+                } else {
+                    p.warning
+                };
+                let provider_label = slot
+                    .provider_id
+                    .and_then(|pid| self.state.providers.iter().find(|c| c.id == pid))
+                    .map_or_else(
+                        || slot.provider_kind.display_name().to_owned(),
+                        |c| c.display_name.clone(),
+                    );
+
                 cols_row = cols_row.child(
                     v_flex()
+                        .id(("arena-empty-col", idx))
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(8.))
                         .when(idx > 0, |this| this.border_l_1().border_color(p.border))
                         .child(
-                            Icon::new(IconName::Bot)
-                                .small()
-                                .text_color(p.muted_foreground),
+                            h_flex()
+                                .h(px(40.))
+                                .px(px(10.))
+                                .border_b_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.surface)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                        .test_support()
+                                        .aria_label(format!(
+                                            "Choose model for slot {}: {model_label}",
+                                            idx + 1
+                                        ))
+                                        .cursor_pointer()
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .rounded(px(5.))
+                                        .hover(|s| s.bg(p.sidebar_hover))
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_model_picker(
+                                                ModelPickerTarget::ArenaSlot(idx),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(provider_dot(slot.provider_kind, cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.foreground)
+                                                .truncate()
+                                                .child(model_label.clone()),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::ChevronDown)
+                                                .xsmall()
+                                                .text_color(p.tertiary),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-remove-col-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .disabled(!can_remove_col)
+                                    .accessibility_label(format!("Remove column {}", idx + 1))
+                                    .tooltip(if can_remove_col {
+                                        "Remove model column"
+                                    } else {
+                                        "Minimum 2 models required"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.state.remove_arena_slot(idx) {
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
                         )
                         .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.muted_foreground)
-                                .child(format!("Slot {} · Choose a model", idx + 1)),
+                            v_flex()
+                                .flex_1()
+                                .w_full()
+                                .px(px(14.))
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .text_color(p.tertiary)
+                                        .child(format!("Slot {}", idx + 1)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .max_w_full()
+                                        .child(provider_dot(slot.provider_kind, cx))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.foreground)
+                                                .truncate()
+                                                .child(model_label),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.muted_foreground)
+                                                .child(provider_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(status_color.opacity(0.12))
+                                                .border_1()
+                                                .border_color(status_color.opacity(0.35))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_family(mono.clone())
+                                                .text_color(status_color)
+                                                .whitespace_nowrap()
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-slot-choose-{idx}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Choose model")
+                                    .accessibility_label(format!(
+                                        "Choose model for slot {}",
+                                        idx + 1
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_model_picker(
+                                            ModelPickerTarget::ArenaSlot(idx),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                ),
                         ),
                 );
             }

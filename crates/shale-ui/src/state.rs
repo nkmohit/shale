@@ -11,14 +11,15 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaSession, AssistantPreset, Attachment,
-    AttachmentKind, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
-    CostPeriod, CostSummary, DEFAULT_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder,
-    FolderId, ImportSummary, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message,
-    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role,
-    SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
-    builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaTarget, AssistantPreset,
+    Attachment, AttachmentKind, Conversation, ConversationId, ConversationSummary,
+    ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
+    ImportSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
+    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
+    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -474,6 +475,30 @@ pub struct QuickAskModelOption {
     pub is_configured: bool,
 }
 
+/// Minimum number of comparison columns enforced in Arena mode (`2..=MAX_ARENA_COLUMNS`).
+pub const MIN_ARENA_COLUMNS: usize = 2;
+
+/// Identifies which model selector opened the filterable model picker overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPickerTarget {
+    /// Active Chat model (opened from the title bar or composer model pill).
+    ActiveChat,
+    /// Arena comparison slot/column at 0-based index.
+    ArenaSlot(usize),
+}
+
+/// Selectable model entry shown in the filterable, provider-grouped model picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerOption {
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub provider_label: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub is_configured: bool,
+    pub status_label: &'static str,
+}
+
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuickAskState {
@@ -716,8 +741,13 @@ pub struct ShaleUiState {
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
     pub arena_session: Option<ArenaSession>,
+    pub arena_slots: Vec<ArenaTarget>,
+    pub arena_slots_customized: bool,
     pub arena_sync_scroll: bool,
     pub arena_diff_mode: bool,
+    pub model_picker_target: Option<ModelPickerTarget>,
+    pub model_picker_query: String,
+    pub model_picker_selected: usize,
     pub quick_ask: QuickAskState,
     pub cost_summary: CostSummary,
     pub cost_summaries: HashMap<CostPeriod, CostSummary>,
@@ -738,7 +768,7 @@ impl Default for ShaleUiState {
     fn default() -> Self {
         let presets = builtin_presets();
         let active_preset_id = presets.first().map(|p| p.id);
-        Self {
+        let mut state = Self {
             mode: AppMode::Chat,
             settings_tab: SettingsTab::Providers,
             sidebar_collapsed: false,
@@ -821,8 +851,13 @@ impl Default for ShaleUiState {
             editing_message_id: None,
             composer_attachments: Vec::new(),
             arena_session: None,
+            arena_slots: Vec::new(),
+            arena_slots_customized: false,
             arena_sync_scroll: true,
             arena_diff_mode: false,
+            model_picker_target: None,
+            model_picker_query: String::new(),
+            model_picker_selected: 0,
             quick_ask: QuickAskState::default(),
             cost_summary: CostSummary::default(),
             cost_summaries: HashMap::new(),
@@ -837,7 +872,9 @@ impl Default for ShaleUiState {
             secret_store_volatile: false,
             pending_send: None,
             next_toast_id: 1,
-        }
+        };
+        state.sync_default_arena_slots();
+        state
     }
 }
 
@@ -974,6 +1011,22 @@ impl ShaleUiState {
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
+        let provider_id = self
+            .providers
+            .iter()
+            .find(|c| c.kind == provider)
+            .map(|c| c.id);
+        self.select_model_with_provider(provider_id, provider, model_id);
+    }
+
+    /// Selects a specific model by provider instance ID, provider kind, and model ID.
+    pub fn select_model_with_provider(
+        &mut self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: impl Into<String>,
+    ) {
+        self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
         self.sync_quick_ask_model();
@@ -1180,6 +1233,30 @@ impl ShaleUiState {
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
             CoreEvent::ArenaStarted { session } => {
+                if self.arena_slots.len() != session.columns.len()
+                    || self
+                        .arena_slots
+                        .iter()
+                        .zip(session.columns.iter())
+                        .any(|(s, c)| {
+                            s.provider_kind != c.provider_kind || s.model_id != c.model_id
+                        })
+                {
+                    self.arena_slots = session
+                        .columns
+                        .iter()
+                        .map(|col| ArenaTarget {
+                            provider_id: self
+                                .providers
+                                .iter()
+                                .find(|c| c.kind == col.provider_kind)
+                                .map(|c| c.id),
+                            provider_kind: col.provider_kind,
+                            model_id: col.model_id.clone(),
+                            params: col.params.clone(),
+                        })
+                        .collect();
+                }
                 self.arena_session = Some(*session);
                 self.mode = AppMode::Arena;
             }
@@ -1356,6 +1433,7 @@ impl ShaleUiState {
                 }
                 self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
+                self.sync_default_arena_slots();
             }
             CoreEvent::ProvidersUpdated {
                 providers,
@@ -1366,6 +1444,7 @@ impl ShaleUiState {
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.sync_quick_ask_model();
+                self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
@@ -1398,6 +1477,7 @@ impl ShaleUiState {
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
                 self.sync_quick_ask_model();
+                self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
                     self.active_theme_name.clone(),
                     self.is_dark,
@@ -1488,6 +1568,7 @@ impl ShaleUiState {
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
                 self.sync_quick_ask_model();
+                self.sync_default_arena_slots();
             }
             CoreEvent::ExternalConfigImported {
                 source_app,
@@ -2381,6 +2462,510 @@ impl ShaleUiState {
 
         ready.extend(unready);
         ready
+    }
+
+    /// Returns a human-readable readiness status label for a provider in the model picker.
+    #[must_use]
+    pub fn provider_readiness_label(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    ) -> &'static str {
+        let is_ready = self.is_provider_ready(provider_id, provider);
+        if provider.is_local() {
+            if is_ready {
+                "Local · Online"
+            } else {
+                "Local · Offline"
+            }
+        } else if is_ready {
+            "Configured"
+        } else {
+            "No key"
+        }
+    }
+
+    /// Returns the provider-grouped list of selectable models for the filterable model picker.
+    ///
+    /// Configured / online-local provider groups appear before unconfigured / offline ones,
+    /// and all models belonging to the same provider stay contiguous under one group header.
+    #[must_use]
+    pub fn model_picker_options(&self) -> Vec<ModelPickerOption> {
+        let mut groups: Vec<(bool, Vec<ModelPickerOption>)> = Vec::new();
+        let mut group_indices: HashMap<(Option<ProviderId>, ProviderKind, String), usize> =
+            HashMap::new();
+        let mut seen: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
+        let mut seen_kind_model: HashSet<(ProviderKind, String)> = HashSet::new();
+
+        let mut push_option = |provider_id: Option<ProviderId>,
+                               provider: ProviderKind,
+                               provider_label: String,
+                               model_id: String,
+                               display_name: String,
+                               skip_if_seen_kind: bool| {
+            if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
+                return;
+            }
+            let key = (provider_id, provider, model_id.clone());
+            if !seen.insert(key) {
+                return;
+            }
+            seen_kind_model.insert((provider, model_id.clone()));
+            let is_configured = self.is_provider_ready(provider_id, provider);
+            let status_label = self.provider_readiness_label(provider_id, provider);
+            let group_key = (provider_id, provider, provider_label.clone());
+            let group_idx = if let Some(&idx) = group_indices.get(&group_key) {
+                idx
+            } else {
+                let idx = groups.len();
+                group_indices.insert(group_key, idx);
+                groups.push((is_configured, Vec::new()));
+                idx
+            };
+            if let Some((_, items)) = groups.get_mut(group_idx) {
+                items.push(ModelPickerOption {
+                    provider_id,
+                    provider,
+                    provider_label,
+                    model_id,
+                    display_name,
+                    is_configured,
+                    status_label,
+                });
+            }
+        };
+
+        for cfg in &self.providers {
+            if let Some(list) = self.models_by_provider_id.get(&cfg.id) {
+                for model in list {
+                    push_option(
+                        Some(cfg.id),
+                        cfg.kind,
+                        cfg.display_name.clone(),
+                        model.id.clone(),
+                        model.display_name.clone(),
+                        false,
+                    );
+                }
+            }
+            if cfg.kind.is_local() {
+                for runtime in self
+                    .discovered_runtimes
+                    .iter()
+                    .filter(|r| r.online && r.kind == cfg.kind)
+                {
+                    for model in &runtime.models {
+                        push_option(
+                            Some(cfg.id),
+                            cfg.kind,
+                            cfg.display_name.clone(),
+                            model.id.clone(),
+                            model.display_name.clone(),
+                            false,
+                        );
+                    }
+                }
+            }
+            if cfg.kind != ProviderKind::OpenAiCompatible {
+                for model in self.models.iter().filter(|m| m.provider_kind == cfg.kind) {
+                    push_option(
+                        Some(cfg.id),
+                        cfg.kind,
+                        cfg.display_name.clone(),
+                        model.id.clone(),
+                        model.display_name.clone(),
+                        true,
+                    );
+                }
+            }
+        }
+
+        for runtime in self.discovered_runtimes.iter().filter(|r| r.online) {
+            let matched_cfg = self.providers.iter().find(|c| c.kind == runtime.kind);
+            let provider_id = matched_cfg.map(|c| c.id);
+            let provider_label = matched_cfg
+                .map_or_else(|| runtime.display_name.clone(), |c| c.display_name.clone());
+            for model in &runtime.models {
+                push_option(
+                    provider_id,
+                    runtime.kind,
+                    provider_label.clone(),
+                    model.id.clone(),
+                    model.display_name.clone(),
+                    true,
+                );
+            }
+        }
+
+        for model in &self.models {
+            let matched_cfg = self
+                .providers
+                .iter()
+                .find(|c| c.kind == model.provider_kind);
+            let provider_id = matched_cfg.map(|c| c.id);
+            let provider_label = matched_cfg.map_or_else(
+                || model.provider_kind.display_name().to_owned(),
+                |c| c.display_name.clone(),
+            );
+            push_option(
+                provider_id,
+                model.provider_kind,
+                provider_label,
+                model.id.clone(),
+                model.display_name.clone(),
+                true,
+            );
+        }
+
+        let mut ready_out = Vec::new();
+        let mut unready_out = Vec::new();
+        for (is_ready, items) in groups {
+            if is_ready {
+                ready_out.extend(items);
+            } else {
+                unready_out.extend(items);
+            }
+        }
+        ready_out.extend(unready_out);
+        ready_out
+    }
+
+    /// Filters [`Self::model_picker_options`] by whitespace-separated case-insensitive tokens,
+    /// matching model display name, model ID, provider label, or readiness status.
+    #[must_use]
+    pub fn filtered_model_picker_options(&self, query: &str) -> Vec<ModelPickerOption> {
+        let trimmed = query.trim().to_lowercase();
+        let all = self.model_picker_options();
+        if trimmed.is_empty() {
+            return all;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        all.into_iter()
+            .filter(|opt| {
+                let display_l = opt.display_name.to_lowercase();
+                let id_l = opt.model_id.to_lowercase();
+                let provider_l = opt.provider_label.to_lowercase();
+                let kind_l = opt.provider.display_name().to_lowercase();
+                let status_l = opt.status_label.to_lowercase();
+                tokens.iter().all(|tok| {
+                    display_l.contains(tok)
+                        || id_l.contains(tok)
+                        || provider_l.contains(tok)
+                        || kind_l.contains(tok)
+                        || status_l.contains(tok)
+                })
+            })
+            .collect()
+    }
+
+    /// Builds default Arena comparison targets from providers with configured keys
+    /// or online local runtimes, falling back to `MIN_ARENA_COLUMNS` catalog models
+    /// when no provider is configured yet.
+    #[must_use]
+    pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
+        let options = self.model_picker_options();
+        let ready: Vec<&ModelPickerOption> =
+            options.iter().filter(|opt| opt.is_configured).collect();
+
+        let mut targets: Vec<ArenaTarget> = Vec::new();
+        let mut used_providers: HashSet<(Option<ProviderId>, ProviderKind)> = HashSet::new();
+        let mut used_models: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
+
+        // Pass 1: pick one model from each distinct configured/online provider (up to MAX_ARENA_COLUMNS).
+        for opt in &ready {
+            if targets.len() >= MAX_ARENA_COLUMNS {
+                break;
+            }
+            if used_providers.insert((opt.provider_id, opt.provider)) {
+                used_models.insert((opt.provider_id, opt.provider, opt.model_id.clone()));
+                targets.push(ArenaTarget {
+                    provider_id: opt.provider_id,
+                    provider_kind: opt.provider,
+                    model_id: opt.model_id.clone(),
+                    params: ModelParams::default(),
+                });
+            }
+        }
+
+        // Pass 2: if only 1 ready provider exists, fill up to MIN_ARENA_COLUMNS with another
+        // model from ready providers so we never fire requests at unconfigured providers.
+        if !ready.is_empty() && targets.len() < MIN_ARENA_COLUMNS {
+            for opt in &ready {
+                if targets.len() >= MIN_ARENA_COLUMNS {
+                    break;
+                }
+                if used_models.insert((opt.provider_id, opt.provider, opt.model_id.clone())) {
+                    targets.push(ArenaTarget {
+                        provider_id: opt.provider_id,
+                        provider_kind: opt.provider,
+                        model_id: opt.model_id.clone(),
+                        params: ModelParams::default(),
+                    });
+                }
+            }
+            // If only a single ready model exists in total, duplicate it so both default slots
+            // stay on the configured provider rather than targeting an unconfigured one.
+            if targets.len() < MIN_ARENA_COLUMNS
+                && let Some(first) = targets.first().cloned()
+            {
+                targets.push(first);
+            }
+        }
+
+        // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
+        // starting with the active Chat model so the user has 2 selectable slots.
+        if targets.is_empty() {
+            if !self.active_model_id.trim().is_empty() {
+                let active_pid = self.matching_active_provider_id().or_else(|| {
+                    self.providers
+                        .iter()
+                        .find(|c| c.kind == self.active_provider)
+                        .map(|c| c.id)
+                });
+                used_models.insert((
+                    active_pid,
+                    self.active_provider,
+                    self.active_model_id.clone(),
+                ));
+                targets.push(ArenaTarget {
+                    provider_id: active_pid,
+                    provider_kind: self.active_provider,
+                    model_id: self.active_model_id.clone(),
+                    params: ModelParams::default(),
+                });
+            }
+            for opt in &options {
+                if targets.len() >= MIN_ARENA_COLUMNS {
+                    break;
+                }
+                if used_models.insert((opt.provider_id, opt.provider, opt.model_id.clone())) {
+                    targets.push(ArenaTarget {
+                        provider_id: opt.provider_id,
+                        provider_kind: opt.provider,
+                        model_id: opt.model_id.clone(),
+                        params: ModelParams::default(),
+                    });
+                }
+            }
+            while targets.len() < MIN_ARENA_COLUMNS {
+                let (provider_kind, model_id) = if targets.is_empty() {
+                    (ProviderKind::Anthropic, DEFAULT_MODEL_ID)
+                } else {
+                    (ProviderKind::OpenAi, DEFAULT_OPENAI_MODEL_ID)
+                };
+                targets.push(ArenaTarget {
+                    provider_id: None,
+                    provider_kind,
+                    model_id: model_id.into(),
+                    params: ModelParams::default(),
+                });
+            }
+        }
+
+        targets
+    }
+
+    /// Synchronizes default pre-session Arena slots from configured providers and online local
+    /// runtimes unless the user has explicitly customized Arena slots.
+    pub fn sync_default_arena_slots(&mut self) {
+        if !self.arena_slots_customized && self.arena_session.is_none() {
+            self.arena_slots = self.default_arena_targets();
+        }
+    }
+
+    /// Returns the exact [`ArenaTarget`] list that Arena Run will dispatch.
+    #[must_use]
+    pub fn resolved_arena_targets(&self) -> Vec<ArenaTarget> {
+        if let Some(sess) = &self.arena_session {
+            return sess
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| {
+                    let matched_pid = self
+                        .arena_slots
+                        .get(idx)
+                        .filter(|slot| {
+                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
+                        })
+                        .and_then(|slot| slot.provider_id)
+                        .or_else(|| {
+                            self.providers
+                                .iter()
+                                .find(|c| c.kind == col.provider_kind)
+                                .map(|c| c.id)
+                        });
+                    ArenaTarget {
+                        provider_id: matched_pid,
+                        provider_kind: col.provider_kind,
+                        model_id: col.model_id.clone(),
+                        params: col.params.clone(),
+                    }
+                })
+                .collect();
+        }
+        if !self.arena_slots.is_empty() {
+            return self.arena_slots.clone();
+        }
+        self.default_arena_targets()
+    }
+
+    /// Picks the best next model target when adding a new Arena column.
+    #[must_use]
+    pub fn next_arena_model_target(&self) -> ArenaTarget {
+        let current = self.resolved_arena_targets();
+        let existing_providers: HashSet<(Option<ProviderId>, ProviderKind)> = current
+            .iter()
+            .map(|t| (t.provider_id, t.provider_kind))
+            .collect();
+        let existing_models: HashSet<(ProviderKind, &str)> = current
+            .iter()
+            .map(|t| (t.provider_kind, t.model_id.as_str()))
+            .collect();
+
+        let options = self.model_picker_options();
+        let chosen = options
+            .iter()
+            .find(|opt| {
+                opt.is_configured && !existing_providers.contains(&(opt.provider_id, opt.provider))
+            })
+            .or_else(|| {
+                options.iter().find(|opt| {
+                    opt.is_configured
+                        && !existing_models.contains(&(opt.provider, opt.model_id.as_str()))
+                })
+            })
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|opt| !existing_models.contains(&(opt.provider, opt.model_id.as_str())))
+            })
+            .or_else(|| options.first());
+
+        if let Some(opt) = chosen {
+            ArenaTarget {
+                provider_id: opt.provider_id,
+                provider_kind: opt.provider,
+                model_id: opt.model_id.clone(),
+                params: ModelParams::default(),
+            }
+        } else {
+            ArenaTarget {
+                provider_id: self.matching_active_provider_id(),
+                provider_kind: self.active_provider,
+                model_id: self.active_model_id.clone(),
+                params: ModelParams::default(),
+            }
+        }
+    }
+
+    /// Appends a new comparison slot/column in Arena mode (up to [`MAX_ARENA_COLUMNS`]).
+    pub fn add_arena_slot(&mut self) -> bool {
+        let current_len = self
+            .arena_session
+            .as_ref()
+            .map_or(self.arena_slots.len(), |s| s.columns.len());
+        if current_len >= MAX_ARENA_COLUMNS {
+            return false;
+        }
+        if self.arena_slots.len() != current_len {
+            self.arena_slots = self.resolved_arena_targets();
+        }
+        let target = self.next_arena_model_target();
+        if let Some(sess) = &mut self.arena_session {
+            sess.columns.push(ArenaColumn::new(
+                target.provider_kind,
+                target.model_id.clone(),
+                target.params.clone(),
+            ));
+        }
+        self.arena_slots.push(target);
+        self.arena_slots_customized = true;
+        true
+    }
+
+    /// Removes the Arena slot/column at `idx`, enforcing at least [`MIN_ARENA_COLUMNS`] columns.
+    pub fn remove_arena_slot(&mut self, idx: usize) -> bool {
+        let current_len = self
+            .arena_session
+            .as_ref()
+            .map_or(self.arena_slots.len(), |s| s.columns.len());
+        if current_len <= MIN_ARENA_COLUMNS || idx >= current_len {
+            return false;
+        }
+        if self.arena_slots.len() != current_len {
+            self.arena_slots = self.resolved_arena_targets();
+        }
+        if idx < self.arena_slots.len() {
+            self.arena_slots.remove(idx);
+        }
+        if let Some(sess) = &mut self.arena_session
+            && idx < sess.columns.len()
+        {
+            sess.columns.remove(idx);
+            sess.winner = match sess.winner {
+                Some(w) if w == idx => None,
+                Some(w) if w > idx => Some(w - 1),
+                other => other,
+            };
+        }
+        self.arena_slots_customized = true;
+        true
+    }
+
+    /// Sets the model for Arena slot/column `idx` (works both before and after running a session).
+    pub fn set_arena_slot_model(
+        &mut self,
+        idx: usize,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: impl Into<String>,
+    ) -> bool {
+        let model_id = model_id.into();
+        let current_len = self
+            .arena_session
+            .as_ref()
+            .map_or(self.arena_slots.len(), |s| s.columns.len());
+        if idx >= current_len {
+            return false;
+        }
+        if self.arena_slots.len() != current_len {
+            self.arena_slots = self.resolved_arena_targets();
+        }
+        if let Some(slot) = self.arena_slots.get_mut(idx) {
+            slot.provider_id = provider_id;
+            slot.provider_kind = provider;
+            slot.model_id = model_id.clone();
+        }
+        if let Some(sess) = &mut self.arena_session
+            && let Some(col) = sess.columns.get_mut(idx)
+        {
+            col.provider_kind = provider;
+            col.model_id = model_id;
+        }
+        self.arena_slots_customized = true;
+        true
+    }
+
+    /// Returns a compact display label for an Arena slot/column model.
+    #[must_use]
+    pub fn arena_model_short_name(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> String {
+        if let Some(pid) = provider_id
+            && let Some(list) = self.models_by_provider_id.get(&pid)
+            && let Some(model) = list.iter().find(|m| m.id == model_id)
+        {
+            return model.display_name.clone();
+        }
+        self.models
+            .iter()
+            .find(|m| m.id == model_id && m.provider_kind == provider)
+            .or_else(|| self.models.iter().find(|m| m.id == model_id))
+            .map_or_else(|| short_model_label(model_id), |m| m.display_name.clone())
     }
 
     /// Returns the number of catalog models associated with a specific provider instance.
@@ -3526,6 +4111,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         ..Default::default()
     };
     state.models = builtin_model_catalog();
+    state.arena_slots = state.resolved_arena_targets();
     state
 }
 
@@ -4516,5 +5102,210 @@ mod tests {
         state.sync_responsive_inspector_for_width(1440.0);
         assert!(state.effective_inspector_collapsed_for_width(1024.0));
         assert!(state.effective_inspector_collapsed_for_width(1440.0));
+    }
+
+    #[test]
+    fn model_picker_groups_by_provider_and_prioritizes_configured_and_local_online() {
+        let mut state = ShaleUiState::default();
+        let anthropic_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic)
+            .map(|p| p.id)
+            .expect("Anthropic provider");
+        let ollama_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Ollama)
+            .map(|p| p.id)
+            .expect("Ollama provider");
+
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::Anthropic],
+            configured_provider_ids: vec![anthropic_id],
+        });
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                online: true,
+                models: vec![sample_model("llama3.3:70b", ProviderKind::Ollama)],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+
+        let options = state.model_picker_options();
+        assert!(!options.is_empty());
+
+        // Configured / online-local options must appear before unconfigured / offline ones.
+        let first_unready = options
+            .iter()
+            .position(|o| !o.is_configured)
+            .expect("unconfigured models present");
+        assert!(
+            options[..first_unready].iter().all(|o| o.is_configured),
+            "configured/online models must precede unconfigured models"
+        );
+        assert!(
+            options[first_unready..].iter().all(|o| !o.is_configured),
+            "all unconfigured models must stay grouped after ready ones"
+        );
+
+        // Provider groups must be strictly contiguous (no provider header repeated).
+        let mut seen_groups: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
+        let mut prev_group: Option<(Option<ProviderId>, ProviderKind, String)> = None;
+        for opt in &options {
+            let group = (opt.provider_id, opt.provider, opt.provider_label.clone());
+            if prev_group.as_ref() != Some(&group) {
+                assert!(
+                    seen_groups.insert(group.clone()),
+                    "provider group {group:?} was split across multiple sections"
+                );
+                prev_group = Some(group);
+            }
+        }
+
+        // Verify readiness status labels.
+        let anthropic_opt = options
+            .iter()
+            .find(|o| o.provider_id == Some(anthropic_id))
+            .expect("Anthropic model");
+        assert_eq!(anthropic_opt.status_label, "Configured");
+        let ollama_opt = options
+            .iter()
+            .find(|o| o.provider_id == Some(ollama_id))
+            .expect("Ollama model");
+        assert_eq!(ollama_opt.status_label, "Local · Online");
+        let openai_opt = options
+            .iter()
+            .find(|o| o.provider == ProviderKind::OpenAi)
+            .expect("OpenAI model");
+        assert_eq!(openai_opt.status_label, "No key");
+
+        // Filtering matches provider, model ID, and status tokens.
+        let ollama_filtered = state.filtered_model_picker_options("local online");
+        assert!(!ollama_filtered.is_empty());
+        assert!(
+            ollama_filtered
+                .iter()
+                .all(|o| o.provider == ProviderKind::Ollama && o.is_configured)
+        );
+    }
+
+    #[test]
+    fn arena_default_targets_use_configured_and_local_providers_not_four_hardcoded() {
+        let mut state = ShaleUiState::default();
+        // Fresh unconfigured install: 2 default catalog slots, not 4 hardcoded providers.
+        assert_eq!(state.arena_slots.len(), MIN_ARENA_COLUMNS);
+
+        // Configure only Anthropic + online local Ollama.
+        let anthropic_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic)
+            .map(|p| p.id)
+            .expect("Anthropic provider");
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::Anthropic],
+            configured_provider_ids: vec![anthropic_id],
+        });
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                online: true,
+                models: vec![sample_model("qwen2.5-coder:32b", ProviderKind::Ollama)],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].provider_kind, ProviderKind::Anthropic);
+        assert_eq!(targets[1].provider_kind, ProviderKind::Ollama);
+        assert_eq!(targets[1].model_id, "qwen2.5-coder:32b");
+
+        // With only 1 configured cloud provider (no online local runtimes), both default slots
+        // come from that configured provider rather than targeting unconfigured providers.
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: Vec::new(),
+        });
+        let single_provider_targets = state.resolved_arena_targets();
+        assert_eq!(single_provider_targets.len(), MIN_ARENA_COLUMNS);
+        assert!(
+            single_provider_targets
+                .iter()
+                .all(|t| t.provider_kind == ProviderKind::Anthropic),
+            "expected all default Arena targets to use configured Anthropic, got {single_provider_targets:?}"
+        );
+    }
+
+    #[test]
+    fn arena_slot_add_remove_and_model_selection_enforce_bounds() {
+        let mut state = ShaleUiState::default();
+        let anthropic_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic)
+            .map(|p| p.id)
+            .expect("Anthropic provider");
+        let google_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Google)
+            .map(|p| p.id)
+            .expect("Google provider");
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
+            configured_provider_ids: vec![anthropic_id, google_id],
+        });
+
+        assert_eq!(state.arena_slots.len(), 2);
+        // Cannot remove below MIN_ARENA_COLUMNS (2).
+        assert!(!state.remove_arena_slot(0));
+        assert_eq!(state.arena_slots.len(), 2);
+
+        // Add up to MAX_ARENA_COLUMNS (4); added models should come from configured providers,
+        // not hardcoded `o4-mini`.
+        assert!(state.add_arena_slot());
+        assert_eq!(state.arena_slots.len(), 3);
+        assert_ne!(state.arena_slots[2].model_id, "o4-mini");
+        assert!(matches!(
+            state.arena_slots[2].provider_kind,
+            ProviderKind::Anthropic | ProviderKind::Google
+        ));
+
+        assert!(state.add_arena_slot());
+        assert_eq!(state.arena_slots.len(), MAX_ARENA_COLUMNS);
+        // Cannot exceed MAX_ARENA_COLUMNS.
+        assert!(!state.add_arena_slot());
+        assert_eq!(state.arena_slots.len(), MAX_ARENA_COLUMNS);
+
+        // Selecting a model for slot 1 updates arena_slots and resolved_arena_targets.
+        assert!(state.set_arena_slot_model(
+            1,
+            Some(google_id),
+            ProviderKind::Google,
+            "gemini-2.5-pro"
+        ));
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets[1].provider_kind, ProviderKind::Google);
+        assert_eq!(targets[1].model_id, "gemini-2.5-pro");
+
+        // Removing a column shrinks back down to 2, then stops at MIN_ARENA_COLUMNS.
+        assert!(state.remove_arena_slot(3));
+        assert!(state.remove_arena_slot(2));
+        assert_eq!(state.arena_slots.len(), MIN_ARENA_COLUMNS);
+        assert!(!state.remove_arena_slot(1));
     }
 }

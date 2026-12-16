@@ -668,6 +668,7 @@ impl ShaleRootView {
                                                         .retain(|k| *k != kind);
                                                 }
                                                 this.state.sync_quick_ask_model();
+                                                this.state.sync_default_arena_slots();
                                                 this.emit_command(AppCommand::DeleteApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
@@ -756,6 +757,7 @@ impl ShaleRootView {
                                             });
                                         }
                                         this.state.sync_quick_ask_model();
+                                        this.state.sync_default_arena_slots();
                                         this.state.push_notification(
                                             NotificationLevel::Success,
                                             "Saved",

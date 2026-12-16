@@ -508,7 +508,7 @@ impl ShaleRootView {
                                     .test_support()
                                     .aria_label(format!("Active model: {model_label}"))
                                     .tooltip(text_tooltip(format!(
-                                        "Model: {model_label} (click to cycle)"
+                                        "Model: {model_label} (click to choose)"
                                     )))
                                     .track_focus(&model_picker_focus)
                                     .tab_index(0)
@@ -520,7 +520,15 @@ impl ShaleRootView {
                                     .rounded_md()
                                     .bg(p.elevated.opacity(0.75))
                                     .border_1()
-                                    .border_color(p.border_subtle)
+                                    .border_color(
+                                        if self.state.model_picker_target
+                                            == Some(crate::state::ModelPickerTarget::ActiveChat)
+                                        {
+                                            p.primary
+                                        } else {
+                                            p.border_subtle
+                                        },
+                                    )
                                     .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
                                     .active(|s| s.bg(p.elevated))
                                     .focus_visible(|s| {
@@ -531,10 +539,12 @@ impl ShaleRootView {
                                     .gap(px(6.))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.cycle_model();
-                                        this.persist_preferences();
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_model_picker(
+                                            crate::state::ModelPickerTarget::ActiveChat,
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(provider_dot(provider, cx))
                                     .child(

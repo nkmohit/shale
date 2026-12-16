@@ -30,10 +30,9 @@ use gpui_kit::{
     Window, div, point, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent, DEFAULT_GOOGLE_MODEL_ID,
-    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MCP_TOOL_TIMEOUT_SECS, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, Folder, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, Message, MessageId, ModelParams,
+    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent,
+    DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, Message, MessageId,
     NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens,
     ThemeAppearance, ToolApprovalState, ToolCallId,
 };
@@ -46,8 +45,9 @@ use crate::actions::{
     ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, PendingSend,
-    ProviderPreset, SendMode, ShaleUiState, filtered_slash_commands,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch,
+    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, ShaleUiState,
+    filtered_slash_commands,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
@@ -110,6 +110,7 @@ pub struct ShaleRootView {
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
+    pub(crate) model_picker_input: Entity<InputState>,
     pub(crate) global_search_input: Entity<InputState>,
     pub(crate) in_chat_find_input: Entity<InputState>,
     pub(crate) zed_theme_input: Entity<TextareaState>,
@@ -230,6 +231,9 @@ impl ShaleRootView {
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type a command, model, preset, or theme...")
         });
+
+        let model_picker_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter models or providers..."));
 
         let search_default = state.search_query.clone();
         let global_search_input = cx.new(|cx| {
@@ -472,6 +476,23 @@ impl ShaleRootView {
             },
         ));
 
+        // Model picker live filter + Enter select
+        subscriptions.push(cx.subscribe_in(
+            &model_picker_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.state.model_picker_query = state.read(cx).value().to_string();
+                    this.state.model_picker_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.apply_selected_model_picker_option(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
         // Global search live query emission + Enter jump
         subscriptions.push(cx.subscribe_in(
             &global_search_input,
@@ -691,6 +712,7 @@ impl ShaleRootView {
             arena_composer_input,
             quick_ask_input,
             palette_input,
+            model_picker_input,
             global_search_input,
             in_chat_find_input,
             zed_theme_input,
@@ -1005,10 +1027,14 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.close_command_palette(window, cx);
+        self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         if mode != AppMode::Chat && self.state.in_chat_find_open {
             self.close_in_chat_find_state(cx);
+        }
+        if mode == AppMode::Arena {
+            self.state.sync_default_arena_slots();
         }
         cx.notify();
     }
@@ -1020,11 +1046,13 @@ impl ShaleRootView {
             let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
             let palette_fh = self.palette_input.read(cx).focus_handle(cx);
             let search_fh = self.global_search_input.read(cx).focus_handle(cx);
-            self.quick_ask_previous_focus = window
-                .focused(cx)
-                .filter(|fh| fh != &qa_fh && fh != &palette_fh && fh != &search_fh);
+            let picker_fh = self.model_picker_input.read(cx).focus_handle(cx);
+            self.quick_ask_previous_focus = window.focused(cx).filter(|fh| {
+                fh != &qa_fh && fh != &palette_fh && fh != &search_fh && fh != &picker_fh
+            });
         }
         self.close_command_palette(window, cx);
+        self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.quick_ask_open = true;
@@ -2171,6 +2199,7 @@ impl ShaleRootView {
 
     /// Opens the Command Palette overlay with a cleared query and focuses its search input.
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
@@ -2199,10 +2228,110 @@ impl ShaleRootView {
         });
     }
 
+    /// Opens the filterable, provider-grouped model picker overlay for `target`.
+    pub fn open_model_picker(
+        &mut self,
+        target: ModelPickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
+        self.state.slash_menu_open = false;
+        self.state.model_picker_target = Some(target);
+        self.state.model_picker_query.clear();
+        self.state.model_picker_selected = 0;
+        self.model_picker_input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", window, cx);
+            }
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the model picker overlay and clears its query and selection state.
+    pub(crate) fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.model_picker_target = None;
+        self.state.model_picker_query.clear();
+        self.state.model_picker_selected = 0;
+        self.model_picker_input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", window, cx);
+            }
+        });
+    }
+
+    /// Moves the keyboard highlight inside the model picker overlay.
+    pub(crate) fn move_model_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.model_picker_input.read(cx).value().to_string();
+        let len = self.state.filtered_model_picker_options(&query).len();
+        if len == 0 {
+            self.state.model_picker_selected = 0;
+            return;
+        }
+        let cur = self.state.model_picker_selected.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.state.model_picker_selected = next;
+        cx.notify();
+    }
+
+    /// Applies `option` to the current [`ModelPickerTarget`] and closes the picker.
+    pub(crate) fn apply_model_picker_option(
+        &mut self,
+        option: &ModelPickerOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.state.model_picker_target else {
+            return;
+        };
+        match target {
+            ModelPickerTarget::ActiveChat => {
+                self.state.select_model_with_provider(
+                    option.provider_id,
+                    option.provider,
+                    option.model_id.clone(),
+                );
+                self.persist_preferences();
+            }
+            ModelPickerTarget::ArenaSlot(slot_idx) => {
+                self.state.set_arena_slot_model(
+                    slot_idx,
+                    option.provider_id,
+                    option.provider,
+                    option.model_id.clone(),
+                );
+            }
+        }
+        self.close_model_picker(window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Applies the currently highlighted option in the model picker overlay.
+    pub(crate) fn apply_selected_model_picker_option(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.model_picker_input.read(cx).value().to_string();
+        let options = self.state.filtered_model_picker_options(&query);
+        if options.is_empty() {
+            return;
+        }
+        let idx = self.state.model_picker_selected.min(options.len() - 1);
+        if let Some(opt) = options.get(idx).cloned() {
+            self.apply_model_picker_option(&opt, window, cx);
+        }
+    }
+
     /// Opens the Global Search overlay and focuses its search input.
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
         self.close_quick_ask_state(cx);
+        self.close_model_picker(window, cx);
         self.state.keyboard_cheatsheet_open = false;
         self.state.global_search_open = true;
         self.state.global_search_selected = 0;
@@ -2215,6 +2344,7 @@ impl ShaleRootView {
     pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
         self.close_quick_ask_state(cx);
+        self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         let was_open = self.state.in_chat_find_open;
@@ -2597,6 +2727,31 @@ impl ShaleRootView {
             return;
         }
 
+        if self.state.model_picker_target.is_some() {
+            match key {
+                "down" => {
+                    self.move_model_picker_selection(1, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.move_model_picker_selection(-1, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    self.apply_selected_model_picker_option(window, cx);
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    self.close_model_picker(window, cx);
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.state.command_palette_open {
             match key {
                 "down" => {
@@ -2964,6 +3119,12 @@ impl ShaleRootView {
         &self.palette_input
     }
 
+    /// Returns the Model Picker search [`InputState`] entity.
+    #[must_use]
+    pub fn model_picker_input(&self) -> &Entity<InputState> {
+        &self.model_picker_input
+    }
+
     /// Returns the In-Chat Find [`InputState`] entity.
     #[must_use]
     pub fn in_chat_find_input(&self) -> &Entity<InputState> {
@@ -3089,44 +3250,11 @@ impl ShaleRootView {
         self.arena_composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
-        let targets: Vec<ArenaTarget> = if let Some(sess) = &self.state.arena_session {
-            sess.columns
-                .iter()
-                .map(|c| ArenaTarget {
-                    provider_id: None,
-                    provider_kind: c.provider_kind,
-                    model_id: c.model_id.clone(),
-                    params: c.params.clone(),
-                })
-                .collect()
-        } else {
-            vec![
-                ArenaTarget {
-                    provider_id: None,
-                    provider_kind: ProviderKind::Anthropic,
-                    model_id: DEFAULT_MODEL_ID.into(),
-                    params: ModelParams::default(),
-                },
-                ArenaTarget {
-                    provider_id: None,
-                    provider_kind: ProviderKind::OpenAi,
-                    model_id: DEFAULT_OPENAI_MODEL_ID.into(),
-                    params: ModelParams::default(),
-                },
-                ArenaTarget {
-                    provider_id: None,
-                    provider_kind: ProviderKind::Google,
-                    model_id: DEFAULT_GOOGLE_MODEL_ID.into(),
-                    params: ModelParams::default(),
-                },
-                ArenaTarget {
-                    provider_id: None,
-                    provider_kind: ProviderKind::Ollama,
-                    model_id: DEFAULT_LOCAL_MODEL_ID.into(),
-                    params: ModelParams::default(),
-                },
-            ]
-        };
+        let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
+        if targets.is_empty() {
+            return;
+        }
+        self.state.arena_slots = targets.clone();
 
         self.emit_command(AppCommand::RunArena { prompt, targets });
         cx.notify();
@@ -3494,6 +3622,7 @@ impl Render for ShaleRootView {
                     || this.state.active_thread_menu_id.is_some()
                     || this.state.in_chat_find_open;
                 this.close_command_palette(window, cx);
+                this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
                 this.state.slash_menu_open = false;
@@ -3549,6 +3678,10 @@ impl Render for ShaleRootView {
 
         if self.state.command_palette_open {
             root = root.child(self.render_command_palette(window, cx));
+        }
+
+        if self.state.model_picker_target.is_some() {
+            root = root.child(self.render_model_picker(window, cx));
         }
 
         if self.state.global_search_open {
