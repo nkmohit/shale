@@ -910,16 +910,33 @@ fn gate7_knowledge_base_1000_docs_passes_budget_and_enforces_failure_limit() {
     assert!(pass_gate.notes.contains("docs/s"));
     assert!(pass_gate.notes.contains("ms"));
 
-    // 2. Budget failure enforcement: an impossibly tight budget must fail Gate 7.
-    let fail_cfg = KnowledgeBenchConfig {
+    // 2. Budget failure enforcement: a p50 failure must fail Gate 7 while still reporting
+    //    both p50 and p95 in `budget_label` and `budget_p95_ms` in `budget_limit`.
+    let fail_p50_cfg = KnowledgeBenchConfig {
         seed: DEFAULT_SEED,
         doc_count: 40,
         top_k: 5,
         budget_p50_ms: 0.000_1,
+        budget_p95_ms: 250.0,
     };
-    let (fail_gate, _) = run_knowledge_gate(&fail_cfg).expect("Gate 7 failure check");
-    assert_eq!(fail_gate.status, GateStatus::Fail);
-    assert!(fail_gate.status.is_failure());
+    let (fail_p50_gate, _) = run_knowledge_gate(&fail_p50_cfg).expect("Gate 7 p50 failure check");
+    assert_eq!(fail_p50_gate.status, GateStatus::Fail);
+    assert!(fail_p50_gate.status.is_failure());
+    assert_eq!(fail_p50_gate.budget_label, "p50 < 0.0 ms & p95 < 250.0 ms");
+    assert!((fail_p50_gate.budget_limit - 250.0).abs() < f64::EPSILON);
+
+    // 3. Tail latency enforcement: a p95-only failure must also fail Gate 7.
+    let fail_p95_cfg = KnowledgeBenchConfig {
+        seed: DEFAULT_SEED,
+        doc_count: 40,
+        top_k: 5,
+        budget_p50_ms: 5_000.0,
+        budget_p95_ms: 0.000_1,
+    };
+    let (fail_p95_gate, _) = run_knowledge_gate(&fail_p95_cfg).expect("Gate 7 p95 failure check");
+    assert_eq!(fail_p95_gate.status, GateStatus::Fail);
+    assert_eq!(fail_p95_gate.budget_label, "p50 < 5000.0 ms & p95 < 0.0 ms");
+    assert!((fail_p95_gate.budget_limit - 0.000_1).abs() < f64::EPSILON);
 }
 
 #[tokio::test]
@@ -1441,4 +1458,241 @@ time.sleep(10)
         bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &DesktopBudgets::default())
             .expect("run tight app runtime gates");
     assert_eq!(tight_gates[0].status, GateStatus::Fail);
+}
+
+#[test]
+fn budget_docs_match_release_ci_proxy_ceilings_and_desktop_targets() {
+    use shale_bench::budgets::{
+        RELEASE_KEYSTROKE_TO_GLYPH_P50_MS, RELEASE_KEYSTROKE_TO_GLYPH_P95_MS,
+        RELEASE_SCROLL_10K_HEADLESS_P50_MS, RELEASE_SCROLL_10K_HEADLESS_P95_MS,
+        RELEASE_TOKEN_TO_PIXELS_P50_MS, RELEASE_TOKEN_TO_PIXELS_P95_MS,
+    };
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let desktop = DesktopBudgets::default();
+
+    let expected_scroll = format!(
+        "`p50 < {:.1} ms`, `p95 < {:.1} ms` hardware; `p50 < {:.1} ms`, `p95 < {:.1} ms` release headless CI proxy",
+        desktop.scroll_frame_p50_ms,
+        desktop.scroll_frame_p95_ms,
+        RELEASE_SCROLL_10K_HEADLESS_P50_MS,
+        RELEASE_SCROLL_10K_HEADLESS_P95_MS
+    );
+    let expected_token = format!(
+        "`p95 < {:.1} ms` hardware; `p50 < {:.1} ms`, `p95 < {:.1} ms` release headless CI proxy",
+        desktop.token_to_pixels_p95_ms,
+        RELEASE_TOKEN_TO_PIXELS_P50_MS,
+        RELEASE_TOKEN_TO_PIXELS_P95_MS
+    );
+    let expected_keystroke = format!(
+        "`p95 < {:.1} ms` hardware (`p50 < {:.1} ms`, `p95 < {:.1} ms` release headless CI proxy)",
+        desktop.keystroke_to_glyph_p95_ms,
+        RELEASE_KEYSTROKE_TO_GLYPH_P50_MS,
+        RELEASE_KEYSTROKE_TO_GLYPH_P95_MS
+    );
+
+    for rel_path in ["AGENTS.md", "docs/ARCHITECTURE.md"] {
+        let doc = fs::read_to_string(workspace_root.join(rel_path))
+            .unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
+        assert!(
+            doc.contains(&expected_scroll),
+            "{rel_path} must document scroll budgets: {expected_scroll}"
+        );
+        assert!(
+            doc.contains(&expected_token),
+            "{rel_path} must document token-to-pixels budgets: {expected_token}"
+        );
+        assert!(
+            doc.contains(&expected_keystroke),
+            "{rel_path} must document keystroke-to-glyph budgets: {expected_keystroke}"
+        );
+    }
+}
+
+#[test]
+fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle() {
+    let dir = TempDir::new().expect("tempdir");
+
+    #[cfg(not(target_os = "windows"))]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_hung.py");
+        fs::write(&script, "import time\ntime.sleep(30)\n").expect("write mock hung script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_hung.ps1");
+        fs::write(&script, "Start-Sleep -Seconds 30\n").expect("write mock hung ps1");
+        (
+            PathBuf::from("powershell"),
+            vec![
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 4_000,
+        idle_cpu_window_ms: 4_000,
+        startup_timeout_ms: 120,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+    };
+
+    let budgets = CiBudgets {
+        cold_start_headless_p50_ms: 10_000.0,
+        idle_rss_headless_p50_mib: 4_096.0,
+        idle_cpu_p50_pct: 100.0,
+        idle_cpu_p95_pct: 100.0,
+        ..Default::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let gates =
+        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &DesktopBudgets::default())
+            .expect("run app runtime gates with hung mock binary");
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed.as_secs_f64() < 3.5,
+        "timeout path must terminate immediately without waiting settle_ms + idle_cpu_window_ms; took {:.2}s",
+        elapsed.as_secs_f64()
+    );
+    assert_eq!(gates.len(), 3);
+    for gate in &gates {
+        assert_eq!(
+            gate.status,
+            GateStatus::Fail,
+            "gate {} must FAIL when SHALE_BENCH_READY_FILE is missed, got notes: {}",
+            gate.gate_id,
+            gate.notes
+        );
+        assert!(
+            gate.stats.is_none(),
+            "gate {} must not record bogus samples on missed startup",
+            gate.gate_id
+        );
+    }
+}
+
+#[test]
+fn app_runtime_gates_fail_9b_and_9c_on_partial_crash_after_ready() {
+    let dir = TempDir::new().expect("tempdir");
+    let counter_file = dir.path().join("run_count.txt");
+
+    #[cfg(not(target_os = "windows"))]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_flaky.py");
+        fs::write(
+            &script,
+            r#"import os, sys, time
+counter_path = sys.argv[1]
+count = 0
+if os.path.exists(counter_path):
+    with open(counter_path, "r", encoding="utf-8") as f:
+        count = int(f.read().strip() or "0")
+count += 1
+with open(counter_path, "w", encoding="utf-8") as f:
+    f.write(str(count))
+rf = os.environ.get("SHALE_BENCH_READY_FILE")
+if rf:
+    with open(rf, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+if count == 1:
+    time.sleep(10)
+"#,
+        )
+        .expect("write mock flaky script");
+        (
+            PathBuf::from("python3"),
+            vec![
+                script.to_string_lossy().into_owned(),
+                counter_file.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_flaky.ps1");
+        fs::write(
+            &script,
+            "param([string]$CounterPath)\n\
+             $count = 0\n\
+             if (Test-Path $CounterPath) { $count = [int](Get-Content $CounterPath) }\n\
+             $count = $count + 1\n\
+             Set-Content -Path $CounterPath -Value $count\n\
+             if ($env:SHALE_BENCH_READY_FILE) {\n\
+                 Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value 'ready'\n\
+             }\n\
+             if ($count -eq 1) { Start-Sleep -Seconds 10 }\n",
+        )
+        .expect("write mock flaky ps1");
+        (
+            PathBuf::from("powershell"),
+            vec![
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script.to_string_lossy().into_owned(),
+                counter_file.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 250,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: 5_000,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+    };
+
+    let budgets = CiBudgets {
+        cold_start_headless_p50_ms: 5_000.0,
+        idle_rss_headless_p50_mib: 4_096.0,
+        idle_cpu_p50_pct: 100.0,
+        idle_cpu_p95_pct: 100.0,
+        ..Default::default()
+    };
+
+    let gates =
+        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &DesktopBudgets::default())
+            .expect("run app runtime gates with partial-crash mock binary");
+    assert_eq!(gates.len(), 3);
+    assert_eq!(
+        gates[0].status,
+        GateStatus::Pass,
+        "Gate 9a should pass when all runs reached SHALE_BENCH_READY_FILE: {}",
+        gates[0].notes
+    );
+    assert_eq!(
+        gates[1].status,
+        GateStatus::Fail,
+        "Gate 9b must FAIL when only 1/2 runs survived settle window: {}",
+        gates[1].notes
+    );
+    assert_eq!(
+        gates[2].status,
+        GateStatus::Fail,
+        "Gate 9c must FAIL when only 1/2 runs survived idle CPU window: {}",
+        gates[2].notes
+    );
 }

@@ -51,9 +51,9 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench
 | Cold start to first frame | < 150 ms `p50` (hardware GPU; `< 2000 ms` CI Xvfb/Lavapipe ceiling) |
 | Idle memory footprint (empty window, full process tree) | < 50 MiB RSS `p50` (hardware GPU; `< 250 MiB` CI Xvfb/Lavapipe ceiling) |
 | Idle CPU (background) | < 1.0% (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
-| Chat timeline scroll (10,000 messages) | 120 FPS (`p50 < 8.3 ms`, `p95 < 12.0 ms`) |
-| Token arrival to pixels | < 1 frame (`p50 < 8.3 ms`, `p95 < 12.0 ms` headless proxy; `< 8.3 ms` hardware) |
-| Keystroke to glyph | `p50 < 10.0 ms`, `p95 < 12.0 ms` headless proxy (`< 10.0 ms` hardware) |
+| Chat timeline scroll (10,000 messages) | 120 FPS (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
+| Token arrival to pixels | < 1 frame (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Keystroke to glyph | `p95 < 10.0 ms` hardware (`p50 < 10.0 ms`, `p95 < 16.6 ms` release headless CI proxy) |
 | Streaming Arena flush CPU overhead (4-way 80 tok/s) | `p95 < 2.0 ms`/flush & 0 dropped |
 | SQLite FTS5 search (100,000 messages) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
 | Conversation tree load (10,000 nodes) | `p50 < 25.0 ms` CI gate (`< 10 ms` `O(N)` target) |

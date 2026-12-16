@@ -226,26 +226,13 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     gates.push(gate_binary);
 
     // Gate 7: Local knowledge base 1,000-document indexing & hybrid BM25+vector search.
-    let (mut gate_knowledge, knowledge_detail) = run_knowledge_gate(&KnowledgeBenchConfig {
+    let (gate_knowledge, knowledge_detail) = run_knowledge_gate(&KnowledgeBenchConfig {
         seed: config.seed,
         doc_count: config.knowledge_docs,
         top_k: config.knowledge_top_k,
         budget_p50_ms: config.budgets.knowledge_1k_p50_ms,
+        budget_p95_ms: config.budgets.knowledge_1k_p95_ms,
     })?;
-    if gate_knowledge.status == GateStatus::Pass
-        && let Some(stats) = gate_knowledge.stats
-    {
-        gate_knowledge.status = GateMeasurement::evaluate_p50_and_p95(
-            stats.p50,
-            config.budgets.knowledge_1k_p50_ms,
-            stats.p95,
-            config.budgets.knowledge_1k_p95_ms,
-        );
-        gate_knowledge.budget_label = format!(
-            "p50 < {:.1} ms & p95 < {:.1} ms",
-            config.budgets.knowledge_1k_p50_ms, config.budgets.knowledge_1k_p95_ms
-        );
-    }
     gates.push(gate_knowledge);
 
     // Gates 8a, 8b, 8c: Headless GPUI 10k scroll frame pacing, token-to-pixels, keystroke-to-glyph.

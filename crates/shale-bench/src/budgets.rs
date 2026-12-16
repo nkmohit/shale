@@ -35,22 +35,34 @@ pub struct CiBudgets {
     /// Maximum `p95` hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
     #[serde(default = "default_knowledge_1k_p95_ms")]
     pub knowledge_1k_p95_ms: f64,
-    /// Maximum headless GPUI 10k-message scroll CPU frame time `p50` in ms (`< 8.3 ms` = 120 FPS).
+    /// Maximum headless GPUI 10k-message scroll CPU frame time `p50` in ms
+    /// (`12.0 ms` release CI proxy ceiling; `350.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::scroll_frame_p50_ms` = `8.3 ms` (120 FPS).
     #[serde(default = "default_scroll_10k_headless_p50_ms")]
     pub scroll_10k_headless_p50_ms: f64,
-    /// Maximum headless GPUI 10k-message scroll CPU frame time `p95` in ms (`< 12.0 ms`).
+    /// Maximum headless GPUI 10k-message scroll CPU frame time `p95` in ms
+    /// (`25.0 ms` release CI proxy ceiling; `500.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::scroll_frame_p95_ms` = `12.0 ms`.
     #[serde(default = "default_scroll_10k_headless_p95_ms")]
     pub scroll_10k_headless_p95_ms: f64,
-    /// Maximum headless GPUI token-arrival-to-frame-commit `p50` in ms (`< 8.3 ms` = < 1 frame at 120 Hz).
+    /// Maximum headless GPUI token-arrival-to-frame-commit `p50` in ms
+    /// (`8.3 ms` release CI proxy ceiling; `200.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::token_to_pixels_p95_ms` = `8.3 ms` (< 1 frame at 120 Hz).
     #[serde(default = "default_token_to_pixels_p50_ms")]
     pub token_to_pixels_p50_ms: f64,
-    /// Maximum headless GPUI token-arrival-to-frame-commit `p95` in ms.
+    /// Maximum headless GPUI token-arrival-to-frame-commit `p95` in ms
+    /// (`16.6 ms` release CI proxy ceiling; `300.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::token_to_pixels_p95_ms` = `8.3 ms`.
     #[serde(default = "default_token_to_pixels_p95_ms")]
     pub token_to_pixels_p95_ms: f64,
-    /// Maximum headless GPUI keystroke-to-glyph frame commit `p50` in ms (`< 10.0 ms`).
+    /// Maximum headless GPUI keystroke-to-glyph frame commit `p50` in ms
+    /// (`10.0 ms` release CI proxy ceiling; `200.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::keystroke_to_glyph_p95_ms` = `10.0 ms`.
     #[serde(default = "default_keystroke_to_glyph_p50_ms")]
     pub keystroke_to_glyph_p50_ms: f64,
-    /// Maximum headless GPUI keystroke-to-glyph frame commit `p95` in ms.
+    /// Maximum headless GPUI keystroke-to-glyph frame commit `p95` in ms
+    /// (`16.6 ms` release CI proxy ceiling; `300.0 ms` debug).
+    /// Hardware desktop target is `DesktopBudgets::keystroke_to_glyph_p95_ms` = `10.0 ms`.
     #[serde(default = "default_keystroke_to_glyph_p95_ms")]
     pub keystroke_to_glyph_p95_ms: f64,
     /// Maximum cold start to first frame `p50` in ms under headless Xvfb/Lavapipe software Vulkan.
@@ -69,6 +81,19 @@ pub struct CiBudgets {
     pub idle_cpu_p95_pct: f64,
 }
 
+/// Release CI proxy ceiling for headless GPUI 10k-message scroll `p50` latency (ms).
+pub const RELEASE_SCROLL_10K_HEADLESS_P50_MS: f64 = 12.0;
+/// Release CI proxy ceiling for headless GPUI 10k-message scroll `p95` latency (ms).
+pub const RELEASE_SCROLL_10K_HEADLESS_P95_MS: f64 = 25.0;
+/// Release CI proxy ceiling for headless GPUI token-to-pixels `p50` latency (ms).
+pub const RELEASE_TOKEN_TO_PIXELS_P50_MS: f64 = 8.3;
+/// Release CI proxy ceiling for headless GPUI token-to-pixels `p95` latency (ms).
+pub const RELEASE_TOKEN_TO_PIXELS_P95_MS: f64 = 16.6;
+/// Release CI proxy ceiling for headless GPUI keystroke-to-glyph `p50` latency (ms).
+pub const RELEASE_KEYSTROKE_TO_GLYPH_P50_MS: f64 = 10.0;
+/// Release CI proxy ceiling for headless GPUI keystroke-to-glyph `p95` latency (ms).
+pub const RELEASE_KEYSTROKE_TO_GLYPH_P95_MS: f64 = 16.6;
+
 const fn default_fts5_100k_p95_ms() -> f64 {
     100.0
 }
@@ -83,34 +108,50 @@ const fn default_knowledge_1k_p95_ms() -> f64 {
 
 const fn default_scroll_10k_headless_p50_ms() -> f64 {
     if cfg!(debug_assertions) {
-        1_500.0
+        350.0
     } else {
-        12.0
+        RELEASE_SCROLL_10K_HEADLESS_P50_MS
     }
 }
 
 const fn default_scroll_10k_headless_p95_ms() -> f64 {
     if cfg!(debug_assertions) {
-        2_500.0
+        500.0
     } else {
-        25.0
+        RELEASE_SCROLL_10K_HEADLESS_P95_MS
     }
 }
 
 const fn default_token_to_pixels_p50_ms() -> f64 {
-    if cfg!(debug_assertions) { 500.0 } else { 8.3 }
+    if cfg!(debug_assertions) {
+        200.0
+    } else {
+        RELEASE_TOKEN_TO_PIXELS_P50_MS
+    }
 }
 
 const fn default_token_to_pixels_p95_ms() -> f64 {
-    if cfg!(debug_assertions) { 800.0 } else { 16.6 }
+    if cfg!(debug_assertions) {
+        300.0
+    } else {
+        RELEASE_TOKEN_TO_PIXELS_P95_MS
+    }
 }
 
 const fn default_keystroke_to_glyph_p50_ms() -> f64 {
-    if cfg!(debug_assertions) { 500.0 } else { 10.0 }
+    if cfg!(debug_assertions) {
+        200.0
+    } else {
+        RELEASE_KEYSTROKE_TO_GLYPH_P50_MS
+    }
 }
 
 const fn default_keystroke_to_glyph_p95_ms() -> f64 {
-    if cfg!(debug_assertions) { 800.0 } else { 16.6 }
+    if cfg!(debug_assertions) {
+        300.0
+    } else {
+        RELEASE_KEYSTROKE_TO_GLYPH_P95_MS
+    }
 }
 
 const fn default_cold_start_headless_p50_ms() -> f64 {

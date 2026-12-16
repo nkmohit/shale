@@ -131,7 +131,7 @@ fn bench_scroll_10k_frame_pacing(config: &CiRunConfig) -> Result<GateMeasurement
         stats: Some(stats),
         status,
         notes: format!(
-            "headless GPUI CPU layout+paint proxy ({profile_note}no GPU present; hardware target: 120 FPS / p50 < {:.1} ms, p95 < {:.1} ms)",
+            "headless GPUI CPU layout+paint proxy ({profile_note}no GPU present; hardware target: 120 Hz / p50 < {:.1} ms, p95 < {:.1} ms)",
             config.desktop_budgets.scroll_frame_p50_ms, config.desktop_budgets.scroll_frame_p95_ms
         ),
     })
@@ -444,39 +444,40 @@ pub fn bench_app_runtime_gates_with_binary(
 
         if let Some(ms) = ready_ms {
             startup_samples_ms.push(ms);
+
+            // Wait settle window so background probes finish before sampling idle RSS and idle CPU.
+            if opts.settle_ms > 0 && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(opts.settle_ms));
+            }
+
+            if matches!(child.try_wait(), Ok(None)) {
+                let mem = sample_process_tree_memory(pid);
+                if mem.tree_rss_kb > 0 {
+                    idle_rss_samples_mib.push((mem.tree_rss_kb as f64) / 1_024.0);
+                }
+                if let Some(pss_kb) = mem.tree_pss_kb
+                    && pss_kb > 0
+                {
+                    idle_pss_samples_mib.push((pss_kb as f64) / 1_024.0);
+                }
+
+                // Sample background idle CPU% over `opts.idle_cpu_window_ms`.
+                if let Some(cpu_before) = sample_process_tree_cpu_secs(pid) {
+                    let cpu_t0 = Instant::now();
+                    thread::sleep(Duration::from_millis(opts.idle_cpu_window_ms));
+                    let wall_secs = cpu_t0.elapsed().as_secs_f64();
+                    if wall_secs > 0.0
+                        && matches!(child.try_wait(), Ok(None))
+                        && let Some(cpu_after) = sample_process_tree_cpu_secs(pid)
+                    {
+                        let delta_cpu = (cpu_after - cpu_before).max(0.0);
+                        let pct = (delta_cpu / wall_secs) * 100.0;
+                        idle_cpu_samples_pct.push(pct);
+                    }
+                }
+            }
         } else {
             unverified_startups += 1;
-        }
-
-        // Wait settle window so background probes finish before sampling idle RSS and idle CPU.
-        if opts.settle_ms > 0 && matches!(child.try_wait(), Ok(None)) {
-            thread::sleep(Duration::from_millis(opts.settle_ms));
-        }
-
-        let mem = sample_process_tree_memory(pid);
-        if mem.tree_rss_kb > 0 {
-            idle_rss_samples_mib.push((mem.tree_rss_kb as f64) / 1_024.0);
-        }
-        if let Some(pss_kb) = mem.tree_pss_kb
-            && pss_kb > 0
-        {
-            idle_pss_samples_mib.push((pss_kb as f64) / 1_024.0);
-        }
-
-        // Sample background idle CPU% over `opts.idle_cpu_window_ms`.
-        if matches!(child.try_wait(), Ok(None))
-            && let Some(cpu_before) = sample_process_tree_cpu_secs(pid)
-        {
-            let cpu_t0 = Instant::now();
-            thread::sleep(Duration::from_millis(opts.idle_cpu_window_ms));
-            let wall_secs = cpu_t0.elapsed().as_secs_f64();
-            if wall_secs > 0.0
-                && let Some(cpu_after) = sample_process_tree_cpu_secs(pid)
-            {
-                let delta_cpu = (cpu_after - cpu_before).max(0.0);
-                let pct = (delta_cpu / wall_secs) * 100.0;
-                idle_cpu_samples_pct.push(pct);
-            }
         }
 
         terminate_process_tree(pid);
@@ -497,7 +498,7 @@ pub fn bench_app_runtime_gates_with_binary(
         desktop_budgets.cold_start_p50_ms
     };
     let (cold_stats, cold_status, cold_notes) = if unverified_startups == 0
-        && !startup_samples_ms.is_empty()
+        && startup_samples_ms.len() == runs
     {
         let stats = SummaryStats::from_samples(&startup_samples_ms);
         let status = GateMeasurement::evaluate_upper_bound(stats.p50, cold_limit);
@@ -547,24 +548,38 @@ pub fn bench_app_runtime_gates_with_binary(
         let pss_stats = SummaryStats::from_samples(&idle_pss_samples_mib);
         format!("PSS p50 {:.1} MiB", pss_stats.p50)
     };
-    let (rss_stats, rss_status, rss_notes) = if !idle_rss_samples_mib.is_empty() {
+    let (rss_stats, rss_status, rss_notes) = if unverified_startups == 0
+        && idle_rss_samples_mib.len() == runs
+    {
         let stats = SummaryStats::from_samples(&idle_rss_samples_mib);
         let status = GateMeasurement::evaluate_upper_bound(stats.p50, rss_limit);
         let note = if opts.software_rasterizer {
             format!(
-                "{pss_suffix}; settled {} ms ({env_note} includes Mesa/LLVM software-GPU pages; hardware desktop target: p50 < {:.0} MiB)",
+                "{runs}/{runs} runs sampled; {pss_suffix}; settled {} ms ({env_note} includes Mesa/LLVM software-GPU pages; hardware desktop target: p50 < {:.0} MiB)",
                 opts.settle_ms, desktop_budgets.idle_tree_rss_p50_mib
             )
         } else {
-            format!("{pss_suffix}; settled {} ms ({env_note})", opts.settle_ms)
+            format!(
+                "{runs}/{runs} runs sampled; {pss_suffix}; settled {} ms ({env_note})",
+                opts.settle_ms
+            )
         };
         (Some(stats), status, note)
     } else {
-        (
-            None,
-            GateStatus::Fail,
-            "failed to sample process-tree RSS (process exited before settle window)".to_owned(),
-        )
+        let stats = (!idle_rss_samples_mib.is_empty())
+            .then(|| SummaryStats::from_samples(&idle_rss_samples_mib));
+        let reason = if unverified_startups > 0 {
+            format!(
+                "incomplete idle RSS sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE)",
+                idle_rss_samples_mib.len()
+            )
+        } else {
+            format!(
+                "incomplete idle RSS sampling ({}/{runs} runs survived settle window)",
+                idle_rss_samples_mib.len()
+            )
+        };
+        (stats, GateStatus::Fail, reason)
     };
 
     let gate_idle_rss = GateMeasurement {
@@ -585,7 +600,9 @@ pub fn bench_app_runtime_gates_with_binary(
     // Gate 9c: Background Idle CPU
     let cpu_p50_limit = budgets.idle_cpu_p50_pct;
     let cpu_p95_limit = budgets.idle_cpu_p95_pct;
-    let (cpu_stats, cpu_status, cpu_notes) = if !idle_cpu_samples_pct.is_empty() {
+    let (cpu_stats, cpu_status, cpu_notes) = if unverified_startups == 0
+        && idle_cpu_samples_pct.len() == runs
+    {
         let stats = SummaryStats::from_samples(&idle_cpu_samples_pct);
         let status = GateMeasurement::evaluate_p50_and_p95(
             stats.p50,
@@ -597,16 +614,25 @@ pub fn bench_app_runtime_gates_with_binary(
             Some(stats),
             status,
             format!(
-                "measured over {} ms idle window after {} ms settle (hardware target: < {:.1}% / ~0%)",
+                "{runs}/{runs} runs sampled over {} ms idle window after {} ms settle (hardware target: < {:.1}% / ~0%)",
                 opts.idle_cpu_window_ms, opts.settle_ms, desktop_budgets.idle_cpu_max_pct
             ),
         )
     } else {
-        (
-            None,
-            GateStatus::Fail,
-            "failed to sample process-tree CPU time during idle window".to_owned(),
-        )
+        let stats = (!idle_cpu_samples_pct.is_empty())
+            .then(|| SummaryStats::from_samples(&idle_cpu_samples_pct));
+        let reason = if unverified_startups > 0 {
+            format!(
+                "incomplete idle CPU sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE)",
+                idle_cpu_samples_pct.len()
+            )
+        } else {
+            format!(
+                "incomplete idle CPU sampling ({}/{runs} runs survived idle CPU window)",
+                idle_cpu_samples_pct.len()
+            )
+        };
+        (stats, GateStatus::Fail, reason)
     };
 
     let gate_idle_cpu = GateMeasurement {
