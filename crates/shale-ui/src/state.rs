@@ -1254,6 +1254,7 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
+                self.sync_quick_ask_model();
             }
             CoreEvent::ExternalConfigImported {
                 source_app,
@@ -1671,9 +1672,18 @@ impl ShaleUiState {
         cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
     }
 
+    /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
+    /// and can therefore be called without an API key (matching `shale-providers` where
+    /// `needs_key = false` for `OpenAiCompatible`, e.g., mock-server, vLLM, llama-server, LocalAI).
+    #[must_use]
+    fn is_openai_compatible_endpoint_ready(cfg: &ProviderConfig) -> bool {
+        cfg.kind == ProviderKind::OpenAiCompatible && !cfg.base_url.trim().is_empty()
+    }
+
     /// Returns `true` when `(provider_id, provider)` is configured and reachable for requests.
     ///
-    /// Local providers require an online runtime probe; cloud and OpenAI-compatible providers
+    /// Local providers require an online runtime probe; `OpenAiCompatible` endpoints are ready
+    /// with either a stored API key or a configured non-empty `base_url`; cloud providers
     /// require a configured API key.
     #[must_use]
     pub fn is_provider_ready(
@@ -1686,17 +1696,19 @@ impl ShaleUiState {
         }
         if let Some(pid) = provider_id {
             if let Some(cfg) = self.providers.iter().find(|c| c.id == pid) {
-                return self.is_provider_configured(cfg);
+                return self.is_provider_configured(cfg)
+                    || Self::is_openai_compatible_endpoint_ready(cfg);
             }
             return self.configured_provider_ids.contains(&pid)
                 || (provider != ProviderKind::OpenAiCompatible
                     && self.configured_keys.contains(&provider));
         }
         if provider == ProviderKind::OpenAiCompatible {
-            return self
-                .providers
-                .iter()
-                .any(|c| c.kind == provider && self.is_provider_configured(c));
+            return self.providers.iter().any(|c| {
+                c.kind == provider
+                    && (self.is_provider_configured(c)
+                        || Self::is_openai_compatible_endpoint_ready(c))
+            });
         }
         self.configured_keys.contains(&provider)
             || self
@@ -1710,6 +1722,20 @@ impl ShaleUiState {
     pub fn is_quick_ask_provider_missing_key(&self) -> bool {
         !self.quick_ask.provider.is_local()
             && !self.is_provider_ready(self.quick_ask.provider_id, self.quick_ask.provider)
+    }
+
+    /// Clears a stale missing-key Quick Ask error once the selected provider is ready.
+    fn clear_stale_quick_ask_missing_key_error(&mut self) {
+        if !self.quick_ask.is_streaming
+            && !self.is_quick_ask_provider_missing_key()
+            && self
+                .quick_ask
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("API key is not configured"))
+        {
+            self.quick_ask.error = None;
+        }
     }
 
     /// Returns the display label for the currently selected Quick Ask provider.
@@ -1759,12 +1785,7 @@ impl ShaleUiState {
         &self,
     ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
         for cfg in &self.providers {
-            let ready = if cfg.kind.is_local() {
-                self.is_local_provider_online(cfg.kind)
-            } else {
-                self.is_provider_configured(cfg)
-            };
-            if !ready {
+            if !self.is_provider_ready(Some(cfg.id), cfg.kind) {
                 continue;
             }
             if let Some(model) = self
@@ -1828,15 +1849,16 @@ impl ShaleUiState {
     }
 
     /// Synchronizes Quick Ask's target model to the resolved default unless the user
-    /// explicitly chose a model inside Quick Ask.
+    /// explicitly chose a model inside Quick Ask, and clears any stale missing-key error
+    /// once the active Quick Ask provider is ready.
     pub fn sync_quick_ask_model(&mut self) {
-        if self.quick_ask.custom_model_selected && !self.quick_ask.model_id.trim().is_empty() {
-            return;
+        if !self.quick_ask.custom_model_selected || self.quick_ask.model_id.trim().is_empty() {
+            let (provider_id, provider, model_id) = self.resolve_quick_ask_default_model();
+            self.quick_ask.provider_id = provider_id;
+            self.quick_ask.provider = provider;
+            self.quick_ask.model_id = model_id;
         }
-        let (provider_id, provider, model_id) = self.resolve_quick_ask_default_model();
-        self.quick_ask.provider_id = provider_id;
-        self.quick_ask.provider = provider;
-        self.quick_ask.model_id = model_id;
+        self.clear_stale_quick_ask_missing_key_error();
     }
 
     /// Explicitly selects a model inside Quick Ask and closes its inline picker.
@@ -3584,5 +3606,147 @@ mod tests {
         assert!(!options.is_empty());
         assert!(options[0].is_configured);
         assert_eq!(options[0].provider_id, Some(compat_id));
+    }
+
+    #[test]
+    fn quick_ask_allows_keyless_openai_compatible_endpoint_with_base_url() {
+        let mut state = ShaleUiState::default();
+        // Default blank OpenAiCompatible (empty base_url, no key) is not ready.
+        let blank_compat_id = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::OpenAiCompatible)
+            .map(|c| c.id);
+        assert!(!state.is_provider_ready(blank_compat_id, ProviderKind::OpenAiCompatible));
+
+        // Add a keyless local/self-hosted OpenAI-compatible server (e.g., mock-server / vLLM).
+        let mut local_compat = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        local_compat.display_name = "Local vLLM".into();
+        local_compat.base_url = "http://127.0.0.1:18080/v1".into();
+        let local_compat_id = local_compat.id;
+        state.providers.push(local_compat);
+        state.models_by_provider_id.insert(
+            local_compat_id,
+            vec![ModelInfo {
+                id: "mock-model".into(),
+                display_name: "Mock Model".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 32_768,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+        );
+
+        assert!(state.is_provider_ready(Some(local_compat_id), ProviderKind::OpenAiCompatible));
+        assert!(state.is_provider_ready(None, ProviderKind::OpenAiCompatible));
+
+        state.sync_quick_ask_model();
+        assert_eq!(state.quick_ask.provider_id, Some(local_compat_id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::OpenAiCompatible);
+        assert_eq!(state.quick_ask.model_id, "mock-model");
+        assert!(!state.is_quick_ask_provider_missing_key());
+
+        let options = state.quick_ask_model_options();
+        assert!(!options.is_empty());
+        assert!(options[0].is_configured);
+        assert_eq!(options[0].provider_id, Some(local_compat_id));
+    }
+
+    #[test]
+    fn quick_ask_syncs_after_models_updated_then_local_runtimes_discovered() {
+        let mut state = ShaleUiState::default();
+        let ollama_id = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::Ollama)
+            .expect("default providers should include Ollama")
+            .id;
+
+        // Simulate a stale missing-key error before local discovery completes.
+        state.quick_ask.error = Some(
+            "Anthropic: API key is not configured. Switch models or add a key in Settings → Providers."
+                .into(),
+        );
+
+        let ollama_model = ModelInfo {
+            id: "llama3.2:latest".into(),
+            display_name: "Llama 3.2".into(),
+            provider_kind: ProviderKind::Ollama,
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+
+        // Engine emits ModelsUpdated BEFORE LocalRuntimesDiscovered.
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(ollama_id),
+            provider: ProviderKind::Ollama,
+            models: vec![ollama_model.clone()],
+        });
+        // Ollama is not yet marked online, so Quick Ask is still on unconfigured Anthropic.
+        assert_eq!(state.quick_ask.provider, ProviderKind::Anthropic);
+        assert!(state.is_quick_ask_provider_missing_key());
+
+        // Now LocalRuntimesDiscovered arrives and marks Ollama online.
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://localhost:11434".into(),
+                online: true,
+                models: vec![ollama_model],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+        assert_eq!(state.quick_ask.provider_id, Some(ollama_id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::Ollama);
+        assert_eq!(state.quick_ask.model_id, "llama3.2:latest");
+        assert!(!state.is_quick_ask_provider_missing_key());
+        assert_eq!(
+            state.quick_ask.error, None,
+            "Stale missing-key error should clear once Quick Ask switches to an online local runtime"
+        );
+    }
+
+    #[test]
+    fn quick_ask_clears_stale_missing_key_error_on_providers_updated_but_preserves_other_errors() {
+        let mut state = ShaleUiState::default();
+        // User explicitly picked OpenAI in Quick Ask while it has no key.
+        state.select_quick_ask_model(None, ProviderKind::OpenAi, "gpt-4.1");
+        assert!(state.is_quick_ask_provider_missing_key());
+        state.quick_ask.error = Some(
+            "OpenAI: API key is not configured. Switch models or add a key in Settings → Providers."
+                .into(),
+        );
+
+        // Adding the OpenAI key via ProvidersUpdated clears the stale missing-key error
+        // even when custom_model_selected is true.
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::OpenAi],
+            configured_provider_ids: Vec::new(),
+        });
+        assert!(!state.is_quick_ask_provider_missing_key());
+        assert_eq!(state.quick_ask.error, None);
+
+        // Non-key errors must NOT be cleared by background ModelsUpdated syncs.
+        state.quick_ask.error = Some("OpenAI: rate limit exceeded".into());
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            models: Vec::new(),
+        });
+        assert_eq!(
+            state.quick_ask.error.as_deref(),
+            Some("OpenAI: rate limit exceeded")
+        );
     }
 }

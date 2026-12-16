@@ -5124,3 +5124,135 @@ fn quick_ask_model_chip_switches_models_and_warns_when_provider_has_no_key(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn quick_ask_keyless_openai_compatible_sends_without_missing_key_block(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let mut local_compat = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    local_compat.display_name = "Mock Server".into();
+    local_compat.base_url = "http://127.0.0.1:18080/v1".into();
+    let local_compat_id = local_compat.id;
+    state.providers.push(local_compat);
+    // Intentionally do NOT add local_compat_id to configured_provider_ids (keyless endpoint).
+    state.models_by_provider_id.insert(
+        local_compat_id,
+        vec![shale_core::ModelInfo {
+            id: "mock-model".into(),
+            display_name: "Mock Model".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 32_768,
+            max_output_tokens: 4_096,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }],
+    );
+    state.active_provider_id = Some(local_compat_id);
+    state.active_provider = ProviderKind::OpenAiCompatible;
+    state.active_model_id = "mock-model".into();
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(
+            window.try_find("quick-ask-missing-key-warning").is_none(),
+            "Keyless OpenAiCompatible endpoint with base_url must not show missing-key warning"
+        );
+
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Ping keyless mock server", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().quick_ask.error, None);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::RunQuickAsk {
+                provider_id,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id,
+                prompt,
+                ..
+            } if *provider_id == Some(local_compat_id)
+                && model_id == "mock-model"
+                && prompt == "Ping keyless mock server"
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_clears_stale_missing_key_error_after_adding_key_via_open_settings(
+    cx: &mut TestAppContext,
+) {
+    let state = shale_ui::ShaleUiState::default();
+    let anthropic_id = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::Anthropic)
+        .expect("default providers should include Anthropic")
+        .id;
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open Quick Ask with unconfigured Anthropic and press Enter -> sets missing-key error.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Check stale error cleanup", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .quick_ask
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("API key is not configured"))
+        );
+
+        // Click "Open Settings" from the warning banner and save an Anthropic API key.
+        window.click("quick-ask-open-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(
+            view.read(cx).state().settings_tab,
+            shale_ui::SettingsTab::Providers
+        );
+
+        let key_input = view
+            .read(cx)
+            .provider_key_input_by_id(anthropic_id)
+            .expect("Anthropic key input should exist")
+            .clone();
+        key_input.update(cx, |s, cx| s.set_value("sk-ant-synthetic-test", window, cx));
+        window.render_frame(cx);
+        window.click("provider-save-Anthropic", cx);
+        window.render_frame(cx);
+
+        // Reopen Quick Ask -> stale missing-key error and warning banner are both gone.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert_eq!(view.read(cx).state().quick_ask.error, None);
+        assert!(window.try_find("quick-ask-missing-key-warning").is_none());
+    })
+    .unwrap();
+}
