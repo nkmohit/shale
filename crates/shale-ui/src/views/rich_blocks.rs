@@ -33,18 +33,21 @@ const MAX_MATH_RENDER_DEPTH: usize = 16;
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_rich_message_body(
     msg_id: MessageId,
     row_ix: usize,
     content: &str,
     is_assistant: bool,
     is_streaming: bool,
+    reduced_motion: bool,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
     let md_style = build_markdown_style(p);
     let bq_style = build_blockquote_style(p);
     let blocks = split_rich_blocks(content);
+    let enable_stream_fade = is_assistant && is_streaming && !reduced_motion;
 
     let has_rich_card = blocks
         .iter()
@@ -65,7 +68,7 @@ pub(crate) fn render_rich_message_body(
             .style(md_style)
             .blockquote_style(bq_style)
             .selectable(true)
-            .stream_fade(is_assistant && is_streaming)
+            .stream_fade(enable_stream_fade)
             .code_block_actions(code_block_copy_actions)
             .into_any_element();
     }
@@ -87,7 +90,7 @@ pub(crate) fn render_rich_message_body(
                 .style(md_style.clone())
                 .blockquote_style(bq_style.clone())
                 .selectable(true)
-                .stream_fade(is_assistant && is_streaming)
+                .stream_fade(enable_stream_fade)
                 .code_block_actions(code_block_copy_actions)
                 .into_any_element(),
         );

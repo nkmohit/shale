@@ -102,9 +102,10 @@ fn sidebar_and_inspector_collapse_and_expand(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(!view.read(cx).state().sidebar_collapsed);
-        assert!(!view.read(cx).state().inspector_collapsed);
+        assert!(view.read(cx).state().inspector_collapsed);
         assert!(window.try_find("shale-sidebar").is_some());
-        assert!(window.try_find("shale-inspector").is_some());
+        assert!(window.try_find("shale-inspector").is_none());
+        assert!(window.try_find("shale-inspector-collapsed").is_some());
 
         window.click("toggle-sidebar", cx);
         assert!(view.read(cx).state().sidebar_collapsed);
@@ -115,12 +116,12 @@ fn sidebar_and_inspector_collapse_and_expand(cx: &mut TestAppContext) {
         assert!(window.try_find("shale-sidebar").is_some());
 
         window.click("toggle-inspector", cx);
-        assert!(view.read(cx).state().inspector_collapsed);
-        assert!(window.try_find("shale-inspector").is_none());
-
-        window.click("toggle-inspector", cx);
         assert!(!view.read(cx).state().inspector_collapsed);
         assert!(window.try_find("shale-inspector").is_some());
+
+        window.click("toggle-inspector", cx);
+        assert!(view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-inspector").is_none());
     })
     .unwrap();
 }
@@ -3000,7 +3001,9 @@ fn native_mermaid_sequence_and_state_diagrams_render_cleanly(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestAppContext) {
-    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -5935,6 +5938,7 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
     );
 
     state.active_tree = Some(tree);
+    state.inspector_collapsed = false;
 
     let (handle, view, _commands) = mount_window(cx, state);
 
@@ -7918,6 +7922,161 @@ fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
                 "Per-column Continue button must emit PromoteQuickAsk with live column content"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn panel_transitions_and_reduced_motion_snap_cleanly(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.reduced_motion = true;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-inspector").is_none());
+        assert!(window.try_find("shale-inspector-collapsed").is_some());
+
+        // Under reduced_motion, toggling inspector open/closed snaps cleanly to final bounds.
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-inspector").is_some());
+
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-inspector").is_none());
+        assert!(window.try_find("shale-inspector-collapsed").is_some());
+
+        // Sidebar also snaps cleanly under reduced_motion.
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().sidebar_collapsed);
+        assert!(window.try_find("shale-sidebar-collapsed").is_some());
+
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().sidebar_collapsed);
+        assert!(window.try_find("shale-sidebar").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let conv = shale_core::Conversation::new("Streaming Caret Test");
+    let conv_id = conv.id;
+    let user = shale_core::Message::user(conv_id, None, "Explain springs");
+    let asst = shale_core::Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Streaming token",
+        shale_core::MessageStatus::Streaming,
+    );
+    let assistant_id = asst.id;
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![user, asst])
+        .expect("valid conversation tree");
+    state.active_tree = Some(tree);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // 1. Thread streaming caret appears while streaming and disappears on StreamFinished.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: assistant_id,
+                    text_delta: " output".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let thread_caret_id =
+            gpui_kit::SharedString::from(format!("stream-caret-msg-{}", assistant_id.as_uuid()));
+        assert!(
+            window.try_find(thread_caret_id.clone()).is_some(),
+            "expected streaming caret while assistant message is streaming"
+        );
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: assistant_id,
+                    usage: None,
+                    latency: None,
+                    status: shale_core::MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find(thread_caret_id).is_none(),
+            "streaming caret must disappear once stream completes"
+        );
+
+        // 2. Quick Ask streaming caret appears during active Quick Ask stream and clears on completion.
+        view.update(cx, |v, cx| {
+            v.state_mut().quick_ask_open = true;
+            v.state_mut().quick_ask.is_streaming = true;
+            v.state_mut().quick_ask.response = "Quick answer…".into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("stream-caret-quick-ask").is_some(),
+            "expected streaming caret in Quick Ask while streaming"
+        );
+
+        view.update(cx, |v, cx| {
+            v.state_mut().quick_ask.is_streaming = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("stream-caret-quick-ask").is_none(),
+            "Quick Ask streaming caret must disappear once streaming stops"
+        );
+
+        // 3. Arena column stagger entrance + Arena streaming caret (and reduced_motion compatibility).
+        window.click("mode-arena", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-arena-view").is_some());
+
+        view.update(cx, |v, cx| {
+            if let Some(sess) = v.state_mut().arena_session.as_mut()
+                && let Some(col) = sess.columns.first_mut()
+            {
+                col.status = shale_core::MessageStatus::Streaming;
+                col.content = "Arena streaming chunk".into();
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("stream-caret-arena-0").is_some(),
+            "expected streaming caret in actively streaming Arena column"
+        );
+
+        // Switching to reduced_motion keeps the static caret visible and snaps column stagger cleanly.
+        view.update(cx, |v, cx| {
+            v.state_mut().reduced_motion = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("stream-caret-arena-0").is_some());
     })
     .unwrap();
 }

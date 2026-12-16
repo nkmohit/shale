@@ -830,6 +830,7 @@ pub struct ShaleUiState {
     pub sidebar_focused_index: Option<usize>,
     pub inspector_collapsed: bool,
     pub inspector_user_pinned_open: bool,
+    pub reduced_motion: bool,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -944,8 +945,9 @@ impl Default for ShaleUiState {
             settings_tab: SettingsTab::Providers,
             sidebar_collapsed: false,
             sidebar_focused_index: None,
-            inspector_collapsed: false,
+            inspector_collapsed: true,
             inspector_user_pinned_open: false,
+            reduced_motion: false,
             show_perf_chip: false,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -1874,6 +1876,7 @@ impl ShaleUiState {
                 self.show_perf_chip = preferences.show_perf_chip;
                 self.sidebar_collapsed = preferences.sidebar_collapsed;
                 self.inspector_collapsed = preferences.inspector_collapsed;
+                self.reduced_motion = preferences.reduced_motion;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.always_allow_tools = preferences
@@ -2571,6 +2574,7 @@ impl ShaleUiState {
             show_perf_chip: self.show_perf_chip,
             sidebar_collapsed: self.sidebar_collapsed,
             inspector_collapsed: self.inspector_collapsed,
+            reduced_motion: self.reduced_motion,
             monthly_budget_usd: self.monthly_budget_usd,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             always_allow_tools: always_allow,
@@ -3665,6 +3669,69 @@ pub fn strip_markdown_plain(md: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Formats a single-line plain-text branch-map preview by stripping Markdown syntax
+/// (headings, blockquotes, list markers, emphasis, inline code, images, links) and
+/// collapsing whitespace, truncated cleanly to `max_chars` characters.
+#[must_use]
+pub fn format_branch_preview(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let plain = strip_markdown_plain(raw);
+    let unlinked = strip_inline_markdown_links(&plain);
+    let cleaned = unlinked.replace("~~", "").replace(['*', '_'], "");
+
+    let mut collapsed = String::with_capacity(cleaned.len().min(max_chars.saturating_mul(2)));
+    for word in cleaned.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = truncated.trim_end();
+        format!("{trimmed}…")
+    } else {
+        truncated
+    }
+}
+
+/// Replaces inline Markdown links `[label](url)` and images `![alt](url)` with their visible text.
+fn strip_inline_markdown_links(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
+        let is_link = bytes[i] == b'[';
+        if (is_image || is_link)
+            && let Some(start_bracket) = Some(if is_image { i + 1 } else { i })
+            && let Some(rel_close) = input.get(start_bracket + 1..).and_then(|s| s.find("]("))
+        {
+            let label_start = start_bracket + 1;
+            let label_end = label_start + rel_close;
+            let url_start = label_end + 2;
+            if let Some(rel_paren) = input.get(url_start..).and_then(|s| s.find(')')) {
+                if let Some(label) = input.get(label_start..label_end) {
+                    out.push_str(label);
+                }
+                i = url_start + rel_paren + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Normalizes an HTTP endpoint URL for case-insensitive, trailing-slash-agnostic comparison.
 fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
@@ -4511,7 +4578,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mode: AppMode::Chat,
         settings_tab: SettingsTab::UsageCost,
         sidebar_collapsed: false,
-        inspector_collapsed: false,
+        inspector_collapsed: true,
         show_perf_chip: false,
         conversations,
         folders: vec![rust_folder],
@@ -5313,14 +5380,14 @@ mod tests {
         let mut state = ShaleUiState::default();
         assert!(!state.quick_ask_open);
         assert_eq!(state.mode, AppMode::Chat);
-        assert!(!state.inspector_collapsed);
+        assert!(state.inspector_collapsed);
 
         for mode in [AppMode::Chat, AppMode::Arena, AppMode::Settings] {
             state.mode = mode;
             state.quick_ask_open = true;
             assert_eq!(state.mode, mode);
             assert!(state.quick_ask_open);
-            assert!(!state.inspector_collapsed);
+            assert!(state.inspector_collapsed);
             state.quick_ask_open = false;
             assert_eq!(state.mode, mode);
         }
@@ -5527,10 +5594,19 @@ mod tests {
     #[test]
     fn responsive_inspector_auto_collapses_below_breakpoint_and_respects_manual_toggles() {
         let mut state = ShaleUiState::default();
+        // Inspector is hidden by default across all viewports.
+        assert!(state.inspector_collapsed);
+        assert!(state.effective_inspector_collapsed_for_width(1440.0));
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+
+        // Opening while wide should NOT pin the inspector open for narrow widths.
+        state.toggle_inspector_for_width(1440.0);
+        assert!(!state.inspector_collapsed);
+        assert!(!state.inspector_user_pinned_open);
         assert!(!state.effective_inspector_collapsed_for_width(1440.0));
         assert!(state.effective_inspector_collapsed_for_width(1024.0));
 
-        // Closing and re-opening while wide should NOT pin the inspector open for narrow widths.
+        // Closing and re-opening while wide keeps narrow auto-collapse intact.
         state.toggle_inspector_for_width(1440.0);
         assert!(state.inspector_collapsed);
         assert!(state.effective_inspector_collapsed_for_width(1440.0));
@@ -5561,6 +5637,29 @@ mod tests {
         state.sync_responsive_inspector_for_width(1440.0);
         assert!(state.effective_inspector_collapsed_for_width(1024.0));
         assert!(state.effective_inspector_collapsed_for_width(1440.0));
+    }
+
+    #[test]
+    fn format_branch_preview_strips_markdown_syntax_and_truncates() {
+        assert_eq!(
+            format_branch_preview("### Variable-Height Virtualized List", 64),
+            "Variable-Height Virtualized List"
+        );
+        assert_eq!(
+            format_branch_preview(
+                "> **Bold** *italic* `code` and [Shale](https://example.com)",
+                64
+            ),
+            "Bold italic code and Shale"
+        );
+        assert_eq!(
+            format_branch_preview("- ~~struck~~ ![diagram](img.png)\nsecond line", 64),
+            "struck diagram second line"
+        );
+        assert_eq!(
+            format_branch_preview("### Heading with a very long title", 12),
+            "Heading with…"
+        );
     }
 
     #[test]
