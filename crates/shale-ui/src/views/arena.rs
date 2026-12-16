@@ -43,36 +43,38 @@ impl ShaleRootView {
         };
         let sync_scroll = self.state.arena_sync_scroll;
         let diff_mode = self.state.arena_diff_mode;
-        let session = self.state.arena_session.clone();
-        let slots = self.state.resolved_arena_targets();
+        let session = self.state.arena_session.as_ref();
+        let slots = if session.is_none() {
+            Some(self.state.resolved_arena_targets())
+        } else {
+            None
+        };
         let col_count = session
-            .as_ref()
-            .map_or_else(|| slots.len().max(1), |s| s.columns.len().max(1));
+            .map(|s| s.columns.len().max(1))
+            .unwrap_or_else(|| slots.as_ref().map_or(1, |s| s.len().max(1)));
         let can_remove_col = col_count > MIN_ARENA_COLUMNS;
         let is_arena_streaming = self.state.is_arena_streaming();
         let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
         let compact_col = col_w < 240.0;
         let compact_topbar = vw < 1180.0;
 
-        let winner_summary = session.as_ref().and_then(|s| {
+        let winner_target = session.and_then(|s| {
             let idx = s.winner?;
             let col = s.columns.get(idx)?;
             if !matches!(col.status, MessageStatus::Complete) || col.content.trim().is_empty() {
                 return None;
             }
-            Some((
-                s.prompt.clone(),
-                col.provider_kind,
-                col.model_id.clone(),
-                col.content.clone(),
-            ))
+            Some((s.id, idx))
         });
 
-        let prompt_echo = session
-            .as_ref()
-            .map(|s| s.prompt.clone())
+        let prompt_echo: SharedString = self
+            .state
+            .arena_prompt_shared()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Compare up to 4 models side-by-side on the same prompt".into());
+            .map(SharedString::from)
+            .unwrap_or_else(|| {
+                SharedString::from("Compare up to 4 models side-by-side on the same prompt")
+            });
 
         let top_bar = h_flex()
             .h(px(40.))
@@ -126,24 +128,27 @@ impl ShaleRootView {
                     .gap(px(6.))
                     .items_center()
                     .flex_shrink_0()
-                    .when_some(
-                        winner_summary,
-                        |this, (prompt, provider, model_id, content)| {
-                            let copy_content = content.clone();
-                            let copy_model = model_id.clone();
-                            this.child(
-                                Button::new("arena-copy-winner")
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::Copy)
-                                    .label(if compact_topbar {
-                                        "Copy"
-                                    } else {
-                                        "Copy winner"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .when_some(winner_target, |this, (winner_sess_id, winner_idx)| {
+                        this.child(
+                            Button::new("arena-copy-winner")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label(if compact_topbar {
+                                    "Copy"
+                                } else {
+                                    "Copy winner"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(s) = &this.state.arena_session
+                                        && s.id == winner_sess_id
+                                        && let Some(col) = s.columns.get(winner_idx)
+                                        && matches!(col.status, MessageStatus::Complete)
+                                        && !col.content.trim().is_empty()
+                                    {
+                                        let copy_model = col.model_id.clone();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_content.clone(),
+                                            col.content.clone(),
                                         ));
                                         this.state.push_notification(
                                             NotificationLevel::Success,
@@ -151,32 +156,39 @@ impl ShaleRootView {
                                             format!("Copied {copy_model} response"),
                                         );
                                         cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("arena-continue-winner")
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::ExternalLink)
-                                    .label(if compact_topbar {
-                                        "To chat"
-                                    } else {
-                                        "Continue in chat"
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("arena-continue-winner")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .label(if compact_topbar {
+                                    "To chat"
+                                } else {
+                                    "Continue in chat"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(s) = &this.state.arena_session
+                                        && s.id == winner_sess_id
+                                        && let Some(col) = s.columns.get(winner_idx)
+                                        && matches!(col.status, MessageStatus::Complete)
+                                        && !col.content.trim().is_empty()
+                                    {
                                         this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: prompt.clone(),
-                                            response: content.clone(),
-                                            provider,
-                                            model_id: model_id.clone(),
+                                            prompt: s.prompt.clone(),
+                                            response: col.content.clone(),
+                                            provider: col.provider_kind,
+                                            model_id: col.model_id.clone(),
                                             usage: None,
                                             latency: None,
                                         });
                                         this.set_mode(AppMode::Chat, window, cx);
-                                    })),
-                            )
-                        },
-                    )
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("arena-diff-toggle")
                             .outline()
@@ -228,10 +240,7 @@ impl ShaleRootView {
                     ),
             );
 
-        let badges = session
-            .as_ref()
-            .map(compute_arena_badges)
-            .unwrap_or_default();
+        let badges = session.map(compute_arena_badges).unwrap_or_default();
         let any_column_has_badges = badges
             .iter()
             .any(|b| b.fastest_ttft || b.lowest_cost || b.highest_tps);
@@ -261,19 +270,21 @@ impl ShaleRootView {
                 })
                 .unwrap_or(0)
                 .min(sess.columns.len().saturating_sub(1));
-            let baseline_content = sess
+            let baseline_content: &str = sess
                 .columns
                 .get(baseline_idx)
-                .map(|c| c.content.clone())
-                .unwrap_or_default();
-            let baseline_label = sess
-                .columns
-                .get(baseline_idx)
-                .map(|c| {
-                    let s = short_model_label(&c.model_id);
-                    s.strip_suffix("-20250514").unwrap_or(&s).to_owned()
-                })
-                .unwrap_or_else(|| "Winner".into());
+                .map_or("", |c| c.content.as_str());
+            let baseline_label = if diff_mode && sess.columns.len() >= 2 {
+                sess.columns
+                    .get(baseline_idx)
+                    .map(|c| {
+                        let s = short_model_label(&c.model_id);
+                        s.strip_suffix("-20250514").unwrap_or(&s).to_owned()
+                    })
+                    .unwrap_or_else(|| "Winner".into())
+            } else {
+                String::new()
+            };
             let md_style = build_markdown_style(p);
             let bq_style = build_blockquote_style(p);
 
@@ -284,7 +295,7 @@ impl ShaleRootView {
                     MessageStatus::Pending | MessageStatus::Streaming
                 );
                 let error_message = match &col.status {
-                    MessageStatus::Error(msg) => Some(msg.clone()),
+                    MessageStatus::Error(msg) => Some(msg.as_str()),
                     _ => None,
                 };
                 let is_error = error_message.is_some();
@@ -356,10 +367,17 @@ impl ShaleRootView {
                 };
 
                 let md_id: SharedString = format!("arena-col-{}-{idx}", sess_id.as_uuid()).into();
-                let col_model_id = col.model_id.clone();
-                let col_provider = col.provider_kind;
-                let col_content = col.content.clone();
-                let prompt_for_chat = sess.prompt.clone();
+                let col_model_label: SharedString = self
+                    .state
+                    .arena_column_model_id_shared(idx)
+                    .map(SharedString::from)
+                    .unwrap_or_default();
+                let col_content_shared = || -> SharedString {
+                    self.state
+                        .arena_column_content_shared(idx)
+                        .map(SharedString::from)
+                        .unwrap_or_default()
+                };
                 let scroll_handle = self
                     .arena_scroll_handles
                     .get(idx)
@@ -444,7 +462,7 @@ impl ShaleRootView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
                                             .truncate()
-                                            .child(col.model_id.clone()),
+                                            .child(col_model_label),
                                     )
                                     .child(
                                         Icon::new(IconName::ChevronDown)
@@ -607,10 +625,10 @@ impl ShaleRootView {
                                         cx.notify();
                                     }))
                                     .child(if let Some(err) = error_message {
-                                        let display_err = if err.trim().is_empty() {
-                                            "Request failed".to_owned()
+                                        let display_err: SharedString = if err.trim().is_empty() {
+                                            SharedString::from("Request failed")
                                         } else {
-                                            err
+                                            SharedString::from(err.to_owned())
                                         };
                                         let error_card = v_flex()
                                             .id(SharedString::from(format!(
@@ -678,16 +696,17 @@ impl ShaleRootView {
                                         if col.content.trim().is_empty() {
                                             error_card.into_any_element()
                                         } else {
+                                            let partial_content = col_content_shared();
                                             v_flex()
                                                 .id(SharedString::from(format!(
                                                     "arena-col-partial-{idx}"
                                                 )))
                                                 .test_support()
-                                                .aria_label(col.content.clone())
+                                                .aria_label(partial_content.clone())
                                                 .w_full()
                                                 .gap(px(12.))
                                                 .child(
-                                                    TextView::markdown(md_id, col.content.clone())
+                                                    TextView::markdown(md_id, partial_content)
                                                         .style(md_style.clone())
                                                         .blockquote_style(bq_style.clone())
                                                         .selectable(true)
@@ -743,7 +762,7 @@ impl ShaleRootView {
                                                         ),
                                                 )
                                                 .child(
-                                                    TextView::markdown(md_id, col.content.clone())
+                                                    TextView::markdown(md_id, col_content_shared())
                                                         .style(md_style.clone())
                                                         .blockquote_style(bq_style.clone())
                                                         .selectable(true)
@@ -756,7 +775,7 @@ impl ShaleRootView {
                                         } else {
                                             render_arena_myers_diff(
                                                 idx,
-                                                &baseline_content,
+                                                baseline_content,
                                                 &baseline_label,
                                                 &col.content,
                                                 p,
@@ -765,7 +784,7 @@ impl ShaleRootView {
                                             .into_any_element()
                                         }
                                     } else {
-                                        TextView::markdown(md_id, col.content.clone())
+                                        TextView::markdown(md_id, col_content_shared())
                                             .style(md_style.clone())
                                             .blockquote_style(bq_style.clone())
                                             .selectable(true)
@@ -906,6 +925,7 @@ impl ShaleRootView {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(s) = &mut this.state.arena_session
+                                            && s.id == sess_id
                                             && let Some(c) = s.columns.get(idx)
                                             && matches!(c.status, MessageStatus::Complete)
                                             && !c.content.trim().is_empty()
@@ -934,15 +954,16 @@ impl ShaleRootView {
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         if let Some(s) = &this.state.arena_session
+                                            && s.id == sess_id
                                             && let Some(c) = s.columns.get(idx)
                                             && matches!(c.status, MessageStatus::Complete)
                                             && !c.content.trim().is_empty()
                                         {
                                             this.emit_command(AppCommand::PromoteQuickAsk {
-                                                prompt: prompt_for_chat.clone(),
-                                                response: col_content.clone(),
-                                                provider: col_provider,
-                                                model_id: col_model_id.clone(),
+                                                prompt: s.prompt.clone(),
+                                                response: c.content.clone(),
+                                                provider: c.provider_kind,
+                                                model_id: c.model_id.clone(),
                                                 usage: None,
                                                 latency: None,
                                             });
@@ -955,7 +976,7 @@ impl ShaleRootView {
 
                 cols_row = cols_row.child(col_el);
             }
-        } else {
+        } else if let Some(slots) = slots {
             for (idx, slot) in slots.iter().enumerate() {
                 let model_label = self.state.arena_model_short_name(
                     slot.provider_id,

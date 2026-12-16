@@ -7748,3 +7748,176 @@ fn tool_output_collapsed_skips_cache_and_expanded_caps_preview(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+
+    let mut cols = vec![
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            ModelParams::default(),
+        ),
+        ArenaColumn::new(ProviderKind::Ollama, "llama3.3", ModelParams::default()),
+    ];
+    cols[0].content = "OpenAI initial response".into();
+    cols[0].status = MessageStatus::Streaming;
+    cols[1].content = "Anthropic response".into();
+    cols[1].status = MessageStatus::Complete;
+    cols[2].content = "Google response for chat promotion".into();
+    cols[2].status = MessageStatus::Complete;
+    cols[3].content = "Ollama response".into();
+    cols[3].status = MessageStatus::Complete;
+
+    let session =
+        ArenaSession::new("Compare zero-copy arena rendering", cols).expect("valid arena session");
+    let session_id = session.id;
+    state.apply_core_event(CoreEvent::ArenaStarted {
+        session: Box::new(session),
+    });
+
+    let (handle, view, cmds) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Frame 1 populates the prompt + 4 column caches once.
+        window.render_frame(cx);
+        let content_allocs_f1 = view.read(cx).state().arena_content_cache_allocations();
+        let prompt_allocs_f1 = view.read(cx).state().arena_prompt_cache_allocations();
+        assert_eq!(content_allocs_f1, 4);
+        assert_eq!(prompt_allocs_f1, 1);
+
+        // Subsequent re-renders with no content mutations allocate 0 column or prompt buffers.
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        assert_eq!(
+            view.read(cx).state().arena_content_cache_allocations(),
+            content_allocs_f1,
+            "idle Arena re-renders must not reallocate column text"
+        );
+        assert_eq!(
+            view.read(cx).state().arena_prompt_cache_allocations(),
+            prompt_allocs_f1,
+            "idle Arena re-renders must not reallocate prompt text"
+        );
+
+        // Streaming a delta to column 0 reallocates ONLY column 0 (columns 1..4 stay cached).
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaDelta {
+                    session_id,
+                    column_index: 0,
+                    text_delta: " + streamed tail".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().arena_content_cache_allocations(),
+            content_allocs_f1 + 1,
+            "single-column delta must only reallocate that column's SharedString"
+        );
+        assert_eq!(
+            view.read(cx).state().arena_prompt_cache_allocations(),
+            prompt_allocs_f1
+        );
+
+        // Completing column 0 and picking it as winner allocates 0 additional text buffers.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index: 0,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("arena-pick-winner-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().arena_content_cache_allocations(),
+            content_allocs_f1 + 1,
+            "picking a winner must not reallocate column text"
+        );
+
+        // Copy winner reads live streamed content from state (not stale closure capture).
+        window.click("arena-copy-winner", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("OpenAI initial response + streamed tail".to_owned()),
+            "Copy winner must copy the live streamed response from state"
+        );
+
+        // Continue winner in chat emits PromoteQuickAsk with live prompt and streamed response.
+        cmds.lock().unwrap().clear();
+        window.click("arena-continue-winner", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let recorded = cmds.lock().unwrap();
+            assert!(
+                recorded.iter().any(|cmd| matches!(
+                    cmd,
+                    AppCommand::PromoteQuickAsk {
+                        prompt,
+                        response,
+                        provider: ProviderKind::OpenAi,
+                        model_id,
+                        ..
+                    } if prompt == "Compare zero-copy arena rendering"
+                        && response == "OpenAI initial response + streamed tail"
+                        && model_id == "gpt-4.1"
+                )),
+                "Continue winner must emit PromoteQuickAsk with live state content"
+            );
+        }
+
+        // Switch back to Arena and verify per-column Continue button reads column 2 from state.
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Arena, window, cx);
+        });
+        window.render_frame(cx);
+        cmds.lock().unwrap().clear();
+        window.click("arena-continue-chat-2", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        {
+            let recorded = cmds.lock().unwrap();
+            assert!(
+                recorded.iter().any(|cmd| matches!(
+                    cmd,
+                    AppCommand::PromoteQuickAsk {
+                        prompt,
+                        response,
+                        provider: ProviderKind::Google,
+                        model_id,
+                        ..
+                    } if prompt == "Compare zero-copy arena rendering"
+                        && response == "Google response for chat promotion"
+                        && model_id == "gemini-2.5-pro"
+                )),
+                "Per-column Continue button must emit PromoteQuickAsk with live column content"
+            );
+        }
+    })
+    .unwrap();
+}

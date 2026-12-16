@@ -12,8 +12,8 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaTarget, AssistantPreset,
-    Attachment, AttachmentKind, Conversation, ConversationId, ConversationSummary,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
+    AssistantPreset, Attachment, AttachmentKind, Conversation, ConversationId, ConversationSummary,
     ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     ImportSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
@@ -760,6 +760,67 @@ impl ActivePathCache {
     }
 }
 
+/// Cached immutable `Arc<str>` snapshots for a single Arena column so repeated frames
+/// share text buffers with GPUI `SharedString` / `TextView` in O(1) without deep-cloning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ArenaColumnTextEntry {
+    content: Arc<str>,
+    model_id: Arc<str>,
+    content_dirty: bool,
+    model_dirty: bool,
+    content_len: usize,
+    model_len: usize,
+}
+
+/// Per-session cache of immutable `Arc<str>` snapshots for [`ArenaSession`] prompt and columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ArenaTextCache {
+    session_id: Option<ArenaSessionId>,
+    prompt: Arc<str>,
+    prompt_dirty: bool,
+    prompt_len: usize,
+    columns: Vec<ArenaColumnTextEntry>,
+    content_allocations: u64,
+    prompt_allocations: u64,
+}
+
+impl ArenaTextCache {
+    fn clear(&mut self) {
+        self.session_id = None;
+        self.prompt = Arc::from("");
+        self.prompt_dirty = false;
+        self.prompt_len = 0;
+        self.columns.clear();
+    }
+
+    fn sync_session_header(&mut self, session: &ArenaSession) {
+        if self.session_id != Some(session.id) {
+            self.session_id = Some(session.id);
+            self.prompt_dirty = true;
+            self.columns.clear();
+        }
+        if self.columns.len() != session.columns.len() {
+            let old_len = self.columns.len();
+            self.columns
+                .resize_with(session.columns.len(), || ArenaColumnTextEntry {
+                    content: Arc::from(""),
+                    model_id: Arc::from(""),
+                    content_dirty: true,
+                    model_dirty: true,
+                    content_len: 0,
+                    model_len: 0,
+                });
+            if session.columns.len() < old_len {
+                // Columns were removed/replaced; mark remaining entries dirty to stay consistent.
+                for entry in &mut self.columns {
+                    entry.content_dirty = true;
+                    entry.model_dirty = true;
+                }
+            }
+        }
+    }
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -871,6 +932,7 @@ pub struct ShaleUiState {
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
     active_path_cache: RefCell<ActivePathCache>,
+    arena_text_cache: RefCell<ArenaTextCache>,
 }
 
 impl Default for ShaleUiState {
@@ -982,6 +1044,7 @@ impl Default for ShaleUiState {
             pending_send: None,
             next_toast_id: 1,
             active_path_cache: RefCell::new(ActivePathCache::default()),
+            arena_text_cache: RefCell::new(ArenaTextCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -989,6 +1052,101 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
+    /// Clears cached `Arc<str>` snapshots for the active Arena session.
+    pub fn invalidate_arena_text_cache(&mut self) {
+        self.arena_text_cache.get_mut().clear();
+    }
+
+    fn mark_arena_column_content_dirty(&mut self, column_index: usize) {
+        if let Some(entry) = self
+            .arena_text_cache
+            .get_mut()
+            .columns
+            .get_mut(column_index)
+        {
+            entry.content_dirty = true;
+        }
+    }
+
+    fn mark_arena_column_model_dirty(&mut self, column_index: usize) {
+        if let Some(entry) = self
+            .arena_text_cache
+            .get_mut()
+            .columns
+            .get_mut(column_index)
+        {
+            entry.model_dirty = true;
+        }
+    }
+
+    /// Returns a cached `Arc<str>` for the active Arena session prompt (O(1) clone after first read).
+    #[must_use]
+    pub fn arena_prompt_shared(&self) -> Option<Arc<str>> {
+        let sess = self.arena_session.as_ref()?;
+        let mut cache = self.arena_text_cache.borrow_mut();
+        cache.sync_session_header(sess);
+        if cache.prompt_dirty || cache.prompt_len != sess.prompt.len() {
+            cache.prompt = Arc::from(sess.prompt.as_str());
+            cache.prompt_len = sess.prompt.len();
+            cache.prompt_dirty = false;
+            cache.prompt_allocations = cache.prompt_allocations.saturating_add(1);
+        }
+        Some(Arc::clone(&cache.prompt))
+    }
+
+    /// Returns a cached `Arc<str>` for Arena column `idx`'s response text (O(1) clone while unchanged).
+    #[must_use]
+    pub fn arena_column_content_shared(&self, idx: usize) -> Option<Arc<str>> {
+        let sess = self.arena_session.as_ref()?;
+        let col = sess.columns.get(idx)?;
+        let mut cache = self.arena_text_cache.borrow_mut();
+        cache.sync_session_header(sess);
+        let needs_alloc = cache
+            .columns
+            .get(idx)
+            .is_some_and(|e| e.content_dirty || e.content_len != col.content.len());
+        if needs_alloc {
+            if let Some(entry) = cache.columns.get_mut(idx) {
+                entry.content = Arc::from(col.content.as_str());
+                entry.content_len = col.content.len();
+                entry.content_dirty = false;
+            }
+            cache.content_allocations = cache.content_allocations.saturating_add(1);
+        }
+        cache.columns.get(idx).map(|e| Arc::clone(&e.content))
+    }
+
+    /// Returns a cached `Arc<str>` for Arena column `idx`'s model identifier (O(1) clone while unchanged).
+    #[must_use]
+    pub fn arena_column_model_id_shared(&self, idx: usize) -> Option<Arc<str>> {
+        let sess = self.arena_session.as_ref()?;
+        let col = sess.columns.get(idx)?;
+        let mut cache = self.arena_text_cache.borrow_mut();
+        cache.sync_session_header(sess);
+        let entry = cache.columns.get_mut(idx)?;
+        if entry.model_dirty
+            || entry.model_len != col.model_id.len()
+            || entry.model_id.as_ref() != col.model_id.as_str()
+        {
+            entry.model_id = Arc::from(col.model_id.as_str());
+            entry.model_len = col.model_id.len();
+            entry.model_dirty = false;
+        }
+        Some(Arc::clone(&entry.model_id))
+    }
+
+    /// Number of times an Arena column content `Arc<str>` snapshot was allocated (diagnostic/test metric).
+    #[must_use]
+    pub fn arena_content_cache_allocations(&self) -> u64 {
+        self.arena_text_cache.borrow().content_allocations
+    }
+
+    /// Number of times the Arena prompt `Arc<str>` snapshot was allocated (diagnostic/test metric).
+    #[must_use]
+    pub fn arena_prompt_cache_allocations(&self) -> u64 {
+        self.arena_text_cache.borrow().prompt_allocations
+    }
+
     /// Marks the cached active path and sibling metadata dirty so the next read recomputes it.
     pub fn invalidate_active_path_cache(&mut self) {
         self.active_path_cache.get_mut().valid = false;
@@ -1502,6 +1660,7 @@ impl ShaleUiState {
                         .collect();
                 }
                 self.arena_session = Some(*session);
+                self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
             }
             CoreEvent::ArenaDelta {
@@ -1513,8 +1672,12 @@ impl ShaleUiState {
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                 {
+                    let text_changed = !text_delta.is_empty();
                     let _ =
                         session.append_delta(column_index, &text_delta, reasoning_delta.as_deref());
+                    if text_changed {
+                        self.mark_arena_column_content_dirty(column_index);
+                    }
                 }
             }
             CoreEvent::ArenaColumnFinished {
@@ -2339,6 +2502,7 @@ impl ShaleUiState {
         let next = &self.models[(current_idx + 1) % self.models.len()];
         col.provider_kind = next.provider_kind;
         col.model_id = next.id.clone();
+        self.mark_arena_column_model_dirty(col_idx);
     }
 
     /// Returns the active base prose font size in pixels (`12.0..=18.0`).
@@ -3163,6 +3327,7 @@ impl ShaleUiState {
         slots.push(target);
         self.arena_slots = slots;
         self.arena_session = None;
+        self.invalidate_arena_text_cache();
         self.arena_slots_customized = true;
         true
     }
@@ -3183,6 +3348,7 @@ impl ShaleUiState {
         slots.remove(idx);
         self.arena_slots = slots;
         self.arena_session = None;
+        self.invalidate_arena_text_cache();
         self.arena_slots_customized = true;
         true
     }
@@ -3220,6 +3386,7 @@ impl ShaleUiState {
         {
             col.provider_kind = provider;
             col.model_id = model_id;
+            self.mark_arena_column_model_dirty(idx);
         }
         self.arena_slots_customized = true;
         true
@@ -6140,5 +6307,148 @@ mod tests {
         });
         let remaining: Vec<ConversationId> = state.conversations.iter().map(|c| c.id).collect();
         assert_eq!(remaining, vec![id_old, id_new]);
+    }
+
+    #[test]
+    fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
+        let mut state = ShaleUiState::default();
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::Ollama, "llama3.3", ModelParams::default()),
+        ];
+        let session = ArenaSession::new("Compare sorting algorithms", cols).expect("valid arena");
+        let session_id = session.id;
+        state.apply_core_event(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        });
+
+        let prompt_a = state.arena_prompt_shared().expect("prompt cached");
+        let col_a: Vec<Arc<str>> = (0..4)
+            .map(|i| state.arena_column_content_shared(i).expect("col cached"))
+            .collect();
+        let model_a: Vec<Arc<str>> = (0..4)
+            .map(|i| state.arena_column_model_id_shared(i).expect("model cached"))
+            .collect();
+
+        assert_eq!(state.arena_prompt_cache_allocations(), 1);
+        assert_eq!(state.arena_content_cache_allocations(), 4);
+
+        // Second read with no mutations reuses exact same Arc<str> allocations.
+        let prompt_b = state.arena_prompt_shared().expect("prompt reused");
+        assert!(Arc::ptr_eq(&prompt_a, &prompt_b));
+        for (i, prev) in col_a.iter().enumerate() {
+            let next = state.arena_column_content_shared(i).expect("col reused");
+            assert!(Arc::ptr_eq(prev, &next), "column {i} must reuse Arc<str>");
+        }
+        assert_eq!(state.arena_prompt_cache_allocations(), 1);
+        assert_eq!(state.arena_content_cache_allocations(), 4);
+
+        // Delta on column 1 only allocates a new buffer for column 1; columns 0, 2, 3 & prompt reuse Arcs.
+        state.apply_core_event(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 1,
+            text_delta: "Merge sort is O(n log n).".into(),
+            reasoning_delta: None,
+        });
+
+        let prompt_c = state.arena_prompt_shared().expect("prompt still reused");
+        assert!(Arc::ptr_eq(&prompt_a, &prompt_c));
+        assert_eq!(state.arena_prompt_cache_allocations(), 1);
+
+        let col1_updated = state.arena_column_content_shared(1).expect("col 1 updated");
+        assert_eq!(col1_updated.as_ref(), "Merge sort is O(n log n).");
+        assert!(!Arc::ptr_eq(&col_a[1], &col1_updated));
+        assert_eq!(state.arena_content_cache_allocations(), 5);
+
+        for i in [0, 2, 3] {
+            let unchanged = state
+                .arena_column_content_shared(i)
+                .expect("unchanged col reused");
+            assert!(
+                Arc::ptr_eq(&col_a[i], &unchanged),
+                "unrelated column {i} must not reallocate on column 1 delta"
+            );
+        }
+        assert_eq!(state.arena_content_cache_allocations(), 5);
+
+        // Reasoning-only delta (empty text_delta) must not reallocate column content.
+        state.apply_core_event(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 1,
+            text_delta: String::new(),
+            reasoning_delta: Some("thinking...".into()),
+        });
+        let col1_same = state
+            .arena_column_content_shared(1)
+            .expect("col 1 unchanged");
+        assert!(Arc::ptr_eq(&col1_updated, &col1_same));
+        assert_eq!(state.arena_content_cache_allocations(), 5);
+
+        // Finishing columns & picking winner must not reallocate any column text.
+        for i in 0..4 {
+            state.apply_core_event(CoreEvent::ArenaColumnFinished {
+                session_id,
+                column_index: i,
+                usage: None,
+                latency: None,
+                cost_usd: None,
+                status: MessageStatus::Complete,
+            });
+        }
+        state.apply_core_event(CoreEvent::ArenaWinnerPicked {
+            session_id,
+            column_index: 1,
+        });
+        assert!(Arc::ptr_eq(
+            &col1_updated,
+            &state.arena_column_content_shared(1).expect("col 1")
+        ));
+        assert_eq!(state.arena_content_cache_allocations(), 5);
+
+        // Changing column 2 model refreshes only column 2's cached model_id.
+        assert!(state.set_arena_slot_model(2, None, ProviderKind::OpenAi, "o3-mini"));
+        assert_eq!(
+            state
+                .arena_column_model_id_shared(2)
+                .expect("updated model")
+                .as_ref(),
+            "o3-mini"
+        );
+        assert!(Arc::ptr_eq(
+            &model_a[0],
+            &state.arena_column_model_id_shared(0).expect("col 0 model")
+        ));
+
+        // Starting a new ArenaSession resets the cache cleanly.
+        let next_session = ArenaSession::new(
+            "Second prompt",
+            vec![
+                ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+                ArenaColumn::new(
+                    ProviderKind::Google,
+                    "gemini-2.5-pro",
+                    ModelParams::default(),
+                ),
+            ],
+        )
+        .expect("valid second arena");
+        state.apply_core_event(CoreEvent::ArenaStarted {
+            session: Box::new(next_session),
+        });
+        assert_eq!(
+            state.arena_prompt_shared().expect("new prompt").as_ref(),
+            "Second prompt"
+        );
+        assert_eq!(state.arena_prompt_cache_allocations(), 2);
     }
 }
