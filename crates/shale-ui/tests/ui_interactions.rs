@@ -11,9 +11,9 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, point, px, size};
 use serde_json::json;
 use shale_core::{
-    AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, Message,
-    MessageStatus, ModelParams, NotificationLevel, ProviderKind, ResponseLatency, Role, TokenUsage,
-    ToolApprovalState, ToolCallRecord,
+    AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
+    CostSummary, Message, MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel,
+    ProviderKind, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallRecord,
 };
 use shale_ui::{
     AppMode, CommandCallback, SettingsTab, ShaleRootView, apply_zed_theme_json,
@@ -1591,63 +1591,193 @@ fn compact_density_and_ui_font_scale_zoom_apply_live(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppContext) {
+    // Realistic database summaries corresponding to seeded messages at 2d ($2.50),
+    // 15d (+$5.00 = $7.50), and 60d (+$10.00 = $17.50) ago — deliberately NOT
+    // 0.29× or 1.75× multiples of 30d.
+    let summary_for = |requests: u64, input_tokens: u64, cost_usd: f64| {
+        CostSummary::from_breakdowns(vec![ModelCostBreakdown {
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-5.4".into(),
+            request_count: requests,
+            unpriced_requests: 0,
+            usage: TokenUsage {
+                input_tokens,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+                cache_creation_tokens: 0,
+            },
+            cost_usd,
+        }])
+    };
+    let s_7d = summary_for(1, 1_000_000, 2.50);
+    let s_30d = summary_for(2, 3_000_000, 7.50);
+    let s_all = summary_for(3, 7_000_000, 17.50);
+
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::UsageCost;
+    state.apply_core_event(CoreEvent::CostSummaryUpdated {
+        period: CostPeriod::Last30Days,
+        summary: s_30d.clone(),
+        monthly_summary: Some(s_30d.clone()),
+    });
     let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let cost_30d = view
-            .read(cx)
-            .state()
-            .displayed_cost_summary()
-            .total_cost_usd;
+        assert_eq!(view.read(cx).state().cost_period, CostPeriod::Last30Days);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 7.50)
+                .abs()
+                < 1e-9
+        );
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
         let label_30d = window
             .find("cost-total-value")
             .label()
             .expect("30d label")
             .to_owned();
+        assert!(
+            label_30d.contains("$7.50"),
+            "expected $7.50, got {label_30d}"
+        );
 
+        // Click 7d: must NOT show fabricated 0.29 * 7.50 = $2.18 before backend reply.
         window.click("cost-period-7d", cx);
-        let cost_7d = view
-            .read(cx)
-            .state()
-            .displayed_cost_summary()
-            .total_cost_usd;
+        assert_eq!(view.read(cx).state().cost_period, CostPeriod::Last7Days);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 0.0)
+                .abs()
+                < 1e-9
+        );
+        // Sidebar "This month" meter must stay pinned to $7.50.
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
+
+        // Backend responds with real 7d summary ($2.50) + monthly ($7.50).
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::CostSummaryUpdated {
+                    period: CostPeriod::Last7Days,
+                    summary: s_7d.clone(),
+                    monthly_summary: Some(s_30d.clone()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 2.50)
+                .abs()
+                < 1e-9
+        );
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
         let label_7d = window
             .find("cost-total-value")
             .label()
             .expect("7d label")
             .to_owned();
-        assert!(
-            cost_7d < cost_30d,
-            "7d cost should be smaller than 30d cost"
-        );
-        assert_ne!(label_7d, label_30d);
+        assert!(label_7d.contains("$2.50"), "expected $2.50, got {label_7d}");
 
+        // Click All: must NOT show fabricated 1.75 * 7.50 = $13.13 before backend reply.
         window.click("cost-period-All", cx);
-        let cost_all = view
-            .read(cx)
-            .state()
-            .displayed_cost_summary()
-            .total_cost_usd;
+        assert_eq!(view.read(cx).state().cost_period, CostPeriod::AllTime);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 0.0)
+                .abs()
+                < 1e-9
+        );
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
+
+        // Backend responds with real All-time summary ($17.50) + monthly ($7.50).
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::CostSummaryUpdated {
+                    period: CostPeriod::AllTime,
+                    summary: s_all.clone(),
+                    monthly_summary: Some(s_30d.clone()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 17.50)
+                .abs()
+                < 1e-9
+        );
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
         let label_all = window
             .find("cost-total-value")
             .label()
             .expect("All label")
             .to_owned();
-        assert!(cost_all > cost_30d, "All-time cost should exceed 30d cost");
-        assert_ne!(label_all, label_30d);
+        assert!(
+            label_all.contains("$17.50"),
+            "expected $17.50, got {label_all}"
+        );
+
+        // Click 30d again: immediately shows cached real 30d total ($7.50).
+        window.click("cost-period-30d", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().cost_period, CostPeriod::Last30Days);
+        assert!(
+            (view
+                .read(cx)
+                .state()
+                .displayed_cost_summary()
+                .total_cost_usd
+                - 7.50)
+                .abs()
+                < 1e-9
+        );
+        assert!((view.read(cx).state().monthly_cost_summary().total_cost_usd - 7.50).abs() < 1e-9);
     })
     .unwrap();
 
     let cmds = commands.lock().unwrap();
-    let req_count = cmds
+    let requested_periods: Vec<CostPeriod> = cmds
         .iter()
-        .filter(|c| matches!(c, AppCommand::RequestCostSummary))
-        .count();
-    assert!(req_count >= 2);
+        .filter_map(|c| match c {
+            AppCommand::RequestCostSummary { period } => Some(*period),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requested_periods,
+        vec![
+            CostPeriod::Last7Days,
+            CostPeriod::AllTime,
+            CostPeriod::Last30Days
+        ]
+    );
 }
 
 #[gpui_kit::test]

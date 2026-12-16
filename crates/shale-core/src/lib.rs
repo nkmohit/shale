@@ -22,7 +22,7 @@ pub mod theme;
 pub mod tokens;
 pub mod tree;
 
-pub use analytics::{CostSummary, ModelCostBreakdown, SearchHit};
+pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
 pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,

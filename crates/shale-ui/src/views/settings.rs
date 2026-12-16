@@ -15,8 +15,8 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
-    AppCommand, ExportFormat, McpServerStatus, McpTransport, NotificationLevel, ProviderKind,
-    SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
+    AppCommand, CostPeriod, ExportFormat, McpServerStatus, McpTransport, NotificationLevel,
+    ProviderKind, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
 };
 
 use crate::state::{BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, sanitized_export_filename};
@@ -1715,16 +1715,12 @@ impl ShaleRootView {
         } else {
             0.0
         };
-        let period = self.state.cost_period_days;
-        let period_heading = match period {
-            Some(7) => "Last 7 days",
-            Some(30) => "This month",
-            Some(_) => "Selected period",
-            None => "All time",
-        };
+        let period = self.state.cost_period;
+        let period_heading = period.heading();
 
-        let period_btn = |label: &'static str, days: Option<u32>, cx: &mut Context<Self>| {
-            let active = period == days;
+        let period_btn = |target_period: CostPeriod, cx: &mut Context<Self>| {
+            let label = target_period.chip_label();
+            let active = period == target_period;
             div()
                 .id(SharedString::from(format!("cost-period-{label}")))
                 .test_support()
@@ -1747,8 +1743,10 @@ impl ShaleRootView {
                 .items_center()
                 .text_size(px(11.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.cost_period_days = days;
-                    this.emit_command(AppCommand::RequestCostSummary);
+                    this.state.select_cost_period(target_period);
+                    this.emit_command(AppCommand::RequestCostSummary {
+                        period: target_period,
+                    });
                     cx.notify();
                 }))
                 .child(label)
@@ -2084,9 +2082,9 @@ impl ShaleRootView {
                             .rounded(px(6.))
                             .bg(p.elevated)
                             .flex_shrink_0()
-                            .child(period_btn("7d", Some(7), cx))
-                            .child(period_btn("30d", Some(30), cx))
-                            .child(period_btn("All", None, cx)),
+                            .child(period_btn(CostPeriod::Last7Days, cx))
+                            .child(period_btn(CostPeriod::Last30Days, cx))
+                            .child(period_btn(CostPeriod::AllTime, cx)),
                     ),
             )
             .child(

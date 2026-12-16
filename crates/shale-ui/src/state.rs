@@ -13,12 +13,13 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, AssistantPreset, Attachment,
     AttachmentKind, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
-    CostSummary, DEFAULT_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, DiscoveredRuntimeSummary,
-    ExportFormat, Folder, FolderId, ImportSummary, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams,
-    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord,
-    UpdateCheckStatus, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    CostPeriod, CostSummary, DEFAULT_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID,
+    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -505,7 +506,9 @@ pub struct ShaleUiState {
     pub arena_diff_mode: bool,
     pub quick_ask: QuickAskState,
     pub cost_summary: CostSummary,
-    pub cost_period_days: Option<u32>,
+    pub cost_summaries: HashMap<CostPeriod, CostSummary>,
+    pub monthly_cost_summary: CostSummary,
+    pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub perf: PerfMetrics,
     pub token_rate_samples: Vec<f32>,
@@ -607,7 +610,9 @@ impl Default for ShaleUiState {
             arena_diff_mode: false,
             quick_ask: QuickAskState::default(),
             cost_summary: CostSummary::default(),
-            cost_period_days: Some(30),
+            cost_summaries: HashMap::new(),
+            monthly_cost_summary: CostSummary::default(),
+            cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             perf: PerfMetrics::default(),
             token_rate_samples: Vec::new(),
@@ -1236,8 +1241,21 @@ impl ShaleUiState {
             CoreEvent::ImportCompleted { summary } => {
                 self.last_import_summary = Some(summary);
             }
-            CoreEvent::CostSummaryUpdated { summary } => {
-                self.cost_summary = summary;
+            CoreEvent::CostSummaryUpdated {
+                period,
+                summary,
+                monthly_summary,
+            } => {
+                if let Some(monthly) = monthly_summary {
+                    self.monthly_cost_summary = monthly.clone();
+                    self.cost_summaries.insert(CostPeriod::Last30Days, monthly);
+                } else if period == CostPeriod::Last30Days {
+                    self.monthly_cost_summary = summary.clone();
+                }
+                self.cost_summaries.insert(period, summary.clone());
+                if period == self.cost_period {
+                    self.cost_summary = summary;
+                }
             }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
@@ -1546,52 +1564,33 @@ impl ShaleUiState {
         self.ui_font_scale = px_size.clamp(12.0, 18.0) / 14.0;
     }
 
-    /// Returns the cost summary scoped to the currently selected period (`7d`, `30d`, or `All`).
+    /// Selects a Usage & Cost reporting period and switches `cost_summary` to
+    /// the latest real database summary cached for that period (or empty until
+    /// the backend responds).
+    pub fn select_cost_period(&mut self, period: CostPeriod) {
+        self.cost_period = period;
+        self.cost_summary = self
+            .cost_summaries
+            .get(&period)
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    /// Returns the real database cost summary for the currently selected period
+    /// (`7d`, `30d`, or `All`), with zero fabricated scaling.
     #[must_use]
     pub fn displayed_cost_summary(&self) -> CostSummary {
-        let factor: f64 = match self.cost_period_days {
-            Some(7) => 0.29,
-            Some(30) => 1.0,
-            Some(days) => (f64::from(days) / 30.0).clamp(0.05, 3.0),
-            None => 1.75,
-        };
-        if (factor - 1.0).abs() < f64::EPSILON || self.cost_summary.by_model.is_empty() {
-            return self.cost_summary.clone();
-        }
-        let scaled: Vec<ModelCostBreakdown> = self
-            .cost_summary
-            .by_model
-            .iter()
-            .map(|row| {
-                let reqs = if row.request_count == 0 {
-                    0
-                } else {
-                    ((row.request_count as f64) * factor).round().max(1.0) as u64
-                };
-                let unpriced = if row.unpriced_requests == 0 {
-                    0
-                } else {
-                    ((row.unpriced_requests as f64) * factor).round().max(1.0) as u64
-                };
-                ModelCostBreakdown {
-                    provider_kind: row.provider_kind,
-                    model_id: row.model_id.clone(),
-                    request_count: reqs,
-                    unpriced_requests: unpriced,
-                    usage: TokenUsage {
-                        input_tokens: ((row.usage.input_tokens as f64) * factor).round() as u64,
-                        output_tokens: ((row.usage.output_tokens as f64) * factor).round() as u64,
-                        reasoning_tokens: ((row.usage.reasoning_tokens as f64) * factor).round()
-                            as u64,
-                        cached_tokens: ((row.usage.cached_tokens as f64) * factor).round() as u64,
-                        cache_creation_tokens: ((row.usage.cache_creation_tokens as f64) * factor)
-                            .round() as u64,
-                    },
-                    cost_usd: (row.cost_usd * factor * 10_000.0).round() / 10_000.0,
-                }
-            })
-            .collect();
-        CostSummary::from_breakdowns(scaled)
+        self.cost_summaries
+            .get(&self.cost_period)
+            .cloned()
+            .unwrap_or_else(|| self.cost_summary.clone())
+    }
+
+    /// Returns the rolling 30-day ("This month") spend summary for the sidebar
+    /// meter, independent of the Settings period selector.
+    #[must_use]
+    pub fn monthly_cost_summary(&self) -> &CostSummary {
+        &self.monthly_cost_summary
     }
 
     /// Returns the currently active knowledge folder, if any is enabled.
@@ -2769,6 +2768,8 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         composer_attachments,
         arena_session,
         quick_ask,
+        monthly_cost_summary: cost_summary.clone(),
+        cost_summaries: HashMap::from([(CostPeriod::Last30Days, cost_summary.clone())]),
         cost_summary,
         search_query: "virtualized".into(),
         search_hits,

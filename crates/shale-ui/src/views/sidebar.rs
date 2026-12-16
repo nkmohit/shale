@@ -866,7 +866,7 @@ impl ShaleRootView {
             }
         }
 
-        let spend = self.state.displayed_cost_summary().total_cost_usd;
+        let spend = self.state.monthly_cost_summary().total_cost_usd;
         let budget = self.state.monthly_budget_usd.max(1.0);
         let ratio = (spend / budget).clamp(0.04, 1.0) as f32;
 

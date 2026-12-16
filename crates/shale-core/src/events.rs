@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::analytics::{CostSummary, SearchHit};
+use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
@@ -471,8 +471,8 @@ pub enum AppCommand {
     DeleteMcpServer { server_id: String },
     /// Parses and imports a Zed theme JSON document.
     ImportZedTheme { json: String },
-    /// Requests a refreshed workspace cost analytics summary.
-    RequestCostSummary,
+    /// Requests a refreshed workspace cost analytics summary for the given period.
+    RequestCostSummary { period: CostPeriod },
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -631,8 +631,16 @@ pub enum CoreEvent {
     },
     /// Universal chat migration import completed.
     ImportCompleted { summary: ImportSummary },
-    /// Refreshed cost and token analytics summary.
-    CostSummaryUpdated { summary: CostSummary },
+    /// Refreshed cost and token analytics summary for `period`.
+    CostSummaryUpdated {
+        #[serde(default)]
+        period: CostPeriod,
+        summary: CostSummary,
+        /// Rolling 30-day ("This month") spend summary used by the sidebar
+        /// meter so it stays independent of the Settings period chip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monthly_summary: Option<CostSummary>,
+    },
     /// Successfully parsed Zed themes ready to apply in the UI.
     ThemesImported { themes: Vec<ShaleThemeTokens> },
     /// Resolved secret store backend mode (OS keychain vs volatile session-only fallback).

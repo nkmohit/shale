@@ -927,3 +927,124 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
     assert_eq!(after_delete.total_requests, 1);
     assert!((after_delete.total_cost_usd - 2.50).abs() < 1e-9);
 }
+
+#[test]
+fn compute_cost_summary_filters_by_7d_30d_and_all_time_periods() {
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open_in_memory(secrets).unwrap();
+    let now = chrono::Utc::now();
+
+    let conv = Conversation::new("Issue 115 Period Filtering");
+    store.create_conversation(&conv).unwrap();
+
+    let make_msg = |days_ago: i64, input_tokens: u64, output_tokens: u64| {
+        let mut msg = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-5.4",
+            format!("reply {days_ago}d ago"),
+            MessageStatus::Complete,
+        );
+        msg.created_at = now - chrono::Duration::days(days_ago);
+        msg.usage = Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        });
+        msg
+    };
+
+    // Seed messages at 2 days, 15 days, and 60 days ago with distinct token counts.
+    let m_2d = make_msg(2, 1_000_000, 0);
+    let m_15d = make_msg(15, 2_000_000, 0);
+    let m_60d = make_msg(60, 4_000_000, 0);
+
+    let cost_2d = shale_core::estimate_cost_for_model(
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        m_2d.usage.as_ref().unwrap(),
+    )
+    .expect("gpt-5.4 priced");
+    let cost_15d = shale_core::estimate_cost_for_model(
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        m_15d.usage.as_ref().unwrap(),
+    )
+    .expect("gpt-5.4 priced");
+    let cost_60d = shale_core::estimate_cost_for_model(
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        m_60d.usage.as_ref().unwrap(),
+    )
+    .expect("gpt-5.4 priced");
+
+    store.insert_message(&m_2d).unwrap();
+    store.insert_message(&m_15d).unwrap();
+    store.insert_message(&m_60d).unwrap();
+
+    let summary_7d = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last7Days, now)
+        .unwrap();
+    assert_eq!(summary_7d.total_requests, 1);
+    assert_eq!(summary_7d.total_usage.input_tokens, 1_000_000);
+    assert!((summary_7d.total_cost_usd - cost_2d).abs() < 1e-9);
+
+    let summary_30d = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last30Days, now)
+        .unwrap();
+    assert_eq!(summary_30d.total_requests, 2);
+    assert_eq!(summary_30d.total_usage.input_tokens, 3_000_000);
+    assert!((summary_30d.total_cost_usd - (cost_2d + cost_15d)).abs() < 1e-9);
+
+    let summary_all = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+        .unwrap();
+    assert_eq!(summary_all.total_requests, 3);
+    assert_eq!(summary_all.total_usage.input_tokens, 7_000_000);
+    assert!((summary_all.total_cost_usd - (cost_2d + cost_15d + cost_60d)).abs() < 1e-9);
+
+    // Unfiltered convenience method matches AllTime.
+    assert_eq!(store.compute_cost_summary().unwrap(), summary_all);
+
+    // Arena sessions must also respect the period cutoff so old Arena spend does not leak.
+    let make_arena = |days_ago: i64, cost_usd: f64| {
+        let mut col = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+        col.content = format!("arena {days_ago}d ago");
+        col.status = MessageStatus::Complete;
+        col.usage = Some(TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        });
+        col.cost_usd = Some(cost_usd);
+        let mut session = ArenaSession::new("Arena period test", vec![col]).unwrap();
+        session.created_at = now - chrono::Duration::days(days_ago);
+        session
+    };
+    store.save_arena_session(&make_arena(3, 1.0)).unwrap();
+    store.save_arena_session(&make_arena(20, 2.0)).unwrap();
+    store.save_arena_session(&make_arena(60, 4.0)).unwrap();
+
+    let with_arena_7d = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last7Days, now)
+        .unwrap();
+    assert_eq!(with_arena_7d.total_requests, 2);
+    assert!((with_arena_7d.total_cost_usd - (cost_2d + 1.0)).abs() < 1e-9);
+
+    let with_arena_30d = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last30Days, now)
+        .unwrap();
+    assert_eq!(with_arena_30d.total_requests, 4);
+    assert!((with_arena_30d.total_cost_usd - (cost_2d + cost_15d + 3.0)).abs() < 1e-9);
+
+    let with_arena_all = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+        .unwrap();
+    assert_eq!(with_arena_all.total_requests, 6);
+    assert!((with_arena_all.total_cost_usd - (cost_2d + cost_15d + cost_60d + 7.0)).abs() < 1e-9);
+}
