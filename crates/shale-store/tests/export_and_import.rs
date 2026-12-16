@@ -406,7 +406,10 @@ fn chatgpt_import_linear_edited_branch_regen_hidden_tool_chain_and_edge_cases() 
     assert_eq!(path_efh[1].content, "Running python...");
     assert_eq!(path_efh[2].role, Role::Assistant);
     assert_eq!(path_efh[2].content, "The answer is 4.");
-    assert_eq!(path_efh[2].reasoning.as_deref(), Some("Verified 2+2=4"));
+    assert_eq!(
+        path_efh[2].reasoning.as_deref(),
+        Some("Verified 2+2=4\ndetails")
+    );
 
     // Check (i): dangling parent imported cleanly
     let id_i = "33333333-3333-4333-8333-333333333333".parse().unwrap();
@@ -484,4 +487,365 @@ fn chatgpt_import_sharded_directory_duplicate_node_uuids_and_zip_rejection() {
     std::fs::write(&zip_path, b"PK\x03\x04").unwrap();
     let err = import_chatgpt_export(&store, &zip_path).unwrap_err();
     assert!(matches!(err, StoreError::Import(msg) if msg.contains("unzip")));
+}
+
+#[test]
+fn chatgpt_import_preserves_attachment_only_messages() {
+    let store = mem_store();
+
+    let conv = json!({
+        "conversation_id": "88888888-8888-4888-8888-888888888881",
+        "title": "Attachment Only",
+        "create_time": 1700010000.0,
+        "current_node": "a2",
+        "mapping": {
+            "root": { "id": "root", "parent": null, "children": ["u1"], "message": null },
+            "u1": {
+                "id": "u1",
+                "parent": "root",
+                "children": ["a1"],
+                "message": {
+                    "id": "u1",
+                    "author": { "role": "user" },
+                    "create_time": 1700010001.0,
+                    "content": { "content_type": "text", "parts": [""] },
+                    "metadata": {
+                        "attachments": [
+                            { "name": "spec.pdf", "mime_type": "application/pdf", "size": 1024 }
+                        ]
+                    }
+                }
+            },
+            "a1": {
+                "id": "a1",
+                "parent": "u1",
+                "children": ["u2"],
+                "message": chatgpt_msg("a1", "assistant", "I see spec.pdf.", Some(1700010002.0), Some("gpt-4o"))
+            },
+            "u2": {
+                "id": "u2",
+                "parent": "a1",
+                "children": ["empty-no-attach"],
+                "message": {
+                    "id": "u2",
+                    "author": { "role": "user" },
+                    "create_time": 1700010003.0,
+                    "content": { "content_type": "multimodal_text", "parts": [] },
+                    "metadata": {
+                        "attachments": [
+                            { "name": "diagram.png", "mime_type": "image/png", "size_bytes": 4096 },
+                            { "name": "notes.txt", "mime_type": "text/plain", "size": 256 }
+                        ]
+                    }
+                }
+            },
+            "empty-no-attach": {
+                "id": "empty-no-attach",
+                "parent": "u2",
+                "children": ["a2"],
+                "message": {
+                    "id": "empty-no-attach",
+                    "author": { "role": "user" },
+                    "create_time": 1700010004.0,
+                    "content": { "content_type": "text", "parts": ["   "] },
+                    "metadata": {}
+                }
+            },
+            "a2": {
+                "id": "a2",
+                "parent": "empty-no-attach",
+                "children": [],
+                "message": chatgpt_msg("a2", "assistant", "Got both files.", Some(1700010005.0), Some("gpt-4o"))
+            }
+        }
+    });
+
+    let payload = serde_json::to_vec(&json!([conv])).unwrap();
+    let report = import_chatgpt_reader(&store, payload.as_slice()).unwrap();
+    assert_eq!(report.imported_conversations, 1);
+    assert_eq!(report.imported_messages, 4);
+
+    let conv_id = "88888888-8888-4888-8888-888888888881".parse().unwrap();
+    let tree = store.load_tree(conv_id).unwrap();
+    let path = tree.current_active_path();
+    assert_eq!(path.len(), 4);
+
+    assert_eq!(path[0].role, Role::User);
+    assert_eq!(path[0].content, "*[attachment: spec.pdf]*");
+    assert_eq!(path[0].attachments.len(), 1);
+    assert_eq!(path[0].attachments[0].name, "spec.pdf");
+    assert_eq!(path[0].attachments[0].mime_type, "application/pdf");
+    assert_eq!(path[0].attachments[0].kind, AttachmentKind::File);
+    assert_eq!(path[0].attachments[0].size_bytes, 1024);
+
+    assert_eq!(path[2].role, Role::User);
+    assert_eq!(path[2].content, "*[attachments: diagram.png, notes.txt]*");
+    assert_eq!(path[2].attachments.len(), 2);
+    assert_eq!(path[2].attachments[0].kind, AttachmentKind::Image);
+    assert_eq!(path[2].attachments[0].size_bytes, 4096);
+    assert_eq!(path[2].attachments[1].kind, AttachmentKind::File);
+    assert_eq!(path[2].attachments[1].size_bytes, 256);
+
+    // Searchable via FTS5 after reader import.
+    let (hits, _) = store.search_messages("spec.pdf", 10).unwrap();
+    assert!(!hits.is_empty());
+}
+
+#[test]
+fn chatgpt_import_preserves_reasoning_thought_bodies_and_recap() {
+    let store = mem_store();
+
+    let conv = json!({
+        "conversation_id": "88888888-8888-4888-8888-888888888882",
+        "title": "Reasoning Models",
+        "create_time": 1700020000.0,
+        "current_node": "a2",
+        "mapping": {
+            "root": { "id": "root", "parent": null, "children": ["u1"], "message": null },
+            "u1": {
+                "id": "u1",
+                "parent": "root",
+                "children": ["t1"],
+                "message": chatgpt_msg("u1", "user", "Solve the puzzle", Some(1700020001.0), None)
+            },
+            "t1": {
+                "id": "t1",
+                "parent": "u1",
+                "children": ["recap1"],
+                "message": {
+                    "id": "t1",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700020002.0,
+                    "content": {
+                        "content_type": "thoughts",
+                        "thoughts": [
+                            { "summary": "Plan", "content": "Detailed chain of thought \u{E200}cite\u{E201}step 1" },
+                            { "summary": "", "content": "Body without summary" },
+                            { "content": "Body with omitted summary" },
+                            { "summary": "Identical", "content": "Identical" }
+                        ]
+                    },
+                    "metadata": {}
+                }
+            },
+            "recap1": {
+                "id": "recap1",
+                "parent": "t1",
+                "children": ["a1"],
+                "message": {
+                    "id": "recap1",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700020003.0,
+                    "content": {
+                        "content_type": "reasoning_recap",
+                        "content": "Thought for 12 seconds"
+                    },
+                    "metadata": {}
+                }
+            },
+            "a1": {
+                "id": "a1",
+                "parent": "recap1",
+                "children": ["u2"],
+                "message": chatgpt_msg("a1", "assistant", "Final answer.", Some(1700020004.0), Some("o3"))
+            },
+            "u2": {
+                "id": "u2",
+                "parent": "a1",
+                "children": ["t2"],
+                "message": chatgpt_msg("u2", "user", "Double check", Some(1700020005.0), None)
+            },
+            "t2": {
+                "id": "t2",
+                "parent": "u2",
+                "children": ["a2"],
+                "message": {
+                    "id": "t2",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700020006.0,
+                    "content": {
+                        "content_type": "thoughts",
+                        "thoughts": [
+                            { "content": "Only content body present" }
+                        ]
+                    },
+                    "metadata": {}
+                }
+            },
+            "a2": {
+                "id": "a2",
+                "parent": "t2",
+                "children": [],
+                "message": chatgpt_msg("a2", "assistant", "Confirmed.", Some(1700020007.0), Some("o4-mini"))
+            }
+        }
+    });
+
+    let payload = serde_json::to_vec(&json!([conv])).unwrap();
+    let report = import_chatgpt_reader(&store, payload.as_slice()).unwrap();
+    assert_eq!(report.imported_conversations, 1);
+    assert_eq!(report.imported_messages, 4);
+
+    let conv_id = "88888888-8888-4888-8888-888888888882".parse().unwrap();
+    let tree = store.load_tree(conv_id).unwrap();
+    let path = tree.current_active_path();
+    assert_eq!(path.len(), 4);
+
+    assert_eq!(
+        path[1].reasoning.as_deref(),
+        Some(
+            "Plan\nDetailed chain of thought step 1\n\n\
+             Body without summary\n\n\
+             Body with omitted summary\n\n\
+             Identical\n\n\
+             Thought for 12 seconds"
+        )
+    );
+    assert_eq!(
+        path[3].reasoning.as_deref(),
+        Some("Only content body present")
+    );
+}
+
+#[test]
+fn chatgpt_import_preserves_voice_and_structured_parts() {
+    let store = mem_store();
+
+    let conv = json!({
+        "conversation_id": "88888888-8888-4888-8888-888888888883",
+        "title": "Voice & Structured Parts",
+        "create_time": 1700030000.0,
+        "current_node": "a3",
+        "mapping": {
+            "root": { "id": "root", "parent": null, "children": ["u1"], "message": null },
+            "u1": {
+                "id": "u1",
+                "parent": "root",
+                "children": ["a1"],
+                "message": {
+                    "id": "u1",
+                    "author": { "role": "user" },
+                    "create_time": 1700030001.0,
+                    "content": {
+                        "content_type": "multimodal_text",
+                        "parts": [
+                            { "content_type": "audio_asset_pointer", "asset_pointer": "file-service://audio-1" },
+                            { "content_type": "audio_transcription", "text": "Hello from voice mode" }
+                        ]
+                    },
+                    "metadata": {}
+                }
+            },
+            "a1": {
+                "id": "a1",
+                "parent": "u1",
+                "children": ["u2"],
+                "message": {
+                    "id": "a1",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700030002.0,
+                    "recipient": "all",
+                    "content": {
+                        "content_type": "multimodal_text",
+                        "parts": [
+                            { "content_type": "text", "text": "Here is what I found:" },
+                            {
+                                "content_type": "tether_quote",
+                                "title": "Rust Book",
+                                "url": "https://doc.rust-lang.org/book/",
+                                "text": "Ownership is Rust's most unique feature."
+                            },
+                            { "content_type": "code", "language": "rust", "text": "fn main() {}" },
+                            { "content_type": "execution_output", "text": "ok" }
+                        ]
+                    },
+                    "metadata": { "model_slug": "gpt-4o" }
+                }
+            },
+            "u2": {
+                "id": "u2",
+                "parent": "a1",
+                "children": ["a2"],
+                "message": {
+                    "id": "u2",
+                    "author": { "role": "user" },
+                    "create_time": 1700030003.0,
+                    "content": {
+                        "content_type": "tether_quote",
+                        "title": "RFC",
+                        "text": "Quoted requirement"
+                    },
+                    "metadata": {}
+                }
+            },
+            "a2": {
+                "id": "a2",
+                "parent": "u2",
+                "children": ["a3"],
+                "message": {
+                    "id": "a2",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700030004.0,
+                    "recipient": "all",
+                    "content": {
+                        "content_type": "code",
+                        "language": "python",
+                        "text": "print(42)"
+                    },
+                    "metadata": { "model_slug": "gpt-4o" }
+                }
+            },
+            "a3": {
+                "id": "a3",
+                "parent": "a2",
+                "children": [],
+                "message": {
+                    "id": "a3",
+                    "author": { "role": "assistant" },
+                    "create_time": 1700030005.0,
+                    "recipient": "all",
+                    "content": {
+                        "content_type": "execution_output",
+                        "text": "42"
+                    },
+                    "metadata": { "model_slug": "gpt-4o" }
+                }
+            }
+        }
+    });
+
+    let payload = serde_json::to_vec(&json!([conv])).unwrap();
+    let report = import_chatgpt_reader(&store, payload.as_slice()).unwrap();
+    assert_eq!(report.imported_conversations, 1);
+    assert_eq!(report.imported_messages, 5);
+
+    let conv_id = "88888888-8888-4888-8888-888888888883".parse().unwrap();
+    let tree = store.load_tree(conv_id).unwrap();
+    let path = tree.current_active_path();
+    assert_eq!(path.len(), 5);
+
+    assert_eq!(path[0].role, Role::User);
+    assert_eq!(path[0].content, "Hello from voice mode");
+
+    assert_eq!(path[1].role, Role::Assistant);
+    assert!(path[1].content.contains("Here is what I found:"));
+    assert!(path[1].content.contains(
+        "> Ownership is Rust's most unique feature.\n— [Rust Book](https://doc.rust-lang.org/book/)"
+    ));
+    assert!(path[1].content.contains("```rust\nfn main() {}\n```"));
+    assert!(path[1].content.contains("```\nok\n```"));
+
+    assert_eq!(path[2].role, Role::User);
+    assert_eq!(path[2].content, "> Quoted requirement\n— RFC");
+
+    assert_eq!(path[3].role, Role::Assistant);
+    assert_eq!(path[3].content, "```python\nprint(42)\n```");
+
+    assert_eq!(path[4].role, Role::Assistant);
+    assert_eq!(path[4].content, "```\n42\n```");
+
+    // Verify FTS5 search finds the imported voice transcript.
+    let (hits, _) = store.search_messages("voice", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].conversation_id, conv_id);
 }
