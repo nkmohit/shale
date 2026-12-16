@@ -5,6 +5,7 @@
 
 pub mod analytics;
 pub mod arena;
+pub mod artifact;
 pub mod context_budget;
 pub mod diff;
 pub mod error;
@@ -24,6 +25,11 @@ pub mod tree;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
+pub use artifact::{
+    ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
+    MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts, extract_message_artifacts,
+    extract_tree_artifacts, format_line_quote, sanitize_artifact_filename,
+};
 pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
     ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,

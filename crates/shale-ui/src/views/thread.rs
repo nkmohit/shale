@@ -569,6 +569,7 @@ fn render_message_row(
                 is_assistant,
                 is_streaming,
                 reduced_motion,
+                Some(view.downgrade()),
                 p,
                 cx,
             )
@@ -586,17 +587,94 @@ fn render_message_row(
                 cx,
             )
         };
-        let body_el = if is_assistant && is_streaming {
+        let msg_artifacts = if is_assistant {
+            shale_core::extract_message_artifacts(msg)
+        } else {
+            Vec::new()
+        };
+        let artifact_pills_el = (!msg_artifacts.is_empty()).then(|| {
+            let mut pills = h_flex().w_full().flex_wrap().gap(px(6.)).pt(px(4.));
+            for (pill_idx, art) in msg_artifacts.into_iter().enumerate() {
+                let ws = view.downgrade();
+                let art_title = art.title.clone();
+                let art_lang = art.language.clone();
+                let art_content = art.content.clone();
+                let art_lines = art.line_count;
+                let pill_id: SharedString =
+                    format!("artifact-pill-{}-{pill_idx}", msg_id.as_uuid()).into();
+                let meta_tag = art.language.as_deref().unwrap_or("artifact").to_owned();
+                pills = pills.child(
+                    h_flex()
+                        .id(pill_id)
+                        .test_support()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(p.primary.opacity(0.65)).bg(p.elevated))
+                        .on_click(move |_, window, cx| {
+                            let info = art_lang.clone().map(|l| {
+                                if art_title.contains('.') {
+                                    format!("{l}:{art_title}")
+                                } else {
+                                    l
+                                }
+                            });
+                            let _ = ws.update(cx, |this, cx| {
+                                this.open_artifact_from_code_block(
+                                    msg_id,
+                                    info.clone(),
+                                    art_content.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(Icon::new(IconName::FileText).xsmall().text_color(p.primary))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
+                                .child(art.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(mono.clone())
+                                .text_color(p.muted_foreground)
+                                .child(format!("{meta_tag} · {art_lines}L")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.primary)
+                                .child("Open"),
+                        ),
+                );
+            }
+            pills
+        });
+        let body_el = if (is_assistant && is_streaming) || artifact_pills_el.is_some() {
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(px(4.))
                 .child(raw_body_el)
-                .child(render_streaming_caret(
-                    SharedString::from(format!("stream-caret-msg-{}", msg_id.as_uuid())),
-                    p.primary,
-                    reduced_motion,
-                ))
+                .when(is_assistant && is_streaming, |this| {
+                    this.child(render_streaming_caret(
+                        SharedString::from(format!("stream-caret-msg-{}", msg_id.as_uuid())),
+                        p.primary,
+                        reduced_motion,
+                    ))
+                })
+                .when_some(artifact_pills_el, |this, pills| this.child(pills))
                 .into_any_element()
         } else {
             raw_body_el
@@ -1919,6 +1997,68 @@ pub fn code_block_copy_actions(
         )
 }
 
+/// Corner action bar for chat Markdown fenced code blocks (`lang` pill + `Open in Pane` + `Copy`).
+pub(crate) fn code_block_actions_with_pane(
+    block: &gpui_kit::base::text::CodeBlock,
+    workspace: gpui_kit::WeakEntity<crate::views::ShaleRootView>,
+    msg_id: shale_core::MessageId,
+    _window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let code = block.code();
+    let code_for_pane = code.to_string();
+    let raw_lang = block.lang().map(|l| l.to_string());
+    let lang = raw_lang
+        .as_deref()
+        .map(|l| l.to_lowercase())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "code".into());
+    let p = ShalePalette::from_app(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    h_flex()
+        .gap(px(4.))
+        .items_center()
+        .px(px(4.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(mono)
+                .text_color(p.muted_foreground)
+                .whitespace_nowrap()
+                .child(lang),
+        )
+        .child(
+            Button::new("open-code-block-in-pane")
+                .ghost()
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .label("Open in Pane")
+                .tooltip("Open in Artifact / Diff Side Pane")
+                .on_click(move |_, window, cx| {
+                    let _ = workspace.update(cx, |this, cx| {
+                        this.open_artifact_from_code_block(
+                            msg_id,
+                            raw_lang.clone(),
+                            code_for_pane.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .child(
+            Button::new("copy-code-block")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .label("Copy")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.to_string()));
+                }),
+        )
+}
+
 /// Warning line for a partial argument preview or a revealed hidden scalar.
 fn approval_note(
     id: impl Into<gpui_kit::ElementId>,
@@ -2489,6 +2629,7 @@ fn render_highlighted_message_body(
                         is_assistant,
                         is_streaming,
                         reduced_motion,
+                        None,
                         p,
                         cx,
                     ));

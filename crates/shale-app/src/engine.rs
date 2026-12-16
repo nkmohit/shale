@@ -3547,6 +3547,47 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 );
             }
         }
+        AppCommand::ExportArtifact { filename, content } => {
+            let s = Arc::clone(state);
+            let export_dir_override = state.config.export_dir_override.clone();
+            tokio::spawn(async move {
+                let safe_name = shale_core::sanitize_artifact_filename(
+                    &filename,
+                    None,
+                    shale_core::ArtifactKind::Code,
+                );
+                let res = tokio::task::spawn_blocking(move || {
+                    let base = default_export_dir(export_dir_override.as_deref());
+                    let target = base.join(&safe_name);
+                    write_private_file_atomic(&target, content.as_bytes())?;
+                    Ok::<_, shale_store::StoreError>(target)
+                })
+                .await;
+                match res {
+                    Ok(Ok(path)) => {
+                        s.notify(
+                            NotificationLevel::Success,
+                            "Artifact Saved",
+                            format!("Saved artifact to {}", path.display()),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        s.notify(
+                            NotificationLevel::Error,
+                            "Artifact Save Failed",
+                            format!("Could not save artifact: {err}"),
+                        );
+                    }
+                    Err(err) => {
+                        s.notify(
+                            NotificationLevel::Error,
+                            "Artifact Save Failed",
+                            format!("Artifact export task failed: {err}"),
+                        );
+                    }
+                }
+            });
+        }
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(

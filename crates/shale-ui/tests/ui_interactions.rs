@@ -8668,3 +8668,315 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn artifact_pane_open_auto_collapse_diff_modes_quote_and_esc_close(cx: &mut TestAppContext) {
+    // Build a multi-turn conversation with v1 and v2 of `src/main.rs` plus a Mermaid diagram.
+    let mut tree = ConversationTree::new(Conversation::new("Artifact Review"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Write initial main.rs"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "Here is v1:\n```rust:src/main.rs\nfn main() {\n    println!(\"hello v1\");\n}\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+    let u2 = tree
+        .insert_message(Message::user(
+            conv_id,
+            Some(a1),
+            "Update to v2 and add diagram",
+        ))
+        .expect("u2");
+    let a2 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "Updated v2:\n```rust:src/main.rs\nfn main() {\n    println!(\"hello v2\");\n    println!(\"extra line\");\n}\n```\n\n```mermaid\nflowchart LR\n  A[Input] --> B[Output]\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("a2");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    let cb: CommandCallback = Arc::new(move |cmd| {
+        if let Ok(mut guard) = sink.lock() {
+            guard.push(cmd);
+        }
+    });
+
+    // Mount at 1024x700 to verify narrow-viewport Inspector auto-collapse and zero overflow.
+    let mut content = None;
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("shale-artifact-pane").is_none(),
+            "artifact pane starts closed"
+        );
+        assert!(
+            !view.read(cx).state().inspector_collapsed,
+            "inspector starts open before opening artifact pane"
+        );
+
+        // 1. Click the artifact pill on assistant message a2 to open the Artifact Pane.
+        let pill_id = gpui_kit::SharedString::from(format!("artifact-pill-{}-0", a2.as_uuid()));
+        assert!(
+            window.try_find(pill_id.clone()).is_some(),
+            "assistant message should render clickable artifact pill {pill_id}"
+        );
+        window.click(pill_id, cx);
+        window.render_frame(cx);
+
+        let pane_snap = window
+            .try_find("shale-artifact-pane")
+            .expect("artifact pane must render after clicking artifact pill");
+        assert!(
+            view.read(cx).state().inspector_collapsed,
+            "opening artifact pane at 1024x700 must auto-collapse Inspector"
+        );
+        assert!(
+            view.read(cx).state().artifact_pane.restore_inspector_on_close,
+            "restore_inspector_on_close should be armed"
+        );
+        assert!(
+            f32::from(pane_snap.bounds().right()) <= 1024.5,
+            "artifact pane must not overflow 1024px viewport, right={:?}",
+            pane_snap.bounds().right()
+        );
+        assert!(
+            window.try_find("artifact-code-view").is_some(),
+            "Code view should be active by default for Rust source"
+        );
+
+        // 2. Switch cleanly between Code, Unified Diff (Diff vs v1), and Split Diff.
+        window.click("artifact-mode-unified-diff", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::UnifiedDiff
+        );
+        assert!(
+            window.try_find("artifact-diff-unified").is_some(),
+            "Unified diff view must render"
+        );
+
+        window.click("artifact-mode-split-diff", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::SplitDiff
+        );
+        assert!(
+            window.try_find("artifact-diff-split").is_some(),
+            "Split diff view must render"
+        );
+
+        // 3. Switch back to Code, select line 2, and click Ask about selection.
+        window.click("artifact-mode-code", cx);
+        window.render_frame(cx);
+        window.click("artifact-line-2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.selected_line_range(),
+            Some((2, 2))
+        );
+
+        window.click("artifact-pane-ask-selection", cx);
+        window.render_frame(cx);
+        let composer_val = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(
+            composer_val.contains("src/main.rs")
+                && composer_val.contains("L2")
+                && composer_val.contains("hello v2"),
+            "Ask about selection must quote filename, line number, and line text into composer, got: {composer_val:?}"
+        );
+
+        // 4. Save… emits AppCommand::ExportArtifact without performing disk I/O in shale-ui.
+        window.click("artifact-pane-save", cx);
+        window.render_frame(cx);
+        let cmds = captured.lock().expect("lock captured commands");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::ExportArtifact { filename, content }
+                    if filename == "main.rs" && content.contains("hello v2")
+            )),
+            "Save… must emit AppCommand::ExportArtifact, got: {cmds:?}"
+        );
+        drop(cmds);
+
+        // 5. Switch to Mermaid artifact pill -> opens native Preview mode.
+        let mermaid_pill_id =
+            gpui_kit::SharedString::from(format!("artifact-pill-{}-1", a2.as_uuid()));
+        window.click(mermaid_pill_id, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::Preview
+        );
+        assert!(
+            window.try_find("artifact-preview-view").is_some(),
+            "Mermaid artifact should render native GPUI Preview"
+        );
+
+        // 6. Pressing Escape closes the Artifact Pane and restores the Inspector.
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().artifact_pane.open,
+            "Escape must close the Artifact Pane"
+        );
+        assert!(
+            window.try_find("shale-artifact-pane").is_none(),
+            "Artifact Pane must be unmounted after Escape"
+        );
+        assert!(
+            !view.read(cx).state().inspector_collapsed,
+            "Closing Artifact Pane must restore the previously-open Inspector"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn artifact_pane_keyboard_shortcuts_and_live_streaming_update(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Shortcuts & Streaming"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Write config"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```rust:src/cfg.rs\npub const A: usize = 1;\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1), "Stream v2"))
+        .expect("u2");
+    let a2 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```rust:src/cfg.rs\npub const A: usize = 2;",
+            MessageStatus::Streaming,
+        ))
+        .expect("a2");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+
+        // Toggle open via Cmd/Ctrl+Shift+E
+        window.press(&mod_shortcut("shift-e"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().artifact_pane.open);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 1);
+
+        // Stream additional tokens into the open code fence -> pane updates live.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: a2,
+                    text_delta: "\npub const B: usize = 3;\n```".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let (_, rev) = view
+            .read(cx)
+            .state()
+            .active_artifact_revision()
+            .expect("active revision");
+        assert!(rev.content.contains("pub const B: usize = 3;"));
+        assert!(rev.closed);
+
+        // Cycle view mode via Cmd/Ctrl+Shift+D: Code -> UnifiedDiff -> SplitDiff -> Code
+        window.press(&mod_shortcut("shift-d"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::UnifiedDiff
+        );
+        window.press(&mod_shortcut("shift-d"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::SplitDiff
+        );
+
+        // Step version back to v1 via Cmd/Ctrl+[
+        window.press(&mod_shortcut("["), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 0);
+        // v1 has no previous version so view mode falls back cleanly to Code
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::Code
+        );
+
+        // Step version forward to v2 via Cmd/Ctrl+]
+        window.press(&mod_shortcut("]"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 1);
+
+        // Copy active artifact via Cmd/Ctrl+Shift+C
+        window.press(&mod_shortcut("shift-c"), cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.title == "Copied artifact"),
+            "Cmd/Ctrl+Shift+C should copy active artifact and show toast"
+        );
+
+        // Toggle closed via Cmd/Ctrl+Shift+E
+        window.press(&mod_shortcut("shift-e"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().artifact_pane.open);
+    })
+    .unwrap();
+}

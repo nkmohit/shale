@@ -11,7 +11,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder,
-    SharedString, Styled as _, canvas, div, point, prelude::*, px,
+    SharedString, Styled as _, WeakEntity, canvas, div, point, prelude::*, px,
 };
 use shale_core::MessageId;
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
@@ -25,7 +25,11 @@ use shale_core::mermaid::{
 };
 
 use crate::theme::{ShalePalette, tabular_mono_features};
-use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::ShaleRootView;
+use crate::views::thread::{
+    build_blockquote_style, build_markdown_style, code_block_actions_with_pane,
+    code_block_copy_actions,
+};
 
 /// Maximum recursion depth when translating a [`MathNode`] AST into nested GPUI boxes.
 const MAX_MATH_RENDER_DEPTH: usize = 16;
@@ -41,6 +45,7 @@ pub(crate) fn render_rich_message_body(
     is_assistant: bool,
     is_streaming: bool,
     reduced_motion: bool,
+    workspace: Option<WeakEntity<ShaleRootView>>,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
@@ -64,13 +69,20 @@ pub(crate) fn render_rich_message_body(
     // Fast path for plain Markdown messages (zero overhead for 10k-message threads).
     if !has_rich_card && !has_inline_math {
         let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
-        return TextView::markdown(md_id, content.to_owned())
+        let tv = TextView::markdown(md_id, content.to_owned())
             .style(md_style)
             .blockquote_style(bq_style)
             .selectable(true)
-            .stream_fade(enable_stream_fade)
-            .code_block_actions(code_block_copy_actions)
-            .into_any_element();
+            .stream_fade(enable_stream_fade);
+        return if let Some(ws) = workspace {
+            tv.code_block_actions(move |block, window, cx| {
+                code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+            })
+            .into_any_element()
+        } else {
+            tv.code_block_actions(code_block_copy_actions)
+                .into_any_element()
+        };
     }
 
     let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
@@ -85,15 +97,24 @@ pub(crate) fn render_rich_message_body(
         let chunk = std::mem::take(buf);
         let id: SharedString = format!("msg-md-{}-{chunk_idx}", msg_id.as_uuid()).into();
         *chunk_idx += 1;
-        out.push(
-            TextView::markdown(id, chunk)
-                .style(md_style.clone())
-                .blockquote_style(bq_style.clone())
-                .selectable(true)
-                .stream_fade(enable_stream_fade)
-                .code_block_actions(code_block_copy_actions)
+        let tv = TextView::markdown(id, chunk)
+            .style(md_style.clone())
+            .blockquote_style(bq_style.clone())
+            .selectable(true)
+            .stream_fade(enable_stream_fade);
+        if let Some(ws) = workspace.clone() {
+            out.push(
+                tv.code_block_actions(move |block, window, cx| {
+                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                })
                 .into_any_element(),
-        );
+            );
+        } else {
+            out.push(
+                tv.code_block_actions(code_block_copy_actions)
+                    .into_any_element(),
+            );
+        }
     };
 
     for (block_idx, block) in blocks.into_iter().enumerate() {
@@ -612,7 +633,7 @@ fn render_math_node(
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
-fn render_mermaid_diagram_card(
+pub(crate) fn render_mermaid_diagram_card(
     row_ix: usize,
     block_idx: usize,
     source: &str,

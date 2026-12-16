@@ -2,6 +2,7 @@
 
 mod approval_args;
 mod arena;
+mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
@@ -39,12 +40,13 @@ use shale_core::{
 };
 
 use crate::actions::{
-    ApprovePendingTool, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch, NewChat,
-    OpenCommandPalette, OpenGlobalSearch, OpenSettings, SelectPreset1, SelectPreset2,
-    SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8,
-    SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode, ToggleInspector,
-    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn,
-    ZoomOut, ZoomReset,
+    ApprovePendingTool, CopyActiveArtifact, CycleArtifactViewMode, DenyPendingTool, DismissOverlay,
+    EditAndBranch, FocusSearch, NewChat, NextArtifactVersion, NextDiffHunk, OpenCommandPalette,
+    OpenGlobalSearch, OpenSettings, PrevArtifactVersion, PrevDiffHunk, SelectPreset1,
+    SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7,
+    SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
+    ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
+    ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch,
@@ -3753,7 +3755,11 @@ impl Render for ShaleRootView {
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
         };
 
-        let show_inspector = self.state.mode == AppMode::Chat;
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let show_artifact_pane = self.state.mode == AppMode::Chat && self.state.artifact_pane.open;
+        let show_inspector = self.state.mode == AppMode::Chat
+            && !(show_artifact_pane
+                && viewport_w < crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH);
 
         let recording_global_shortcut = self.state.recording_global_shortcut
             && self.state.mode == AppMode::Settings
@@ -3918,6 +3924,44 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_inspector(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleArtifactPane, window, cx| {
+                this.toggle_artifact_pane(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleArtifactViewMode, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.state.cycle_artifact_view_mode();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevArtifactVersion, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.state.step_artifact_version(-1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextArtifactVersion, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.state.step_artifact_version(1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevDiffHunk, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.state.step_diff_hunk(-1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextDiffHunk, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.state.step_diff_hunk(1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyActiveArtifact, _, cx| {
+                if this.state.artifact_pane.open {
+                    this.copy_active_artifact(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 let next = !this.state.is_dark;
                 this.set_theme_dark(next, cx);
@@ -3953,6 +3997,12 @@ impl Render for ShaleRootView {
                 }
                 if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);
+                } else if !dismissed_transient && this.state.artifact_pane.open {
+                    if this.state.artifact_pane.dropdown_open {
+                        this.state.artifact_pane.dropdown_open = false;
+                    } else {
+                        this.close_artifact_pane(cx);
+                    }
                 }
                 if this.state.quick_ask_open {
                     if this.state.quick_ask.model_picker_open {
@@ -3980,6 +4030,9 @@ impl Render for ShaleRootView {
                     .overflow_hidden()
                     .child(self.render_sidebar(window, cx))
                     .child(center)
+                    .when(show_artifact_pane, |this| {
+                        this.child(self.render_artifact_pane(window, cx))
+                    })
                     .when(show_inspector, |this| {
                         this.child(self.render_inspector(window, cx))
                     }),

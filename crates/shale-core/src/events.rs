@@ -543,6 +543,8 @@ pub enum AppCommand {
         format: ExportFormat,
         destination_path: String,
     },
+    /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
