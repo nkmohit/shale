@@ -233,11 +233,45 @@ impl EngineHandle {
         self.active_background_task_count.load(Ordering::SeqCst)
     }
 
+    fn drain_and_shutdown_runtime(
+        rt: Runtime,
+        engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
+    ) {
+        if let Some(handle) = engine_loop_handle {
+            match rt
+                .block_on(async move { tokio::time::timeout(Duration::from_secs(2), handle).await })
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "engine loop task exited with join error during shutdown"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("timed out waiting for engine loop teardown during shutdown");
+                }
+            }
+        }
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// Cancels active work and shuts down background tasks cleanly.
     pub fn shutdown(mut self) {
         self.shutdown_token.cancel();
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
+            let handle = self.engine_loop_handle.take();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Ok(join) = std::thread::Builder::new()
+                    .name("shale-engine-shutdown".into())
+                    .spawn(move || Self::drain_and_shutdown_runtime(rt, handle))
+                    && join.join().is_err()
+                {
+                    tracing::warn!("dedicated runtime shutdown thread panicked");
+                }
+            } else {
+                Self::drain_and_shutdown_runtime(rt, handle);
+            }
         }
     }
 
@@ -251,7 +285,19 @@ impl EngineHandle {
             tracing::warn!(error = %err, "engine loop task exited with join error during shutdown");
         }
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(2)))
+                        .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "dedicated runtime shutdown task exited with join error"
+                    );
+                }
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            }
         }
     }
 }
@@ -260,7 +306,14 @@ impl Drop for EngineHandle {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
+            let handle = self.engine_loop_handle.take();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::Builder::new()
+                    .name("shale-engine-shutdown".into())
+                    .spawn(move || Self::drain_and_shutdown_runtime(rt, handle));
+            } else {
+                Self::drain_and_shutdown_runtime(rt, handle);
+            }
         }
     }
 }
@@ -1805,6 +1858,10 @@ impl EngineState {
             .lock()
             .map(|guard| *guard)
             .unwrap_or_default();
+        self.emit_cost_summary_for_period(period).await;
+    }
+
+    async fn emit_cost_summary_for_period(self: &Arc<Self>, period: CostPeriod) {
         let cancel = BackgroundTaskCancel::new(&self.shutdown);
         self.emit_cost_summary_for_period_cancellable(period, &cancel)
             .await;
@@ -6389,15 +6446,15 @@ async fn handle_import_chatgpt(
             }
         }
         Ok(Ok(report)) => {
-            if !cancel.is_cancelled() {
+            if !state.shutdown.is_cancelled() && !cancel.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
-                state.notify(
-                    NotificationLevel::Success,
-                    "ChatGPT Import Complete",
-                    report.summary(),
-                );
             }
+            state.notify(
+                NotificationLevel::Success,
+                "ChatGPT Import Complete",
+                report.summary(),
+            );
         }
         Ok(Err(err)) => {
             if !cancel.is_cancelled() {

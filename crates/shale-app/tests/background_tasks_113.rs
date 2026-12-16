@@ -513,3 +513,159 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
         .await
         .expect("shutdown_and_wait completes cleanly");
 }
+
+#[tokio::test]
+async fn spawn_dedicated_shutdown_and_wait_does_not_panic_and_drains_tasks() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock models server");
+    let addr = listener.local_addr().expect("local addr");
+    let hit_notify = Arc::new(Notify::new());
+    let srv_hit = Arc::clone(&hit_notify);
+
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            read_http_headers(&mut sock).await;
+            srv_hit.notify_one();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.display_name = "Dedicated Mock".into();
+    cfg.base_url = format!("http://{addr}/v1");
+    let provider_id = cfg.id;
+    store.upsert_provider_config(&cfg).expect("upsert provider");
+    secrets
+        .set(&cfg.keychain_account, &SecretKey::new("test-key"))
+        .expect("set api key");
+
+    let (handle, mut rx) =
+        ShaleEngine::spawn_dedicated(store.clone(), secrets, test_engine_config())
+            .expect("spawn dedicated engine");
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::RefreshModels {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::OpenAiCompatible,
+        })
+        .expect("send hanging refresh");
+    tokio::time::timeout(Duration::from_secs(3), hit_notify.notified())
+        .await
+        .expect("refresh request reached server");
+    assert_eq!(handle.active_background_task_count(), 1);
+
+    // Calling shutdown_and_wait from within an async Tokio context must offload
+    // dedicated runtime teardown instead of panicking.
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown_and_wait())
+        .await
+        .expect("shutdown_and_wait on spawn_dedicated must complete without panicking");
+
+    let mut strong_count = Arc::strong_count(&store);
+    for _ in 0..50 {
+        if strong_count <= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        strong_count = Arc::strong_count(&store);
+    }
+    assert_eq!(
+        strong_count, 1,
+        "all engine store references must be released after dedicated async shutdown"
+    );
+
+    server_task.abort();
+}
+
+#[test]
+fn spawn_dedicated_sync_shutdown_drains_engine_teardown_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("shale-dedicated-sync.db");
+    let export_path = write_chatgpt_export(dir.path(), 500);
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).expect("open file store"));
+
+    let (handle, mut rx) =
+        ShaleEngine::spawn_dedicated(store.clone(), secrets, test_engine_config())
+            .expect("spawn dedicated engine");
+
+    // Wait for bootstrap synchronously.
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    while !(got_convs && got_providers && got_cost) {
+        match rx.blocking_recv().expect("channel closed during bootstrap") {
+            CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+            CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+            CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+            _ => {}
+        }
+    }
+
+    handle
+        .send(AppCommand::ImportChatGpt {
+            source_path: export_path.to_string_lossy().into_owned(),
+        })
+        .expect("send import");
+
+    // Wait until the background import is actively running and has reported progress.
+    loop {
+        match rx
+            .blocking_recv()
+            .expect("channel closed while waiting for import progress")
+        {
+            CoreEvent::Notification {
+                level: NotificationLevel::Info,
+                title,
+                ..
+            } if title == "Importing ChatGPT Export" => break,
+            CoreEvent::Notification {
+                level: NotificationLevel::Error,
+                message,
+                ..
+            } => panic!("unexpected import error: {message}"),
+            _ => {}
+        }
+    }
+
+    // Synchronous shutdown must await engine_loop_handle teardown on the dedicated
+    // runtime before shutting it down, so background tasks cancel and drain cleanly.
+    handle.shutdown();
+
+    let mut saw_cancelled_notice = false;
+    let mut saw_complete_notice = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } = ev
+        {
+            if level == NotificationLevel::Warning
+                && title == "ChatGPT Import Cancelled"
+                && message.contains("partially imported")
+            {
+                saw_cancelled_notice = true;
+            } else if level == NotificationLevel::Success && title == "ChatGPT Import Complete" {
+                saw_complete_notice = true;
+            }
+        }
+    }
+    assert!(
+        saw_cancelled_notice || saw_complete_notice,
+        "sync shutdown must drain import task before tearing down dedicated runtime"
+    );
+
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "all engine store references must be released after dedicated sync shutdown"
+    );
+
+    let wal = checkpoint_store_wal(&store).expect("checkpoint WAL");
+    assert_eq!(wal.busy, 0, "WAL checkpoint must not encounter busy writer");
+}
