@@ -21,6 +21,46 @@ use crate::theme::{
 };
 use crate::views::ShaleRootView;
 
+/// Center pane width below which the composer toolbar uses compact pill widths.
+const COMPACT_TOOLBAR_WIDTH: f32 = 640.0;
+/// Center pane width below which the composer toolbar hides secondary chip text.
+const ULTRA_COMPACT_TOOLBAR_WIDTH: f32 = 540.0;
+/// Fixed width (px) of the composer model picker pill at standard widths.
+const COMPOSER_MODEL_PILL_WIDTH: f32 = 188.0;
+/// Fixed width (px) of the composer model picker pill at compact widths.
+const COMPOSER_MODEL_PILL_COMPACT_WIDTH: f32 = 164.0;
+/// Fixed width (px) of the composer model picker pill at ultra-compact widths.
+const COMPOSER_MODEL_PILL_ULTRA_COMPACT_WIDTH: f32 = 136.0;
+/// Maximum width (px) of the composer preset pill at standard/compact widths.
+const COMPOSER_PRESET_PILL_MAX_WIDTH: f32 = 112.0;
+/// Maximum width (px) of the composer preset pill at ultra-compact widths.
+const COMPOSER_PRESET_PILL_ULTRA_COMPACT_MAX_WIDTH: f32 = 88.0;
+
+/// Returns the fixed pixel width of the composer model pill for the current center pane width.
+///
+/// Fixing the pill width with inner truncation keeps the adjacent Preset, MCP, and RAG chips
+/// at stable horizontal positions as the user cycles between short and long model names.
+#[must_use]
+pub(crate) fn composer_model_pill_width(center_w: f32) -> f32 {
+    if center_w < ULTRA_COMPACT_TOOLBAR_WIDTH {
+        COMPOSER_MODEL_PILL_ULTRA_COMPACT_WIDTH
+    } else if center_w < COMPACT_TOOLBAR_WIDTH {
+        COMPOSER_MODEL_PILL_COMPACT_WIDTH
+    } else {
+        COMPOSER_MODEL_PILL_WIDTH
+    }
+}
+
+/// Returns the maximum pixel width of the composer preset pill for the current center pane width.
+#[must_use]
+pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
+    if center_w < ULTRA_COMPACT_TOOLBAR_WIDTH {
+        COMPOSER_PRESET_PILL_ULTRA_COMPACT_MAX_WIDTH
+    } else {
+        COMPOSER_PRESET_PILL_MAX_WIDTH
+    }
+}
+
 impl ShaleRootView {
     pub(crate) fn render_composer(
         &self,
@@ -39,8 +79,9 @@ impl ShaleRootView {
             .focus_handle(cx)
             .is_focused(window);
         let center_w = self.estimated_center_width(window);
-        let compact_toolbar = center_w < 640.0;
-        let ultra_compact_toolbar = center_w < 540.0;
+        let ultra_compact_toolbar = center_w < ULTRA_COMPACT_TOOLBAR_WIDTH;
+        let model_pill_w = composer_model_pill_width(center_w);
+        let preset_pill_max_w = composer_preset_pill_max_width(center_w);
 
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
@@ -448,9 +489,14 @@ impl ShaleRootView {
                                 div()
                                     .id("composer-model-picker")
                                     .test_support()
+                                    .aria_label(format!("Active model: {model_label}"))
+                                    .tooltip(text_tooltip(format!(
+                                        "Model: {model_label} (click to cycle)"
+                                    )))
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
+                                    .w(px(model_pill_w))
                                     .px_2()
                                     .rounded_md()
                                     .bg(p.elevated.opacity(0.75))
@@ -472,23 +518,19 @@ impl ShaleRootView {
                                     .child(provider_dot(provider, cx))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(px(12.))
                                             .font_family(mono.clone())
                                             .font_features(tabular_mono_features())
                                             .text_color(p.foreground)
-                                            .max_w(px(if ultra_compact_toolbar {
-                                                92.
-                                            } else if compact_toolbar {
-                                                118.
-                                            } else {
-                                                148.
-                                            }))
                                             .truncate()
                                             .child(model_label),
                                     )
                                     .child(
                                         Icon::new(IconName::ChevronDown)
                                             .xsmall()
+                                            .flex_shrink_0()
                                             .text_color(p.muted_foreground),
                                     ),
                             )
@@ -500,6 +542,7 @@ impl ShaleRootView {
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
+                                    .max_w(px(preset_pill_max_w))
                                     .px_2()
                                     .rounded_md()
                                     .text_sm()
@@ -518,9 +561,10 @@ impl ShaleRootView {
                                     }))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
-                                            .whitespace_nowrap()
+                                            .truncate()
                                             .child(preset_name),
                                     ),
                             )
@@ -794,5 +838,32 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .when_some(slash_menu, |this, menu| this.child(menu))
             .child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_model_pill_width_steps_monotonically_with_center_width() {
+        let ultra = composer_model_pill_width(480.0);
+        let compact = composer_model_pill_width(600.0);
+        let standard = composer_model_pill_width(760.0);
+
+        assert!(ultra < compact);
+        assert!(compact < standard);
+        assert!(ultra >= 120.0);
+        assert!(standard <= 220.0);
+    }
+
+    #[test]
+    fn composer_preset_pill_max_width_is_bounded() {
+        let ultra = composer_preset_pill_max_width(480.0);
+        let standard = composer_preset_pill_max_width(760.0);
+
+        assert!(ultra < standard);
+        assert!(ultra >= 72.0);
+        assert!(standard <= 140.0);
     }
 }
