@@ -6634,3 +6634,167 @@ fn custom_controls_expose_focus_handles_for_keyboard_accessibility(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn sidebar_inline_inputs_keep_focus_on_arrow_keys(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Anchor sidebar_focused_index on the first thread.
+        window.click("sidebar-thread-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
+
+        // 1. New-folder inline input must keep focus and not move sidebar_focused_index on Up/Down.
+        window.click("sidebar-add-folder", cx);
+        window.render_frame(cx);
+        let new_folder_input = view.read(cx).new_folder_input().clone();
+        assert!(view.read(cx).state().creating_folder);
+        assert!(
+            new_folder_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+
+        window.press("down", cx);
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert!(
+            new_folder_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "new_folder_input lost focus on arrow keys"
+        );
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
+        window.click("sidebar-create-folder-cancel", cx);
+        window.render_frame(cx);
+
+        // 2. Conversation inline rename input must keep focus on Up/Down.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-rename", cx);
+        window.render_frame(cx);
+        let rename_input = view.read(cx).rename_input().clone();
+        assert!(view.read(cx).state().renaming_conversation_id.is_some());
+        assert!(rename_input.read(cx).focus_handle(cx).is_focused(window));
+
+        window.press("down", cx);
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert!(
+            rename_input.read(cx).focus_handle(cx).is_focused(window),
+            "conversation rename_input lost focus on arrow keys"
+        );
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
+        window.click("sidebar-rename-cancel", cx);
+        window.render_frame(cx);
+
+        // 3. Folder inline rename input must keep focus on Up/Down.
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-rename-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().renaming_folder_id.is_some());
+        assert!(rename_input.read(cx).focus_handle(cx).is_focused(window));
+
+        window.press("down", cx);
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert!(
+            rename_input.read(cx).focus_handle(cx).is_focused(window),
+            "folder rename_input lost focus on arrow keys"
+        );
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_dismisses_sidebar_menus_and_inline_edits_before_edit_and_branch(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Enter Edit & Branch mode via Cmd/Ctrl+E.
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        let editing_id = view
+            .read(cx)
+            .state()
+            .editing_message_id
+            .expect("expected Edit & Branch mode to be active");
+        let original_draft = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(!original_draft.is_empty());
+
+        // 1. Open thread `...` menu while in Edit & Branch mode: Esc closes menu only.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().active_thread_menu_id.is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().active_thread_menu_id, None);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            original_draft.as_str()
+        );
+
+        // 2. Open conversation inline rename while in Edit & Branch mode: Esc closes rename only.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-rename", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().renaming_conversation_id.is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().renaming_conversation_id, None);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            original_draft.as_str()
+        );
+
+        // 3. Open new-folder inline input while in Edit & Branch mode: Esc closes folder input only.
+        window.click("sidebar-add-folder", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().creating_folder);
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().creating_folder);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            original_draft.as_str()
+        );
+
+        // 4. Open folder inline rename while in Edit & Branch mode: Esc closes folder rename only.
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-rename-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().renaming_folder_id.is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().renaming_folder_id, None);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(editing_id));
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            original_draft.as_str()
+        );
+
+        // 5. Next Esc with no sidebar popup/inline edit active cancels Edit & Branch mode.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert!(view.read(cx).composer_input().read(cx).value().is_empty());
+    })
+    .unwrap();
+}

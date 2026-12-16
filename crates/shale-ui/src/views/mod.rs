@@ -301,16 +301,9 @@ impl ShaleRootView {
             provider_url_inputs.insert(cfg.id, url_input);
         }
 
-        let new_folder_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Folder name...")
-                .clean_on_escape()
-        });
-        let rename_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("New title...")
-                .clean_on_escape()
-        });
+        let new_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Folder name..."));
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
         let knowledge_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
         let import_path_input = cx.new(|cx| {
@@ -2704,17 +2697,39 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.mode == AppMode::Chat
-            && self.state.editing_message_id.is_some()
-            && !self.state.slash_menu_open
-            && key == "escape"
-        {
-            self.cancel_edit_and_branch(window, cx);
-            cx.stop_propagation();
-            return;
+        if self.state.mode == AppMode::Chat && key == "escape" {
+            if self.state.active_thread_menu_id.is_some()
+                || self.state.creating_folder
+                || self.state.renaming_folder_id.is_some()
+                || self.state.renaming_conversation_id.is_some()
+            {
+                self.state.active_thread_menu_id = None;
+                self.state.creating_folder = false;
+                self.state.renaming_folder_id = None;
+                self.state.renaming_conversation_id = None;
+                self.sidebar_list_focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.state.editing_message_id.is_some() && !self.state.slash_menu_open {
+                self.cancel_edit_and_branch(window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if self.state.mode == AppMode::Chat && !self.state.sidebar_collapsed {
+            let sidebar_inline_input_focused = self
+                .rename_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+                || self
+                    .new_folder_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx);
             let sidebar_list_active = self.focus_handle.is_focused(window)
                 || self.sidebar_list_focus.is_focused(window)
                 || self
@@ -2722,8 +2737,8 @@ impl ShaleRootView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-            let sidebar_any_focused =
-                sidebar_list_active || self.sidebar_list_focus.contains_focused(window, cx);
+            let sidebar_any_focused = !sidebar_inline_input_focused
+                && (sidebar_list_active || self.sidebar_list_focus.contains_focused(window, cx));
             if sidebar_any_focused {
                 match key {
                     "down" => {
@@ -3474,6 +3489,15 @@ impl Render for ShaleRootView {
                 this.set_show_perf_chip(!this.state.show_perf_chip, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                let dismissed_transient = this.state.command_palette_open
+                    || this.state.global_search_open
+                    || this.state.keyboard_cheatsheet_open
+                    || this.state.slash_menu_open
+                    || this.state.creating_folder
+                    || this.state.renaming_folder_id.is_some()
+                    || this.state.renaming_conversation_id.is_some()
+                    || this.state.active_thread_menu_id.is_some()
+                    || this.state.in_chat_find_open;
                 this.close_command_palette(window, cx);
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
@@ -3485,7 +3509,7 @@ impl Render for ShaleRootView {
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
                 }
-                if this.state.editing_message_id.is_some() {
+                if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);
                 }
                 if this.state.quick_ask_open {
