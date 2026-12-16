@@ -171,8 +171,30 @@ impl ShaleRootView {
         .pb(px(12.));
 
         let spend = self.state.monthly_cost_summary().total_cost_usd;
-        let budget = self.state.monthly_budget_usd.max(1.0);
-        let ratio = (spend / budget).clamp(0.04, 1.0) as f32;
+        let budget = self.state.monthly_budget_usd;
+        let spend_pct = if budget > 0.0 && budget.is_finite() {
+            (spend / budget) * 100.0
+        } else {
+            0.0
+        };
+        let ratio = if budget > 0.0 && budget.is_finite() {
+            (spend / budget).clamp(0.04, 1.0) as f32
+        } else {
+            0.0
+        };
+        let spend_status = self.state.monthly_spend_status();
+        let (spend_bar_color, spend_status_label) = match spend_status {
+            shale_core::SpendStatus::Ok => (p.primary, "ok"),
+            shale_core::SpendStatus::SoftLimitReached => (p.warning, "warning"),
+            shale_core::SpendStatus::HardLimitReached => (p.danger, "over-budget"),
+        };
+        let spend_aria = format!(
+            "Monthly spend: {} / {} ({:.0}%, {})",
+            format_usd(spend),
+            format_usd(budget),
+            spend_pct,
+            spend_status_label
+        );
 
         v_flex()
             .id("shale-sidebar")
@@ -300,7 +322,7 @@ impl ShaleRootView {
                         v_flex()
                             .id("sidebar-cost-meter")
                             .test_support()
-                            .aria_label("Monthly spend")
+                            .aria_label(spend_aria)
                             .track_focus(&cost_focus)
                             .tab_index(0)
                             .tab_stop(true)
@@ -334,7 +356,13 @@ impl ShaleRootView {
                                             .font_family(mono)
                                             .font_features(tabular_mono_features())
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.foreground)
+                                            .text_color(
+                                                if spend_status == shale_core::SpendStatus::Ok {
+                                                    p.foreground
+                                                } else {
+                                                    spend_bar_color
+                                                },
+                                            )
                                             .whitespace_nowrap()
                                             .child(format_usd(spend)),
                                     ),
@@ -346,7 +374,14 @@ impl ShaleRootView {
                                     .rounded_full()
                                     .bg(p.border_subtle)
                                     .overflow_hidden()
-                                    .child(div().h_full().w(relative(ratio)).bg(p.primary)),
+                                    .child(
+                                        div()
+                                            .id("sidebar-cost-meter-fill")
+                                            .test_support()
+                                            .h_full()
+                                            .w(relative(ratio))
+                                            .bg(spend_bar_color),
+                                    ),
                             )
                     })
                     .child(

@@ -1,7 +1,7 @@
 //! Right 320px collapsible Inspector with Model Parameters, Session Usage, Knowledge, MCP Servers, and Branch Map.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::base::spring;
+use gpui_kit::base::{Disableable as _, spring};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -15,7 +15,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
-use crate::state::format_branch_preview;
+use crate::state::{ShaleUiState, format_branch_preview};
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
 
@@ -278,18 +278,29 @@ impl ShaleRootView {
                     ),
             );
 
-        // 2. Session Usage
+        // 2. Context Budget & Session Usage
+        let draft_text = self.composer_input.read(cx).value();
+        let next_budget = self.state.next_turn_context_budget(draft_text.as_ref());
+        let next_ctx_pct = next_budget.utilization_pct;
+        let next_bar_ratio = (next_ctx_pct / 100.0).clamp(0.0, 1.0) as f32;
+        let next_bar_color = match next_budget.status {
+            shale_core::BudgetStatus::Healthy => p.primary,
+            shale_core::BudgetStatus::Warning => p.warning,
+            shale_core::BudgetStatus::Critical => p.danger,
+        };
+        let has_branch_messages = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|t| t.conversation().active_leaf)
+            .is_some();
+
         let (usage, session_cost) = self.state.active_path_usage_and_cost();
         let cached_in = usage.cached_tokens.min(usage.input_tokens);
         let uncached_in = usage.input_tokens.saturating_sub(cached_in);
         let output_tok = usage.output_tokens;
         let total_tokens = uncached_in + cached_in + output_tok;
         let session_cost_label = format_usd(session_cost);
-        let ctx_window = self
-            .state
-            .active_model_info()
-            .map_or(200_000, |m| u64::from(m.context_window));
-        let ctx_pct = ((total_tokens as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
         let bar_denom = total_tokens.max(1) as f32;
         let in_ratio = (uncached_in as f32 / bar_denom).clamp(0.0, 1.0);
         let cache_ratio = (cached_in as f32 / bar_denom).clamp(0.0, 1.0);
@@ -299,13 +310,89 @@ impl ShaleRootView {
             .w_full()
             .px(px(14.))
             .py(sec_py)
-            .gap(if compact { px(3.) } else { px(5.) })
+            .gap(if compact { px(4.) } else { px(6.) })
             .border_b_1()
             .border_color(p.border_subtle)
             .child(section_header(
-                "SESSION USAGE",
-                Some(format!("{ctx_pct:.1}% of {}k", ctx_window / 1000)),
+                "NEXT-TURN CONTEXT",
+                Some(format!(
+                    "{next_ctx_pct:.0}% of {}k",
+                    (next_budget.limit_tokens / 1000).max(1)
+                )),
             ))
+            .child(
+                v_flex()
+                    .id("inspector-context-budget")
+                    .test_support()
+                    .aria_label(format!(
+                        "Next-turn context fill {:.0}% ({} / {} tokens, {})",
+                        next_ctx_pct,
+                        format_number(next_budget.used_tokens as u64),
+                        format_number(next_budget.limit_tokens as u64),
+                        ShaleUiState::budget_status_label(next_budget.status),
+                    ))
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(
+                                        if next_budget.status == shale_core::BudgetStatus::Healthy {
+                                            p.foreground
+                                        } else {
+                                            next_bar_color
+                                        },
+                                    )
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{} / {} tok",
+                                        format_number(next_budget.used_tokens as u64),
+                                        format_number(next_budget.limit_tokens as u64),
+                                    )),
+                            )
+                            .when(has_branch_messages, |this| {
+                                let compacting = self.state.compaction_in_progress;
+                                this.child(
+                                    Button::new("inspector-compact-branch-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if compacting {
+                                            "Compacting…"
+                                        } else {
+                                            "Compact"
+                                        })
+                                        .disabled(compacting)
+                                        .tooltip(
+                                            "Summarize & compact active branch non-destructively",
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compact_active_branch(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(next_bar_ratio))
+                                    .bg(next_bar_color),
+                            ),
+                    ),
+            )
+            .child(section_header("SESSION USAGE", Some("Cumulative".into())))
             .child(
                 h_flex()
                     .items_baseline()

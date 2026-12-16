@@ -9946,3 +9946,252 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chip(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    // Add a small 8k local model so switching from the 200k Claude model immediately
+    // pushes the active conversation over budget and surfaces the Compact branch chip.
+    state.models.push(shale_core::ModelInfo {
+        id: "tiny-8k-local".into(),
+        provider_kind: ProviderKind::Ollama,
+        display_name: "Tiny 8K Local".into(),
+        context_window: 8_000,
+        max_output_tokens: 2_048,
+        supports_vision: false,
+        supports_tools: false,
+        supports_reasoning: false,
+        pricing: Some(shale_core::ModelPricing::free()),
+    });
+    // Populate enough active-path content (~9k tokens) to be healthy on 200k but >100% on 8k.
+    if let Some(tree) = state.active_tree.as_mut() {
+        let conv_id = tree.conversation().id;
+        let leaf = tree.conversation().active_leaf;
+        let big_msg = shale_core::Message::user(
+            conv_id,
+            leaf,
+            "context window stress payload ".repeat(1_800),
+        );
+        let _ = tree.insert_message(big_msg);
+    }
+    state.rebuild_active_path_cache();
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // On the default 200k model, gauge is healthy and Compact branch chip is hidden.
+        let gauge_label = window
+            .find("composer-context-gauge")
+            .label()
+            .expect("context gauge visible")
+            .to_owned();
+        assert!(
+            gauge_label.contains("healthy"),
+            "expected healthy gauge on 200k model, got: {gauge_label}"
+        );
+        assert!(
+            window.try_find("composer-compact-branch-chip").is_none(),
+            "compact chip should stay hidden when well under 85%"
+        );
+
+        // Clicking the gauge opens the Context Budget Breakdown popover.
+        window.click("composer-context-gauge", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("context-budget-popover").is_some(),
+            "clicking gauge should open context budget breakdown popover"
+        );
+
+        // Switching to the 8k model immediately transitions gauge to critical/over-budget
+        // and surfaces the inline Compact branch chip.
+        view.update(cx, |v, cx| {
+            v.state.select_model(ProviderKind::Ollama, "tiny-8k-local");
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let small_gauge_label = window
+            .find("composer-context-gauge")
+            .label()
+            .expect("context gauge visible after model switch")
+            .to_owned();
+        assert!(
+            small_gauge_label.contains("critical"),
+            "expected critical/over-budget gauge on 8k model, got: {small_gauge_label}"
+        );
+        assert!(
+            window.try_find("composer-compact-branch-chip").is_some(),
+            "Compact branch chip must appear when context fill >= 85%"
+        );
+
+        // Clicking the Compact branch chip emits AppCommand::CompactBranch.
+        window.click("composer-compact-branch-chip", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let emitted = commands.lock().unwrap();
+    assert!(
+        emitted
+            .iter()
+            .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
+        "clicking Compact branch chip must emit AppCommand::CompactBranch"
+    );
+}
+
+#[gpui_kit::test]
+fn settings_monthly_budget_update_immediately_updates_sidebar_spend_bar_and_guardrail(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.monthly_cost_summary.total_cost_usd = 10.0;
+    state.monthly_budget_usd = 25.0;
+    state.budget_warning_pct = 80.0;
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Initially $10 / $25 = 40% -> ok.
+        let initial_meter = window
+            .find("sidebar-cost-meter")
+            .label()
+            .expect("sidebar spend meter visible")
+            .to_owned();
+        assert!(
+            initial_meter.contains("40%") && initial_meter.contains("ok"),
+            "expected 40% ok sidebar spend meter, got: {initial_meter}"
+        );
+
+        // Open Settings -> Usage & Cost and lower budget to $12.00 ($10/$12 = 83% -> warning).
+        view.update(cx, |v, cx| {
+            v.state.settings_tab = shale_ui::SettingsTab::UsageCost;
+            v.set_mode(shale_ui::AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+
+        let budget_input = view.read(cx).monthly_budget_input().clone();
+        budget_input.update(cx, |s, cx| s.set_value("12.00", window, cx));
+        window.render_frame(cx);
+        window.click("cost-monthly-budget-save", cx);
+        window.render_frame(cx);
+
+        let warn_meter = window
+            .find("sidebar-cost-meter")
+            .label()
+            .expect("sidebar spend meter visible after budget save")
+            .to_owned();
+        assert!(
+            warn_meter.contains("83%") && warn_meter.contains("warning"),
+            "expected 83% warning sidebar spend meter, got: {warn_meter}"
+        );
+
+        // Lower budget further to $8.00 ($10/$8 = 125% -> over-budget).
+        budget_input.update(cx, |s, cx| s.set_value("8.00", window, cx));
+        window.render_frame(cx);
+        window.click("cost-monthly-budget-save", cx);
+        window.render_frame(cx);
+
+        let over_meter = window
+            .find("sidebar-cost-meter")
+            .label()
+            .expect("sidebar spend meter visible when over budget")
+            .to_owned();
+        assert!(
+            over_meter.contains("125%") && over_meter.contains("over-budget"),
+            "expected 125% over-budget sidebar spend meter, got: {over_meter}"
+        );
+    })
+    .unwrap();
+
+    let emitted = commands.lock().unwrap();
+    assert!(
+        emitted.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::UpdateMonthlyBudget { monthly_budget_usd, .. }
+                if (*monthly_budget_usd - 8.0).abs() < 1e-6
+        )),
+        "saving monthly budget must emit AppCommand::UpdateMonthlyBudget"
+    );
+}
+
+#[gpui_kit::test]
+fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    state.monthly_budget_usd = 10.0;
+    state.budget_warning_pct = 80.0;
+    state.confirm_over_budget_send = true;
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 12.50,
+        ..CostSummary::default()
+    };
+    state.arena_slots = vec![
+        shale_core::ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        },
+        shale_core::ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            params: ModelParams::default(),
+        },
+    ];
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let arena_input = view.read(cx).arena_composer_input().clone();
+        arena_input.update(cx, |s, cx| {
+            s.set_value("Compare Rust async runtimes", window, cx)
+        });
+        window.render_frame(cx);
+
+        // First click must hold the send and surface the Arena over-budget banner.
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx).state().pending_arena_over_budget_confirm,
+            "Arena submit over hard monthly budget must require confirmation"
+        );
+        assert!(
+            window.try_find("arena-over-budget-banner").is_some(),
+            "Arena over-budget confirmation banner must render"
+        );
+        assert!(
+            commands.lock().unwrap().is_empty(),
+            "RunArena must not be dispatched before confirmation"
+        );
+        assert_eq!(
+            arena_input.read(cx).value().as_ref(),
+            "Compare Rust async runtimes",
+            "Arena prompt must remain intact while awaiting confirmation"
+        );
+
+        // Clicking 'Run anyway' confirms and dispatches RunArena.
+        window.click("arena-over-budget-confirm", cx);
+        window.render_frame(cx);
+
+        assert!(
+            !view.read(cx).state().pending_arena_over_budget_confirm,
+            "confirming must clear pending_arena_over_budget_confirm"
+        );
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            &emitted[0],
+            AppCommand::RunArena { prompt, targets }
+                if prompt == "Compare Rust async runtimes" && targets.len() == 2
+        ));
+    })
+    .unwrap();
+}

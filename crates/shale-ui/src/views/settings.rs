@@ -2554,71 +2554,174 @@ impl ShaleRootView {
                         "Local models billed at $0.00".into(),
                     )),
             )
-            .child(
-                h_flex()
+            .child({
+                let warning_pct = self.state.budget_warning_pct;
+                let confirm_over = self.state.confirm_over_budget_send;
+                let thresh_btn = |pct: f64, id: &'static str, cx: &mut Context<Self>| {
+                    let active = (warning_pct - pct).abs() < 0.5;
+                    let btn = Button::new(id).xsmall().label(format!("{}%", pct as u32));
+                    let btn = if active { btn.primary() } else { btn.outline() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.budget_warning_pct = pct;
+                        this.emit_command(AppCommand::UpdateMonthlyBudget {
+                            monthly_budget_usd: this.state.monthly_budget_usd,
+                            warning_pct: Some(pct),
+                            confirm_over_budget: Some(this.state.confirm_over_budget_send),
+                        });
+                        cx.notify();
+                    }))
+                };
+
+                v_flex()
                     .p(px(12.))
+                    .gap(px(10.))
                     .rounded(px(8.))
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .flex_wrap()
                     .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .min_w_0()
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .flex_wrap()
                             .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.foreground)
-                                    .child("Monthly Spend Guardrail (USD)"),
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child("Monthly Spend Guardrail (USD)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Drives the sidebar spend meter and 80%/100% threshold alerts.",
+                                            ),
+                                    ),
                             )
                             .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div().w(px(104.)).child(
+                                            Input::new(&self.monthly_budget_input)
+                                                .id("cost-monthly-budget-input")
+                                                .small()
+                                                .aria_label("Monthly budget in USD"),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("cost-monthly-budget-save")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Save budget")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let raw =
+                                                    this.monthly_budget_input.read(cx).value();
+                                                if let Ok(parsed) = raw.trim().parse::<f64>()
+                                                    && parsed.is_finite()
+                                                    && parsed >= 0.0
+                                                {
+                                                    this.state.monthly_budget_usd = parsed;
+                                                    this.emit_command(
+                                                        AppCommand::UpdateMonthlyBudget {
+                                                            monthly_budget_usd: parsed,
+                                                            warning_pct: Some(
+                                                                this.state.budget_warning_pct,
+                                                            ),
+                                                            confirm_over_budget: Some(
+                                                                this.state.confirm_over_budget_send,
+                                                            ),
+                                                        },
+                                                    );
+                                                    this.state.push_notification(
+                                                        NotificationLevel::Success,
+                                                        "Budget updated",
+                                                        format!(
+                                                            "Monthly budget set to {}",
+                                                            format_usd(parsed)
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(p.border_subtle))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .flex_wrap()
+                            .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.))
                                     .text_color(p.muted_foreground)
-                                    .child("Drives the sidebar spend meter and budget threshold alerts."),
+                                    .child("Warning alert threshold"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .child(thresh_btn(75.0, "cost-threshold-75", cx))
+                                    .child(thresh_btn(80.0, "cost-threshold-80", cx))
+                                    .child(thresh_btn(90.0, "cost-threshold-90", cx)),
                             ),
                     )
                     .child(
                         h_flex()
-                            .gap(px(6.))
                             .items_center()
+                            .justify_between()
+                            .gap(px(10.))
                             .child(
-                                div().w(px(104.)).child(
-                                    Input::new(&self.monthly_budget_input)
-                                        .id("cost-monthly-budget-input")
-                                        .small()
-                                        .aria_label("Monthly budget in USD"),
-                                ),
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Confirm sends over monthly budget"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Ask for confirmation before sending once monthly spend reaches 100%.",
+                                            ),
+                                    ),
                             )
                             .child(
-                                Button::new("cost-monthly-budget-save")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Save budget")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let raw = this.monthly_budget_input.read(cx).value();
-                                        if let Ok(parsed) = raw.trim().parse::<f64>()
-                                            && parsed.is_finite()
-                                            && parsed >= 0.0
-                                        {
-                                            this.state.monthly_budget_usd = parsed;
-                                            this.persist_preferences();
-                                            this.state.push_notification(
-                                                NotificationLevel::Success,
-                                                "Budget updated",
-                                                format!("Monthly budget set to {}", format_usd(parsed)),
-                                            );
-                                            cx.notify();
+                                Switch::new("cost-confirm-over-budget-switch")
+                                    .small()
+                                    .checked(confirm_over)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.state.confirm_over_budget_send = *checked;
+                                        if !*checked {
+                                            this.state.pending_over_budget_confirm = false;
+                                            this.state.pending_arena_over_budget_confirm = false;
                                         }
+                                        this.emit_command(AppCommand::UpdateMonthlyBudget {
+                                            monthly_budget_usd: this.state.monthly_budget_usd,
+                                            warning_pct: Some(this.state.budget_warning_pct),
+                                            confirm_over_budget: Some(*checked),
+                                        });
+                                        cx.notify();
                                     })),
                             ),
-                    ),
-            )
+                    )
+            })
             .child(table)
     }
 
@@ -3177,7 +3280,6 @@ impl ShaleRootView {
         let compact = self.state.compact_density;
         let send_mode = self.state.send_mode;
         let show_timestamps = self.state.show_timestamps;
-        let auto_title = self.state.auto_title_conversations;
         let active_font_px = self.state.ui_font_size_px().round() as u32;
         let update_status = self.state.update_check_status.clone();
 
@@ -3498,15 +3600,42 @@ impl ShaleRootView {
                                             ),
                                     ),
                             )
-                            .child(
-                                Switch::new("general-auto-title")
-                                    .small()
-                                    .checked(auto_title)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.state.auto_title_conversations = *checked;
+                            .child({
+                                let mode = self.state.auto_title_mode;
+                                let mode_btn = |target: shale_core::AutoTitleMode,
+                                                id: &'static str,
+                                                cx: &mut Context<Self>| {
+                                    let active = mode == target;
+                                    let btn = Button::new(id).xsmall().label(target.label());
+                                    let btn = if active { btn.primary() } else { btn.outline() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.auto_title_mode = target;
+                                        this.state.auto_title_conversations =
+                                            target != shale_core::AutoTitleMode::Off;
+                                        this.persist_preferences();
                                         cx.notify();
-                                    })),
-                            ),
+                                    }))
+                                };
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(mode_btn(
+                                        shale_core::AutoTitleMode::Off,
+                                        "general-auto-title-off",
+                                        cx,
+                                    ))
+                                    .child(mode_btn(
+                                        shale_core::AutoTitleMode::ActiveModel,
+                                        "general-auto-title-active",
+                                        cx,
+                                    ))
+                                    .child(mode_btn(
+                                        shale_core::AutoTitleMode::FastModel,
+                                        "general-auto-title-fast",
+                                        cx,
+                                    ))
+                            }),
                     ),
             )
             .child({

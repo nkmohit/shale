@@ -310,6 +310,61 @@ pub fn estimate_context_usage(path: &[&Message], context_window: u32) -> Context
     }
 }
 
+/// Estimates the exact next-turn [`ContextBudget`] for a prompt consisting of an
+/// optional system prompt, the active conversation message `path`, the current
+/// `draft_text`, and any staged `draft_attachments`.
+///
+/// Unlike summing cumulative historical `usage.input_tokens` across turns, this
+/// counts each message on the active path once and never double-counts prior
+/// prompt history.
+#[must_use]
+pub fn estimate_next_turn_budget(
+    system_prompt: Option<&str>,
+    path: &[&Message],
+    draft_text: &str,
+    draft_attachments: &[Attachment],
+    context_window: u32,
+) -> ContextBudget {
+    let window_budget = crate::context_budget::calculate_context_budget(
+        system_prompt,
+        path,
+        draft_text,
+        draft_attachments,
+        context_window as usize,
+    );
+    let utilization_ratio = if context_window == 0 {
+        0.0
+    } else {
+        window_budget.used_tokens as f64 / f64::from(context_window)
+    };
+    ContextBudget {
+        used_tokens: window_budget.used_tokens,
+        remaining_tokens: window_budget.remaining_tokens,
+        context_window,
+        utilization_ratio,
+    }
+}
+
+/// Estimates the USD cost for a single upcoming turn given the provider, model ID,
+/// estimated input token count, and expected/maximum output token count.
+///
+/// Returns `Some(0.0)` for local providers (Ollama, LM Studio) and `None` when
+/// pricing is unknown for a custom remote model.
+#[must_use]
+pub fn estimate_turn_cost_usd(
+    provider: crate::provider::ProviderKind,
+    model_id: &str,
+    estimated_input_tokens: usize,
+    max_output_tokens: u32,
+) -> Option<f64> {
+    let usage = crate::provider::TokenUsage {
+        input_tokens: u64::try_from(estimated_input_tokens).unwrap_or(u64::MAX),
+        output_tokens: u64::from(max_output_tokens),
+        ..crate::provider::TokenUsage::default()
+    };
+    crate::provider::estimate_cost_for_model(provider, model_id, &usage)
+}
+
 /// Iterative (stack-safe) token estimator for arbitrary JSON values.
 fn estimate_json_tokens(root: &Value) -> usize {
     let mut stack = vec![root];

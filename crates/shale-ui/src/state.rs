@@ -14,16 +14,19 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
+    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
+    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    estimate_attachment_tokens, estimate_cost_for_model, extract_tree_artifacts,
+    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts,
 };
 
 pub use shale_core::SendMode;
@@ -726,6 +729,7 @@ struct ActivePathCache {
     first_pending_tool_call: Option<(MessageId, ToolCallId)>,
     active_usage: TokenUsage,
     active_cost_usd: f64,
+    history_tokens: usize,
     rebuild_count: u64,
 }
 
@@ -753,6 +757,7 @@ impl ActivePathCache {
         self.first_pending_tool_call = None;
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
+        self.history_tokens = 0;
 
         match tree {
             None => {
@@ -774,6 +779,9 @@ impl ActivePathCache {
                 self.row_index_by_id.reserve(path.len());
 
                 for (ix, msg) in path.into_iter().enumerate() {
+                    self.history_tokens = self
+                        .history_tokens
+                        .saturating_add(estimate_message_tokens(msg));
                     let (sibling_index, sibling_count, siblings) = t.sibling_slice(msg.id);
                     let prev_sibling_id = sibling_index
                         .checked_sub(1)
@@ -1388,6 +1396,7 @@ pub struct ShaleUiState {
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
+    pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
@@ -1451,6 +1460,13 @@ pub struct ShaleUiState {
     pub monthly_cost_summary: CostSummary,
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
+    pub budget_warning_pct: f64,
+    pub confirm_over_budget_send: bool,
+    pub context_budget_popover_open: bool,
+    pub pending_over_budget_confirm: bool,
+    pub pending_arena_over_budget_confirm: bool,
+    pub compaction_in_progress: bool,
+    pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
     pub token_rate_samples: Vec<f32>,
     pub notifications: Vec<ToastMessage>,
@@ -1529,6 +1545,7 @@ impl Default for ShaleUiState {
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
+            auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
             update_check_status: None,
             update_check_result: None,
@@ -1591,6 +1608,13 @@ impl Default for ShaleUiState {
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
+            budget_warning_pct: 80.0,
+            confirm_over_budget_send: false,
+            context_budget_popover_open: false,
+            pending_over_budget_confirm: false,
+            pending_arena_over_budget_confirm: false,
+            compaction_in_progress: false,
+            compacting_conversation_id: None,
             perf: PerfMetrics::default(),
             token_rate_samples: Vec::new(),
             notifications: Vec::new(),
@@ -1848,6 +1872,27 @@ impl ShaleUiState {
         self.ensure_active_path_cache();
         let cache = self.active_path_cache.borrow();
         (cache.active_usage, cache.active_cost_usd)
+    }
+
+    /// Returns the cached estimated history tokens along the active branch in `O(1)` time.
+    #[must_use]
+    pub fn active_history_tokens(&self) -> usize {
+        self.ensure_active_path_cache();
+        self.active_path_cache.borrow().history_tokens
+    }
+
+    /// Marks `conversation_id` as actively compacting and updates [`Self::compaction_in_progress`].
+    pub fn begin_compaction(&mut self, conversation_id: ConversationId) {
+        self.compacting_conversation_id = Some(conversation_id);
+        self.sync_compaction_in_progress();
+    }
+
+    /// Synchronizes [`Self::compaction_in_progress`] with whether the currently viewed
+    /// conversation is the one undergoing compaction.
+    pub fn sync_compaction_in_progress(&mut self) {
+        let active_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.compaction_in_progress = self.compacting_conversation_id.is_some()
+            && active_id == self.compacting_conversation_id;
     }
 
     /// Returns how many times the active-path cache has been rebuilt.
@@ -2345,6 +2390,7 @@ impl ShaleUiState {
                 if self.pending_send.is_some() {
                     effect.flush_pending_send = Some(loaded_id);
                 }
+                self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);
             }
             CoreEvent::ConversationUpdated { conversation } => {
@@ -2397,6 +2443,9 @@ impl ShaleUiState {
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
+                if self.compacting_conversation_id == Some(conversation_id) {
+                    self.compacting_conversation_id = None;
+                }
                 if self
                     .active_tree
                     .as_ref()
@@ -2407,6 +2456,7 @@ impl ShaleUiState {
                     self.artifact_pane.reset_for_conversation_change();
                     effect.reset_scroller = Some(0);
                 }
+                self.sync_compaction_in_progress();
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -2445,10 +2495,12 @@ impl ShaleUiState {
                 self.push_token_rate_sample(sample);
 
                 let mut matched_active = false;
+                let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
+                        let before = estimate_message_tokens(msg);
                         msg.content.push_str(&text_delta);
                         if let Some(r_delta) = reasoning_delta {
                             msg.reasoning
@@ -2456,10 +2508,19 @@ impl ShaleUiState {
                                 .push_str(&r_delta);
                         }
                         msg.status = MessageStatus::Streaming;
+                        let after = estimate_message_tokens(msg);
+                        token_delta = Some((before, after));
                     }
                     matched_active = true;
                 }
                 if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    if let Some((before, after)) = token_delta {
+                        let cache = self.active_path_cache.get_mut();
+                        cache.history_tokens = cache
+                            .history_tokens
+                            .saturating_sub(before)
+                            .saturating_add(after);
+                    }
                     effect.remeasure_row = Some(ix);
                 }
             }
@@ -2477,13 +2538,17 @@ impl ShaleUiState {
                     self.push_token_rate_sample(lat.tokens_per_sec as f32);
                 }
                 let mut matched_active = false;
+                let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
+                        let before = estimate_message_tokens(msg);
                         msg.usage = usage;
                         msg.latency = latency;
                         msg.status = status;
+                        let after = estimate_message_tokens(msg);
+                        token_delta = Some((before, after));
                     }
                     matched_active = true;
                 }
@@ -2496,6 +2561,13 @@ impl ShaleUiState {
                     }
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
+                        if let Some((before, after)) = token_delta {
+                            let cache = self.active_path_cache.get_mut();
+                            cache.history_tokens = cache
+                                .history_tokens
+                                .saturating_sub(before)
+                                .saturating_add(after);
+                        }
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -2506,17 +2578,28 @@ impl ShaleUiState {
                 error,
             } => {
                 let mut matched_active = false;
+                let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
+                        let before = estimate_message_tokens(msg);
                         msg.status = MessageStatus::Error(error.clone());
+                        let after = estimate_message_tokens(msg);
+                        token_delta = Some((before, after));
                     }
                     matched_active = true;
                 }
                 if matched_active {
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
+                        if let Some((before, after)) = token_delta {
+                            let cache = self.active_path_cache.get_mut();
+                            cache.history_tokens = cache
+                                .history_tokens
+                                .saturating_sub(before)
+                                .saturating_add(after);
+                        }
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -2774,6 +2857,10 @@ impl ShaleUiState {
                 self.reduced_motion = preferences.reduced_motion;
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
+                self.budget_warning_pct = preferences.budget_warning_pct;
+                self.confirm_over_budget_send = preferences.confirm_over_budget_send;
+                self.auto_title_mode = preferences.auto_title_mode;
+                self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
@@ -2960,6 +3047,42 @@ impl ShaleUiState {
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
                 self.secret_store_volatile = volatile;
+            }
+            CoreEvent::BudgetThresholdCrossed {
+                scope: _,
+                threshold_pct: _,
+                current_spend_usd: _,
+                budget_usd: _,
+            } => {
+                // Engine already emits a corresponding Notification toast; UI
+                // spend meter derives live status directly from monthly_cost_summary.
+            }
+            CoreEvent::BranchCompacted {
+                conversation_id, ..
+            } => {
+                if self.compacting_conversation_id.is_none()
+                    || self.compacting_conversation_id == Some(conversation_id)
+                {
+                    self.compacting_conversation_id = None;
+                }
+                self.sync_compaction_in_progress();
+                if self
+                    .active_tree
+                    .as_ref()
+                    .is_some_and(|t| t.conversation().id == conversation_id)
+                {
+                    self.context_budget_popover_open = false;
+                }
+            }
+            CoreEvent::BranchCompactionFailed {
+                conversation_id, ..
+            } => {
+                if self.compacting_conversation_id.is_none()
+                    || self.compacting_conversation_id == Some(conversation_id)
+                {
+                    self.compacting_conversation_id = None;
+                }
+                self.sync_compaction_in_progress();
             }
             CoreEvent::Notification {
                 level,
@@ -3587,6 +3710,9 @@ impl ShaleUiState {
             reduced_motion: self.reduced_motion,
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
+            budget_warning_pct: self.budget_warning_pct,
+            confirm_over_budget_send: self.confirm_over_budget_send,
+            auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
@@ -3599,6 +3725,77 @@ impl ShaleUiState {
         };
         prefs.sanitize();
         prefs
+    }
+
+    /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
+    /// system prompt (`model_params.system_prompt` with fallback to the active preset),
+    /// the `O(1)` cached active conversation path token sum, staged draft attachments,
+    /// and current composer `draft_text`.
+    #[must_use]
+    pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
+        let system_prompt = self
+            .model_params
+            .system_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.active_preset()
+                    .map(|p| p.system_prompt.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let ctx_window = self
+            .active_model_info()
+            .map_or(200_000usize, |m| m.context_window as usize);
+        let history_tokens = self.active_history_tokens();
+
+        calculate_context_budget_from_history_tokens(
+            system_prompt,
+            history_tokens,
+            draft_text,
+            &self.composer_attachments,
+            ctx_window,
+        )
+    }
+
+    /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
+    /// active model's configured `max_tokens` (falling back to 1024 output tokens).
+    #[must_use]
+    pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
+        let max_out = self.model_params.max_tokens.unwrap_or(1024);
+        estimate_turn_cost_usd(
+            self.active_provider,
+            &self.active_model_id,
+            estimated_input_tokens,
+            max_out,
+        )
+    }
+
+    /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
+    /// and `budget_warning_pct`.
+    #[must_use]
+    pub fn monthly_spend_status(&self) -> SpendStatus {
+        if self.monthly_budget_usd <= 0.0 || !self.monthly_budget_usd.is_finite() {
+            return SpendStatus::Ok;
+        }
+        let warning_ratio = (self.budget_warning_pct / 100.0).clamp(0.01, 1.0);
+        let guardrail = SpendGuardrail::from_budget_ratio(self.monthly_budget_usd, warning_ratio);
+        guardrail
+            .evaluate(
+                SpendScope::Monthly,
+                self.monthly_cost_summary().total_cost_usd,
+                0.0,
+            )
+            .status
+    }
+
+    /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
+    #[must_use]
+    pub const fn budget_status_label(status: BudgetStatus) -> &'static str {
+        match status {
+            BudgetStatus::Healthy => "healthy",
+            BudgetStatus::Warning => "warning",
+            BudgetStatus::Critical => "critical",
+        }
     }
 
     /// Returns `true` when `cfg` is ready for requests (local or has an API key configured).
@@ -8342,5 +8539,152 @@ mod tests {
         assert_eq!((state.ui_font_scale * 100.0).round() as u32, 85);
         state.step_ui_font_scale(-0.05);
         assert_eq!((state.ui_font_scale * 100.0).round() as u32, 85);
+    }
+
+    #[test]
+    fn compaction_in_progress_clears_on_failure_delete_and_switch_without_view_hijack() {
+        let mut state = ShaleUiState::default();
+        let conv_a = Conversation::new("Thread A");
+        let conv_a_id = conv_a.id;
+        let tree_a = ConversationTree::from_messages(
+            conv_a.clone(),
+            vec![Message::user(conv_a_id, None, "Hello A")],
+        )
+        .expect("tree A");
+        let conv_b = Conversation::new("Thread B");
+        let conv_b_id = conv_b.id;
+        let tree_b = ConversationTree::from_messages(
+            conv_b,
+            vec![Message::user(conv_b_id, None, "Hello B")],
+        )
+        .expect("tree B");
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        state.begin_compaction(conv_a_id);
+        assert!(state.compaction_in_progress);
+
+        // Failure event always clears compaction_in_progress.
+        state.apply_core_event(CoreEvent::BranchCompactionFailed {
+            conversation_id: conv_a_id,
+            reason: "store error".into(),
+        });
+        assert!(!state.compaction_in_progress);
+        assert_eq!(state.compacting_conversation_id, None);
+
+        // Switching to Thread B while Thread A is compacting unlocks Thread B, and
+        // incremental compaction events for Thread A do not hijack Thread B's view.
+        state.begin_compaction(conv_a_id);
+        assert!(state.compaction_in_progress);
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert!(!state.compaction_in_progress);
+        assert_eq!(state.compacting_conversation_id, Some(conv_a_id));
+
+        let summary_a = Message::system(conv_a_id, None, "Summary of A");
+        let summary_a_id = summary_a.id;
+        state.apply_core_event(CoreEvent::MessageAdded {
+            conversation_id: conv_a_id,
+            message: Box::new(summary_a),
+        });
+        state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: conv_a,
+        });
+        state.apply_core_event(CoreEvent::BranchCompacted {
+            conversation_id: conv_a_id,
+            summary_message_id: summary_a_id,
+            compacted_count: 1,
+            tokens_before: 100,
+            tokens_after: 20,
+        });
+        assert_eq!(
+            state.active_tree.as_ref().map(|t| t.conversation().id),
+            Some(conv_b_id),
+            "compacting background Thread A must not hijack active Thread B"
+        );
+        assert!(!state.compaction_in_progress);
+        assert_eq!(state.compacting_conversation_id, None);
+
+        // Deleting a compacting conversation clears compaction_in_progress.
+        state.begin_compaction(conv_b_id);
+        assert!(state.compaction_in_progress);
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_b_id,
+        });
+        assert!(!state.compaction_in_progress);
+        assert_eq!(state.compacting_conversation_id, None);
+    }
+
+    #[test]
+    fn next_turn_context_budget_uses_cached_history_tokens_and_prefers_model_params_system_prompt()
+    {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Budget Cache Thread");
+        let conv_id = conv.id;
+        let u1 = Message::user(conv_id, None, "Explain Rust async cancellation in detail.");
+        let a1 = Message::assistant(
+            conv_id,
+            Some(u1.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "",
+            MessageStatus::Streaming,
+        );
+        let a1_id = a1.id;
+        let tree = ConversationTree::from_messages(conv, vec![u1, a1]).expect("tree");
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        let rebuilds_before = state.active_path_cache_rebuilds();
+
+        let b1 = state.next_turn_context_budget("short draft");
+        let b2 = state.next_turn_context_budget("much longer follow-up draft prompt text here");
+        assert_eq!(
+            state.active_path_cache_rebuilds(),
+            rebuilds_before,
+            "next_turn_context_budget must read cached history_tokens without rebuilding ActivePathCache"
+        );
+        assert_eq!(b1.breakdown.history_tokens, b2.breakdown.history_tokens);
+        assert!(b2.breakdown.draft_tokens > b1.breakdown.draft_tokens);
+
+        // StreamDelta updates cached history_tokens incrementally without rebuilding ActivePathCache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: a1_id,
+            text_delta: "Cancellation drops the Future cleanly at the next await point.".into(),
+            reasoning_delta: Some("Let me think carefully about Rust futures.".into()),
+        });
+        let during_stream = state.next_turn_context_budget("");
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds_before);
+        assert!(during_stream.breakdown.history_tokens > b1.breakdown.history_tokens);
+
+        // StreamFinished excludes completed reasoning from next-turn history_tokens.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: a1_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        let after_stream = state.next_turn_context_budget("");
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds_before);
+        assert!(after_stream.breakdown.history_tokens < during_stream.breakdown.history_tokens);
+
+        // model_params.system_prompt takes precedence over active_preset().system_prompt.
+        state.active_preset_id = state.presets.first().map(|p| p.id);
+        state.model_params.system_prompt = Some(
+            "Custom per-thread system prompt that is significantly longer than a default preset."
+                .repeat(10),
+        );
+        let with_custom = state.next_turn_context_budget("");
+        state.model_params.system_prompt = None;
+        let with_preset = state.next_turn_context_budget("");
+        assert!(
+            with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
+            "model_params.system_prompt must be reflected in next_turn_context_budget"
+        );
     }
 }

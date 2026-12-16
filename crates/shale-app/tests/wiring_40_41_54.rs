@@ -821,6 +821,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
                 temperature: Some(0.3),
                 ..ModelParams::default()
             },
+            ..AppPreferences::default()
         };
         handle
             .send(AppCommand::SavePreferences {

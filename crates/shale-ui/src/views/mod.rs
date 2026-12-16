@@ -41,14 +41,14 @@ use shale_core::{
 };
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext,
-    CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch, NewChat, NewWindow,
-    NextArtifactVersion, NextDiffHunk, OpenCommandPalette, OpenGlobalSearch, OpenSettings,
-    PasteRaw, PrevArtifactVersion, PrevDiffHunk, SelectPreset1, SelectPreset2, SelectPreset3,
-    SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9,
-    SendPrompt, StopGeneration, ToggleArenaMode, ToggleArtifactPane, ToggleInspector,
-    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn,
-    ZoomOut, ZoomReset,
+    ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
+    CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
+    NewChat, NewWindow, NextArtifactVersion, NextDiffHunk, OpenCommandPalette, OpenGlobalSearch,
+    OpenSettings, PasteRaw, PrevArtifactVersion, PrevDiffHunk, RegenerateConversationTitle,
+    SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6,
+    SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode,
+    ToggleArtifactPane, ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
@@ -4143,15 +4143,40 @@ impl ShaleRootView {
     }
 
     pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer_inner(false, window, cx);
+    }
+
+    pub(crate) fn confirm_over_budget_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.pending_over_budget_confirm = false;
+        self.submit_composer_inner(true, window, cx);
+    }
+
+    fn submit_composer_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let content = self.composer_input.read(cx).value().trim().to_owned();
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        if !bypass_budget_confirm
+            && self.state.confirm_over_budget_send
+            && !self.state.active_provider.is_local()
+            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
+        {
+            self.state.pending_over_budget_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_over_budget_confirm = false;
         self.state.slash_menu_open = false;
         self.state.mention_menu_open = false;
         self.state.mention_trigger = None;
         self.state.mention_selected = 0;
         self.state.preview_attachment_id = None;
+        self.state.context_budget_popover_open = false;
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -4204,8 +4229,8 @@ impl ShaleRootView {
                 use_knowledge,
             });
         } else {
-            let title = if self.state.auto_title_conversations {
-                Some(content.chars().take(48).collect::<String>())
+            let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
+                Some(shale_core::generate_auto_title(&content))
             } else {
                 None
             };
@@ -4227,18 +4252,107 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    pub(crate) fn toggle_context_budget_popover(&mut self, cx: &mut Context<Self>) {
+        self.state.context_budget_popover_open = !self.state.context_budget_popover_open;
+        if self.state.context_budget_popover_open {
+            self.state.slash_menu_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn compact_active_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &self.state.active_tree else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Compact",
+                "Open a conversation with messages before compacting.",
+            );
+            cx.notify();
+            return;
+        };
+        let Some(pivot_message_id) = tree.conversation().active_leaf else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Compact",
+                "The active branch has no messages to summarize.",
+            );
+            cx.notify();
+            return;
+        };
+        let conversation_id = tree.conversation().id;
+        self.state.begin_compaction(conversation_id);
+        self.state.context_budget_popover_open = false;
+        self.emit_command(AppCommand::CompactBranch {
+            conversation_id,
+            pivot_message_id: Some(pivot_message_id),
+            provider_id: self.state.active_provider_id,
+            provider: self.state.active_provider,
+            model_id: self.state.active_model_id.clone(),
+            params: self.state.model_params.clone(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn regenerate_active_title(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &self.state.active_tree else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Title",
+                "Open a conversation before regenerating its title.",
+            );
+            cx.notify();
+            return;
+        };
+        let conversation_id = tree.conversation().id;
+        self.emit_command(AppCommand::RegenerateTitle {
+            conversation_id,
+            provider_id: self.state.active_provider_id,
+            provider: self.state.active_provider,
+            model_id: self.state.active_model_id.clone(),
+        });
+        cx.notify();
+    }
+
     pub(crate) fn submit_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_arena_inner(false, window, cx);
+    }
+
+    pub(crate) fn confirm_over_budget_arena_send(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_arena_over_budget_confirm = false;
+        self.submit_arena_inner(true, window, cx);
+    }
+
+    fn submit_arena_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prompt = self.arena_composer_input.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
             return;
         }
-        self.arena_composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-
         let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
         }
+        let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
+        if !bypass_budget_confirm
+            && self.state.confirm_over_budget_send
+            && has_remote_target
+            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
+        {
+            self.state.pending_arena_over_budget_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_arena_over_budget_confirm = false;
+        self.arena_composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.state.arena_slots = targets.clone();
 
         self.emit_command(AppCommand::RunArena { prompt, targets });
@@ -4722,6 +4836,15 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
                 this.paste_raw_into_composer(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleContextBudget, _, cx| {
+                this.toggle_context_budget_popover(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompactActiveBranch, _, cx| {
+                this.compact_active_branch(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RegenerateConversationTitle, _, cx| {
+                this.regenerate_active_title(cx);
+            }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
@@ -4747,6 +4870,9 @@ impl Render for ShaleRootView {
                     || this.state.slash_menu_open
                     || this.state.mention_menu_open
                     || this.state.preview_attachment_id.is_some()
+                    || this.state.context_budget_popover_open
+                    || this.state.pending_over_budget_confirm
+                    || this.state.pending_arena_over_budget_confirm
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -4761,6 +4887,9 @@ impl Render for ShaleRootView {
                 this.state.mention_trigger = None;
                 this.state.mention_selected = 0;
                 this.state.preview_attachment_id = None;
+                this.state.context_budget_popover_open = false;
+                this.state.pending_over_budget_confirm = false;
+                this.state.pending_arena_over_budget_confirm = false;
                 let was_creating_folder = this.state.creating_folder;
                 this.state.creating_folder = false;
                 if was_creating_folder {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
+use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
 };
@@ -94,6 +95,31 @@ impl Default for GlobalHotkeyStatus {
     }
 }
 
+/// Smart auto-titling strategy for new conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoTitleMode {
+    /// Never overwrite default titles automatically.
+    Off,
+    /// Immediate deterministic heuristic title + non-blocking refinement via active model.
+    #[default]
+    ActiveModel,
+    /// Immediate deterministic heuristic title + fast/cheap utility model refinement.
+    FastModel,
+}
+
+impl AutoTitleMode {
+    /// Human-readable display label for settings pickers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::ActiveModel => "Active model",
+            Self::FastModel => "Fast utility model",
+        }
+    }
+}
+
 /// Optional configuration for semantic neural embeddings via an Ollama or
 /// OpenAI-compatible `/v1/embeddings` endpoint.
 ///
@@ -156,6 +182,12 @@ pub struct AppPreferences {
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
     pub monthly_budget_usd: f64,
+    /// Monthly spend warning threshold percentage (`1.0..=100.0`, default `80.0`).
+    pub budget_warning_pct: f64,
+    /// When `true`, ask for explicit confirmation before sending when monthly spend >= 100% of budget.
+    pub confirm_over_budget_send: bool,
+    /// Smart conversation auto-titling mode.
+    pub auto_title_mode: AutoTitleMode,
     pub knowledge_rag_enabled: bool,
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
@@ -191,6 +223,9 @@ impl Default for AppPreferences {
             reduced_motion: false,
             always_visible_focus_rings: false,
             monthly_budget_usd: 25.0,
+            budget_warning_pct: 80.0,
+            confirm_over_budget_send: false,
+            auto_title_mode: AutoTitleMode::ActiveModel,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
@@ -234,6 +269,12 @@ impl AppPreferences {
 
         if !self.monthly_budget_usd.is_finite() || self.monthly_budget_usd < 0.0 {
             self.monthly_budget_usd = 0.0;
+        }
+
+        if !self.budget_warning_pct.is_finite() {
+            self.budget_warning_pct = 80.0;
+        } else {
+            self.budget_warning_pct = self.budget_warning_pct.clamp(1.0, 100.0);
         }
 
         if self.active_theme_name.trim().is_empty() {
@@ -649,6 +690,29 @@ pub enum AppCommand {
     RefreshGlobalHotkeyStatus,
     /// Re-emits current conversations, folders, preferences, and presets to hydrate a newly opened window.
     SyncWindowState,
+    /// Non-destructively summarizes and compacts the active conversation branch into
+    /// a clean continuation branch (preserving 100% of original messages in SQLite).
+    CompactBranch {
+        conversation_id: ConversationId,
+        pivot_message_id: Option<MessageId>,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        params: ModelParams,
+    },
+    /// Regenerates a concise semantic title for a conversation from its first turns.
+    RegenerateTitle {
+        conversation_id: ConversationId,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+    },
+    /// Updates the monthly spend guardrail budget and optional warning/confirmation rules.
+    UpdateMonthlyBudget {
+        monthly_budget_usd: f64,
+        warning_pct: Option<f64>,
+        confirm_over_budget: Option<bool>,
+    },
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -854,6 +918,26 @@ pub enum CoreEvent {
         volatile: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Monthly or session spend crossed a configured guardrail threshold (`80%`, `100%`).
+    BudgetThresholdCrossed {
+        scope: SpendScope,
+        threshold_pct: u8,
+        current_spend_usd: f64,
+        budget_usd: f64,
+    },
+    /// A conversation branch was non-destructively compacted into a summary branch.
+    BranchCompacted {
+        conversation_id: ConversationId,
+        summary_message_id: MessageId,
+        compacted_count: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+    },
+    /// Branch compaction failed, was cancelled, or had nothing to compact.
+    BranchCompactionFailed {
+        conversation_id: ConversationId,
+        reason: String,
     },
     /// User-facing status toast notification.
     Notification {

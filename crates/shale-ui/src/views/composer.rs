@@ -4,6 +4,7 @@
 //! gpui.rs counter's inverted button. Shortcut text lives in tooltips.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -16,10 +17,13 @@ use shale_core::{
     AppCommand, AttachmentKind, MentionCategory, decode_base64_utf8, estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, filtered_slash_commands, short_preset_label};
+use crate::state::{
+    MentionEntry, SendMode, ShaleUiState, filtered_slash_commands, short_preset_label,
+};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip,
-    platform_shortcut, popover_shadow, provider_dot, tabular_mono_features, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
+    format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
+    text_tooltip,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -63,6 +67,20 @@ pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
     }
 }
 
+fn format_compact_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        if tokens.is_multiple_of(1_000) || tokens >= 10_000 {
+            format!("{}k", tokens / 1_000)
+        } else {
+            format!("{:.1}k", tokens as f64 / 1_000.0)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
 impl ShaleRootView {
     pub(crate) fn render_composer(
         &self,
@@ -74,6 +92,16 @@ impl ShaleRootView {
         let text_value = self.composer_input.read(cx).value();
         let has_text = !text_value.trim().is_empty();
         let tok_est = self.state.composer_token_estimate(&text_value);
+        let next_budget = self.state.next_turn_context_budget(text_value.as_ref());
+        let next_turn_cost = self
+            .state
+            .estimated_next_turn_cost_usd(next_budget.used_tokens);
+        let has_branch_messages = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|t| t.conversation().active_leaf)
+            .is_some();
         let is_streaming = self.state.is_streaming();
         let is_focused = self
             .composer_input
@@ -576,6 +604,61 @@ impl ShaleRootView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_edit_and_branch(window, cx);
                             })),
+                    ),
+            );
+        }
+
+        if self.state.pending_over_budget_confirm {
+            let spend = self.state.monthly_cost_summary().total_cost_usd;
+            let limit = self.state.monthly_budget_usd;
+            card = card.child(
+                h_flex()
+                    .id("composer-over-budget-banner")
+                    .test_support()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(p.danger.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.danger.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.danger)
+                            .truncate()
+                            .child(format!(
+                                "Monthly spend ({}) reached your {} budget. Send anyway?",
+                                format_usd(spend),
+                                format_usd(limit),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("composer-over-budget-confirm")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Send anyway")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_over_budget_send(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-over-budget-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.pending_over_budget_confirm = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }
@@ -1238,12 +1321,182 @@ impl ShaleRootView {
                                 )
                             }),
                     )
-                    .child(
-                        // Right controls: token estimate + Send/Stop button
+                    .child({
+                        let gauge_focus =
+                            keyed_focus_handle("focus-composer-context-gauge", window, cx);
+                        let compact_chip_focus =
+                            keyed_focus_handle("focus-composer-compact-chip", window, cx);
+                        let gauge_color = match next_budget.status {
+                            shale_core::BudgetStatus::Healthy => p.primary,
+                            shale_core::BudgetStatus::Warning => p.warning,
+                            shale_core::BudgetStatus::Critical => p.danger,
+                        };
+                        let gauge_pct_display = next_budget.utilization_pct.round() as u64;
+                        let gauge_ratio =
+                            (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32;
+                        let gauge_text = if ultra_compact_toolbar {
+                            format!("{gauge_pct_display}%")
+                        } else {
+                            format!(
+                                "{gauge_pct_display}% · {}/{}",
+                                format_compact_tokens(next_budget.used_tokens),
+                                format_compact_tokens(next_budget.limit_tokens),
+                            )
+                        };
+                        let cost_suffix = match next_turn_cost {
+                            Some(usd) if usd <= 0.0 => " · Local ($0.00)".to_owned(),
+                            Some(usd) => format!(" · ~{}", format_usd(usd)),
+                            None => String::new(),
+                        };
+                        let gauge_tooltip = format!(
+                            "System {} + History {} + Attachments {} + Draft {} = {} / {}{}",
+                            format_number(next_budget.breakdown.system_tokens as u64),
+                            format_number(next_budget.breakdown.history_tokens as u64),
+                            format_number(next_budget.breakdown.attachment_tokens as u64),
+                            format_number(next_budget.breakdown.draft_tokens as u64),
+                            format_compact_tokens(next_budget.used_tokens),
+                            format_compact_tokens(next_budget.limit_tokens),
+                            cost_suffix,
+                        );
+                        let gauge_aria = format!(
+                            "Context window {}% ({} / {} tokens, {})",
+                            gauge_pct_display,
+                            format_number(next_budget.used_tokens as u64),
+                            format_number(next_budget.limit_tokens as u64),
+                            ShaleUiState::budget_status_label(next_budget.status),
+                        );
+                        let show_compact_chip =
+                            next_budget.should_suggest_compaction() && has_branch_messages;
+                        let compacting = self.state.compaction_in_progress;
+
+                        // Right controls: optional compact chip + live context gauge + draft estimate + Send/Stop
                         h_flex()
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
+                            .when(show_compact_chip, |this| {
+                                this.child(
+                                    div()
+                                        .id("composer-compact-branch-chip")
+                                        .test_support()
+                                        .aria_label("Compact branch")
+                                        .track_focus(&compact_chip_focus)
+                                        .tab_index(0)
+                                        .tab_stop(true)
+                                        .cursor_pointer()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .rounded_md()
+                                        .bg(gauge_color.opacity(0.14))
+                                        .border_1()
+                                        .border_color(gauge_color.opacity(0.42))
+                                        .hover(|s| s.bg(gauge_color.opacity(0.22)))
+                                        .focus_visible(|s| {
+                                            s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                        })
+                                        .tooltip(text_tooltip(format!(
+                                            "Summarize & compact active branch ({})",
+                                            platform_shortcut("⌘⇧M", "Ctrl+Shift+M")
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state.compaction_in_progress {
+                                                this.compact_active_branch(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(gauge_color)
+                                                .whitespace_nowrap()
+                                                .child(if compacting {
+                                                    "Compacting…"
+                                                } else {
+                                                    "Compact branch"
+                                                }),
+                                        ),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .id("composer-context-gauge")
+                                    .test_support()
+                                    .aria_label(gauge_aria)
+                                    .track_focus(&gauge_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .h(px(24.))
+                                    .max_w(px(96.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded_md()
+                                    .bg(if self.state.context_budget_popover_open {
+                                        p.elevated
+                                    } else {
+                                        p.elevated.opacity(0.55)
+                                    })
+                                    .border_1()
+                                    .border_color(
+                                        if self.state.context_budget_popover_open
+                                            || next_budget.status
+                                                != shale_core::BudgetStatus::Healthy
+                                        {
+                                            gauge_color.opacity(0.55)
+                                        } else {
+                                            p.border_subtle
+                                        },
+                                    )
+                                    .hover(|s| s.bg(p.sidebar_hover))
+                                    .focus_visible(|s| {
+                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                    })
+                                    .tooltip(text_tooltip(gauge_tooltip))
+                                    .justify_center()
+                                    .gap(px(2.))
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_context_budget_popover(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
+                                            .text_color(
+                                                if next_budget.status
+                                                    == shale_core::BudgetStatus::Healthy
+                                                {
+                                                    p.muted_foreground
+                                                } else {
+                                                    gauge_color
+                                                },
+                                            )
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .child(gauge_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(3.))
+                                            .rounded_full()
+                                            .bg(p.border_subtle)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(gauge_ratio))
+                                                    .bg(gauge_color),
+                                            ),
+                                    ),
+                            )
                             .when(tok_est > 0, |this| {
                                 let label = format!("~{} tok", format_number(tok_est as u64));
                                 this.child(
@@ -1333,9 +1586,118 @@ impl ShaleRootView {
                                         },
                                     ))
                                     .into_any_element()
-                            }),
-                    ),
+                            })
+                    }),
             );
+
+        // Floating Context Budget Breakdown popover
+        let context_popover = self.state.context_budget_popover_open.then(|| {
+            let b = next_budget.breakdown;
+            let row = |label: &'static str, value: String| {
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(mono.clone())
+                            .font_features(tabular_mono_features())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .whitespace_nowrap()
+                            .child(value),
+                    )
+            };
+            let cost_str = match next_turn_cost {
+                Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
+                Some(usd) => format!("~{}", format_usd(usd)),
+                None => "Unknown".to_owned(),
+            };
+            v_flex()
+                .id("context-budget-popover")
+                .test_support()
+                .aria_label("Context budget breakdown")
+                .w(px(280.))
+                .ml_auto()
+                .p(px(10.))
+                .gap(px(5.))
+                .rounded(px(8.))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.border)
+                .shadow_lg()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .pb(px(4.))
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child("CONTEXT WINDOW BREAKDOWN"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(p.tertiary)
+                                .child(format!("{:.1}%", next_budget.utilization_pct)),
+                        ),
+                )
+                .child(row(
+                    "System prompt",
+                    format!("{} tok", format_number(b.system_tokens as u64)),
+                ))
+                .child(row(
+                    "Conversation history",
+                    format!("{} tok", format_number(b.history_tokens as u64)),
+                ))
+                .child(row(
+                    "Attachments",
+                    format!("{} tok", format_number(b.attachment_tokens as u64)),
+                ))
+                .child(row(
+                    "Current draft",
+                    format!("{} tok", format_number(b.draft_tokens as u64)),
+                ))
+                .child(div().h(px(1.)).bg(p.border_subtle))
+                .child(row(
+                    "Remaining headroom",
+                    format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
+                ))
+                .child(row("Est. next turn cost", cost_str))
+                .when(has_branch_messages, |this| {
+                    let compacting = self.state.compaction_in_progress;
+                    this.child(
+                        h_flex().pt(px(4.)).justify_end().child(
+                            Button::new("popover-compact-branch-btn")
+                                .outline()
+                                .xsmall()
+                                .label(if compacting {
+                                    "Compacting…"
+                                } else {
+                                    "Compact branch"
+                                })
+                                .disabled(compacting)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.compact_active_branch(cx);
+                                })),
+                        ),
+                    )
+                })
+        });
 
         v_flex()
             .id("shale-composer")
@@ -1374,6 +1736,18 @@ impl ShaleRootView {
                         .px_4()
                         .pb(px(6.))
                         .child(menu),
+                )
+            })
+            .when_some(context_popover, |this, popover| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(relative(1.0))
+                        .px_4()
+                        .pb(px(6.))
+                        .child(div().w_full().max_w(px(760.)).mx_auto().child(popover)),
                 )
             })
             .child(card)

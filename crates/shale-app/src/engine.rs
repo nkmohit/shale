@@ -14,19 +14,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
-    AssistantPreset, Attachment, Conversation, ConversationId, ConversationTree, CoreEvent,
-    CostPeriod, CostSummary, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    ImportSummary, KnowledgeCitation, KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig,
-    McpTransport, Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role, SecretKey,
-    SecretStore, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
-    builtin_model_catalog, estimate_cost_for_model, import_zed_theme_json,
+    AssistantPreset, Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree,
+    CoreEvent, CostPeriod, CostSummary, DiscoveredRuntimeSummary, ExportFormat,
+    FALLBACK_CONVERSATION_TITLE, Folder, FolderId, ImportSummary, KnowledgeCitation,
+    KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport, Message, MessageId,
+    MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId,
+    ProviderKind, ResponseLatency, Role, SecretKey, SecretStore, SpendGuardrail, SpendScope,
+    SpendStatus, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
+    build_compaction_prompt, builtin_model_catalog, estimate_context_usage,
+    estimate_cost_for_model, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager, ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -901,10 +903,30 @@ struct EngineState {
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
+    preferences: Mutex<AppPreferences>,
+    manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
+}
+
+/// Per-month deduplication state for spend guardrail threshold crossings.
+#[derive(Debug, Clone)]
+struct BudgetAlertState {
+    month_key: (i32, u32),
+    last_notified_status: SpendStatus,
+}
+
+impl Default for BudgetAlertState {
+    fn default() -> Self {
+        let now = Utc::now();
+        Self {
+            month_key: (now.year(), now.month()),
+            last_notified_status: SpendStatus::Ok,
+        }
+    }
 }
 
 /// Cached cost analytics snapshots maintained incrementally in memory so
@@ -1035,6 +1057,9 @@ impl ShaleEngine {
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
+            preferences: Mutex::new(AppPreferences::default()),
+            manually_renamed_conversations: Mutex::new(HashSet::new()),
+            budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
@@ -2293,11 +2318,13 @@ impl EngineState {
                     .map(|reg| reg.pending_cost_period.is_some())
                     .unwrap_or(false);
                 if !superseded {
+                    let monthly_spend = monthly_summary.total_cost_usd;
                     self.emit(CoreEvent::CostSummaryUpdated {
                         period,
                         summary,
                         monthly_summary: Some(monthly_summary),
                     });
+                    self.evaluate_monthly_spend_guardrail(monthly_spend);
                 }
             }
             Ok(Ok(None)) => {}
@@ -2308,6 +2335,128 @@ impl EngineState {
                 tracing::error!(error = %err, "blocking task panicked while computing cost summary");
             }
         }
+    }
+
+    /// Evaluates current monthly spend against configured guardrail thresholds and
+    /// emits a single [`CoreEvent::BudgetThresholdCrossed`] (plus notification toast)
+    /// per upward threshold crossing (`warning_pct` / `100%`) per calendar month.
+    fn evaluate_monthly_spend_guardrail(&self, current_monthly_spend_usd: f64) {
+        let prefs = self.current_preferences();
+        if prefs.monthly_budget_usd <= 0.0 || !prefs.monthly_budget_usd.is_finite() {
+            return;
+        }
+        let warning_ratio = (prefs.budget_warning_pct / 100.0).clamp(0.01, 1.0);
+        let guardrail = SpendGuardrail::from_budget_ratio(prefs.monthly_budget_usd, warning_ratio);
+        let eval = guardrail.evaluate(SpendScope::Monthly, current_monthly_spend_usd, 0.0);
+
+        let now = Utc::now();
+        let current_month = (now.year(), now.month());
+        let crossed = self.budget_alert_state.lock().ok().and_then(|mut alert| {
+            if alert.month_key != current_month {
+                alert.month_key = current_month;
+                alert.last_notified_status = SpendStatus::Ok;
+            }
+            if eval.status > alert.last_notified_status {
+                alert.last_notified_status = eval.status;
+                Some(eval.status)
+            } else {
+                None
+            }
+        });
+
+        match crossed {
+            Some(SpendStatus::SoftLimitReached) => {
+                let threshold_pct = prefs.budget_warning_pct.round().clamp(1.0, 99.0) as u8;
+                self.emit(CoreEvent::BudgetThresholdCrossed {
+                    scope: SpendScope::Monthly,
+                    threshold_pct,
+                    current_spend_usd: current_monthly_spend_usd,
+                    budget_usd: prefs.monthly_budget_usd,
+                });
+                self.notify(
+                    NotificationLevel::Warning,
+                    format!("Monthly Spend Reached {threshold_pct}%"),
+                    format!(
+                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.",
+                        prefs.monthly_budget_usd
+                    ),
+                );
+            }
+            Some(SpendStatus::HardLimitReached) => {
+                self.emit(CoreEvent::BudgetThresholdCrossed {
+                    scope: SpendScope::Monthly,
+                    threshold_pct: 100,
+                    current_spend_usd: current_monthly_spend_usd,
+                    budget_usd: prefs.monthly_budget_usd,
+                });
+                self.notify(
+                    NotificationLevel::Error,
+                    "Monthly Spend Cap Reached",
+                    format!(
+                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.",
+                        prefs.monthly_budget_usd
+                    ),
+                );
+            }
+            Some(SpendStatus::Ok) | None => {}
+        }
+    }
+
+    fn current_preferences(&self) -> AppPreferences {
+        self.preferences
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_cached_preferences(&self, prefs: &AppPreferences) {
+        if let Ok(mut guard) = self.preferences.lock() {
+            *guard = prefs.clone();
+        }
+        // Reset monthly alert floor if the user raised their budget above current spend,
+        // so future crossings against the new budget fire cleanly.
+        let cached_monthly_spend = self.cost_cache.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|cache| cache.summaries.get(&CostPeriod::Last30Days))
+                .map(|s| s.total_cost_usd)
+        });
+        if let Some(spend) = cached_monthly_spend {
+            let warning_ratio = (prefs.budget_warning_pct / 100.0).clamp(0.01, 1.0);
+            let guardrail =
+                SpendGuardrail::from_budget_ratio(prefs.monthly_budget_usd, warning_ratio);
+            let current_status = guardrail.evaluate(SpendScope::Monthly, spend, 0.0).status;
+            if let Ok(mut alert) = self.budget_alert_state.lock()
+                && current_status < alert.last_notified_status
+            {
+                alert.last_notified_status = current_status;
+            }
+        }
+    }
+
+    fn reevaluate_monthly_spend_guardrail_from_cache(&self) {
+        let cached_monthly_spend = self.cost_cache.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|cache| cache.summaries.get(&CostPeriod::Last30Days))
+                .map(|s| s.total_cost_usd)
+        });
+        if let Some(spend) = cached_monthly_spend {
+            self.evaluate_monthly_spend_guardrail(spend);
+        }
+    }
+
+    fn mark_manually_renamed(&self, conversation_id: ConversationId) {
+        if let Ok(mut set) = self.manually_renamed_conversations.lock() {
+            set.insert(conversation_id);
+        }
+    }
+
+    fn is_manually_renamed(&self, conversation_id: ConversationId) -> bool {
+        self.manually_renamed_conversations
+            .lock()
+            .map(|set| set.contains(&conversation_id))
+            .unwrap_or(false)
     }
 
     /// Incrementally applies a single newly finished request's usage to the
@@ -2348,11 +2497,13 @@ impl EngineState {
         });
 
         if let Some((summary, monthly_summary)) = cached_event {
+            let monthly_spend = monthly_summary.total_cost_usd;
             self.emit(CoreEvent::CostSummaryUpdated {
                 period: active_period,
                 summary,
                 monthly_summary: Some(monthly_summary),
             });
+            self.evaluate_monthly_spend_guardrail(monthly_spend);
         } else {
             self.emit_cost_summary_for_period(active_period).await;
         }
@@ -2934,6 +3085,7 @@ fn spawn_bootstrap(
                     if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
                         saved.clone_from(&prefs.always_allow_tools);
                     }
+                    pref_state.set_cached_preferences(&prefs);
                     pref_state.sync_saved_always_allow_to_mcp();
                     pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
                 }
@@ -3966,6 +4118,55 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 s.emit_cost_summary().await;
             });
         }
+        AppCommand::CompactBranch {
+            conversation_id,
+            pivot_message_id,
+            provider_id,
+            provider,
+            model_id,
+            params,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+                handle_compact_branch(
+                    &s,
+                    conversation_id,
+                    pivot_message_id,
+                    provider_id,
+                    provider,
+                    model_id,
+                    params,
+                )
+                .await;
+            });
+        }
+        AppCommand::RegenerateTitle {
+            conversation_id,
+            provider_id,
+            provider,
+            model_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+                handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
+            });
+        }
+        AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd,
+            warning_pct,
+            confirm_over_budget,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_update_monthly_budget(
+                    &s,
+                    monthly_budget_usd,
+                    warning_pct,
+                    confirm_over_budget,
+                )
+                .await;
+            });
+        }
     }
 }
 
@@ -4070,6 +4271,7 @@ async fn handle_rename_conversation(
     .await
     {
         Ok(Ok(conversation)) => {
+            state.mark_manually_renamed(conversation_id);
             state.clear_conversation_deleted(conversation_id);
             state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
@@ -4583,6 +4785,8 @@ async fn handle_send_message(
     let store = Arc::clone(&state.store);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
+    let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
+        && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
         let (mut tree, created_conversation) = match cached {
@@ -4590,8 +4794,12 @@ async fn handle_send_message(
             None => match store.load_tree(conversation_id) {
                 Ok(tree) => (tree, false),
                 Err(shale_store::StoreError::NotFound { .. }) => {
-                    let title = derive_conversation_title(&content_clone)
-                        .unwrap_or_else(|| "New Chat".into());
+                    let title = if auto_title_enabled {
+                        derive_conversation_title(&content_clone)
+                            .unwrap_or_else(|| "New Chat".into())
+                    } else {
+                        "New Chat".into()
+                    };
                     let mut conv = Conversation::new(title);
                     conv.id = conversation_id;
                     store.create_conversation(&conv)?;
@@ -4617,7 +4825,10 @@ async fn handle_send_message(
         // Auto-title brand new conversations from the first user prompt.
         let mut conversations_changed = created_conversation;
         let existing_title = tree.conversation().title.trim();
-        if (existing_title.is_empty() || existing_title.eq_ignore_ascii_case("new chat"))
+        if auto_title_enabled
+            && (existing_title.is_empty()
+                || existing_title.eq_ignore_ascii_case("new chat")
+                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
             && let Some(derived) = derive_conversation_title(&user_msg.content)
         {
             tree.conversation_mut().title = derived.clone();
@@ -5557,6 +5768,20 @@ fn spawn_assistant_stream(
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
+                    let user_turn_count = history.iter().filter(|m| m.role == Role::User).count();
+                    if user_turn_count == 1
+                        && let Some(first_user) = history.iter().find(|m| m.role == Role::User)
+                    {
+                        maybe_spawn_background_auto_title(
+                            Arc::clone(&state),
+                            conversation_id,
+                            provider_id,
+                            provider_kind,
+                            model_id.clone(),
+                            first_user.content.clone(),
+                            assistant_msg.content.clone(),
+                        );
+                    }
                 }
                 return;
             }
@@ -8227,14 +8452,33 @@ async fn handle_save_preferences(state: &Arc<EngineState>, mut preferences: AppP
     .await
     {
         Ok(Ok(())) => {
+            state.set_cached_preferences(&preferences);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
+            state.reevaluate_monthly_spend_guardrail_from_cache();
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist preferences", err);
         }
         Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
     }
+}
+
+async fn handle_update_monthly_budget(
+    state: &Arc<EngineState>,
+    monthly_budget_usd: f64,
+    warning_pct: Option<f64>,
+    confirm_over_budget: Option<bool>,
+) {
+    let mut prefs = state.current_preferences();
+    prefs.monthly_budget_usd = monthly_budget_usd;
+    if let Some(pct) = warning_pct {
+        prefs.budget_warning_pct = pct;
+    }
+    if let Some(confirm) = confirm_over_budget {
+        prefs.confirm_over_budget_send = confirm;
+    }
+    handle_save_preferences(state, prefs).await;
 }
 
 fn reconcile_mcp_always_allow_from_preferences(state: &EngineState, desired_keys: &[String]) {
@@ -8727,16 +8971,631 @@ async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
 }
 
 fn derive_conversation_title(content: &str) -> Option<String> {
-    let first = content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let mut chars = first.chars();
+    let mut in_fence = false;
+    let mut first_line = None;
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        first_line = Some(trimmed);
+        break;
+    }
+    let first_line = first_line?;
+    let mut cleaned = first_line
+        .trim_start_matches('#')
+        .trim_start_matches('>')
+        .trim_start()
+        .trim_start_matches("- ")
+        .trim_start_matches("* ")
+        .trim_start_matches("+ ")
+        .trim()
+        .replace('`', "");
+    cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = cleaned
+        .trim_matches(['"', '\'', '*', '_'])
+        .trim_end_matches(['.', '?', '!', ':', ';'])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
     let head: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() {
-        Some(format!("{head}..."))
+        Some(format!("{}...", head.trim_end()))
     } else {
         Some(head)
+    }
+}
+
+/// Resolves a fast/cheap utility model ID when `AutoTitleMode::FastModel` is active.
+fn resolve_fast_utility_model(provider: ProviderKind, fallback_model_id: &str) -> String {
+    match provider {
+        ProviderKind::Anthropic => "claude-haiku-4-5-20251001".to_owned(),
+        ProviderKind::OpenAi => "gpt-4.1-mini".to_owned(),
+        ProviderKind::Google => "gemini-2.5-flash".to_owned(),
+        ProviderKind::OpenRouter
+        | ProviderKind::Ollama
+        | ProviderKind::LmStudio
+        | ProviderKind::OpenAiCompatible => fallback_model_id.to_owned(),
+    }
+}
+
+/// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
+/// strips surrounding quotes/markdown formatting, and caps length at 60 chars.
+fn sanitize_llm_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let stripped = line
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '_' | ':'))
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for ch in stripped.chars().take(60) {
+        out.push(ch);
+    }
+    let cleaned = out.trim().to_owned();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Runs a lightweight non-streaming text collection against a resolved provider client
+/// (used for background auto-titling and branch compaction).
+async fn collect_provider_completion(
+    state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: &str,
+    prompt: String,
+    params: ModelParams,
+    timeout: Duration,
+) -> Option<String> {
+    let (_cfg, client) = state
+        .resolve_provider_client(provider_id, provider)
+        .await
+        .ok()?;
+    let cancel = state.shutdown.child_token();
+    let synthetic_conv = ConversationId::new();
+    let user_msg = Message::user(synthetic_conv, None, prompt);
+    let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params);
+
+    let fut = async {
+        let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
+        let mut collected = String::new();
+        while let Some(item) = part_stream.next().await {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
+                collected.push_str(&delta);
+            }
+        }
+        Some(collected)
+    };
+
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
+}
+
+/// Spawns a fire-and-forget background task to refine a new conversation's title
+/// after its first completed assistant turn. Never blocks streaming and never
+/// overwrites titles manually set via [`AppCommand::RenameConversation`].
+fn maybe_spawn_background_auto_title(
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    first_user_content: String,
+    first_assistant_content: String,
+) {
+    let mode = state.current_preferences().auto_title_mode;
+    if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
+        return;
+    }
+
+    // Prompts that are already trivially concise (<= 3 words and <= 32 chars) do not
+    // need an extra background LLM round-trip on top of the cleaned heuristic title.
+    let trimmed_prompt = first_user_content.trim();
+    if trimmed_prompt.split_whitespace().count() <= 3 && trimmed_prompt.chars().count() <= 32 {
+        return;
+    }
+
+    // Only refine conversations whose current title is still default or matches the
+    // immediate heuristic title; never overwrite pre-named or forked conversations.
+    if let Some(tree) = state.cached_tree_clone(conversation_id) {
+        let current = tree.conversation().title.trim();
+        let heuristic = derive_conversation_title(&first_user_content);
+        let core_auto_title = shale_core::generate_auto_title(&first_user_content);
+        let is_auto_eligible = current.is_empty()
+            || current.eq_ignore_ascii_case("new chat")
+            || current.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+            || heuristic.as_deref() == Some(current)
+            || current == core_auto_title;
+        if !is_auto_eligible {
+            return;
+        }
+    }
+
+    let target_model = match mode {
+        AutoTitleMode::Off => return,
+        AutoTitleMode::ActiveModel => model_id,
+        AutoTitleMode::FastModel => resolve_fast_utility_model(provider, &model_id),
+    };
+
+    tokio::spawn(async move {
+        // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
+        // and any immediate rename/delete/shutdown cancels before issuing an HTTP call.
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+        if state.shutdown.is_cancelled()
+            || state.is_conversation_deleted(conversation_id)
+            || state.is_manually_renamed(conversation_id)
+        {
+            return;
+        }
+
+        let user_snippet: String = first_user_content.chars().take(600).collect();
+        let assistant_snippet: String = first_assistant_content.chars().take(400).collect();
+        let prompt = format!(
+            "Generate a concise 3 to 6 word title for this conversation. \
+             Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
+             User: {user_snippet}\n\nAssistant: {assistant_snippet}"
+        );
+        let params = ModelParams {
+            temperature: Some(0.2),
+            max_tokens: Some(24),
+            ..ModelParams::default()
+        };
+
+        let Some(raw) = collect_provider_completion(
+            &state,
+            provider_id,
+            provider,
+            &target_model,
+            prompt,
+            params,
+            Duration::from_secs(12),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let Some(refined_title) = sanitize_llm_title(&raw) else {
+            return;
+        };
+
+        if state.shutdown.is_cancelled()
+            || state.is_conversation_deleted(conversation_id)
+            || state.is_manually_renamed(conversation_id)
+        {
+            return;
+        }
+
+        let store = Arc::clone(&state.store);
+        let title_for_db = refined_title.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.rename_conversation(conversation_id, &title_for_db)?;
+            store.get_conversation(conversation_id)
+        })
+        .await
+        {
+            Ok(Ok(conversation)) => {
+                if !state.is_manually_renamed(conversation_id)
+                    && !state.is_conversation_deleted(conversation_id)
+                {
+                    state.update_cached_conversation(&conversation);
+                    state.emit(CoreEvent::ConversationUpdated { conversation });
+                    state
+                        .emit_conversation_summary_updated(conversation_id)
+                        .await;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "background auto-title persistence skipped");
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "background auto-title blocking task failed");
+            }
+        }
+    });
+}
+
+async fn handle_regenerate_title(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+) {
+    state.flush_dirty_active_streams().await;
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+
+    let extracted = match tokio::task::spawn_blocking(move || {
+        let tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        let path: Vec<&Message> = tree
+            .conversation()
+            .active_leaf
+            .map(|leaf| tree.active_path(leaf))
+            .unwrap_or_default();
+        let first_user = path
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.content.clone())
+            .or_else(|| {
+                tree.all_messages()
+                    .find(|m| m.role == Role::User)
+                    .map(|m| m.content.clone())
+            });
+        let first_assistant = path
+            .iter()
+            .find(|m| m.role == Role::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.content.clone());
+        Ok::<_, shale_store::StoreError>((first_user, first_assistant))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Regenerate Title Failed",
+                format!("{err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "regenerate title load panicked");
+            return;
+        }
+    };
+
+    let Some(first_user) = extracted.0 else {
+        state.notify(
+            NotificationLevel::Info,
+            "Nothing to Title",
+            "Send a message first before regenerating the conversation title.",
+        );
+        return;
+    };
+
+    let mode = state.current_preferences().auto_title_mode;
+    let target_model = match mode {
+        AutoTitleMode::FastModel => resolve_fast_utility_model(provider, &model_id),
+        AutoTitleMode::Off | AutoTitleMode::ActiveModel => model_id,
+    };
+
+    let user_snippet: String = first_user.chars().take(600).collect();
+    let assistant_snippet: String = extracted
+        .1
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect();
+    let prompt = format!(
+        "Generate a concise 3 to 6 word title for this conversation. \
+         Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
+         User: {user_snippet}\n\nAssistant: {assistant_snippet}"
+    );
+    let params = ModelParams {
+        temperature: Some(0.2),
+        max_tokens: Some(24),
+        ..ModelParams::default()
+    };
+
+    let new_title = collect_provider_completion(
+        state,
+        provider_id,
+        provider,
+        &target_model,
+        prompt,
+        params,
+        Duration::from_secs(12),
+    )
+    .await
+    .and_then(|raw| sanitize_llm_title(&raw))
+    .or_else(|| derive_conversation_title(&first_user))
+    .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
+
+    let store = Arc::clone(&state.store);
+    let title_for_db = new_title.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.rename_conversation(conversation_id, &title_for_db)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+            state.notify(
+                NotificationLevel::Success,
+                "Title Updated",
+                format!("Renamed conversation to \"{new_title}\"."),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Regenerate Title Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "regenerate title persist panicked"),
+    }
+}
+
+/// Deterministic offline fallback summary when a provider is unreachable during branch compaction.
+fn build_offline_compaction_summary(path: &[Message]) -> String {
+    let mut decisions = Vec::new();
+    let mut tasks = Vec::new();
+    let mut references = Vec::new();
+
+    for msg in path {
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let snippet: String = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if snippet.is_empty() {
+            continue;
+        }
+        match msg.role {
+            Role::User => {
+                if tasks.len() < 4 {
+                    tasks.push(format!("- {snippet}"));
+                }
+            }
+            Role::Assistant => {
+                if decisions.len() < 4 {
+                    decisions.push(format!("- {snippet}"));
+                }
+            }
+            Role::System | Role::Tool => {}
+        }
+        for att in &msg.attachments {
+            if references.len() < 6 {
+                references.push(format!("- `{}`", att.name));
+            }
+        }
+    }
+
+    let mut out = format!(
+        "### Compacted Branch Summary ({} earlier messages preserved in Branch Map)\n\n",
+        path.len()
+    );
+    out.push_str("## Key Decisions\n");
+    if decisions.is_empty() {
+        out.push_str("- Continuing from earlier conversation context.\n");
+    } else {
+        for item in decisions {
+            out.push_str(&item);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n## Open Tasks\n");
+    if tasks.is_empty() {
+        out.push_str("- Ready for next follow-up.\n");
+    } else {
+        for item in tasks {
+            out.push_str(&item);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n## Code/File References\n");
+    if references.is_empty() {
+        out.push_str("- No attached files.\n");
+    } else {
+        for item in references {
+            out.push_str(&item);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn handle_compact_branch(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    pivot_message_id: Option<MessageId>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    params: ModelParams,
+) {
+    if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+        if !state.shutdown.is_cancelled() {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Conversation was deleted before compaction started.".into(),
+            });
+        }
+        return;
+    }
+
+    state.flush_dirty_active_streams().await;
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+    let state_for_overlay = Arc::clone(state);
+
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        let pivot = pivot_message_id.or(tree.conversation().active_leaf);
+        let path: Vec<Message> = pivot
+            .map(|leaf| tree.active_path(leaf).into_iter().cloned().collect())
+            .unwrap_or_default();
+        Ok::<_, shale_store::StoreError>(path)
+    })
+    .await
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => {
+            let reason = format!("{err}");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.notify(NotificationLevel::Error, "Compaction Failed", reason);
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "compact branch load panicked");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Compaction worker task failed while loading branch.".into(),
+            });
+            return;
+        }
+    };
+
+    if snapshot.is_empty() {
+        let reason = "The active branch has no messages to summarize.".to_owned();
+        state.emit(CoreEvent::BranchCompactionFailed {
+            conversation_id,
+            reason: reason.clone(),
+        });
+        state.notify(NotificationLevel::Info, "Nothing to Compact", reason);
+        return;
+    }
+
+    let path_refs: Vec<&Message> = snapshot.iter().collect();
+    let tokens_before = estimate_context_usage(&path_refs, 0).used_tokens;
+    let compacted_count = snapshot.len();
+    let compaction_prompt = build_compaction_prompt(&path_refs);
+
+    let summary_params = ModelParams {
+        temperature: Some(0.2),
+        max_tokens: Some(params.max_tokens.unwrap_or(1024).min(1024)),
+        ..ModelParams::default()
+    };
+
+    let summary_text = collect_provider_completion(
+        state,
+        provider_id,
+        provider,
+        &model_id,
+        compaction_prompt,
+        summary_params,
+        Duration::from_secs(30),
+    )
+    .await
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
+
+    // Guard against conversation deletion or app shutdown while the provider summary was in flight.
+    if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+        if !state.shutdown.is_cancelled() {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Conversation was deleted while compaction was in progress.".into(),
+            });
+        }
+        return;
+    }
+
+    // Insert the compacted summary as a fresh sibling root `Role::System` message (`parent_id: None`)
+    // so 100% of original messages remain untouched and recoverable in the Branch Map, while
+    // every provider (Anthropic, Gemini, OpenAI, etc.) preserves the summary via `system_text`
+    // rather than dropping leading assistant turns before the first user turn.
+    let epoch = state.tree_cache_epoch();
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        let summary_msg = Message::system(conversation_id, None, summary_text);
+        let summary_id = tree.insert_message(summary_msg.clone())?;
+        store.insert_message(&summary_msg)?;
+        store.set_active_leaf(conversation_id, Some(summary_id))?;
+        let new_path = tree.active_path(summary_id);
+        let tokens_after = estimate_context_usage(&new_path, 0).used_tokens;
+        Ok::<_, shale_store::StoreError>((tree, summary_msg, summary_id, tokens_after))
+    })
+    .await
+    {
+        Ok(Ok((tree, summary_msg, summary_message_id, tokens_after))) => {
+            if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+                return;
+            }
+            let updated_conv = tree.conversation().clone();
+            state.cache_tree_if_fresh(tree, epoch);
+            // Use conversation-scoped incremental events instead of `ConversationLoaded` so
+            // navigating to another conversation while compaction was in flight is not hijacked.
+            state.emit(CoreEvent::MessageAdded {
+                conversation_id,
+                message: Box::new(summary_msg),
+            });
+            state.emit(CoreEvent::ConversationUpdated {
+                conversation: updated_conv,
+            });
+            state.emit(CoreEvent::BranchCompacted {
+                conversation_id,
+                summary_message_id,
+                compacted_count,
+                tokens_before,
+                tokens_after,
+            });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+            state.notify(
+                NotificationLevel::Success,
+                "Branch Compacted",
+                format!(
+                    "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            let reason = format!("{err}");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.notify(NotificationLevel::Error, "Compaction Failed", reason);
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "compact branch persist panicked");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Compaction worker task failed while saving summary.".into(),
+            });
+        }
     }
 }
 
@@ -8922,6 +9781,9 @@ mod tests {
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
+            preferences: Mutex::new(AppPreferences::default()),
+            manually_renamed_conversations: Mutex::new(HashSet::new()),
+            budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),

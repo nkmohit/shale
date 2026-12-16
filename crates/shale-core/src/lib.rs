@@ -36,9 +36,12 @@ pub use context_budget::{
     ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,
     DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT, DEFAULT_WARNING_THRESHOLD_PCT,
     FALLBACK_CONVERSATION_TITLE, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus,
-    build_compaction_prompt, calculate_context_budget, calculate_context_budget_with_thresholds,
-    evaluate_session_and_monthly_spend, generate_auto_title, generate_auto_title_with_max_chars,
-    plan_branch_compaction, plan_branch_compaction_for_budget,
+    build_compaction_prompt, calculate_context_budget,
+    calculate_context_budget_from_history_tokens,
+    calculate_context_budget_from_history_tokens_with_thresholds,
+    calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
+    generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
+    plan_branch_compaction_for_budget,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -48,7 +51,7 @@ pub use diff::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, AppPreferences, ArenaTarget, ConversationSummary, CoreEvent,
+    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
     GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
     KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
@@ -102,7 +105,7 @@ pub use theme::{
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_tokens,
+    estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
