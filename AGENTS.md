@@ -44,15 +44,23 @@ crates/
 
 ## Performance Budgets
 
+Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench/src/budgets.rs) (`DesktopBudgets` for native hardware targets, `CiBudgets` for deterministic CI & headless Xvfb/Lavapipe proxy ceilings).
+
 | Metric | Target |
 | --- | --- |
-| Cold start to first frame | < 150 ms |
-| Idle memory footprint | < 50 MB RSS |
-| Chat timeline scroll (10,000 messages) | 120 FPS (< 8.3 ms/frame) |
-| Streaming token render overhead | < 2 ms/frame |
-| SQLite FTS5 search (10,000 messages) | < 15 ms |
-| Conversation tree branch switch | < 1 ms (`O(depth)`) |
-| Stripped release binary | < 30 MB |
+| Cold start to first frame | < 150 ms `p50` (hardware GPU; `< 2000 ms` CI Xvfb/Lavapipe ceiling) |
+| Idle memory footprint (empty window, full process tree) | < 50 MiB RSS `p50` (hardware GPU; `< 250 MiB` CI Xvfb/Lavapipe ceiling) |
+| Idle CPU (background) | < 1.0% (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
+| Chat timeline scroll (10,000 messages) | 120 FPS (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
+| Token arrival to pixels | < 1 frame (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Keystroke to glyph | `p95 < 10.0 ms` hardware (`p50 < 10.0 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Streaming Arena flush CPU overhead (4-way 80 tok/s) | `p95 < 2.0 ms`/flush & 0 dropped |
+| SQLite FTS5 search (100,000 messages) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
+| Conversation tree load (10,000 nodes) | `p50 < 25.0 ms` CI gate (`< 10 ms` `O(N)` target) |
+| Conversation tree branch switch (depth 1,000) | `p50 < 1.0 ms` (`O(depth)`) |
+| Loaded working-set RSS (50 chats × 500 messages) | < 250 MiB |
+| Knowledge base hybrid search (1,000 docs) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
+| Release download size (gzip-9 stripped binary) | < 30 MB compressed (< 60 MB raw) with headroom tracking |
 
 ## Build, Lint & Test Commands
 

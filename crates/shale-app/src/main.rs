@@ -69,6 +69,11 @@ fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp_path, b"ready\n").is_ok() && std::fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp_path);
     std::fs::write(path, b"ready\n")
 }
 

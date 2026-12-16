@@ -85,6 +85,12 @@ pub struct KnowledgeBenchConfig {
     pub doc_count: usize,
     pub top_k: usize,
     pub budget_p50_ms: f64,
+    #[serde(default = "default_knowledge_budget_p95_ms")]
+    pub budget_p95_ms: f64,
+}
+
+const fn default_knowledge_budget_p95_ms() -> f64 {
+    250.0
 }
 
 impl Default for KnowledgeBenchConfig {
@@ -94,6 +100,7 @@ impl Default for KnowledgeBenchConfig {
             doc_count: DEFAULT_KNOWLEDGE_DOC_COUNT,
             top_k: DEFAULT_KNOWLEDGE_TOP_K,
             budget_p50_ms: 200.0,
+            budget_p95_ms: default_knowledge_budget_p95_ms(),
         }
     }
 }
@@ -652,7 +659,12 @@ pub fn run_knowledge_gate(
     let indexing_complete =
         index_stats.files_indexed == config.doc_count && index_stats.chunks_written > 0;
     let status = if indexing_complete && queries_with_hits > 0 && citations_valid {
-        GateMeasurement::evaluate_upper_bound(stats.p50, config.budget_p50_ms)
+        GateMeasurement::evaluate_p50_and_p95(
+            stats.p50,
+            config.budget_p50_ms,
+            stats.p95,
+            config.budget_p95_ms,
+        )
     } else {
         GateStatus::Fail
     };
@@ -685,8 +697,11 @@ pub fn run_knowledge_gate(
             detail.files_indexed, detail.chunks_written, detail.query_count
         ),
         unit: "ms".to_owned(),
-        budget_label: format!("p50 < {:.1} ms", config.budget_p50_ms),
-        budget_limit: config.budget_p50_ms,
+        budget_label: format!(
+            "p50 < {:.1} ms & p95 < {:.1} ms",
+            config.budget_p50_ms, config.budget_p95_ms
+        ),
+        budget_limit: config.budget_p95_ms,
         stats: Some(stats),
         status,
         notes: format!(

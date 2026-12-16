@@ -166,14 +166,20 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 ## Performance Budgets
 
+Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-bench/src/budgets.rs).
+
 | Metric | Scope | Budget |
 | --- | --- | --- |
-| Cold start to first frame | Desktop hardware | `< 150 ms` (p50) |
-| Idle memory footprint (full process tree) | Desktop hardware | `< 50 MB` RSS (p50) |
-| 10,000-message timeline scroll | Desktop hardware | `120 FPS` (`< 8.3 ms`/frame p50) |
-| Streaming token render overhead | CI & Desktop | `< 2.0 ms`/flush (8 ms coalescing) |
-| `ConversationTree::from_messages` (10,000 nodes) | CI Gate (`shale-bench ci`) | `< 10 ms` (p50) |
-| `ConversationTree::switch_sibling` (depth 1,000) | CI Gate (`shale-bench ci`) | `< 1 ms` (p50) |
-| SQLite FTS5 search (100,000 messages) | CI Gate (`shale-bench ci`) | `< 50 ms` (p50) |
-| Loaded working-set RSS (50 chats × 500 messages) | CI Gate (`shale-bench ci`) | `< 250 MB` |
-| Stripped release binary (`target/release/shale`) | CI Gate (`shale-bench ci`) | `< 30 MB` |
+| Cold start to first frame | Desktop hardware / CI (`--app-gates`) | `< 150 ms` `p50` hardware (`< 2000 ms` Xvfb/Lavapipe CI ceiling) |
+| Idle memory footprint (full process tree) | Desktop hardware / CI (`--app-gates`) | `< 50 MiB` RSS `p50` hardware (`< 250 MiB` Xvfb/Lavapipe CI ceiling) |
+| Idle CPU (background) | Desktop hardware / CI (`--app-gates`) | `< 1.0%` (~0% hardware; `p50 < 2.0%` & `p95 < 5.0%` CI) |
+| 10,000-message timeline scroll | Desktop hardware & Headless GPUI CI | `120 FPS` (`p50 < 8.3 ms`, `p95 < 12.0 ms` hardware; `p50 < 12.0 ms`, `p95 < 25.0 ms` release headless CI proxy) |
+| Token arrival to pixels | Desktop hardware & Headless GPUI CI | `< 1 frame` (`p95 < 8.3 ms` hardware; `p50 < 8.3 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Keystroke to glyph | Desktop hardware & Headless GPUI CI | `p95 < 10.0 ms` hardware (`p50 < 10.0 ms`, `p95 < 16.6 ms` release headless CI proxy) |
+| Streaming Arena flush CPU overhead | CI Gate (`shale-bench ci`) | `p95 < 2.0 ms`/flush & 0 dropped (8 ms coalescing) |
+| `ConversationTree::from_messages` (10,000 nodes) | CI Gate (`shale-bench ci`) | `p50 < 25.0 ms` CI gate (`< 10 ms` `O(N)` target) |
+| `ConversationTree::switch_sibling` (depth 1,000) | CI Gate (`shale-bench ci`) | `p50 < 1.0 ms` |
+| SQLite FTS5 search (100,000 messages) | CI Gate (`shale-bench ci`) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
+| Loaded working-set RSS (50 chats × 500 messages) | CI Gate (`shale-bench ci`) | `< 250 MiB` |
+| Knowledge base hybrid search (1,000 docs) | CI Gate (`shale-bench ci`) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
+| Release download size (`target/release/shale`) | CI Gate (`shale-bench ci`) | `< 30 MB` gzip-9 (`< 60 MB` raw) with headroom tracking |

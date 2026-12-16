@@ -116,6 +116,36 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "--knowledge-top-k" => {
                 cfg.knowledge_top_k = parse_next_usize(args, &mut i, "--knowledge-top-k")?.max(1);
             }
+            "--ui-scroll-steps" => {
+                cfg.ui_scroll_steps = parse_next_usize(args, &mut i, "--ui-scroll-steps")?.max(5);
+            }
+            "--ui-token-samples" => {
+                cfg.ui_token_samples = parse_next_usize(args, &mut i, "--ui-token-samples")?.max(5);
+            }
+            "--ui-keystroke-samples" => {
+                cfg.ui_keystroke_samples =
+                    parse_next_usize(args, &mut i, "--ui-keystroke-samples")?.max(5);
+            }
+            "--app-gates" => {
+                cfg.enable_app_gates = true;
+            }
+            "--require-app-gates" => {
+                cfg.enable_app_gates = true;
+                cfg.require_app_gates = true;
+            }
+            "--app-runs" => {
+                cfg.app_runs = parse_next_usize(args, &mut i, "--app-runs")?.max(1);
+            }
+            "--app-settle-ms" => {
+                cfg.app_settle_ms = parse_next_u64(args, &mut i, "--app-settle-ms")?;
+            }
+            "--app-idle-cpu-ms" => {
+                cfg.app_idle_cpu_ms = parse_next_u64(args, &mut i, "--app-idle-cpu-ms")?.max(250);
+            }
+            "--app-startup-timeout-ms" => {
+                cfg.app_startup_timeout_ms =
+                    parse_next_u64(args, &mut i, "--app-startup-timeout-ms")?.max(1_000);
+            }
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
@@ -615,12 +645,21 @@ OPTIONS:
     --binary <PATH>         Path to stripped release binary for Gate 5 (< 30 MB)
     --bench-binary <PATH>   Path to `shale-bench` binary for Gate 3 isolated probe
     --require-binary        Fail Gate 5 when release binary is absent
-    --knowledge-docs <N>    Gate 7 local knowledge document count [default: 1000]
-    --knowledge-top-k <K>   Gate 7 top-K cited passages per hybrid query [default: 8]
-    --seed <U64>            Deterministic 64-bit PRNG seed
-    --out-md <PATH>         Write Markdown report (e.g. BENCHMARKS.md)
-    --out-csv <PATH>        Write raw CSV gate metrics (e.g. bench_results.csv)
-    --fail-on-budget        Exit non-zero if any gate exceeds budget"
+    --knowledge-docs <N>       Gate 7 local knowledge document count [default: 1000]
+    --knowledge-top-k <K>      Gate 7 top-K cited passages per hybrid query [default: 8]
+    --ui-scroll-steps <N>      Gate 8a headless 10k scroll step samples [default: 30]
+    --ui-token-samples <N>     Gate 8b headless token-to-pixels samples [default: 30]
+    --ui-keystroke-samples <N> Gate 8c headless keystroke-to-glyph samples [default: 30]
+    --app-gates                Enable Gate 9a/9b/9c real-binary cold-start, idle RSS & idle CPU
+    --require-app-gates        Fail Gate 9 if display server or release binary is unavailable
+    --app-runs <N>             Gate 9 isolated cold launches [default: 5]
+    --app-settle-ms <MS>       Gate 9 settle wait before sampling idle RSS/CPU [default: 5000]
+    --app-idle-cpu-ms <MS>     Gate 9 background idle CPU sample window [default: 2000]
+    --app-startup-timeout-ms <MS> Gate 9 max wait for SHALE_BENCH_READY_FILE [default: 15000]
+    --seed <U64>               Deterministic 64-bit PRNG seed
+    --out-md <PATH>            Write Markdown report (e.g. BENCHMARKS.md)
+    --out-csv <PATH>           Write raw CSV gate metrics (e.g. bench_results.csv)
+    --fail-on-budget           Exit non-zero if any gate exceeds budget"
     );
 }
 

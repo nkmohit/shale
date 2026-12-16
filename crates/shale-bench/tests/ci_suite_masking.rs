@@ -222,6 +222,37 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
     );
 }
 
+#[test]
+fn ci_workflow_enforces_pr_and_headline_budget_gates() {
+    let yaml = read_ci_workflow();
+    let jobs = split_jobs(&yaml);
+    let pr_job = job_body(&jobs, "pr-budget-gates");
+    let perf_job = job_body(&jobs, "perf-and-size-gates");
+
+    assert_eq!(
+        job_level_if(pr_job),
+        Some(PRIVATE_SCHEDULE_SKIP),
+        "pr-budget-gates must run on pushes/PRs while skipping private nightly schedules"
+    );
+    assert!(
+        pr_job.contains(PINNED_TOOLCHAIN) && pr_job.contains(PINNED_TOOLCHAIN_VERSION),
+        "pr-budget-gates must use the pinned Rust toolchain"
+    );
+    assert!(
+        pr_job.contains("shale-bench") && pr_job.contains("--fail-on-budget"),
+        "pr-budget-gates must enforce shale-bench ci --fail-on-budget"
+    );
+
+    assert!(
+        perf_job.contains("--app-gates") && perf_job.contains("--require-app-gates"),
+        "perf-and-size-gates must enforce real-binary --app-gates"
+    );
+    assert!(
+        perf_job.contains("COMP_HEADROOM_MB") && perf_job.contains("LOW_HEADROOM_BYTES"),
+        "perf-and-size-gates must track and warn on binary size headroom"
+    );
+}
+
 fn read_ci_workflow() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
     fs::read_to_string(&path)
