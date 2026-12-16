@@ -276,6 +276,15 @@ impl ShaleRootView {
             .min_w_0()
             .overflow_hidden()
             .bg(p.background)
+            .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+                style
+                    .bg(p.primary.opacity(0.05))
+                    .border_2()
+                    .border_color(p.primary.opacity(0.65))
+            })
+            .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                this.handle_dropped_paths(paths.paths().to_vec(), cx);
+            }))
             .child(
                 div()
                     .id("empty-state-scroll")

@@ -7804,6 +7804,12 @@ fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         file.take(max_pdf + 1)
             .read_to_end(&mut bytes)
             .map_err(|err| format!("unable to read PDF: {err}"))?;
+        if bytes.len() as u64 > max_pdf {
+            return Err(format!(
+                "PDF exceeds the {} MiB extraction limit",
+                max_pdf / (1024 * 1024)
+            ));
+        }
         let Some(mut extracted) = shale_store::extract_pdf_text(&bytes) else {
             return Err("PDF contains no extractable text".into());
         };
@@ -7813,6 +7819,7 @@ fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
                 end -= 1;
             }
             extracted.truncate(end);
+            extracted.push_str("\n\n[Truncated at 512 KiB limit]");
         }
         let size_bytes = extracted.len() as u64;
         let data_base64 = shale_core::encode_base64(extracted.as_bytes());
@@ -7851,7 +7858,7 @@ fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         return Err("unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".into());
     }
 
-    let text = if truncated {
+    let mut text = if truncated {
         match std::str::from_utf8(&bytes) {
             Ok(s) => s.to_owned(),
             Err(err) if err.error_len().is_none() => bytes
@@ -7864,6 +7871,10 @@ fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     } else {
         String::from_utf8(bytes).map_err(|_| "unsupported non-UTF-8 binary file".to_owned())?
     };
+
+    if truncated {
+        text.push_str("\n\n[Truncated at 512 KiB limit]");
+    }
 
     let size_bytes = text.len() as u64;
     let data_base64 = shale_core::encode_base64(text.as_bytes());

@@ -424,7 +424,10 @@ impl ShaleRootView {
             window,
             |this, input_state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let val = input_state.read(cx).value();
+                    let (val, cursor) = {
+                        let input = input_state.read(cx);
+                        (input.value(), input.cursor())
+                    };
                     let matches = filtered_slash_commands(&val);
                     this.state.slash_menu_open = !matches.is_empty();
                     if this.state.slash_menu_selected >= matches.len() {
@@ -434,8 +437,9 @@ impl ShaleRootView {
                         this.state.mention_menu_open = false;
                         this.state.mention_trigger = None;
                         this.state.mention_selected = 0;
+                        this.state.knowledge_preview_hits.clear();
                     } else {
-                        this.sync_mention_trigger(&val, cx);
+                        this.sync_mention_trigger(&val, cursor, cx);
                     }
                     cx.notify();
                 }
@@ -2195,12 +2199,18 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Re-evaluates the active `@` context mention trigger for the current composer draft.
-    pub(crate) fn sync_mention_trigger(&mut self, draft: &str, _cx: &mut Context<Self>) {
-        let Some(trigger) = parse_mention_trigger(draft, draft.len()) else {
+    /// Re-evaluates the active `@` context mention trigger at `cursor_byte` in the composer draft.
+    pub(crate) fn sync_mention_trigger(
+        &mut self,
+        draft: &str,
+        cursor_byte: usize,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = parse_mention_trigger(draft, cursor_byte) else {
             self.state.mention_menu_open = false;
             self.state.mention_trigger = None;
             self.state.mention_selected = 0;
+            self.state.knowledge_preview_hits.clear();
             return;
         };
 
@@ -2216,21 +2226,18 @@ impl ShaleRootView {
             .is_none_or(|prev| prev.filter != trigger.filter);
 
         self.state.mention_trigger = Some(trigger.clone());
-        let entries_len = self.state.mention_entries().len();
-        self.state.mention_menu_open = true;
-        if category_changed || self.state.mention_selected >= entries_len {
-            self.state.mention_selected = 0;
-        }
 
-        if trigger.category == Some(MentionCategory::Knowledge)
-            && filter_changed
-            && trigger.filter.trim().len() >= 2
-        {
-            self.emit_command(AppCommand::SearchKnowledgePreview {
-                query: trigger.filter.trim().to_owned(),
-                folder_ids: Vec::new(),
-                limit: 8,
-            });
+        if trigger.category == Some(MentionCategory::Knowledge) {
+            let trimmed = trigger.filter.trim();
+            if trimmed.len() < 2 {
+                self.state.knowledge_preview_hits.clear();
+            } else if filter_changed || category_changed {
+                self.emit_command(AppCommand::SearchKnowledgePreview {
+                    query: trimmed.to_owned(),
+                    folder_ids: Vec::new(),
+                    limit: 8,
+                });
+            }
         } else if trigger.category == Some(MentionCategory::File)
             && (category_changed || self.state.indexed_files.is_empty())
             && !self.state.knowledge_folders.is_empty()
@@ -2239,6 +2246,12 @@ impl ShaleRootView {
                 query: trigger.filter.trim().to_owned(),
                 limit: 50,
             });
+        }
+
+        let entries_len = self.state.mention_entries().len();
+        self.state.mention_menu_open = true;
+        if category_changed || self.state.mention_selected >= entries_len {
+            self.state.mention_selected = 0;
         }
     }
 
@@ -2273,12 +2286,15 @@ impl ShaleRootView {
                 if let Some(trig) = trigger {
                     let before = val.get(..trig.start_byte).unwrap_or("");
                     let after = val.get(trig.end_byte..).unwrap_or("");
-                    let next = format!("{before}{} {after}", cat.as_prefix());
+                    let inserted = format!("{} ", cat.as_prefix());
+                    let next_cursor_byte = before.len() + inserted.len();
+                    let next = format!("{before}{inserted}{after}");
+                    let pos = byte_offset_to_position(&next, next_cursor_byte);
                     self.composer_input.update(cx, |s, cx| {
                         s.set_value(next.clone(), window, cx);
-                        s.focus(window, cx);
+                        s.set_cursor_position(pos, window, cx);
                     });
-                    self.sync_mention_trigger(&next, cx);
+                    self.sync_mention_trigger(&next, next_cursor_byte, cx);
                 }
                 cx.notify();
             }
@@ -2356,11 +2372,13 @@ impl ShaleRootView {
         self.state.mention_menu_open = false;
         self.state.mention_trigger = None;
         self.state.mention_selected = 0;
+        self.state.knowledge_preview_hits.clear();
         if let Some(trig) = trigger {
-            let (stripped, _) = strip_mention_trigger(current_val, trig);
+            let (stripped, new_cursor_byte) = strip_mention_trigger(current_val, trig);
+            let pos = byte_offset_to_position(&stripped, new_cursor_byte);
             self.composer_input.update(cx, |s, cx| {
                 s.set_value(stripped, window, cx);
-                s.focus(window, cx);
+                s.set_cursor_position(pos, window, cx);
             });
         }
     }
@@ -2411,11 +2429,10 @@ impl ShaleRootView {
         .detach();
     }
 
-    /// Handles external file/folder paths dropped onto the composer or chosen via picker.
+    /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
     ///
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
     pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        self.state.drag_over_composer = false;
         let path_strings: Vec<String> = paths
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -2466,11 +2483,19 @@ impl ShaleRootView {
                         );
                         continue;
                     }
-                    let (mime_type, ext) = match img.format {
-                        gpui_kit::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
-                        gpui_kit::ImageFormat::Webp => ("image/webp", "webp"),
-                        gpui_kit::ImageFormat::Gif => ("image/gif", "gif"),
-                        _ => ("image/png", "png"),
+                    let Some((mime_type, ext)) = (match img.format {
+                        gpui_kit::ImageFormat::Png => Some(("image/png", "png")),
+                        gpui_kit::ImageFormat::Jpeg => Some(("image/jpeg", "jpg")),
+                        gpui_kit::ImageFormat::Webp => Some(("image/webp", "webp")),
+                        gpui_kit::ImageFormat::Gif => Some(("image/gif", "gif")),
+                        _ => None,
+                    }) else {
+                        self.state.push_notification(
+                            NotificationLevel::Warning,
+                            "Unsupported Image Format",
+                            "Only PNG, JPEG, WebP, and GIF clipboard images are supported.",
+                        );
+                        continue;
                     };
                     let dims = parse_image_dimensions(&img.bytes)
                         .map(|(w, h)| format!("-{w}x{h}"))
@@ -2526,24 +2551,33 @@ impl ShaleRootView {
         false
     }
 
-    /// Pastes clipboard text raw into the composer textarea, bypassing large-paste chip collapse
-    /// (`⌘⇧V` / `Ctrl+Shift+V`).
+    /// Pastes clipboard text raw into the composer textarea at the current cursor/selection,
+    /// bypassing large-paste chip collapse (`⌘⇧V` / `Ctrl+Shift+V`).
+    ///
+    /// Scoped strictly to when `composer_input` has focus so other inputs (Settings, Sidebar
+    /// search, Rename, Quick Ask, In-Chat Find) are never hijacked.
     pub(crate) fn paste_raw_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
         if text.is_empty() {
             return;
         }
-        let current = self.composer_input.read(cx).value().to_string();
-        let combined = if current.is_empty() {
-            text
-        } else {
-            format!("{current}{text}")
-        };
         self.composer_input.update(cx, |s, cx| {
-            s.set_value(combined, window, cx);
-            s.focus(window, cx);
+            if s.selected_range().is_empty() {
+                s.insert(text, window, cx);
+            } else {
+                s.replace(text, window, cx);
+            }
         });
         cx.notify();
     }
@@ -4799,6 +4833,22 @@ fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Converts a UTF-8 byte offset in `text` into a 0-based `(line, char_col)` [`gpui_kit::component::input::Position`].
+pub(crate) fn byte_offset_to_position(
+    text: &str,
+    byte_offset: usize,
+) -> gpui_kit::component::input::Position {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let character = prefix[line_start..].chars().count() as u32;
+    gpui_kit::component::input::Position::new(line, character)
 }
 
 #[cfg(test)]

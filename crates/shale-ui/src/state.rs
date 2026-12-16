@@ -1349,7 +1349,6 @@ pub struct ShaleUiState {
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
-    pub drag_over_composer: bool,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<InChatFindMatch>,
@@ -1485,7 +1484,6 @@ impl Default for ShaleUiState {
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
-            drag_over_composer: false,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
@@ -2801,8 +2799,18 @@ impl ShaleUiState {
                     effect.remeasure_row = Some(ix);
                 }
             }
-            CoreEvent::KnowledgePreviewResults { hits, .. } => {
-                self.knowledge_preview_hits = hits;
+            CoreEvent::KnowledgePreviewResults { query, hits } => {
+                let matches_active = self.mention_trigger.as_ref().is_some_and(|t| {
+                    t.category == Some(MentionCategory::Knowledge)
+                        && t.filter.trim().eq_ignore_ascii_case(query.trim())
+                });
+                if matches_active {
+                    self.knowledge_preview_hits = hits;
+                    let len = self.mention_entries().len();
+                    if self.mention_selected >= len {
+                        self.mention_selected = 0;
+                    }
+                }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
                 self.indexed_files = files;
@@ -3392,15 +3400,6 @@ impl ShaleUiState {
             Some(MentionCategory::Knowledge) => self
                 .knowledge_preview_hits
                 .iter()
-                .filter(|hit| {
-                    filter_lower.is_empty()
-                        || hit
-                            .relative_path
-                            .to_ascii_lowercase()
-                            .contains(&filter_lower)
-                        || hit.excerpt.to_ascii_lowercase().contains(&filter_lower)
-                        || hit.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                })
                 .take(8)
                 .cloned()
                 .map(MentionEntry::AttachKnowledgePassage)

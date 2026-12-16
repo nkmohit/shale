@@ -1269,14 +1269,14 @@ fn composer_live_token_estimate_updates_on_typing_and_attachment_removal(cx: &mu
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
 
-        // Demo showcase has 1 attachment (`tree.rs`, 14,540 bytes -> 3,638 tokens via estimate_attachment_tokens)
+        // Demo showcase has 1 attachment (`shale_architecture.md`, 14,540 bytes -> 3,642 tokens via estimate_attachment_tokens)
         assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
         let initial_label = window
             .find("composer-token-estimate")
             .label()
             .expect("token estimate visible")
             .to_owned();
-        assert_eq!(initial_label, "~3,638 tok");
+        assert_eq!(initial_label, "~3,642 tok");
 
         // Typing updates the live token count dynamically
         let composer = view.read(cx).composer_input().clone();
@@ -9224,26 +9224,6 @@ fn composer_at_mention_popover_keyboard_navigation_inserts_chip_and_updates_toke
 ) {
     let mut state = demo_showcase_state();
     state.composer_attachments.clear();
-    state.knowledge_preview_hits = vec![
-        shale_core::KnowledgePreviewHit {
-            folder_id: "kb-1".into(),
-            folder_name: "shale-docs".into(),
-            relative_path: "docs/sumtree.md".into(),
-            start_line: 10,
-            end_line: 24,
-            excerpt: "SumTree maintains cumulative row heights in O(log n) time.".into(),
-            score: 0.94,
-        },
-        shale_core::KnowledgePreviewHit {
-            folder_id: "kb-1".into(),
-            folder_name: "shale-docs".into(),
-            relative_path: "docs/rag.md".into(),
-            start_line: 1,
-            end_line: 18,
-            excerpt: "Hybrid BM25 and dense cosine embeddings are fused with RRF.".into(),
-            score: 0.89,
-        },
-    ];
 
     let (handle, view, _commands) = mount_window(cx, state);
 
@@ -9254,14 +9234,15 @@ fn composer_at_mention_popover_keyboard_navigation_inserts_chip_and_updates_toke
 
         let composer = view.read(cx).composer_input().clone();
         composer.update(cx, |s, cx| {
-            s.focus(window, cx);
             s.set_value("Explain @", window, cx);
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 9), window, cx);
             cx.emit(gpui_kit::component::input::InputEvent::Change);
         });
     })
     .unwrap();
 
-    // 2. Popover is open; typing `@knowledge ` shows live passage hits.
+    // 2. Popover is open; typing multi-word `@knowledge sumtree virtual` receives RAG hits
+    //    that do NOT contain the contiguous phrase, and stale out-of-order responses are ignored.
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(view.read(cx).state().mention_menu_open);
@@ -9271,9 +9252,60 @@ fn composer_at_mention_popover_keyboard_navigation_inserts_chip_and_updates_toke
         );
 
         let composer = view.read(cx).composer_input().clone();
+        let draft = "Explain @knowledge sumtree virtual";
         composer.update(cx, |s, cx| {
-            s.set_value("Explain @knowledge ", window, cx);
+            s.set_value(draft, window, cx);
+            s.set_cursor_position(
+                gpui_kit::component::input::Position::new(0, draft.chars().count() as u32),
+                window,
+                cx,
+            );
             cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+
+    // 2b. Matching query applies hits even though "sumtree virtual" is not a contiguous substring,
+    //     and stale out-of-order responses for an older query are ignored.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let hits = vec![
+            shale_core::KnowledgePreviewHit {
+                folder_id: "kb-1".into(),
+                folder_name: "shale-docs".into(),
+                relative_path: "docs/sumtree.md".into(),
+                start_line: 10,
+                end_line: 24,
+                excerpt: "SumTree maintains cumulative row heights in O(log n) time.".into(),
+                score: 0.94,
+            },
+            shale_core::KnowledgePreviewHit {
+                folder_id: "kb-1".into(),
+                folder_name: "shale-docs".into(),
+                relative_path: "docs/rag.md".into(),
+                start_line: 1,
+                end_line: 18,
+                excerpt: "Hybrid BM25 and dense cosine embeddings are fused with RRF.".into(),
+                score: 0.89,
+            },
+        ];
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgePreviewResults {
+                    query: "sumtree virtual".into(),
+                    hits,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::KnowledgePreviewResults {
+                    query: "sum".into(),
+                    hits: Vec::new(),
+                },
+                window,
+                cx,
+            );
         });
     })
     .unwrap();
@@ -9453,6 +9485,161 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             *sent
         );
         assert!(view.read(cx).state().composer_attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_mid_sentence_at_mention_preserves_trailing_text_and_cursor(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Cursor placed right after `@` in `"Explain @ please"` (offset 9).
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Explain @ please", window, cx);
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 9), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx).state().mention_menu_open,
+            "mid-sentence `@` before trailing text must open mention menu"
+        );
+
+        // Pressing Enter selects the first category (`@file `), keeping `" please"` intact
+        // and placing the cursor right after `@file `.
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).value().as_ref(), "Explain @file  please");
+        assert_eq!(composer.read(cx).cursor(), "Explain @file ".len());
+        assert!(view.read(cx).state().mention_menu_open);
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .mention_trigger
+                .as_ref()
+                .and_then(|t| t.category),
+            Some(shale_core::MentionCategory::File)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_paste_raw_respects_focus_and_inserts_at_cursor(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("INSERTED".to_owned()));
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Hello world", window, cx);
+        });
+
+        // 1. When composer is NOT focused, PasteRaw must NOT hijack or mutate composer_input.
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::PasteRaw), cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Hello world",
+            "PasteRaw must not mutate composer when unfocused"
+        );
+
+        // 2. When composer IS focused with cursor at offset 6 ("Hello |world"), PasteRaw inserts there.
+        composer.update(cx, |s, cx| {
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 6), window, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::PasteRaw), cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Hello INSERTEDworld",
+            "PasteRaw must insert at cursor position"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. BMP clipboard image must NOT be mislabeled as image/png.
+        let bmp_clip = gpui_kit::ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+                format: gpui_kit::ImageFormat::Bmp,
+                bytes: vec![0x42, 0x4d, 0x00, 0x00],
+                id: 1,
+            })],
+        };
+        let consumed = view.update(cx, |v, cx| v.handle_composer_paste(&bmp_clip, window, cx));
+        assert!(consumed);
+        assert!(
+            view.read(cx).state().composer_attachments.is_empty(),
+            "unsupported BMP clipboard image must not be attached as image/png"
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.title == "Unsupported Image Format"),
+            "unsupported clipboard image should push a non-blocking warning toast"
+        );
+
+        // 2. Valid PNG clipboard image is accepted with mime_type image/png.
+        let png_clip = gpui_kit::ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+                format: gpui_kit::ImageFormat::Png,
+                bytes: vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+                id: 2,
+            })],
+        };
+        let consumed_png = view.update(cx, |v, cx| v.handle_composer_paste(&png_clip, window, cx));
+        assert!(consumed_png);
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+        assert_eq!(
+            view.read(cx).state().composer_attachments[0].mime_type,
+            "image/png"
+        );
     })
     .unwrap();
 }

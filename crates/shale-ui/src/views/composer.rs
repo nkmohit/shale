@@ -133,7 +133,6 @@ impl ShaleRootView {
         let has_sendable = has_text || !attachments.is_empty();
         let pending_urls = self.state.pending_url_fetches.clone();
         let preview_attachment_id = self.state.preview_attachment_id;
-        let drag_over_composer = self.state.drag_over_composer;
         let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
 
@@ -577,35 +576,6 @@ impl ShaleRootView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_edit_and_branch(window, cx);
                             })),
-                    ),
-            );
-        }
-
-        // Drag-and-drop overlay banner when external paths are dragged over the composer
-        if drag_over_composer {
-            card = card.child(
-                h_flex()
-                    .id("composer-drop-overlay")
-                    .test_support()
-                    .aria_label("Drop files to attach or folders to index locally")
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(p.primary.opacity(0.12))
-                    .border_b_1()
-                    .border_color(p.primary.opacity(0.45))
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Icon::new(IconName::FolderOpen)
-                            .xsmall()
-                            .text_color(p.primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.primary)
-                            .child("Drop files to attach · Drop folders to index locally"),
                     ),
             );
         }
@@ -1388,11 +1358,8 @@ impl ShaleRootView {
             .border_t_1()
             .border_color(p.border_subtle)
             .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
-                style.border_color(p.primary).bg(p.primary.opacity(0.05))
+                style.border_color(p.primary).bg(p.primary.opacity(0.08))
             })
-            .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
-                this.handle_dropped_paths(paths.paths().to_vec(), cx);
-            }))
             .when_some(slash_menu, |this, menu| {
                 this.child(
                     div()

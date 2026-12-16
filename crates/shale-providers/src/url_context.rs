@@ -9,14 +9,16 @@
 //! - Bounded chunked body reading capped at [`MAX_URL_CONTEXT_BYTES`] (512 KiB)
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use reqwest::header::{CONTENT_TYPE, LOCATION, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, LOCATION};
 use url::{Host, Url};
 
-use crate::http::{CONNECT_TIMEOUT, DnsPolicy, ValidatingDnsResolver};
+use crate::http::{
+    CONNECT_TIMEOUT, DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client,
+    is_blocked_host,
+};
 
 /// Maximum response body bytes read for an `@url` context attachment (512 KiB).
 pub const MAX_URL_CONTEXT_BYTES: usize = 512 * 1024;
@@ -48,7 +50,8 @@ pub struct FetchedUrlContext {
 /// - Non-HTTP(S) schemes (`file://`, `ftp://`, `data:`, `javascript:`, etc.)
 /// - Control characters or embedded credentials (`user:pass@`)
 /// - Loopback, private LAN, link-local / IMDS (`169.254.169.254`), and special-use IPs
-/// - Local-only hostnames (`localhost`, `*.localhost`, `*.local`, `*.internal`)
+/// - Cloud metadata and local-only hostnames (`localhost`, `*.localhost`, `*.local`, `*.lan`,
+///   `*.internal`, `metadata.goog`, `instance-data`, single-label hostnames)
 pub fn validate_context_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -82,6 +85,12 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
         return Err("URL must include a host".into());
     };
 
+    if is_blocked_host(&parsed) {
+        return Err(format!(
+            "Blocked private, loopback, or metadata host: {host}"
+        ));
+    }
+
     match host {
         Host::Ipv4(v4) => {
             if !DnsPolicy::PublicOnly.allows(IpAddr::V4(v4)) {
@@ -100,9 +109,11 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
         Host::Domain(domain) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
             if lower.is_empty()
+                || !lower.contains('.')
                 || lower == "localhost"
                 || lower.ends_with(".localhost")
                 || lower.ends_with(".local")
+                || lower.ends_with(".lan")
                 || lower.ends_with(".internal")
                 || lower.ends_with(".home.arpa")
             {
@@ -121,26 +132,39 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// Fetches a public URL using an SSRF-hardened `reqwest::Client` (`DnsPolicy::PublicOnly`,
-/// manual redirect validation, 512 KiB streaming cap) and returns clean plain text.
+/// Fetches a public URL using an SSRF-hardened [`HardenedClient`] (`DnsPolicy::PublicOnly`,
+/// `DnsProxyGuard` preflight when system HTTP proxies are active, manual redirect validation,
+/// and 512 KiB streaming cap) and returns clean plain text.
 pub async fn fetch_url_context(raw_url: &str) -> Result<FetchedUrlContext, String> {
-    let mut current_url = validate_context_url(raw_url)?;
+    let initial_url = validate_context_url(raw_url)?;
+    let client = build_hardened_client(
+        ProxyMode::system(),
+        Some(URL_CONTEXT_TIMEOUT),
+        CONNECT_TIMEOUT,
+        DnsPolicy::PublicOnly,
+        None,
+    )
+    .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
 
-    let client = reqwest::Client::builder()
-        .dns_resolver(Arc::new(ValidatingDnsResolver::new(DnsPolicy::PublicOnly)))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(URL_CONTEXT_TIMEOUT)
-        .build()
-        .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
+    fetch_with_client(&client, initial_url).await
+}
 
+async fn fetch_with_client(
+    client: &HardenedClient,
+    mut current_url: Url,
+) -> Result<FetchedUrlContext, String> {
     for _hop in 0..=MAX_URL_REDIRECTS {
         let resp = client
             .get(current_url.clone())
-            .header(USER_AGENT, "Shale-Context/1.0")
+            .header("user-agent", "Shale-Context/1.0")
             .send()
             .await
-            .map_err(|err| format!("Failed to fetch URL: {err}"))?;
+            .map_err(|err| match err {
+                HttpSendError::Preflight(preflight) => {
+                    format!("Blocked by SSRF DNS policy: {preflight}")
+                }
+                HttpSendError::Transport(transport) => format!("Failed to fetch URL: {transport}"),
+            })?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -300,8 +324,9 @@ pub fn strip_html_to_text(html: &str) -> String {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let is_closing = tag_inner.starts_with('/');
+                let is_self_closing = tag_inner.ends_with('/');
 
-                if !is_closing {
+                if !is_closing && !is_self_closing {
                     skip_tag = match tag_name.as_str() {
                         "script" => Some("</script>"),
                         "style" => Some("</style>"),
@@ -447,6 +472,11 @@ mod tests {
             "https://user:pass@example.com/docs",
             "https://token@example.com/docs",
             "http://service.internal/health",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://instance-data/latest/meta-data/",
+            "http://router.lan/admin",
+            "http://intranet/secret",
             "",
         ];
 
@@ -476,7 +506,9 @@ mod tests {
           </head>
           <body>
             <!-- hidden comment -->
+            <svg width="16" height="16" />
             <h1>Shale &amp; GPUI</h1>
+            <svg viewBox="0 0 10 10"><path d="M0 0" /></svg>
             <p>Fast &lt;native&gt; chat client.</p>
           </body>
         </html>"#;
@@ -487,6 +519,100 @@ mod tests {
         assert!(!text.contains("alert"), "script leaked: {text}");
         assert!(!text.contains("color: red"), "style leaked: {text}");
         assert!(!text.contains("hidden comment"), "comment leaked: {text}");
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_or_metadata_ip_is_blocked() {
+        let app = Router::new()
+            .route(
+                "/to-imds",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                    )
+                }),
+            )
+            .route(
+                "/to-private",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::MOVED_PERMANENTLY,
+                        [(LOCATION, "http://10.0.0.42/internal")],
+                    )
+                }),
+            )
+            .route(
+                "/to-metadata-host",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(LOCATION, "http://metadata.goog/computeMetadata/v1/")],
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_hardened_client(
+            ProxyMode::direct(),
+            Some(URL_CONTEXT_TIMEOUT),
+            CONNECT_TIMEOUT,
+            DnsPolicy::LoopbackOnly,
+            None,
+        )
+        .expect("hardened client");
+
+        for path in ["/to-imds", "/to-private", "/to-metadata-host"] {
+            let url = Url::parse(&format!("http://{addr}{path}")).expect("url");
+            let err = fetch_with_client(&client, url)
+                .await
+                .expect_err("redirect to private/metadata target must be rejected");
+            assert!(
+                err.contains("Blocked"),
+                "expected SSRF block error for {path}, got: {err}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxied_client_preflight_blocks_hostname_resolving_to_private_ip() {
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+
+        struct PrivateIpResolver;
+        impl Resolve for PrivateIpResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                Box::pin(async move {
+                    let addrs = vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 0))];
+                    Ok(Box::new(addrs.into_iter()) as Addrs)
+                })
+            }
+        }
+
+        let client = build_hardened_client(
+            ProxyMode::explicit("http://127.0.0.1:1").expect("proxy"),
+            Some(URL_CONTEXT_TIMEOUT),
+            CONNECT_TIMEOUT,
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(PrivateIpResolver)),
+        )
+        .expect("hardened proxy client");
+
+        let url = validate_context_url("https://public.example.com/docs").expect("valid host");
+        let err = fetch_with_client(&client, url)
+            .await
+            .expect_err("proxied hostname resolving to RFC 1918 must be blocked at preflight");
+        assert!(
+            err.contains("Blocked by SSRF DNS policy"),
+            "expected preflight SSRF rejection, got: {err}"
+        );
     }
 
     #[tokio::test]
