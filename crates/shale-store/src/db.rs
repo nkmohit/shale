@@ -390,7 +390,7 @@ PRAGMA mmap_size = 268435456;";
 fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
 
-    const MAX_WAL_RETRIES: usize = 50;
+    const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
         match conn.execute_batch("PRAGMA journal_mode = WAL;") {
             Ok(()) => break,
@@ -400,7 +400,7 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) && attempt + 1 < MAX_WAL_RETRIES =>
             {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(err) => return Err(err.into()),
         }

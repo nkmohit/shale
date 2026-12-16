@@ -472,15 +472,47 @@ pub fn current_version(conn: &Connection) -> StoreResult<i64> {
     Ok(v.unwrap_or(0))
 }
 
+/// Returns `true` for transient SQLite lock contention errors that can surface
+/// even with `busy_timeout` configured (for example, during concurrent
+/// `DELETE -> WAL` journal transitions or heavy first-run contention).
+fn is_transient_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(sqlite_err, _)
+            if matches!(
+                sqlite_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 /// Applies every pending migration.
 ///
 /// Each pending migration acquires a `BEGIN IMMEDIATE` write lock and re-checks
 /// the applied schema version before executing DDL so concurrent connections
-/// opening the same database serialize cleanly via `busy_timeout` instead of
-/// racing on `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
+/// opening the same database serialize cleanly via `busy_timeout` (plus bounded
+/// retry on transient `SQLITE_BUSY` / `SQLITE_LOCKED`) instead of racing on
+/// `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
+    const MAX_BUSY_RETRIES: usize = 100;
+    const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
     let latest = latest_version();
-    let mut applied = current_version(conn)?;
+    let mut applied = {
+        let mut attempt = 0;
+        loop {
+            match current_version(conn) {
+                Ok(v) => break v,
+                Err(StoreError::Sqlite(err))
+                    if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(BUSY_BACKOFF);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
     if applied > latest {
         return Err(StoreError::SchemaTooNew {
             found: applied,
@@ -495,36 +527,48 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
         if migration.version <= applied {
             continue;
         }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_migrations_table(&tx)?;
-        let current = current_version(&tx)?;
-        if current > latest {
-            return Err(StoreError::SchemaTooNew {
-                found: current,
-                supported: latest,
-            });
+        let mut attempt = 0;
+        loop {
+            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => {
+                    ensure_migrations_table(&tx)?;
+                    let current = current_version(&tx)?;
+                    if current > latest {
+                        return Err(StoreError::SchemaTooNew {
+                            found: current,
+                            supported: latest,
+                        });
+                    }
+                    if migration.version <= current {
+                        applied = current;
+                        tx.commit()?;
+                        break;
+                    }
+                    tx.execute_batch(migration.sql)?;
+                    tx.execute(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                        params![
+                            migration.version,
+                            migration.name,
+                            chrono::Utc::now().timestamp_micros()
+                        ],
+                    )?;
+                    tx.commit()?;
+                    applied = migration.version;
+                    tracing::debug!(
+                        version = migration.version,
+                        name = migration.name,
+                        "applied migration"
+                    );
+                    break;
+                }
+                Err(err) if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(BUSY_BACKOFF);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        if migration.version <= current {
-            applied = current;
-            tx.commit()?;
-            continue;
-        }
-        tx.execute_batch(migration.sql)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-            params![
-                migration.version,
-                migration.name,
-                chrono::Utc::now().timestamp_micros()
-            ],
-        )?;
-        tx.commit()?;
-        applied = migration.version;
-        tracing::debug!(
-            version = migration.version,
-            name = migration.name,
-            "applied migration"
-        );
     }
     Ok(())
 }
