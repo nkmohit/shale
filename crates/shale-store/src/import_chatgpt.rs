@@ -29,6 +29,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -130,7 +131,11 @@ pub fn import_chatgpt_export_with_progress(
 
 /// Imports from any reader producing a `conversations.json` array.
 pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<ImportReport> {
-    run_import(store, reader, &mut |_| {})
+    let report = run_import(store, reader, &mut |_| {})?;
+    if report.imported_messages > 0 {
+        store.optimize_fts()?;
+    }
+    Ok(report)
 }
 
 fn open_regular_file_nofollow(path: &Path) -> StoreResult<File> {
@@ -625,7 +630,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
                     [msg.id.to_string()],
                     |r| r.get(0),
                 )
-                .ok();
+                .optional()?;
             if exists.is_some() {
                 collides = true;
                 break;
@@ -758,7 +763,7 @@ pub(crate) fn import_chatgpt_in_tx(
                         [msg.id.to_string()],
                         |r| r.get(0),
                     )
-                    .ok();
+                    .optional()?;
                 if exists.is_some() {
                     collides = true;
                     break;
@@ -854,6 +859,61 @@ fn strip_markers(text: &str) -> String {
     out
 }
 
+fn format_code_block(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let text = obj.get("text").and_then(Value::as_str)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lang = obj
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|l| !l.is_empty() && *l != "unknown")
+        .unwrap_or("");
+    Some(format!("```{lang}\n{text}\n```"))
+}
+
+fn format_tether_quote(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut out = String::new();
+    if let Some(body) = text {
+        for (i, line) in body.lines().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str("> ");
+            out.push_str(line);
+        }
+    }
+    let source = match (title, url) {
+        (Some(t), Some(u)) => Some(format!("[{t}]({u})")),
+        (Some(t), None) => Some(t.to_owned()),
+        (None, Some(u)) => Some(u.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(src) = source {
+        if !out.is_empty() {
+            out.push_str("\n— ");
+        }
+        out.push_str(&src);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn content_text(content: &Value, assistant_code_visible: bool) -> Option<String> {
     let ctype = content
         .get("content_type")
@@ -861,47 +921,143 @@ fn content_text(content: &Value, assistant_code_visible: bool) -> Option<String>
         .unwrap_or("text");
     match ctype {
         "text" | "multimodal_text" => {
-            let parts = content.get("parts")?.as_array()?;
-            let mut pieces: Vec<String> = Vec::new();
-            for part in parts {
-                match part {
-                    Value::String(s) if !s.is_empty() => pieces.push(s.clone()),
-                    Value::Object(o)
-                        if o.get("content_type").and_then(Value::as_str)
-                            == Some("image_asset_pointer") =>
-                    {
-                        pieces.push("*[image omitted]*".to_owned());
+            if let Some(parts) = content.get("parts").and_then(Value::as_array) {
+                let mut pieces: Vec<String> = Vec::new();
+                for part in parts {
+                    match part {
+                        Value::String(s) if !s.is_empty() => pieces.push(s.clone()),
+                        Value::Object(o) => {
+                            let part_type = o.get("content_type").and_then(Value::as_str);
+                            match part_type {
+                                Some("image_asset_pointer") => {
+                                    pieces.push("*[image omitted]*".to_owned());
+                                }
+                                Some("audio_transcription" | "text") | None => {
+                                    if let Some(t) = o
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        pieces.push(t.to_owned());
+                                    }
+                                }
+                                Some("tether_quote") => {
+                                    if let Some(q) = format_tether_quote(o) {
+                                        pieces.push(q);
+                                    }
+                                }
+                                Some("code") => {
+                                    if let Some(block) = format_code_block(o) {
+                                        pieces.push(block);
+                                    }
+                                }
+                                Some("execution_output") => {
+                                    if let Some(t) = o
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        pieces.push(format!("```\n{t}\n```"));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Some(pieces.join("\n"))
+            } else {
+                content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
             }
-            Some(pieces.join("\n"))
         }
-        "code" if assistant_code_visible => {
-            let text = content.get("text")?.as_str()?;
-            let lang = content
-                .get("language")
-                .and_then(Value::as_str)
-                .filter(|l| !l.is_empty() && *l != "unknown")
-                .unwrap_or("");
-            Some(format!("```{lang}\n{text}\n```"))
+        "code" if assistant_code_visible => content.as_object().and_then(format_code_block),
+        "execution_output" => {
+            let text = content.get("text").and_then(Value::as_str)?;
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(format!("```\n{text}\n```"))
+            }
         }
+        "tether_quote" => content.as_object().and_then(format_tether_quote),
         _ => None,
     }
 }
 
 fn thoughts_text(content: &Value) -> Option<String> {
     let thoughts = content.get("thoughts")?.as_array()?;
-    let summaries: Vec<&str> = thoughts
+    let entries: Vec<String> = thoughts
         .iter()
-        .filter_map(|t| t.get("summary").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter_map(|t| {
+            let summary = t
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body = t
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (summary, body) {
+                (Some(s), Some(b)) if s == b => Some(b.to_owned()),
+                (Some(s), Some(b)) => Some(format!("{s}\n{b}")),
+                (Some(s), None) => Some(s.to_owned()),
+                (None, Some(b)) => Some(b.to_owned()),
+                (None, None) => None,
+            }
+        })
         .collect();
-    if summaries.is_empty() {
+    if entries.is_empty() {
         None
     } else {
-        Some(summaries.join("\n\n"))
+        Some(entries.join("\n\n"))
+    }
+}
+
+fn extract_attachments(meta: Option<&Value>) -> Vec<RawAttachment> {
+    meta.and_then(|m| m.get("attachments"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let obj = a.as_object()?;
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    Some(RawAttachment {
+                        name,
+                        mime_type: obj
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream")
+                            .to_owned(),
+                        size_bytes: obj
+                            .get("size")
+                            .or_else(|| obj.get("size_bytes"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_attachment_placeholder(attachments: &[RawAttachment]) -> String {
+    let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+    if names.len() == 1 {
+        format!("*[attachment: {}]*", names[0])
+    } else {
+        format!("*[attachments: {}]*", names.join(", "))
     }
 }
 
@@ -918,6 +1074,15 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
 
     if role_str == "assistant" && ctype == "thoughts" {
         return thoughts_text(&strip_markers_value(content)).map_or(Class::Drop, Class::Thoughts);
+    }
+    if role_str == "assistant" && ctype == "reasoning_recap" {
+        return content
+            .get("content")
+            .and_then(Value::as_str)
+            .map(strip_markers)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map_or(Class::Drop, Class::Thoughts);
     }
 
     let hidden = meta
@@ -953,13 +1118,19 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         _ => {}
     }
 
-    let Some(text) = content_text(content, role == Role::Assistant) else {
-        return Class::Drop;
+    let attachments = extract_attachments(meta);
+
+    let raw_text = content_text(content, role == Role::Assistant)
+        .map(|t| strip_markers(&t))
+        .unwrap_or_default();
+    let text = if raw_text.trim().is_empty() {
+        if attachments.is_empty() {
+            return Class::Drop;
+        }
+        format_attachment_placeholder(&attachments)
+    } else {
+        raw_text
     };
-    let text = strip_markers(&text);
-    if text.trim().is_empty() {
-        return Class::Drop;
-    }
 
     let model = if role == Role::Assistant {
         meta.and_then(|m| m.get("model_slug"))
@@ -969,35 +1140,6 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
     } else {
         None
     };
-
-    let attachments = meta
-        .and_then(|m| m.get("attachments"))
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| {
-                    let obj = a.as_object()?;
-                    Some(RawAttachment {
-                        name: obj
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("attachment")
-                            .to_owned(),
-                        mime_type: obj
-                            .get("mime_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream")
-                            .to_owned(),
-                        size_bytes: obj
-                            .get("size")
-                            .or_else(|| obj.get("size_bytes"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
 
     Class::Keep(Kept {
         role,
