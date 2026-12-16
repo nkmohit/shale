@@ -7665,3 +7665,86 @@ fn ten_thousand_message_multi_frame_render_budget_and_zero_cache_rebuilds(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn tool_output_collapsed_skips_cache_and_expanded_caps_preview(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = Conversation::new("Tool output perf");
+    let conv_id = conv.id;
+    let user_msg = Message::user(conv_id, None, "Read big file");
+    let mut asst_msg = Message::assistant(
+        conv_id,
+        Some(user_msg.id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Done reading file.",
+        MessageStatus::Complete,
+    );
+    let mut tc = ToolCallRecord::pending("fs", "read_file", json!({"path": "big.log"}));
+    tc.approval = ToolApprovalState::Approved;
+    // 64 KiB multi-byte UTF-8 tool output (4x the 16 KiB expanded preview cap).
+    let big_output = "🚀log-entry\n".repeat(4_800);
+    assert!(
+        big_output.len()
+            > shale_ui::views::tool_output_preview::MAX_EXPANDED_OUTPUT_PREVIEW_BYTES * 2
+    );
+    tc.output = Some(shale_core::ToolCallOutput {
+        content: big_output,
+        is_error: false,
+        structured_content: None,
+    });
+    asst_msg.tool_calls.push(tc);
+
+    let tree = ConversationTree::from_messages(conv, vec![user_msg, asst_msg])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        // Collapsed frame must never build or cache a preview of the 64 KiB output.
+        assert_eq!(
+            view.read(cx).cached_tool_output_preview_count(),
+            0,
+            "collapsed tool output must not allocate or cache a preview"
+        );
+        assert!(window.try_find(("mcp-out-scroll", 16usize)).is_none());
+
+        // Expand the output via the real toggle button and render.
+        window.click(("mcp-out-toggle", 16usize), cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            view.read(cx).cached_tool_output_preview_count(),
+            1,
+            "expanding tool output must populate the SharedString preview cache"
+        );
+        let preview_label = window
+            .find(("mcp-out-scroll", 16usize))
+            .label()
+            .expect("expanded output box exposes preview text")
+            .to_string();
+        assert!(
+            preview_label.len()
+                <= shale_ui::views::tool_output_preview::MAX_EXPANDED_OUTPUT_PREVIEW_BYTES,
+            "expanded preview must be capped at MAX_EXPANDED_OUTPUT_PREVIEW_BYTES, got {} bytes",
+            preview_label.len()
+        );
+        assert!(
+            window.try_find(("mcp-out-truncated", 16usize)).is_some(),
+            "truncated expanded output must show a truncation notice"
+        );
+        assert!(
+            window.try_find(("mcp-out-copy", 16usize)).is_some(),
+            "truncated expanded output must offer a Copy full output action"
+        );
+
+        // Re-rendering keeps the single cached entry without rebuilding.
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).cached_tool_output_preview_count(), 1);
+    })
+    .unwrap();
+}

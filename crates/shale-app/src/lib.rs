@@ -24,3 +24,4 @@ pub use hotkey::{
     WaylandPortalBackend, XdgPortalSession, parse_shortcut, parse_xdg_trigger,
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
+pub use shale_mcp::ToolOutputBudget;

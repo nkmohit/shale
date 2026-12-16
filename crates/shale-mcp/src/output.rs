@@ -1,13 +1,115 @@
 //! Conversion of `tools/call` results into [`ToolCallOutput`].
 
 use serde_json::Value;
-use shale_core::ToolCallOutput;
+use shale_core::{Message, ToolCallOutput};
 
-/// Maximum size of `ToolCallOutput.content` handed back to the model.
+/// Maximum size of `ToolCallOutput.content` stored for audit/display.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+
+/// Default maximum bytes of a single tool output sent back to the model.
+pub const DEFAULT_MODEL_TOOL_OUTPUT_PER_CALL_BYTES: usize = 32 * 1024;
+
+/// Default maximum total bytes of tool outputs across a turn/conversation sent back to the model.
+pub const DEFAULT_MODEL_TOOL_OUTPUT_TOTAL_BYTES: usize = 128 * 1024;
+
+/// Minimum total tool-output budget when derived from a small model context window.
+const MIN_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES: usize = 4 * 1024;
+
+/// Maximum total tool-output budget when derived from a large model context window.
+const MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Minimum per-call tool-output budget when derived from a small model context window.
+const MIN_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 2 * 1024;
+
+/// Maximum per-call tool-output budget when derived from a large model context window.
+const MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 64 * 1024;
 
 /// Marker appended to truncated output.
 pub const TRUNCATION_MARKER: &str = "[truncated]";
+
+/// Prefix used when a tool output is omitted because the total model budget was exhausted.
+pub const TOOL_OUTPUT_OMITTED_PREFIX: &str = "[tool output omitted: ";
+
+/// Model-facing byte budgets for tool outputs sent back to a provider.
+///
+/// Full tool outputs (up to [`MAX_OUTPUT_BYTES`]) are preserved in storage and
+/// UI display; this budget constrains only the copy sent to the model so many
+/// parallel calls or multi-round tool loops cannot overflow the context window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolOutputBudget {
+    /// Maximum UTF-8 bytes allowed for any single tool call output.
+    pub per_call_bytes: usize,
+    /// Maximum cumulative UTF-8 bytes allowed across all tool outputs sent to the model.
+    pub total_bytes: usize,
+}
+
+impl Default for ToolOutputBudget {
+    fn default() -> Self {
+        Self {
+            per_call_bytes: DEFAULT_MODEL_TOOL_OUTPUT_PER_CALL_BYTES,
+            total_bytes: DEFAULT_MODEL_TOOL_OUTPUT_TOTAL_BYTES,
+        }
+    }
+}
+
+impl ToolOutputBudget {
+    /// Creates an explicit budget, ensuring `per_call_bytes <= total_bytes`.
+    #[must_use]
+    pub const fn new(per_call_bytes: usize, total_bytes: usize) -> Self {
+        let per_call = if per_call_bytes > total_bytes {
+            total_bytes
+        } else {
+            per_call_bytes
+        };
+        Self {
+            per_call_bytes: per_call,
+            total_bytes,
+        }
+    }
+
+    /// Derives a model-facing tool-output budget from a model's context window
+    /// (in tokens). Falls back to [`Self::default`] when unknown or zero.
+    ///
+    /// Reserves roughly 25% of the context window (~4 bytes/token) for cumulative
+    /// tool outputs and roughly 1/12 of the context window per individual call,
+    /// clamped to conservative floor and ceiling bounds.
+    #[must_use]
+    pub fn for_context_window(context_window_tokens: Option<u32>) -> Self {
+        let Some(tokens) = context_window_tokens.filter(|&t| t > 0) else {
+            return Self::default();
+        };
+        let window_bytes = (tokens as usize).saturating_mul(4);
+        let total_bytes = (window_bytes / 4).clamp(
+            MIN_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES,
+            MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES,
+        );
+        let per_call_bytes = (window_bytes / 12)
+            .clamp(
+                MIN_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES,
+                MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES,
+            )
+            .min(total_bytes);
+        Self {
+            per_call_bytes,
+            total_bytes,
+        }
+    }
+}
+
+/// Summary of adjustments performed by [`apply_tool_output_budget`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolOutputBudgetReport {
+    /// Total number of tool outputs inspected.
+    pub outputs_seen: usize,
+    /// Number of tool outputs truncated to fit the per-call or total budget.
+    pub outputs_truncated: usize,
+    /// Number of tool outputs omitted because the total budget was exhausted.
+    pub outputs_omitted: usize,
+    /// Total UTF-8 bytes across all tool outputs before budgeting.
+    pub original_bytes: usize,
+    /// Total UTF-8 bytes across all tool outputs after budgeting (excluding omission notices).
+    pub kept_bytes: usize,
+}
 
 /// Truncates `text` to at most `max_bytes` bytes on a UTF-8 character
 /// boundary, appending [`TRUNCATION_MARKER`] (included in the budget).
@@ -18,10 +120,7 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     }
     let suffix = format!("\n{TRUNCATION_MARKER}");
     let budget = max_bytes.saturating_sub(suffix.len());
-    let mut cut = budget.min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = floor_char_boundary(text, budget);
     if cut == 0 {
         return TRUNCATION_MARKER.to_owned();
     }
@@ -29,6 +128,129 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     out.push_str(&text[..cut]);
     out.push_str(&suffix);
     out
+}
+
+/// Finds the largest byte index `<= max_bytes` that is a valid UTF-8 character
+/// boundary in `text`.
+#[must_use]
+fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut cut = max_bytes.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Truncates `text` so that `prefix + suffix` is at most `max_bytes` bytes and
+/// ends on a UTF-8 character boundary. Returns `None` if `max_bytes` cannot fit
+/// at least one character of `text` plus `suffix`.
+#[must_use]
+fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> Option<String> {
+    if max_bytes <= suffix.len() {
+        return None;
+    }
+    let payload_budget = max_bytes - suffix.len();
+    let cut = floor_char_boundary(text, payload_budget);
+    if cut == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(cut + suffix.len());
+    out.push_str(&text[..cut]);
+    out.push_str(suffix);
+    Some(out)
+}
+
+fn format_per_call_truncation_notice(per_call_bytes: usize, original_bytes: usize) -> String {
+    format!(
+        "\n[truncated: tool output exceeded per-call budget of {per_call_bytes} bytes ({original_bytes} bytes total)]"
+    )
+}
+
+fn format_total_truncation_notice(total_bytes: usize, original_bytes: usize) -> String {
+    format!(
+        "\n[truncated: total tool output budget of {total_bytes} bytes reached ({original_bytes} bytes total)]"
+    )
+}
+
+fn format_omitted_notice(total_bytes: usize, original_bytes: usize) -> String {
+    format!(
+        "{TOOL_OUTPUT_OMITTED_PREFIX}total tool output budget of {total_bytes} bytes exceeded ({original_bytes} bytes omitted)]"
+    )
+}
+
+/// Enforces `budget` in place across all tool outputs in `messages` before
+/// sending them to a model provider.
+///
+/// Walks messages and their tool calls in order, capping each output to
+/// `budget.per_call_bytes` and the cumulative kept bytes to
+/// `budget.total_bytes`. Outputs that exceed the per-call or remaining total
+/// budget are truncated on a UTF-8 character boundary with a clear annotation;
+/// later outputs after the total budget is exhausted are replaced with an
+/// omission notice.
+///
+/// This function is idempotent when invoked repeatedly across multi-round tool
+/// loops and never panics on any UTF-8 input or budget size.
+pub fn apply_tool_output_budget(
+    messages: &mut [Message],
+    budget: ToolOutputBudget,
+) -> ToolOutputBudgetReport {
+    let effective_per_call = budget.per_call_bytes.min(budget.total_bytes);
+    let mut remaining = budget.total_bytes;
+    let mut report = ToolOutputBudgetReport::default();
+
+    for msg in messages.iter_mut() {
+        for tc in msg.tool_calls.iter_mut() {
+            let Some(out) = tc.output.as_mut() else {
+                continue;
+            };
+            report.outputs_seen += 1;
+            let orig_len = out.content.len();
+            report.original_bytes = report.original_bytes.saturating_add(orig_len);
+
+            if out.content.starts_with(TOOL_OUTPUT_OMITTED_PREFIX) {
+                remaining = 0;
+                report.outputs_omitted += 1;
+                continue;
+            }
+
+            if remaining == 0 {
+                out.content = format_omitted_notice(budget.total_bytes, orig_len);
+                out.structured_content = None;
+                report.outputs_omitted += 1;
+                continue;
+            }
+
+            let allowed = effective_per_call.min(remaining);
+            if orig_len <= allowed {
+                remaining = remaining.saturating_sub(orig_len);
+                report.kept_bytes = report.kept_bytes.saturating_add(orig_len);
+                continue;
+            }
+
+            let hit_total = remaining < effective_per_call;
+            let notice = if hit_total {
+                format_total_truncation_notice(budget.total_bytes, orig_len)
+            } else {
+                format_per_call_truncation_notice(effective_per_call, orig_len)
+            };
+
+            if let Some(truncated) = truncate_utf8_with_suffix(&out.content, allowed, &notice) {
+                let kept = truncated.len();
+                remaining = remaining.saturating_sub(kept);
+                report.kept_bytes = report.kept_bytes.saturating_add(kept);
+                out.content = truncated;
+                out.structured_content = None;
+                report.outputs_truncated += 1;
+            } else {
+                remaining = 0;
+                out.content = format_omitted_notice(budget.total_bytes, orig_len);
+                out.structured_content = None;
+                report.outputs_omitted += 1;
+            }
+        }
+    }
+
+    report
 }
 
 fn decoded_len(base64: &str) -> usize {
@@ -118,6 +340,28 @@ pub fn error_output(message: impl AsRef<str>) -> ToolCallOutput {
 mod tests {
     use super::*;
     use serde_json::json;
+    use shale_core::{ConversationId, MessageStatus, ProviderKind, ToolCallRecord};
+
+    fn assistant_msg_with_outputs(outputs: Vec<String>) -> Message {
+        let mut msg = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "",
+            MessageStatus::Complete,
+        );
+        for (i, text) in outputs.into_iter().enumerate() {
+            let mut tc = ToolCallRecord::pending("srv", format!("tool_{i}"), json!({}));
+            tc.output = Some(ToolCallOutput {
+                content: text,
+                is_error: false,
+                structured_content: Some(json!({"idx": i})),
+            });
+            msg.tool_calls.push(tc);
+        }
+        msg
+    }
 
     #[test]
     fn formats_mixed_content() {
@@ -168,5 +412,104 @@ mod tests {
         let out = format_tool_result(&json!({"content": [{"type": "text", "text": big}]}));
         assert!(out.content.len() <= MAX_OUTPUT_BYTES);
         assert!(out.content.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn budget_scales_with_context_window() {
+        assert_eq!(
+            ToolOutputBudget::for_context_window(None),
+            ToolOutputBudget::default()
+        );
+        assert_eq!(
+            ToolOutputBudget::for_context_window(Some(0)),
+            ToolOutputBudget::default()
+        );
+        let small = ToolOutputBudget::for_context_window(Some(4_096));
+        let medium = ToolOutputBudget::for_context_window(Some(32_768));
+        let large = ToolOutputBudget::for_context_window(Some(200_000));
+        let huge = ToolOutputBudget::for_context_window(Some(2_000_000));
+        assert!(small.total_bytes < medium.total_bytes);
+        assert!(medium.total_bytes < large.total_bytes);
+        assert!(large.total_bytes <= huge.total_bytes);
+        assert!(small.per_call_bytes <= small.total_bytes);
+        assert_eq!(huge.total_bytes, MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES);
+        assert_eq!(huge.per_call_bytes, MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES);
+    }
+
+    #[test]
+    fn budget_enforces_per_call_and_total_across_parallel_calls() {
+        // 20 parallel calls at 2 KiB each = 40 KiB raw, budgeted to 512 B/call and 2048 B total.
+        let mut msgs = vec![assistant_msg_with_outputs(
+            (0..20)
+                .map(|i| format!("call-{i:02}:{}", "x".repeat(2048)))
+                .collect(),
+        )];
+        let budget = ToolOutputBudget::new(512, 2048);
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!(report.outputs_seen, 20);
+        assert_eq!(report.outputs_truncated, 4);
+        assert_eq!(report.outputs_omitted, 16);
+        assert!(report.kept_bytes <= budget.total_bytes);
+
+        let calls = &msgs[0].tool_calls;
+        for tc in &calls[..4] {
+            let out = tc.output.as_ref().expect("output present");
+            assert!(out.content.len() <= budget.per_call_bytes);
+            assert!(out.content.contains("[truncated:"));
+            assert!(out.structured_content.is_none());
+        }
+        for tc in &calls[4..] {
+            let out = tc.output.as_ref().expect("output present");
+            assert!(out.content.starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+            assert!(out.structured_content.is_none());
+        }
+    }
+
+    #[test]
+    fn budget_truncation_is_utf8_safe_and_idempotent() {
+        let emoji_payload = "🚀日本語€".repeat(200);
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec![emoji_payload.clone()]),
+            assistant_msg_with_outputs(vec![emoji_payload.clone(), emoji_payload]),
+        ];
+        let budget = ToolOutputBudget::new(300, 450);
+        let first = apply_tool_output_budget(&mut msgs, budget);
+        assert!(first.kept_bytes <= budget.total_bytes);
+        assert_eq!(first.outputs_truncated, 2);
+        assert_eq!(first.outputs_omitted, 1);
+
+        let snapshot: Vec<String> = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .map(|tc| tc.output.as_ref().expect("output").content.clone())
+            .collect();
+
+        // Second pass must be a strict no-op (no double notices).
+        let second = apply_tool_output_budget(&mut msgs, budget);
+        assert_eq!(second.outputs_truncated, 0);
+        assert_eq!(second.outputs_omitted, 1);
+        let after: Vec<String> = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .map(|tc| tc.output.as_ref().expect("output").content.clone())
+            .collect();
+        assert_eq!(snapshot, after);
+    }
+
+    #[test]
+    fn tiny_and_zero_budgets_never_panic() {
+        for total in [0usize, 1, 5, 32, 80, 120] {
+            let mut msgs = vec![assistant_msg_with_outputs(vec![
+                "🔥".repeat(100),
+                "é".repeat(100),
+            ])];
+            let report = apply_tool_output_budget(&mut msgs, ToolOutputBudget::new(total, total));
+            assert!(report.kept_bytes <= total);
+            for tc in &msgs[0].tool_calls {
+                let text = &tc.output.as_ref().expect("output").content;
+                assert!(!text.is_empty());
+            }
+        }
     }
 }
