@@ -43,7 +43,7 @@ For running headless UI rendering or benchmark tests on a machine without a phys
 Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` with lightweight `syntect` syntax highlighting).
 
 - **Single GPUI graph:** Workspace crates must depend on `gpui-kit` (via `[workspace.dependencies]`), never directly on `gpui`, so `Cargo.lock` resolves exactly one `gpui` crate version.
-- **Inspect vendored sources:** Before writing or modifying UI code, inspect the vendored `gpui-kit` and `gpui` reference sources (when present under `vendor/gpui-kit` and `vendor/gpui`, or in your Cargo registry checkout) rather than guessing pre-1.0 GPUI APIs.
+- **Inspect vendored sources:** `vendor/` is git-ignored (`.gitignore`). Run `./scripts/setup-vendor.sh` to populate `vendor/gpui-kit` and `vendor/gpui` at the exact revisions pinned in `Cargo.toml` and `Cargo.lock` (or `./scripts/setup-vendor.sh --check` to verify pins). Always inspect those vendored references before writing or modifying UI code rather than guessing pre-1.0 GPUI APIs.
 - **Macro resolution:** Use `extern crate gpui_kit as gpui;` or `gpui_kit::actions!` when defining GPUI actions or derive macros so expansions resolve cleanly through `gpui-kit`.
 
 ## Workspace Crate Layout

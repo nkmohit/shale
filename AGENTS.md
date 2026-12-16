@@ -24,7 +24,7 @@ crates/
 
 ## GPUI & `gpui-kit` Conventions
 
-- Always inspect the vendored references at `vendor/gpui-kit` and `vendor/gpui` before writing or modifying UI code. Never guess pre-1.0 GPUI APIs.
+- `vendor/` is git-ignored (`.gitignore`) and populated on demand by `./scripts/setup-vendor.sh`, which fetches the exact `gpui-kit` revision and `gpui` version pinned in `Cargo.toml` and `Cargo.lock` (failing loudly if the pins drift). Run `./scripts/setup-vendor.sh` on a fresh checkout and inspect `vendor/gpui-kit` and `vendor/gpui` before writing or modifying UI code; never guess pre-1.0 GPUI APIs.
 - Use `extern crate gpui_kit as gpui;` (or `gpui_kit::actions!`) when defining actions or using GPUI derive macros so macro expansions resolve through `gpui-kit`.
 - Keep views reactive to `CoreEvent` updates and coalesce streaming text deltas cleanly to stay well within frame budgets.
 - Prefer virtualized scrolling (`gpui_kit::component::list` / virtual list APIs) for message histories so 10,000+ messages render smoothly.
@@ -65,6 +65,12 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](crates/shale-bench
 ## Build, Lint & Test Commands
 
 ```bash
+# Populate git-ignored vendor/gpui-kit and vendor/gpui at pinned revisions
+./scripts/setup-vendor.sh
+
+# Verify vendor script pins match Cargo.toml and Cargo.lock (offline)
+./scripts/setup-vendor.sh --check
+
 # Fast workspace type-check
 cargo check --workspace
 
