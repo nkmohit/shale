@@ -4921,3 +4921,206 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn quick_ask_inherits_active_provider_and_model_including_openai_compatible(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let mut compat = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    compat.display_name = "OpenRouter".into();
+    let compat_id = compat.id;
+    state.providers.push(compat);
+    state.configured_provider_ids.push(compat_id);
+    state.models_by_provider_id.insert(
+        compat_id,
+        vec![shale_core::ModelInfo {
+            id: "claude-sonnet-4".into(),
+            display_name: "Claude Sonnet 4".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }],
+    );
+    state.active_provider_id = Some(compat_id);
+    state.active_provider = ProviderKind::OpenAiCompatible;
+    state.active_model_id = "claude-sonnet-4".into();
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Opening Quick Ask inherits the active OpenAI-compatible provider & model (not hardcoded gpt-4.1-mini).
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert_eq!(
+            view.read(cx).state().quick_ask.provider_id,
+            Some(compat_id),
+            "Quick Ask must inherit active_provider_id"
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.provider,
+            ProviderKind::OpenAiCompatible
+        );
+        assert_eq!(view.read(cx).state().quick_ask.model_id, "claude-sonnet-4");
+        assert!(
+            window.try_find("quick-ask-missing-key-warning").is_none(),
+            "Configured OpenAI-compatible provider must not show missing-key warning"
+        );
+
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Summarize GPUI layout", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::RunQuickAsk {
+                provider_id,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id,
+                prompt,
+                ..
+            } if *provider_id == Some(compat_id)
+                && model_id == "claude-sonnet-4"
+                && prompt == "Summarize GPUI layout"
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_model_chip_switches_models_and_warns_when_provider_has_no_key(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.configured_keys = vec![ProviderKind::Anthropic];
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open Quick Ask -> inherits configured Anthropic active model.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert_eq!(
+            view.read(cx).state().quick_ask.provider,
+            ProviderKind::Anthropic
+        );
+        assert!(window.try_find("quick-ask-missing-key-warning").is_none());
+
+        // Click the interactive model chip to open the inline picker.
+        assert!(window.try_find("quick-ask-model-chip").is_some());
+        window.click("quick-ask-model-chip", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask.model_picker_open);
+        assert!(window.try_find("quick-ask-model-picker").is_some());
+
+        // Escape closes the picker first without dismissing Quick Ask.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask.model_picker_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+
+        // Re-open picker and select an unconfigured OpenAI model.
+        window.click("quick-ask-model-chip", cx);
+        window.render_frame(cx);
+        let options = view.read(cx).state().quick_ask_model_options();
+        let openai_idx = options
+            .iter()
+            .position(|o| o.provider == ProviderKind::OpenAi)
+            .expect("catalog should include an OpenAI model");
+        let expected_openai_model = options[openai_idx].model_id.clone();
+
+        window.click(
+            gpui_kit::SharedString::from(format!("quick-ask-model-option-{openai_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask.model_picker_open);
+        assert_eq!(
+            view.read(cx).state().quick_ask.provider,
+            ProviderKind::OpenAi
+        );
+        assert_eq!(
+            view.read(cx).state().quick_ask.model_id,
+            expected_openai_model
+        );
+        assert!(
+            window.try_find("quick-ask-missing-key-warning").is_some(),
+            "Selecting an unconfigured cloud provider must show a clear warning banner"
+        );
+
+        // Attempting to send with no API key warns clearly and emits no RunQuickAsk.
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Test missing key guard", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| !matches!(c, AppCommand::RunQuickAsk { .. })),
+            "Quick Ask must not emit RunQuickAsk when the selected provider has no API key"
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .quick_ask
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("API key is not configured"))
+        );
+
+        // Switch back to a configured Anthropic model via the chip picker and verify clean send.
+        window.click("quick-ask-model-chip", cx);
+        window.render_frame(cx);
+        let anthropic_idx = view
+            .read(cx)
+            .state()
+            .quick_ask_model_options()
+            .iter()
+            .position(|o| o.provider == ProviderKind::Anthropic && o.is_configured)
+            .expect("catalog should include a configured Anthropic model");
+        let expected_anthropic_model = view.read(cx).state().quick_ask_model_options()
+            [anthropic_idx]
+            .model_id
+            .clone();
+        window.click(
+            gpui_kit::SharedString::from(format!("quick-ask-model-option-{anthropic_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+
+        assert!(window.try_find("quick-ask-missing-key-warning").is_none());
+        assert_eq!(view.read(cx).state().quick_ask.error, None);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::RunQuickAsk {
+                provider: ProviderKind::Anthropic,
+                model_id,
+                ..
+            } if *model_id == expected_anthropic_model
+        )));
+    })
+    .unwrap();
+}

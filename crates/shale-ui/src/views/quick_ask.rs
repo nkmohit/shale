@@ -8,9 +8,10 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Styled as _, Window, div, prelude::*, px,
+    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 
+use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, popover_shadow, provider_dot, shale_strata_mark,
     tabular_mono_features,
@@ -30,7 +31,18 @@ impl ShaleRootView {
         let has_response = !qa.response.trim().is_empty();
         let is_local = qa.provider.is_local();
         let model_id = qa.model_id.clone();
+        let model_label = self.state.quick_ask_model_short_name();
         let provider = qa.provider;
+        let provider_id = qa.provider_id;
+        let provider_label = self.state.quick_ask_provider_label();
+        let missing_key = self.state.is_quick_ask_provider_missing_key();
+        let model_picker_open = qa.model_picker_open;
+        let standalone = self.state.standalone_quick_ask;
+        let model_options = if model_picker_open {
+            self.state.quick_ask_model_options()
+        } else {
+            Vec::new()
+        };
         let response_text = qa.response.clone();
         let error_text = qa.error.clone();
         let is_streaming = qa.is_streaming;
@@ -78,17 +90,41 @@ impl ShaleRootView {
                         ),
                     )
                     .child(
-                        h_flex()
+                        div()
+                            .id("quick-ask-model-chip")
+                            .test_support()
+                            .aria_label(format!("Quick Ask model: {model_label}"))
+                            .cursor_pointer()
+                            .tab_stop(true)
                             .h(px(24.))
                             .px(px(8.))
-                            .gap(px(6.))
                             .rounded(px(6.))
-                            .bg(p.elevated)
+                            .bg(if model_picker_open {
+                                p.sidebar_hover
+                            } else {
+                                p.elevated
+                            })
                             .border_1()
-                            .border_color(p.border_subtle)
+                            .border_color(if model_picker_open {
+                                p.primary
+                            } else if missing_key {
+                                p.warning.opacity(0.65)
+                            } else {
+                                p.border_subtle
+                            })
+                            .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
+                            .active(|s| s.bg(p.elevated))
+                            .focus_visible(|s| s.border_color(p.primary))
+                            .flex()
                             .items_center()
+                            .gap(px(6.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.quick_ask.model_picker_open =
+                                    !this.state.quick_ask.model_picker_open;
+                                cx.notify();
+                            }))
                             .child(provider_dot(provider, cx))
                             .child(
                                 div()
@@ -97,12 +133,183 @@ impl ShaleRootView {
                                     .font_family(mono.clone())
                                     .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
-                                    .whitespace_nowrap()
-                                    .child(model_id),
+                                    .max_w(px(160.))
+                                    .truncate()
+                                    .child(model_label),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .xsmall()
+                                    .text_color(p.muted_foreground),
                             ),
                     )
                     .child(kbd_chip("Esc", cx)),
             )
+            .when(missing_key, |this| {
+                this.child(
+                    h_flex()
+                        .id("quick-ask-missing-key-warning")
+                        .test_support()
+                        .aria_label(format!("{provider_label} has no API key configured"))
+                        .w_full()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .bg(p.warning.opacity(0.10))
+                        .border_t_1()
+                        .border_color(p.warning.opacity(0.35))
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(p.warning),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(p.warning)
+                                        .child(format!(
+                                            "{provider_label} has no API key configured. Switch models or add a key in Settings."
+                                        )),
+                                ),
+                        )
+                        .when(!standalone, |row| {
+                            row.child(
+                                Button::new("quick-ask-open-settings")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Open Settings")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.settings_tab = SettingsTab::Providers;
+                                        this.set_mode(AppMode::Settings, window, cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(model_picker_open, |this| {
+                let mut list = v_flex()
+                    .id("quick-ask-model-picker-list")
+                    .w_full()
+                    .max_h(px(240.))
+                    .py(px(6.))
+                    .overflow_y_scrollbar();
+                for (idx, opt) in model_options.into_iter().enumerate() {
+                    let is_selected = opt.provider == provider
+                        && opt.model_id == model_id
+                        && (opt.provider_id == provider_id || provider_id.is_none());
+                    let opt_provider_id = opt.provider_id;
+                    let opt_provider = opt.provider;
+                    let opt_model_id = opt.model_id.clone();
+                    let status_badge = if !opt.is_configured {
+                        Some(if opt.provider.is_local() {
+                            ("Offline", p.tertiary)
+                        } else {
+                            ("No key", p.warning)
+                        })
+                    } else {
+                        None
+                    };
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("quick-ask-model-option-{idx}")))
+                            .test_support()
+                            .aria_label(format!("{} · {}", opt.display_name, opt.provider_label))
+                            .cursor_pointer()
+                            .h(px(34.))
+                            .mx(px(8.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .when(is_selected, |el| el.bg(p.sidebar_hover))
+                            .hover(|s| s.bg(p.sidebar_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_quick_ask_model(
+                                    opt_provider_id,
+                                    opt_provider,
+                                    opt_model_id.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(provider_dot(opt.provider, cx))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(p.foreground)
+                                            .truncate()
+                                            .child(opt.display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_family(mono.clone())
+                                            .text_color(p.tertiary)
+                                            .truncate()
+                                            .child(opt.provider_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when_some(status_badge, |row, (label, color)| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color)
+                                                .whitespace_nowrap()
+                                                .child(label),
+                                        )
+                                    })
+                                    .when(is_selected, |row| {
+                                        row.child(
+                                            Icon::new(IconName::Check)
+                                                .xsmall()
+                                                .text_color(p.primary),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+                this.child(
+                    v_flex()
+                        .id("quick-ask-model-picker")
+                        .test_support()
+                        .aria_label("Quick Ask model picker")
+                        .w_full()
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.surface)
+                        .overflow_hidden()
+                        .child(list),
+                )
+            })
             .when(show_answer_pane, |this| {
                 this.child(
                     v_flex()
@@ -301,7 +508,7 @@ impl ShaleRootView {
                                     .font_family(mono)
                                     .text_color(p.muted_foreground)
                                     .whitespace_nowrap()
-                                    .child(format!("Local · {}", provider.display_name())),
+                                    .child(format!("Local · {provider_label}")),
                             )
                             .into_any_element()
                     } else {
@@ -312,7 +519,7 @@ impl ShaleRootView {
                             .text_color(p.tertiary)
                             .whitespace_nowrap()
                             .flex_shrink_0()
-                            .child(provider.display_name())
+                            .child(provider_label)
                             .into_any_element()
                     }),
             )
