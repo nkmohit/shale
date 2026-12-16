@@ -38,11 +38,12 @@ use shale_core::{
 };
 
 use crate::actions::{
-    DismissOverlay, EditAndBranch, FocusSearch, NewChat, OpenCommandPalette, OpenGlobalSearch,
-    OpenSettings, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5,
-    SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration,
-    ToggleArenaMode, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk,
-    ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    ApprovePendingTool, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch, NewChat,
+    OpenCommandPalette, OpenGlobalSearch, OpenSettings, SelectPreset1, SelectPreset2,
+    SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8,
+    SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode, ToggleInspector,
+    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch,
@@ -393,6 +394,10 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
+                    if *secondary && this.state.has_active_pending_approval() {
+                        this.approve_first_pending_tool_call(cx);
+                        return;
+                    }
                     if this.state.slash_menu_open {
                         this.apply_selected_slash_command(window, cx);
                         return;
@@ -3399,6 +3404,28 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    pub(crate) fn approve_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.has_active_pending_approval() {
+            return false;
+        }
+        let Some((conv_id, msg_id, tc_id)) = self.state.first_pending_tool_call() else {
+            return false;
+        };
+        self.approve_tool_call(conv_id, msg_id, tc_id, cx);
+        true
+    }
+
+    pub(crate) fn deny_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.has_active_pending_approval() {
+            return false;
+        }
+        let Some((conv_id, msg_id, tc_id)) = self.state.first_pending_tool_call() else {
+            return false;
+        };
+        self.deny_tool_call(conv_id, msg_id, tc_id, "Denied by user".into(), cx);
+        true
+    }
+
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
             self.sync_model_param_widgets(window, cx);
@@ -3464,9 +3491,15 @@ impl Render for ShaleRootView {
 
         let show_inspector = self.state.mode == AppMode::Chat;
 
+        let key_ctx = if self.state.has_active_pending_approval() {
+            "Shale PendingApproval"
+        } else {
+            "Shale"
+        };
+
         let mut root = v_flex()
             .id("shale-root")
-            .key_context("Shale")
+            .key_context(key_ctx)
             .test_support()
             .track_focus(&self.focus_handle)
             .relative()
@@ -3490,11 +3523,19 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.create_new_chat(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ApprovePendingTool, _, cx| {
+                this.approve_first_pending_tool_call(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DenyPendingTool, _, cx| {
+                this.deny_first_pending_tool_call(cx);
+            }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                 if this.state.quick_ask_open {
                     this.promote_quick_ask(window, cx);
                 } else if this.state.mode == AppMode::Arena {
                     this.submit_arena(window, cx);
+                } else if this.state.has_active_pending_approval() {
+                    this.approve_first_pending_tool_call(cx);
                 } else {
                     this.submit_composer(window, cx);
                 }

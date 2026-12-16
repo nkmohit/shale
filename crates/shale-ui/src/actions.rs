@@ -9,6 +9,8 @@ gpui_kit::actions!(
         ToggleQuickAsk,
         NewChat,
         SendPrompt,
+        ApprovePendingTool,
+        DenyPendingTool,
         ToggleArenaMode,
         OpenSettings,
         SelectPreset1,
@@ -41,6 +43,8 @@ gpui_kit::actions!(
 /// Call once during application startup after `gpui_kit::init(cx)`.
 pub fn register_keybindings(cx: &mut App) {
     let ctx = Some("Shale");
+    let approval_ctx = Some("Shale && PendingApproval");
+    let approval_input_ctx = Some("(Shale && PendingApproval) > Input");
 
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -48,6 +52,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-space", ToggleQuickAsk, ctx),
         KeyBinding::new("cmd-n", NewChat, ctx),
         KeyBinding::new("cmd-enter", SendPrompt, ctx),
+        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_ctx),
+        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_ctx),
+        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_input_ctx),
+        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_input_ctx),
         KeyBinding::new("cmd-shift-a", ToggleArenaMode, ctx),
         KeyBinding::new("cmd-,", OpenSettings, ctx),
         KeyBinding::new("cmd-1", SelectPreset1, ctx),
@@ -80,6 +88,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-space", ToggleQuickAsk, ctx),
         KeyBinding::new("ctrl-n", NewChat, ctx),
         KeyBinding::new("ctrl-enter", SendPrompt, ctx),
+        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_ctx),
+        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_ctx),
+        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_input_ctx),
+        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_input_ctx),
         KeyBinding::new("ctrl-shift-a", ToggleArenaMode, ctx),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
         KeyBinding::new("ctrl-1", SelectPreset1, ctx),

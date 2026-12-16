@@ -7290,3 +7290,234 @@ fn arena_streaming_blocks_slot_edits_and_completed_remove_resets_session(cx: &mu
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn approval_shortcuts_approve_and_deny_without_submitting_or_deleting_composer(
+    cx: &mut TestAppContext,
+) {
+    // 1) Approve via Cmd/Ctrl+Enter while composer is focused and has draft text.
+    let (handle_a, view_a, cmds_a) =
+        mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let composer = view_a.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Draft follow-up message", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        cmds_a.lock().unwrap().clear();
+
+        // First Cmd/Ctrl+Enter approves the pending tool call and MUST NOT send the composer.
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+
+        let last_msg = view_a
+            .read(cx)
+            .state()
+            .active_messages()
+            .last()
+            .copied()
+            .expect("last message");
+        assert!(
+            last_msg
+                .tool_calls
+                .iter()
+                .all(|tc| tc.approval == ToolApprovalState::Approved),
+            "Cmd/Ctrl+Enter should approve the pending tool call"
+        );
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Draft follow-up message",
+            "Approving via Cmd/Ctrl+Enter must preserve composer text"
+        );
+        {
+            let recorded = cmds_a.lock().unwrap();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+                "ApproveToolCall command must be emitted"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+                "Composer must NOT be submitted while an approval card is pending"
+            );
+        }
+
+        // Now that no approval is pending, Cmd/Ctrl+Enter resumes normal composer submit.
+        cmds_a.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        assert!(
+            cmds_a.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SendMessage { content, .. } if content == "Draft follow-up message"
+            )),
+            "Once no approval is pending, Cmd/Ctrl+Enter should submit the composer"
+        );
+    })
+    .unwrap();
+
+    // 2) Deny via Cmd/Ctrl+Backspace while composer is focused and has draft text.
+    let (handle_d, view_d, cmds_d) =
+        mount_window(cx, pending_approval_state(json!({"cmd": "rm -rf /tmp/x"})));
+    cx.update_window(handle_d.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let composer = view_d.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Keep my draft", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        cmds_d.lock().unwrap().clear();
+
+        window.press(&mod_shortcut("backspace"), cx);
+        window.render_frame(cx);
+
+        let last_msg = view_d
+            .read(cx)
+            .state()
+            .active_messages()
+            .last()
+            .copied()
+            .expect("last message");
+        assert!(
+            last_msg
+                .tool_calls
+                .iter()
+                .all(|tc| matches!(tc.approval, ToolApprovalState::Denied { .. })),
+            "Cmd/Ctrl+Backspace should deny the pending tool call"
+        );
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Keep my draft",
+            "Denying via Cmd/Ctrl+Backspace must NOT delete composer text"
+        );
+        assert!(
+            cmds_d
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::DenyToolCall { .. })),
+            "DenyToolCall command must be emitted"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn approval_shortcuts_work_from_root_focus_and_advance_multiple_pending_cards(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = Conversation::new("Multi approval");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let mut msg = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Waiting for two approvals.",
+        MessageStatus::Complete,
+    );
+    let tc1 = ToolCallRecord::pending("shell", "step_one", json!({"n": 1}));
+    let tc2 = ToolCallRecord::pending("shell", "step_two", json!({"n": 2}));
+    let tc1_id = tc1.id;
+    let tc2_id = tc2.id;
+    msg.tool_calls = vec![tc1, tc2];
+    tree.insert_message(msg).expect("insert tool message");
+    state.active_tree = Some(tree);
+
+    let (handle, view, cmds) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        cmds.lock().unwrap().clear();
+
+        // Root focus: Cmd/Ctrl+Enter approves only the first pending tool call.
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        {
+            let last_msg = view
+                .read(cx)
+                .state()
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last message");
+            assert_eq!(last_msg.tool_calls[0].approval, ToolApprovalState::Approved);
+            assert_eq!(last_msg.tool_calls[1].approval, ToolApprovalState::Pending);
+        }
+        assert!(cmds.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc1_id
+        )));
+
+        // Next Cmd/Ctrl+Backspace denies the second pending tool call.
+        cmds.lock().unwrap().clear();
+        window.press(&mod_shortcut("backspace"), cx);
+        window.render_frame(cx);
+        {
+            let last_msg = view
+                .read(cx)
+                .state()
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last message");
+            assert!(matches!(
+                last_msg.tool_calls[1].approval,
+                ToolApprovalState::Denied { .. }
+            ));
+        }
+        assert!(cmds.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::DenyToolCall { tool_call_id, .. } if *tool_call_id == tc2_id
+        )));
+        assert_eq!(view.read(cx).state().first_pending_tool_call(), None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    assert!(
+        state.has_active_pending_approval(),
+        "demo showcase has a pending tool approval in Chat mode"
+    );
+    let (handle, view, cmds) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open Quick Ask while Chat has a pending approval card.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |input, cx| {
+            input.set_value("Quick question", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        cmds.lock().unwrap().clear();
+
+        // Cmd/Ctrl+Enter in Quick Ask must promote Quick Ask, NOT approve the hidden Chat tool.
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        let recorded = cmds.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+            "Cmd/Ctrl+Enter in Quick Ask must NOT approve a hidden Chat tool call"
+        );
+    })
+    .unwrap();
+}
