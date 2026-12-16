@@ -610,7 +610,7 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
         assert!(window.try_find("arena-copy-winner").is_some());
         assert!(window.try_find("arena-continue-winner").is_some());
 
-        // Cycle column 1 model via header picker.
+        // Open the model picker from column 1 header and pick a different model.
         let before_model = view
             .read(cx)
             .state()
@@ -621,6 +621,23 @@ fn arena_four_column_streaming_pick_winner_and_sync_scroll_toggle(cx: &mut TestA
             .model_id
             .clone();
         window.click("arena-col-model-1", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("model-picker-popover").is_some(),
+            "clicking arena-col-model-1 should open the model picker popover"
+        );
+        // Pick an option whose model differs from `before_model`.
+        let options = view.read(cx).state().filtered_model_picker_options("");
+        let target_idx = options
+            .iter()
+            .position(|o| o.model_id != before_model)
+            .expect("at least one alternate model in catalog");
+        window.click(
+            gpui_kit::SharedString::from(format!("model-picker-option-{target_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_none());
         let after_model = view
             .read(cx)
             .state()
@@ -5693,8 +5710,14 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             Some("Active model: o3")
         );
 
-        // Cycle from short ("o3") -> medium ("Claude Sonnet 4") via composer pill.
+        // Switch from short ("o3") -> medium ("Claude Sonnet 4") via composer model picker popover.
         window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        let search_input = view.read(cx).model_picker_input().clone();
+        search_input.update(cx, |s, cx| s.set_value("Claude Sonnet 4", window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("composer-model-picker").label(),
@@ -5708,8 +5731,13 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             );
         }
 
-        // Cycle from medium -> very long ("Shale Mock Delta (SQLite + Rust Long Display Name)") via composer pill.
+        // Switch from medium -> very long ("Shale Mock Delta (SQLite + Rust Long Display Name)") via composer model picker popover.
         window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        search_input.update(cx, |s, cx| s.set_value("Shale Mock Delta", window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("composer-model-picker").label(),
@@ -5920,12 +5948,18 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
             Some(expected_aria.as_str())
         );
 
-        // Clicking the composer model picker cycles through available models; historical
-        // session cost must remain unchanged on every switch.
+        // Switching models through the composer model picker popover must leave historical
+        // session cost unchanged on every switch.
         let initial_model = view.read(cx).state().active_model_id.clone();
+        let search_input = view.read(cx).model_picker_input().clone();
         let mut saw_different_model = false;
-        for _ in 0..4 {
+        for query in ["gpt-4.1", "gemini", "claude"] {
             window.click("composer-model-picker", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("model-picker-popover").is_some());
+            search_input.update(cx, |s, cx| s.set_value(query, window, cx));
+            window.render_frame(cx);
+            window.press("enter", cx);
             window.render_frame(cx);
             if view.read(cx).state().active_model_id != initial_model {
                 saw_different_model = true;
@@ -5939,7 +5973,7 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         }
         assert!(
             saw_different_model,
-            "clicking composer-model-picker should switch the active model"
+            "selecting from composer-model-picker should switch the active model"
         );
 
         // Explicitly switching the active composer model to a local Ollama model must
@@ -6973,6 +7007,286 @@ fn slash_menu_overlay_on_empty_state_does_not_shift_header_or_composer(cx: &mut 
         window.click("slash-cmd-0", cx);
         window.render_frame(cx);
         assert!(!view.read(cx).state().slash_menu_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let openai_id = state
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::OpenAi)
+        .map(|p| p.id)
+        .expect("OpenAI provider");
+    let providers = state.providers.clone();
+    let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+        providers,
+        configured_keys: vec![ProviderKind::OpenAi],
+        configured_provider_ids: vec![openai_id],
+    });
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-sonnet-4-20250514".into();
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Clicking the titlebar model pill opens the grouped, filterable popover
+        // instead of silently cycling the active model.
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+        assert!(window.try_find("model-picker-group-0").is_some());
+        assert_eq!(
+            view.read(cx).state().active_model_id,
+            "claude-sonnet-4-20250514"
+        );
+
+        // Filter by "gpt" and test down/up arrow keyboard navigation before pressing Enter.
+        let search_input = view.read(cx).model_picker_input().clone();
+        search_input.update(cx, |s, cx| s.set_value("gpt", window, cx));
+        window.render_frame(cx);
+        let filtered_count = view
+            .read(cx)
+            .state()
+            .filtered_model_picker_options("gpt")
+            .len();
+        assert!(filtered_count >= 2, "expected at least 2 gpt models");
+        assert_eq!(view.read(cx).state().model_picker_selected, 0);
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().model_picker_selected, 1);
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().model_picker_selected, 0);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("model-picker-popover").is_none());
+        assert_eq!(view.read(cx).state().active_provider, ProviderKind::OpenAi);
+        assert!(view.read(cx).state().active_model_id.contains("gpt"));
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SavePreferences { .. })),
+            "selecting a Chat model should persist preferences"
+        );
+
+        // Clicking the composer model pill opens the same popover, and Escape dismisses it
+        // without changing the active model.
+        let chosen_model = view.read(cx).state().active_model_id.clone();
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_none());
+        assert_eq!(view.read(cx).state().active_model_id, chosen_model);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let anthropic_id = state
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::Anthropic)
+        .map(|p| p.id)
+        .expect("Anthropic provider");
+    let providers = state.providers.clone();
+    let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+        providers,
+        configured_keys: vec![ProviderKind::Anthropic],
+        configured_provider_ids: vec![anthropic_id],
+    });
+    let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+        runtimes: vec![shale_core::DiscoveredRuntimeSummary {
+            preset_id: "ollama".into(),
+            display_name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            online: true,
+            models: vec![shale_core::ModelInfo {
+                id: "qwen2.5-coder:32b".into(),
+                display_name: "Qwen 2.5 Coder 32B".into(),
+                provider_kind: ProviderKind::Ollama,
+                context_window: 32_768,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+            detected_server: Some("Ollama".into()),
+        }],
+    });
+    state.mode = AppMode::Arena;
+    state.arena_session = None;
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Pre-session Arena starts with the 2 configured/online providers (Anthropic + Ollama),
+        // NOT 4 hardcoded providers.
+        assert_eq!(view.read(cx).state().arena_slots.len(), 2);
+        assert!(window.try_find("arena-slot-choose-0").is_some());
+        assert!(window.try_find("arena-slot-choose-1").is_some());
+        assert!(window.try_find("arena-slot-choose-2").is_none());
+
+        // Clicking empty-state "Choose model" on slot 1 opens the model picker for slot 1.
+        window.click("arena-slot-choose-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_some());
+
+        let search_input = view.read(cx).model_picker_input().clone();
+        search_input.update(cx, |s, cx| s.set_value("gemini", window, cx));
+        window.render_frame(cx);
+        window.click("model-picker-option-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-popover").is_none());
+        assert_eq!(
+            view.read(cx).state().arena_slots[1].provider_kind,
+            ProviderKind::Google
+        );
+
+        // Add a 3rd column via "Add model" (pre-session), then remove it back to 2.
+        window.click("arena-add-column", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().arena_slots.len(), 3);
+        assert_ne!(view.read(cx).state().arena_slots[2].model_id, "o4-mini");
+
+        window.click("arena-remove-col-2", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().arena_slots.len(), 2);
+
+        // Trying to remove below minimum 2 is a no-op.
+        window.click("arena-remove-col-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().arena_slots.len(), 2);
+
+        // Type an Arena prompt and click Run -> emits RunArena with the exact 2 selected slots.
+        let expected_slots = view.read(cx).state().arena_slots.clone();
+        let arena_input = view.read(cx).arena_composer_input().clone();
+        arena_input.update(cx, |s, cx| {
+            s.set_value("Compare error handling in Rust vs Go", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+
+        let recorded = commands.lock().unwrap();
+        let run_targets = recorded.iter().find_map(|c| match c {
+            AppCommand::RunArena { prompt, targets }
+                if prompt == "Compare error handling in Rust vs Go" =>
+            {
+                Some(targets.clone())
+            }
+            _ => None,
+        });
+        let run_targets = run_targets.expect("RunArena command must be emitted");
+        assert_eq!(run_targets.len(), 2);
+        assert_eq!(
+            run_targets[0].provider_kind,
+            expected_slots[0].provider_kind
+        );
+        assert_eq!(run_targets[0].model_id, expected_slots[0].model_id);
+        assert_eq!(
+            run_targets[1].provider_kind,
+            expected_slots[1].provider_kind
+        );
+        assert_eq!(run_targets[1].model_id, expected_slots[1].model_id);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_streaming_blocks_slot_edits_and_completed_remove_resets_session(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let columns = vec![
+        shale_core::ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            shale_core::ModelParams::default(),
+        ),
+        shale_core::ArenaColumn::new(
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            shale_core::ModelParams::default(),
+        ),
+        shale_core::ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            shale_core::ModelParams::default(),
+        ),
+    ];
+    let mut session = shale_core::ArenaSession::new("Compare async runtimes", columns)
+        .expect("valid arena session");
+    session.columns[0].status = MessageStatus::Streaming;
+    session.columns[1].status = MessageStatus::Streaming;
+    session.columns[2].status = MessageStatus::Pending;
+    let session_id = session.id;
+    state.mode = AppMode::Arena;
+    state.arena_session = Some(session);
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // While streaming, clicking remove, add, or column model selector must be no-ops.
+        window.click("arena-remove-col-0", cx);
+        window.click("arena-add-column", cx);
+        window.click("arena-col-model-0", cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("model-picker-popover").is_none());
+        let sess = view
+            .read(cx)
+            .state()
+            .arena_session
+            .as_ref()
+            .expect("streaming arena session must remain active");
+        assert_eq!(sess.columns.len(), 3);
+
+        // Finish all 3 columns so streaming ends.
+        view.update(cx, |v, cx| {
+            for idx in 0..3 {
+                v.apply_core_event(
+                    CoreEvent::ArenaColumnFinished {
+                        session_id,
+                        column_index: idx,
+                        status: MessageStatus::Complete,
+                        usage: None,
+                        latency: None,
+                        cost_usd: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+
+        // Removing column 0 on a completed session resets arena_session cleanly and keeps the
+        // remaining 2 slots [OpenAI, Google] ready for the next Run.
+        window.click("arena-remove-col-0", cx);
+        window.render_frame(cx);
+
+        assert!(view.read(cx).state().arena_session.is_none());
+        let remaining = view.read(cx).state().resolved_arena_targets();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].model_id, "gpt-4.1");
+        assert_eq!(remaining[1].model_id, "gemini-2.5-pro");
     })
     .unwrap();
 }
