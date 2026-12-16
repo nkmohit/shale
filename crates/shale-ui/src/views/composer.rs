@@ -9,7 +9,7 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 
 use shale_core::AppCommand;
@@ -232,7 +232,6 @@ impl ShaleRootView {
                 .w_full()
                 .max_w(px(760.))
                 .mx_auto()
-                .mb(px(6.))
                 .rounded(px(10.))
                 .bg(p.popover)
                 .border_1()
@@ -270,6 +269,7 @@ impl ShaleRootView {
 
         let mut card = v_flex()
             .id("shale-composer-card")
+            .test_support()
             .w_full()
             .max_w(px(760.))
             .mx_auto()
@@ -865,6 +865,9 @@ impl ShaleRootView {
             );
 
         v_flex()
+            .id("shale-composer")
+            .test_support()
+            .relative()
             .w_full()
             .px_4()
             .pt_1()
@@ -873,7 +876,18 @@ impl ShaleRootView {
             .bg(p.background)
             .border_t_1()
             .border_color(p.border_subtle)
-            .when_some(slash_menu, |this, menu| this.child(menu))
+            .when_some(slash_menu, |this, menu| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(relative(1.0))
+                        .px_4()
+                        .pb(px(6.))
+                        .child(menu),
+                )
+            })
             .child(card)
     }
 }
