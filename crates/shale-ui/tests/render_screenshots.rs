@@ -106,7 +106,7 @@ fn run_screenshots() {
 
     // 5. Quick Ask Dark
     let mut qa_state = demo_showcase_state();
-    qa_state.mode = AppMode::QuickAsk;
+    qa_state.quick_ask_open = true;
     capture_state(
         &mut cx,
         &out_dir,

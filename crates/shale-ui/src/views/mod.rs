@@ -85,6 +85,7 @@ pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
     focus_handle: FocusHandle,
+    quick_ask_previous_focus: Option<FocusHandle>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
@@ -661,6 +662,7 @@ impl ShaleRootView {
             state,
             on_command,
             focus_handle,
+            quick_ask_previous_focus: None,
             scroller,
             arena_scroll_handles,
             arena_last_offsets,
@@ -713,7 +715,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        state.mode = AppMode::QuickAsk;
+        state.quick_ask_open = true;
         state.standalone_quick_ask = true;
         state.sync_quick_ask_model();
         let view = Self::with_state(state, on_command, window, cx);
@@ -951,12 +953,9 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Switches the active workspace mode (`Chat`, `Arena`, `QuickAsk`, `Settings`).
+    /// Switches the active workspace mode (`Chat`, `Arena`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.mode == AppMode::QuickAsk && mode != AppMode::QuickAsk {
-            self.cancel_quick_ask(cx);
-            self.state.quick_ask.model_picker_open = false;
-        }
+        self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
@@ -964,13 +963,48 @@ impl ShaleRootView {
         if mode != AppMode::Chat && self.state.in_chat_find_open {
             self.close_in_chat_find_state(cx);
         }
-        if mode == AppMode::QuickAsk {
-            self.state.quick_ask.model_picker_open = false;
-            self.state.sync_quick_ask_model();
-            self.quick_ask_input
-                .update(cx, |input, cx| input.focus(window, cx));
-        }
         cx.notify();
+    }
+
+    /// Opens the in-window Quick Ask floating overlay over the current workspace mode,
+    /// capturing the previously focused element so dismissing restores focus.
+    pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.quick_ask_open {
+            let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
+            let palette_fh = self.palette_input.read(cx).focus_handle(cx);
+            let search_fh = self.global_search_input.read(cx).focus_handle(cx);
+            self.quick_ask_previous_focus = window
+                .focused(cx)
+                .filter(|fh| fh != &qa_fh && fh != &palette_fh && fh != &search_fh);
+        }
+        self.close_command_palette(window, cx);
+        self.state.global_search_open = false;
+        self.state.keyboard_cheatsheet_open = false;
+        self.state.quick_ask_open = true;
+        self.state.quick_ask.model_picker_open = false;
+        self.state.sync_quick_ask_model();
+        self.quick_ask_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Toggles the in-window Quick Ask floating overlay without altering the underlying mode.
+    pub fn toggle_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.quick_ask_open {
+            self.dismiss_quick_ask(window, cx);
+        } else {
+            self.open_quick_ask(window, cx);
+        }
+    }
+
+    /// Clears Quick Ask overlay state when navigating away to another view or overlay.
+    pub(crate) fn close_quick_ask_state(&mut self, cx: &mut Context<Self>) {
+        if self.state.quick_ask_open {
+            self.cancel_quick_ask(cx);
+            self.state.quick_ask.model_picker_open = false;
+            self.state.quick_ask_open = false;
+        }
+        self.quick_ask_previous_focus = None;
     }
 
     /// Toggles between Shale Dark and Shale Light themes atomically.
@@ -1812,7 +1846,11 @@ impl ShaleRootView {
     pub fn toggle_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
-        self.state.keyboard_cheatsheet_open = !self.state.keyboard_cheatsheet_open;
+        let opening = !self.state.keyboard_cheatsheet_open;
+        if opening {
+            self.close_quick_ask_state(cx);
+        }
+        self.state.keyboard_cheatsheet_open = opening;
         if !self.state.keyboard_cheatsheet_open {
             self.focus_handle.focus(window, cx);
         }
@@ -2075,8 +2113,13 @@ impl ShaleRootView {
             window.remove_window();
             return;
         }
-        self.set_mode(AppMode::Chat, window, cx);
-        self.focus_handle.focus(window, cx);
+        self.state.quick_ask_open = false;
+        if let Some(prev) = self.quick_ask_previous_focus.take() {
+            prev.focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     /// Opens the Command Palette overlay with a cleared query and focuses its search input.
@@ -2112,6 +2155,7 @@ impl ShaleRootView {
     /// Opens the Global Search overlay and focuses its search input.
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
+        self.close_quick_ask_state(cx);
         self.state.keyboard_cheatsheet_open = false;
         self.state.global_search_open = true;
         self.state.global_search_selected = 0;
@@ -2123,6 +2167,7 @@ impl ShaleRootView {
     /// Opens the floating In-Chat Find bar (`Cmd/Ctrl-F`) and focuses its search input.
     pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
+        self.close_quick_ask_state(cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         let was_open = self.state.in_chat_find_open;
@@ -2406,7 +2451,7 @@ impl ShaleRootView {
                 self.apply_in_chat_find_query_change(live, cx);
             }
         }
-        if self.state.mode == AppMode::QuickAsk {
+        if self.state.quick_ask_open {
             let live = self.quick_ask_input.read(cx).value().to_string();
             if live != self.state.quick_ask.prompt {
                 self.state.quick_ask.prompt = live;
@@ -2424,7 +2469,7 @@ impl ShaleRootView {
             }
         }
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
-        if self.state.mode == AppMode::Chat {
+        if self.state.mode == AppMode::Chat && !self.state.quick_ask_open {
             let draft = self.composer_input.read(cx).value();
             let slash_matches = filtered_slash_commands(&draft);
             if slash_matches.is_empty() && self.state.slash_menu_open {
@@ -2565,7 +2610,7 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.mode == AppMode::QuickAsk {
+        if self.state.quick_ask_open {
             match key {
                 "enter"
                     if self
@@ -2845,6 +2890,7 @@ impl ShaleRootView {
     }
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_quick_ask_state(cx);
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.editing_message_id = None;
@@ -3009,6 +3055,11 @@ impl ShaleRootView {
     }
 
     pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if self.state.quick_ask_open {
+            self.cancel_quick_ask(cx);
+            cx.notify();
+            return;
+        }
         match self.state.mode {
             AppMode::Chat => {
                 if let Some(tree) = &self.state.active_tree {
@@ -3025,7 +3076,6 @@ impl ShaleRootView {
                     self.emit_command(AppCommand::StopArena { session_id });
                 }
             }
-            AppMode::QuickAsk => self.cancel_quick_ask(cx),
             AppMode::Settings => {}
         }
         cx.notify();
@@ -3181,7 +3231,6 @@ impl Render for ShaleRootView {
         let center = match self.state.mode {
             AppMode::Chat => self.render_thread(window, cx).into_any_element(),
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),
-            AppMode::QuickAsk => self.render_thread(window, cx).into_any_element(),
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
         };
 
@@ -3208,27 +3257,22 @@ impl Render for ShaleRootView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleQuickAsk, window, cx| {
-                let next = if this.state.mode == AppMode::QuickAsk {
-                    AppMode::Chat
-                } else {
-                    AppMode::QuickAsk
-                };
-                this.set_mode(next, window, cx);
+                this.toggle_quick_ask(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.create_new_chat(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
-                if this.state.mode == AppMode::Arena {
-                    this.submit_arena(window, cx);
-                } else if this.state.mode == AppMode::QuickAsk {
+                if this.state.quick_ask_open {
                     this.promote_quick_ask(window, cx);
+                } else if this.state.mode == AppMode::Arena {
+                    this.submit_arena(window, cx);
                 } else {
                     this.submit_composer(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleArenaMode, window, cx| {
-                if this.state.mode == AppMode::QuickAsk {
+                if this.state.quick_ask_open {
                     this.open_quick_ask_in_arena(window, cx);
                 } else {
                     let next = if this.state.mode == AppMode::Arena {
@@ -3334,7 +3378,7 @@ impl Render for ShaleRootView {
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
                 }
-                if this.state.mode == AppMode::QuickAsk {
+                if this.state.quick_ask_open {
                     if this.state.quick_ask.model_picker_open {
                         this.state.quick_ask.model_picker_open = false;
                         this.quick_ask_input
@@ -3365,7 +3409,7 @@ impl Render for ShaleRootView {
                     }),
             );
 
-        if self.state.mode == AppMode::QuickAsk {
+        if self.state.quick_ask_open {
             root = root.child(
                 div()
                     .absolute()

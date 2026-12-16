@@ -8,7 +8,9 @@ use std::time::Instant;
 use gpui_kit::base::Root;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, point, px, size};
+use gpui_kit::{
+    AppContext as _, Entity, Focusable as _, TestAppContext, WindowHandle, point, px, size,
+};
 use serde_json::json;
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
@@ -77,10 +79,13 @@ fn mode_switching_cycles_all_workspace_modes(cx: &mut TestAppContext) {
         assert!(window.try_find("shale-arena-view").is_some());
 
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
         assert!(window.try_find("shale-quick-ask-card").is_some());
+        assert!(window.try_find("shale-arena-view").is_some());
 
         window.click("sidebar-settings", cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Settings);
         assert!(window.try_find("shale-settings-view").is_some());
 
@@ -694,7 +699,8 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(window.try_find("shale-quick-ask-card").is_some());
 
         // Update Quick Ask prompt and stream a live response chunk.
@@ -723,12 +729,14 @@ fn quick_ask_input_streaming_reply_promote_and_esc_dismiss(cx: &mut TestAppConte
 
         // Promote to full Chat emits PromoteQuickAsk and switches to Chat.
         window.click("quick-ask-promote", cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
 
         // Re-open Quick Ask and dismiss via Escape key even while Input is focused.
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         window.press("escape", cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
     })
     .unwrap();
@@ -2039,7 +2047,7 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
 #[gpui_kit::test]
 fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
-    state.mode = AppMode::QuickAsk;
+    state.quick_ask_open = true;
     state.quick_ask.prompt = "Compare B-trees and LSM trees".into();
     state.quick_ask.response.clear();
     let (handle, view, commands) = mount_window(cx, state);
@@ -2049,6 +2057,7 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
 
         // Open in Arena transfers Quick Ask prompt into Arena composer (#29)
         window.click("quick-ask-arena", cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Arena);
         assert_eq!(
             view.read(cx)
@@ -2062,6 +2071,7 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
         // Re-open Quick Ask with empty response and click Promote -> transitions to Chat & starts generation
         window.click("titlebar-quick-ask", cx);
         window.click("quick-ask-promote", cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(view.read(cx).state().pending_send.is_some());
     })
@@ -2205,8 +2215,10 @@ fn responsive_layout_at_1024x700_and_900x600_auto_collapses_inspector(cx: &mut T
             window.click("titlebar-quick-ask", cx);
             assert!(window.try_find("shale-quick-ask-card").is_some());
             window.press("escape", cx);
+            assert!(window.try_find("settings-appearance-view").is_some());
 
             // Empty state renders cleanly at compact widths
+            window.click("mode-chat", cx);
             view.update(cx, |v, cx| {
                 v.state_mut().active_tree = None;
                 cx.notify();
@@ -4204,7 +4216,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
 
         // Open Quick Ask and enter a prompt.
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
 
         let qa_input = view.read(cx).quick_ask_input().clone();
         qa_input.update(cx, |s, cx| {
@@ -4216,7 +4228,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         // 1) Enter streams in place without switching away from Quick Ask.
         window.press("enter", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert!(view.read(cx).state().quick_ask.is_streaming);
         assert_eq!(view.read(cx).state().quick_ask.active_request_id, Some(1));
         assert!(
@@ -4268,12 +4280,12 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             view.read(cx).state().quick_ask.response,
             "`Send` allows ownership transfer across threads."
         );
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
 
         // 2) Clicking Stop cancels the active stream cleanly while keeping Quick Ask open.
         window.click("quick-ask-stop", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert!(!view.read(cx).state().quick_ask.is_streaming);
         assert_eq!(view.read(cx).state().quick_ask.active_request_id, None);
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
@@ -4312,10 +4324,11 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         window.render_frame(cx);
         assert!(!view.read(cx).state().quick_ask.is_streaming);
         assert!(view.read(cx).state().quick_ask.latency.is_some());
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
 
         window.press(&mod_shortcut("enter"), cx);
         window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
@@ -4326,7 +4339,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
 
         // 4) Re-open Quick Ask, start streaming, and press Esc -> cancels stream and dismisses.
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         qa_input.update(cx, |s, cx| s.focus(window, cx));
         window.press("enter", cx);
         window.render_frame(cx);
@@ -4335,6 +4348,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
 
         window.press("escape", cx);
         window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
         assert!(!view.read(cx).state().quick_ask.is_streaming);
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
@@ -4674,9 +4688,11 @@ fn mode_scoped_stop_dispatches_per_mode_and_arena_stop_button_works(cx: &mut Tes
             AppCommand::StopArena { session_id } if session_id == arena_session_id
         ));
 
-        // 3) Quick Ask mode: Cmd-. and Escape dismiss must not cancel Chat or Arena.
+        // 3) Quick Ask overlay over Arena: Cmd-. and Escape dismiss must not cancel Chat or Arena,
+        // and Escape must return to Arena rather than jumping to Chat.
         window.click("titlebar-quick-ask", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
         cmds.lock().unwrap().clear();
         window.press(&mod_shortcut("."), cx);
         assert!(
@@ -4684,7 +4700,8 @@ fn mode_scoped_stop_dispatches_per_mode_and_arena_stop_button_works(cx: &mut Tes
             "Cmd-. in Quick Ask must not cancel hidden Chat or Arena"
         );
         window.press("escape", cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
         assert!(
             cmds.lock().unwrap().is_empty(),
             "dismissing Quick Ask must not cancel unrelated sessions"
@@ -4958,7 +4975,7 @@ fn quick_ask_inherits_active_provider_and_model_including_openai_compatible(
         // Opening Quick Ask inherits the active OpenAI-compatible provider & model (not hardcoded gpt-4.1-mini).
         window.click("titlebar-quick-ask", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert_eq!(
             view.read(cx).state().quick_ask.provider_id,
             Some(compat_id),
@@ -5014,7 +5031,7 @@ fn quick_ask_model_chip_switches_models_and_warns_when_provider_has_no_key(
         // Open Quick Ask -> inherits configured Anthropic active model.
         window.click("titlebar-quick-ask", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert_eq!(
             view.read(cx).state().quick_ask.provider,
             ProviderKind::Anthropic
@@ -5032,7 +5049,7 @@ fn quick_ask_model_chip_switches_models_and_warns_when_provider_has_no_key(
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(!view.read(cx).state().quick_ask.model_picker_open);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
 
         // Re-open picker and select an unconfigured OpenAI model.
         window.click("quick-ask-model-chip", cx);
@@ -5159,7 +5176,7 @@ fn quick_ask_keyless_openai_compatible_sends_without_missing_key_block(cx: &mut 
 
         window.click("titlebar-quick-ask", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert!(
             window.try_find("quick-ask-missing-key-warning").is_none(),
             "Keyless OpenAiCompatible endpoint with base_url must not show missing-key warning"
@@ -5250,7 +5267,7 @@ fn quick_ask_clears_stale_missing_key_error_after_adding_key_via_open_settings(
         // Reopen Quick Ask -> stale missing-key error and warning banner are both gone.
         window.click("titlebar-quick-ask", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().mode, AppMode::QuickAsk);
+        assert!(view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().quick_ask.error, None);
         assert!(window.try_find("quick-ask-missing-key-warning").is_none());
     })
@@ -5814,6 +5831,138 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         assert_eq!(
             window.find("inspector-session-cost").label(),
             Some(expected_aria.as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_overlay_preserves_chat_inspector_and_restores_focus_on_esc(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    state.inspector_collapsed = false;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(window.try_find("shale-thread-pane").is_some());
+        assert!(window.try_find("shale-inspector").is_some());
+
+        // Focus the composer before opening Quick Ask.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+
+        // Open Quick Ask -> Chat thread and Inspector remain rendered underneath.
+        window.press(&mod_shortcut("shift-space"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-quick-ask-card").is_some());
+        assert!(window.try_find("shale-thread-pane").is_some());
+        assert!(
+            window.try_find("shale-inspector").is_some(),
+            "Opening Quick Ask from Chat must keep the Inspector visible underneath"
+        );
+        assert!(
+            view.read(cx)
+                .quick_ask_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+
+        // Escape dismisses Quick Ask, keeps Chat + Inspector, and restores focus to composer.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+        assert!(!view.read(cx).state().inspector_collapsed);
+        assert!(window.try_find("shale-quick-ask-card").is_none());
+        assert!(window.try_find("shale-inspector").is_some());
+        assert!(
+            composer.read(cx).focus_handle(cx).is_focused(window),
+            "Escape from Quick Ask must restore focus to the previously focused element"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_overlay_preserves_settings_and_arena_views_and_restores_focus(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::UsageCost);
+        assert!(window.try_find("shale-settings-view").is_some());
+
+        // Focus the Settings monthly budget input before opening Quick Ask.
+        let budget_input = view.read(cx).monthly_budget_input().clone();
+        budget_input.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(budget_input.read(cx).focus_handle(cx).is_focused(window));
+
+        // Open Quick Ask from Settings -> Settings stays rendered underneath, not replaced by Chat.
+        window.press(&mod_shortcut("shift-space"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::UsageCost);
+        assert!(window.try_find("shale-quick-ask-card").is_some());
+        assert!(window.try_find("shale-settings-view").is_some());
+        assert!(window.try_find("shale-thread-pane").is_none());
+
+        // Escape returns to Settings (same tab) and restores focus to the budget input.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::UsageCost);
+        assert!(window.try_find("shale-settings-view").is_some());
+        assert!(
+            budget_input.read(cx).focus_handle(cx).is_focused(window),
+            "Escape from Quick Ask must restore focus to the Settings input"
+        );
+
+        // Switch to Arena and focus the Arena composer.
+        window.click("mode-arena", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert!(window.try_find("shale-arena-view").is_some());
+        let arena_input = view.read(cx).arena_composer_input().clone();
+        arena_input.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(arena_input.read(cx).focus_handle(cx).is_focused(window));
+
+        // Open Quick Ask from Arena -> Arena stays rendered underneath, not replaced by Chat.
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert!(window.try_find("shale-quick-ask-card").is_some());
+        assert!(window.try_find("shale-arena-view").is_some());
+        assert!(window.try_find("shale-thread-pane").is_none());
+
+        // Toggle Quick Ask shortcut dismisses it, stays in Arena, and restores Arena composer focus.
+        window.press(&mod_shortcut("shift-space"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert_eq!(view.read(cx).state().mode, AppMode::Arena);
+        assert!(window.try_find("shale-quick-ask-card").is_none());
+        assert!(window.try_find("shale-arena-view").is_some());
+        assert!(
+            arena_input.read(cx).focus_handle(cx).is_focused(window),
+            "Dismissing Quick Ask over Arena must restore focus to Arena composer"
         );
     })
     .unwrap();
