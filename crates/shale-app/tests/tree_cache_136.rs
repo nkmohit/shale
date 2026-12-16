@@ -693,3 +693,109 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
 
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_followup_send_after_stream_finished_preserves_complete_status_and_full_history()
+{
+    let (base_url, recorded_requests) = spawn_mock_openai_server().await;
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+
+    // Use a long stream_persist_interval so short replies are never checkpointed before
+    // finalization — maximizing exposure to stale `Streaming` cache entries if finalization
+    // ever emitted `StreamFinished` before updating `tree_cache`.
+    let mut cfg = test_engine_config(None);
+    cfg.stream_persist_interval = Duration::from_secs(30);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        Arc::clone(&secrets),
+        cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_provider(&handle, &mut rx, base_url).await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Rapid Turns".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("create conversation");
+    let created = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(*tree),
+        _ => None,
+    })
+    .await;
+    let conv_id = created.conversation().id;
+
+    let mut parent_id = None;
+    let mut assistant_ids = Vec::new();
+    for turn in 1..=5 {
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id,
+                content: format!("User turn #{turn}"),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "gpt-4.1".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            })
+            .expect("send turn");
+
+        let finished_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id,
+                status: MessageStatus::Complete,
+                ..
+            } if conversation_id == conv_id => Some(message_id),
+            _ => None,
+        })
+        .await;
+        assistant_ids.push(finished_id);
+        parent_id = Some(finished_id);
+    }
+
+    assert_eq!(
+        store.load_tree_call_count(),
+        0,
+        "rapid back-to-back turns must stay entirely on cached tree"
+    );
+
+    // Every assistant message in SQLite must remain Complete with its full reply text
+    // (never overwritten back to Cancelled by stale Streaming cache reconciliation).
+    let db_tree = store.load_tree(conv_id).expect("load ground-truth tree");
+    for (idx, asst_id) in assistant_ids.iter().enumerate() {
+        let msg = db_tree.get(*asst_id).expect("assistant message in SQLite");
+        assert_eq!(
+            msg.status,
+            MessageStatus::Complete,
+            "turn {} assistant message must remain Complete in SQLite",
+            idx + 1
+        );
+        assert_eq!(msg.content, format!("Assistant reply #{}", idx + 1));
+    }
+
+    // The final turn's LLM request must include all 4 prior assistant replies intact.
+    let reqs = recorded_requests.lock().await;
+    assert_eq!(reqs.len(), 5);
+    let last_msgs = reqs[4]["messages"]
+        .as_array()
+        .expect("messages array on turn 5");
+    for prior in 1..=4 {
+        let expected = format!("Assistant reply #{prior}");
+        assert!(
+            last_msgs.iter().any(|m| {
+                m["role"].as_str() == Some("assistant") && m["content"].as_str() == Some(&expected)
+            }),
+            "turn 5 prompt history missing full prior reply `{expected}`: {last_msgs:?}"
+        );
+    }
+
+    handle.shutdown();
+}
