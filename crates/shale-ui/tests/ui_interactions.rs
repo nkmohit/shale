@@ -1269,14 +1269,14 @@ fn composer_live_token_estimate_updates_on_typing_and_attachment_removal(cx: &mu
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
 
-        // Demo showcase has 1 attachment (14,540 bytes -> 3,635 tokens)
+        // Demo showcase has 1 attachment (`tree.rs`, 14,540 bytes -> 3,638 tokens via estimate_attachment_tokens)
         assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
         let initial_label = window
             .find("composer-token-estimate")
             .label()
             .expect("token estimate visible")
             .to_owned();
-        assert_eq!(initial_label, "~3,635 tok");
+        assert_eq!(initial_label, "~3,638 tok");
 
         // Typing updates the live token count dynamically
         let composer = view.read(cx).composer_input().clone();
@@ -9214,6 +9214,245 @@ fn artifact_pane_mermaid_preview_does_not_collide_with_row_zero(cx: &mut TestApp
             window.try_find("artifact-preview-view").is_some(),
             "artifact preview must render cleanly alongside row-0 Mermaid card"
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_at_mention_popover_keyboard_navigation_inserts_chip_and_updates_tokens(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    state.knowledge_preview_hits = vec![
+        shale_core::KnowledgePreviewHit {
+            folder_id: "kb-1".into(),
+            folder_name: "shale-docs".into(),
+            relative_path: "docs/sumtree.md".into(),
+            start_line: 10,
+            end_line: 24,
+            excerpt: "SumTree maintains cumulative row heights in O(log n) time.".into(),
+            score: 0.94,
+        },
+        shale_core::KnowledgePreviewHit {
+            folder_id: "kb-1".into(),
+            folder_name: "shale-docs".into(),
+            relative_path: "docs/rag.md".into(),
+            start_line: 1,
+            end_line: 18,
+            excerpt: "Hybrid BM25 and dense cosine embeddings are fused with RRF.".into(),
+            score: 0.89,
+        },
+    ];
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    // 1. Typing `@` opens the context mention popover with the 4 categories.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("Explain @", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+
+    // 2. Popover is open; typing `@knowledge ` shows live passage hits.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mention_menu_open);
+        assert!(
+            window.try_find("shale-mention-menu").is_some(),
+            "typing @ should open the floating mention popover"
+        );
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Explain @knowledge ", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+
+    // 3. Down + Enter inserts the second passage as an attachment chip and updates token estimate.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mention-item-0").is_some());
+        assert!(window.try_find("mention-item-1").is_some());
+
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mention_selected, 1);
+
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let composer = view.read(cx).composer_input().clone();
+        assert!(!view.read(cx).state().mention_menu_open);
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+        assert_eq!(
+            view.read(cx).state().composer_attachments[0].name,
+            "docs/rag.md:1-18"
+        );
+        assert_eq!(composer.read(cx).value().as_ref(), "Explain ");
+        let tok_label = window
+            .find("composer-token-estimate")
+            .label()
+            .expect("token estimate updated after mention insert")
+            .to_owned();
+        assert!(
+            tok_label.starts_with('~') && tok_label.ends_with(" tok"),
+            "unexpected token estimate label: {tok_label}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_large_paste_collapses_into_snippet_chip_with_expand_and_remove(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Debug this trace:", window, cx);
+        });
+        window.render_frame(cx);
+
+        let baseline_label = window
+            .find("composer-token-estimate")
+            .label()
+            .expect("baseline token label")
+            .to_owned();
+
+        // Paste a 40-line stack trace payload -> collapses into a TextSnippet chip.
+        let payload: String = (1..=40)
+            .map(|i| format!("frame #{i}: shale_ui::views::composer::render_composer at line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clip = gpui_kit::ClipboardItem::new_string(payload);
+        let consumed = view.update(cx, |v, cx| v.handle_composer_paste(&clip, window, cx));
+        assert!(consumed, "40-line paste should be collapsed into a chip");
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+        assert_eq!(
+            view.read(cx).state().composer_attachments[0].kind,
+            shale_core::AttachmentKind::TextSnippet
+        );
+        assert!(window.try_find("composer-att-0").is_some());
+        assert!(window.try_find("expand-att-0").is_some());
+
+        let with_chip_label = window
+            .find("composer-token-estimate")
+            .label()
+            .expect("updated token label")
+            .to_owned();
+        assert_ne!(with_chip_label, baseline_label);
+
+        // Clicking remove (`×`) restores the baseline token count.
+        window.click("remove-att-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+        let restored_label = window
+            .find("composer-token-estimate")
+            .label()
+            .expect("restored token label")
+            .to_owned();
+        assert_eq!(restored_label, baseline_label);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let idle_conv = Conversation::new("Image attachment test");
+    state.active_tree = Some(ConversationTree::new(idle_conv));
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Dropping a mocked PNG path emits AppCommand::AttachFiles (zero UI disk I/O).
+        let mock_png_path = std::path::PathBuf::from("/tmp/mock-screenshot.png");
+        view.update(cx, |v, cx| {
+            v.handle_dropped_paths(vec![mock_png_path.clone()], cx);
+        });
+        window.render_frame(cx);
+
+        let emitted = commands.lock().unwrap();
+        assert!(
+            emitted.iter().any(|cmd| matches!(
+                cmd,
+                AppCommand::AttachFiles { paths } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
+            )),
+            "dropping a file path must emit AppCommand::AttachFiles, got: {:?}",
+            *emitted
+        );
+        drop(emitted);
+
+        // 2. Engine responds off-thread with CoreEvent::ContextAttachmentReady -> Image chip appears.
+        let png_att = shale_core::Attachment {
+            id: shale_core::AttachmentId::new(),
+            name: "mock-screenshot.png".into(),
+            mime_type: "image/png".into(),
+            kind: shale_core::AttachmentKind::Image,
+            size_bytes: 1024,
+            path: Some("/tmp/mock-screenshot.png".into()),
+            data_base64: Some("iVBORw0KGgo=".into()),
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ContextAttachmentReady {
+                    attachment: png_att,
+                    source_url: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+        assert_eq!(
+            view.read(cx).state().composer_attachments[0].kind,
+            shale_core::AttachmentKind::Image
+        );
+        assert!(window.try_find("composer-att-0").is_some());
+
+        // 3. Submitting the composer emits AppCommand::SendMessage with attachments.len() == 1.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Describe this screenshot", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+
+        let sent = commands.lock().unwrap();
+        assert!(
+            sent.iter().any(|cmd| matches!(
+                cmd,
+                AppCommand::SendMessage { attachments, .. }
+                    if attachments.len() == 1
+                        && attachments[0].kind == shale_core::AttachmentKind::Image
+            )),
+            "expected AppCommand::SendMessage with 1 Image attachment, got: {:?}",
+            *sent
+        );
+        assert!(view.read(cx).state().composer_attachments.is_empty());
     })
     .unwrap();
 }

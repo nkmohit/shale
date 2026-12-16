@@ -32,24 +32,25 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent,
-    DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, Message, MessageId,
-    NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens,
-    ThemeAppearance, ToolApprovalState, ToolCallId,
+    AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
+    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
+    MentionCategory, Message, MessageId, NotificationLevel, PresetId, ProviderConfig, ProviderId,
+    ProviderKind, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId,
+    decode_base64_utf8, encode_base64, parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
-    ApprovePendingTool, CopyActiveArtifact, CycleArtifactViewMode, DenyPendingTool, DismissOverlay,
-    EditAndBranch, FocusSearch, NewChat, NextArtifactVersion, NextDiffHunk, OpenCommandPalette,
-    OpenGlobalSearch, OpenSettings, PrevArtifactVersion, PrevDiffHunk, SelectPreset1,
-    SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7,
-    SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
-    ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
-    ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    ApprovePendingTool, AttachFile, CopyActiveArtifact, CycleArtifactViewMode, DenyPendingTool,
+    DismissOverlay, EditAndBranch, FocusSearch, NewChat, NextArtifactVersion, NextDiffHunk,
+    OpenCommandPalette, OpenGlobalSearch, OpenSettings, PasteRaw, PrevArtifactVersion,
+    PrevDiffHunk, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5,
+    SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration,
+    ToggleArenaMode, ToggleArtifactPane, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip,
+    ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
     ShaleUiState, filtered_slash_commands,
 };
@@ -417,7 +418,7 @@ impl ShaleRootView {
             },
         ));
 
-        // Main composer live token count, slash command picker trigger, and SendMode-aware Enter
+        // Main composer live token count, slash/mention picker triggers, and SendMode-aware Enter
         subscriptions.push(cx.subscribe_in(
             &composer_input,
             window,
@@ -429,6 +430,13 @@ impl ShaleRootView {
                     if this.state.slash_menu_selected >= matches.len() {
                         this.state.slash_menu_selected = 0;
                     }
+                    if this.state.slash_menu_open {
+                        this.state.mention_menu_open = false;
+                        this.state.mention_trigger = None;
+                        this.state.mention_selected = 0;
+                    } else {
+                        this.sync_mention_trigger(&val, cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -438,6 +446,10 @@ impl ShaleRootView {
                     }
                     if this.state.slash_menu_open {
                         this.apply_selected_slash_command(window, cx);
+                        return;
+                    }
+                    if this.state.mention_menu_open {
+                        this.apply_selected_mention(window, cx);
                         return;
                     }
                     let should_send = match this.state.send_mode {
@@ -702,29 +714,53 @@ impl ShaleRootView {
                 return;
             }
             let _ = weak_self.update(cx, |this, cx| {
-                if !this.state.slash_menu_open {
+                if this.state.slash_menu_open {
+                    match key {
+                        "down" => {
+                            this.move_slash_selection(1, cx);
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            this.move_slash_selection(-1, cx);
+                            cx.stop_propagation();
+                        }
+                        "tab" | "enter" => {
+                            this.apply_selected_slash_command(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            this.state.slash_menu_open = false;
+                            this.state.slash_menu_selected = 0;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
                     return;
                 }
-                match key {
-                    "down" => {
-                        this.move_slash_selection(1, cx);
-                        cx.stop_propagation();
+                if this.state.mention_menu_open {
+                    match key {
+                        "down" => {
+                            this.move_mention_selection(1, cx);
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            this.move_mention_selection(-1, cx);
+                            cx.stop_propagation();
+                        }
+                        "tab" | "enter" => {
+                            this.apply_selected_mention(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            this.state.mention_menu_open = false;
+                            this.state.mention_trigger = None;
+                            this.state.mention_selected = 0;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        _ => {}
                     }
-                    "up" => {
-                        this.move_slash_selection(-1, cx);
-                        cx.stop_propagation();
-                    }
-                    "tab" | "enter" => {
-                        this.apply_selected_slash_command(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "escape" => {
-                        this.state.slash_menu_open = false;
-                        this.state.slash_menu_selected = 0;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {}
                 }
             });
         }));
@@ -2159,6 +2195,399 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Re-evaluates the active `@` context mention trigger for the current composer draft.
+    pub(crate) fn sync_mention_trigger(&mut self, draft: &str, _cx: &mut Context<Self>) {
+        let Some(trigger) = parse_mention_trigger(draft, draft.len()) else {
+            self.state.mention_menu_open = false;
+            self.state.mention_trigger = None;
+            self.state.mention_selected = 0;
+            return;
+        };
+
+        let category_changed = self
+            .state
+            .mention_trigger
+            .as_ref()
+            .is_none_or(|prev| prev.category != trigger.category);
+        let filter_changed = self
+            .state
+            .mention_trigger
+            .as_ref()
+            .is_none_or(|prev| prev.filter != trigger.filter);
+
+        self.state.mention_trigger = Some(trigger.clone());
+        let entries_len = self.state.mention_entries().len();
+        self.state.mention_menu_open = true;
+        if category_changed || self.state.mention_selected >= entries_len {
+            self.state.mention_selected = 0;
+        }
+
+        if trigger.category == Some(MentionCategory::Knowledge)
+            && filter_changed
+            && trigger.filter.trim().len() >= 2
+        {
+            self.emit_command(AppCommand::SearchKnowledgePreview {
+                query: trigger.filter.trim().to_owned(),
+                folder_ids: Vec::new(),
+                limit: 8,
+            });
+        } else if trigger.category == Some(MentionCategory::File)
+            && (category_changed || self.state.indexed_files.is_empty())
+            && !self.state.knowledge_folders.is_empty()
+        {
+            self.emit_command(AppCommand::ListIndexedFiles {
+                query: trigger.filter.trim().to_owned(),
+                limit: 50,
+            });
+        }
+    }
+
+    /// Moves selection inside the inline Composer `@` context mention popover.
+    pub(crate) fn move_mention_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.state.mention_entries().len();
+        if len == 0 {
+            self.state.mention_menu_open = false;
+            self.state.mention_selected = 0;
+            return;
+        }
+        let cur = self.state.mention_selected.min(len - 1) as isize;
+        self.state.mention_selected = (cur + delta).rem_euclid(len as isize) as usize;
+        cx.notify();
+    }
+
+    /// Accepts the currently highlighted `@` context mention entry.
+    pub(crate) fn apply_selected_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.state.mention_entries();
+        if entries.is_empty() {
+            self.state.mention_menu_open = false;
+            self.state.mention_trigger = None;
+            return;
+        }
+        let idx = self.state.mention_selected.min(entries.len() - 1);
+        let entry = entries[idx].clone();
+        let val = self.composer_input.read(cx).value().to_string();
+        let trigger = self.state.mention_trigger.clone();
+
+        match entry {
+            MentionEntry::SelectCategory(cat) => {
+                if let Some(trig) = trigger {
+                    let before = val.get(..trig.start_byte).unwrap_or("");
+                    let after = val.get(trig.end_byte..).unwrap_or("");
+                    let next = format!("{before}{} {after}", cat.as_prefix());
+                    self.composer_input.update(cx, |s, cx| {
+                        s.set_value(next.clone(), window, cx);
+                        s.focus(window, cx);
+                    });
+                    self.sync_mention_trigger(&next, cx);
+                }
+                cx.notify();
+            }
+            MentionEntry::AttachIndexedFile(file) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.emit_command(AppCommand::AttachFiles {
+                    paths: vec![file.absolute_path],
+                });
+                cx.notify();
+            }
+            MentionEntry::BrowseFile => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.prompt_attach_files(window, cx);
+                cx.notify();
+            }
+            MentionEntry::AttachKnowledgeFolder { folder_id, .. } => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.state.knowledge_rag_enabled = true;
+                if let Some(folder) = self
+                    .state
+                    .knowledge_folders
+                    .iter_mut()
+                    .find(|f| f.id == folder_id)
+                {
+                    folder.enabled = true;
+                }
+                self.emit_command(AppCommand::ToggleKnowledgeFolder {
+                    folder_id,
+                    enabled: true,
+                });
+                cx.notify();
+            }
+            MentionEntry::AddLocalFolder => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.prompt_add_knowledge_folder(window, cx);
+                cx.notify();
+            }
+            MentionEntry::AttachKnowledgePassage(hit) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                let label = format!("{}:{}-{}", hit.relative_path, hit.start_line, hit.end_line);
+                let body = format!("[{label}]\n{}", hit.excerpt);
+                let size_bytes = body.len() as u64;
+                self.state.composer_attachments.push(Attachment {
+                    id: AttachmentId::new(),
+                    name: label,
+                    mime_type: "text/plain".into(),
+                    kind: AttachmentKind::TextSnippet,
+                    size_bytes,
+                    path: Some(hit.relative_path),
+                    data_base64: Some(encode_base64(body.as_bytes())),
+                });
+                cx.notify();
+            }
+            MentionEntry::FetchUrl(url) => {
+                if url.trim().is_empty() {
+                    return;
+                }
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                if !self.state.pending_url_fetches.contains(&url) {
+                    self.state.pending_url_fetches.push(url.clone());
+                }
+                self.emit_command(AppCommand::FetchUrlContext { url });
+                cx.notify();
+            }
+        }
+    }
+
+    fn strip_active_mention_from_composer(
+        &mut self,
+        current_val: &str,
+        trigger: Option<&shale_core::MentionTrigger>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mention_menu_open = false;
+        self.state.mention_trigger = None;
+        self.state.mention_selected = 0;
+        if let Some(trig) = trigger {
+            let (stripped, _) = strip_mention_trigger(current_val, trig);
+            self.composer_input.update(cx, |s, cx| {
+                s.set_value(stripped, window, cx);
+                s.focus(window, cx);
+            });
+        }
+    }
+
+    /// Opens the native OS file picker to attach one or more local files to the composer.
+    pub(crate) fn prompt_attach_files(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to message".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    this.handle_dropped_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the native OS folder picker to register and index a local knowledge folder.
+    pub(crate) fn prompt_add_knowledge_folder(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add local knowledge folder".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let path_str = first.to_string_lossy().into_owned();
+                let _ = weak.update(cx, |this, cx| {
+                    this.emit_command(AppCommand::AddKnowledgeFolder { path: path_str });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Handles external file/folder paths dropped onto the composer or chosen via picker.
+    ///
+    /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
+    pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.state.drag_over_composer = false;
+        let path_strings: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if path_strings.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.emit_command(AppCommand::AttachFiles {
+            paths: path_strings,
+        });
+        cx.notify();
+    }
+
+    /// Smart clipboard paste handler for the main composer textarea.
+    ///
+    /// - Clipboard images -> appends an [`AttachmentKind::Image`] chip with dimensions & size.
+    /// - Copied OS file paths -> emits [`AppCommand::AttachFiles`].
+    /// - Large text/code pastes (`> 20` lines or `> 2,000` chars) -> collapses into a
+    ///   collapsible [`AttachmentKind::TextSnippet`] chip with one-click *Expand inline*.
+    /// - Normal short text pastes return `false` so `Textarea` inserts inline as usual.
+    pub fn handle_composer_paste(
+        &mut self,
+        item: &gpui_kit::ClipboardItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const LARGE_PASTE_MAX_LINES: usize = 20;
+        const LARGE_PASTE_MAX_CHARS: usize = 2_000;
+        const MAX_IMAGE_PASTE_BYTES: usize = 20 * 1024 * 1024;
+
+        let mut handled_non_text = false;
+        let mut dropped_paths = Vec::new();
+
+        for entry in item.entries() {
+            match entry {
+                gpui_kit::ClipboardEntry::Image(img) => {
+                    handled_non_text = true;
+                    if img.bytes.is_empty() {
+                        continue;
+                    }
+                    if img.bytes.len() > MAX_IMAGE_PASTE_BYTES {
+                        self.state.push_notification(
+                            NotificationLevel::Warning,
+                            "Image Too Large",
+                            "Pasted image exceeds the 20 MiB vision limit.",
+                        );
+                        continue;
+                    }
+                    let (mime_type, ext) = match img.format {
+                        gpui_kit::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
+                        gpui_kit::ImageFormat::Webp => ("image/webp", "webp"),
+                        gpui_kit::ImageFormat::Gif => ("image/gif", "gif"),
+                        _ => ("image/png", "png"),
+                    };
+                    let dims = parse_image_dimensions(&img.bytes)
+                        .map(|(w, h)| format!("-{w}x{h}"))
+                        .unwrap_or_default();
+                    let name = format!("pasted-image{dims}.{ext}");
+                    let size_bytes = img.bytes.len() as u64;
+                    let data_base64 = encode_base64(&img.bytes);
+                    self.state.composer_attachments.push(Attachment {
+                        id: AttachmentId::new(),
+                        name,
+                        mime_type: mime_type.to_owned(),
+                        kind: AttachmentKind::Image,
+                        size_bytes,
+                        path: None,
+                        data_base64: Some(data_base64),
+                    });
+                }
+                gpui_kit::ClipboardEntry::ExternalPaths(ext_paths) => {
+                    handled_non_text = true;
+                    dropped_paths.extend(ext_paths.paths().iter().cloned());
+                }
+                gpui_kit::ClipboardEntry::String(_) => {}
+            }
+        }
+
+        if !dropped_paths.is_empty() {
+            self.handle_dropped_paths(dropped_paths, cx);
+        }
+        if handled_non_text {
+            cx.notify();
+            return true;
+        }
+
+        if let Some(text) = item.text() {
+            let line_count = text.lines().count();
+            let char_count = text.chars().count();
+            if line_count > LARGE_PASTE_MAX_LINES || char_count > LARGE_PASTE_MAX_CHARS {
+                let size_bytes = text.len() as u64;
+                self.state.composer_attachments.push(Attachment {
+                    id: AttachmentId::new(),
+                    name: format!("Pasted snippet ({line_count} lines)"),
+                    mime_type: "text/plain".into(),
+                    kind: AttachmentKind::TextSnippet,
+                    size_bytes,
+                    path: None,
+                    data_base64: Some(encode_base64(text.as_bytes())),
+                });
+                cx.notify();
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Pastes clipboard text raw into the composer textarea, bypassing large-paste chip collapse
+    /// (`⌘⇧V` / `Ctrl+Shift+V`).
+    pub(crate) fn paste_raw_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let current = self.composer_input.read(cx).value().to_string();
+        let combined = if current.is_empty() {
+            text
+        } else {
+            format!("{current}{text}")
+        };
+        self.composer_input.update(cx, |s, cx| {
+            s.set_value(combined, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Expands a collapsed [`AttachmentKind::TextSnippet`] chip inline into the composer textarea.
+    pub(crate) fn expand_snippet_attachment_inline(
+        &mut self,
+        att_id: AttachmentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self
+            .state
+            .composer_attachments
+            .iter()
+            .position(|a| a.id == att_id)
+        else {
+            return;
+        };
+        let Some(b64) = self.state.composer_attachments[idx].data_base64.as_deref() else {
+            return;
+        };
+        let Some(decoded) = decode_base64_utf8(b64) else {
+            return;
+        };
+        self.state.composer_attachments.remove(idx);
+        if self.state.preview_attachment_id == Some(att_id) {
+            self.state.preview_attachment_id = None;
+        }
+        let current = self.composer_input.read(cx).value().to_string();
+        let next = if current.is_empty() {
+            decoded
+        } else if current.ends_with('\n') {
+            format!("{current}{decoded}")
+        } else {
+            format!("{current}\n{decoded}")
+        };
+        self.composer_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Selects a model inside Quick Ask's inline picker and refocuses the prompt input (#157).
     pub(crate) fn select_quick_ask_model(
         &mut self,
@@ -3425,10 +3854,14 @@ impl ShaleRootView {
 
     pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.composer_input.read(cx).value().trim().to_owned();
-        if content.is_empty() {
+        if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
         self.state.slash_menu_open = false;
+        self.state.mention_menu_open = false;
+        self.state.mention_trigger = None;
+        self.state.mention_selected = 0;
+        self.state.preview_attachment_id = None;
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -3969,6 +4402,12 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &TogglePerfChip, window, cx| {
                 this.set_show_perf_chip(!this.state.show_perf_chip, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &AttachFile, window, cx| {
+                this.prompt_attach_files(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
+                this.paste_raw_into_composer(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
@@ -3992,6 +4431,8 @@ impl Render for ShaleRootView {
                     || this.state.global_search_open
                     || this.state.keyboard_cheatsheet_open
                     || this.state.slash_menu_open
+                    || this.state.mention_menu_open
+                    || this.state.preview_attachment_id.is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -4002,6 +4443,10 @@ impl Render for ShaleRootView {
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
                 this.state.slash_menu_open = false;
+                this.state.mention_menu_open = false;
+                this.state.mention_trigger = None;
+                this.state.mention_selected = 0;
+                this.state.preview_attachment_id = None;
                 let was_creating_folder = this.state.creating_folder;
                 this.state.creating_folder = false;
                 if was_creating_folder {
@@ -4333,6 +4778,27 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
     } else {
         px(estimated_px - TOP_LEAD_IN_PX)
     }
+}
+
+/// Extracts pixel `(width, height)` from PNG IHDR or GIF headers without any I/O or image decoder crate.
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
+    if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF: "GIF87a" or "GIF89a" + 2-byte LE width + 2-byte LE height
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

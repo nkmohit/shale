@@ -14,6 +14,7 @@ pub mod ids;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
+pub mod mention;
 pub mod mermaid;
 pub mod preset;
 pub mod prompts;
@@ -49,8 +50,9 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderSummary, NotificationLevel, SendMode, UpdateCheckStatus,
+    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
+    SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
@@ -70,6 +72,10 @@ pub use mcp::{
     CANCELLED_AFTER_START_MESSAGE, DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS,
     MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
+};
+pub use mention::{
+    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
+    strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
