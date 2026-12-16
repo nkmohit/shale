@@ -23,6 +23,7 @@ use shale_core::{
     ToolCallRecord,
 };
 
+use crate::motion::render_streaming_caret;
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
     ShalePalette, focus_ring_shadow, format_number, format_usd, kbd_chip, platform_shortcut,
@@ -559,13 +560,15 @@ fn render_message_row(
 
         // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
         // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
-        let body_el = if content_find_matches.is_empty() {
+        let reduced_motion = root.is_reduced_motion(cx);
+        let raw_body_el = if content_find_matches.is_empty() {
             crate::views::rich_blocks::render_rich_message_body(
                 msg_id,
                 ix,
                 &msg.content,
                 is_assistant,
                 is_streaming,
+                reduced_motion,
                 p,
                 cx,
             )
@@ -578,9 +581,25 @@ fn render_message_row(
                 active_find_ix,
                 is_assistant,
                 is_streaming,
+                reduced_motion,
                 p,
                 cx,
             )
+        };
+        let body_el = if is_assistant && is_streaming {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .child(raw_body_el)
+                .child(render_streaming_caret(
+                    SharedString::from(format!("stream-caret-msg-{}", msg_id.as_uuid())),
+                    p.primary,
+                    reduced_motion,
+                ))
+                .into_any_element()
+        } else {
+            raw_body_el
         };
 
         // Error banner if message failed
@@ -2273,6 +2292,7 @@ fn render_highlighted_message_body(
     active_match_ix: usize,
     is_assistant: bool,
     is_streaming: bool,
+    reduced_motion: bool,
     p: ShalePalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -2326,7 +2346,7 @@ fn render_highlighted_message_body(
                             .style(md_style.clone())
                             .blockquote_style(bq_style.clone())
                             .selectable(true)
-                            .stream_fade(is_assistant && is_streaming)
+                            .stream_fade(is_assistant && is_streaming && !reduced_motion)
                             .code_block_actions(code_block_copy_actions)
                             .into_any_element(),
                     );
@@ -2468,6 +2488,7 @@ fn render_highlighted_message_body(
                         raw,
                         is_assistant,
                         is_streaming,
+                        reduced_motion,
                         p,
                         cx,
                     ));

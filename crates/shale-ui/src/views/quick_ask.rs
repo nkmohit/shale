@@ -11,9 +11,10 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 
+use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
-    ShalePalette, kbd_chip, platform_shortcut, popover_shadow, provider_dot, shale_strata_mark,
+    ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
 };
 use crate::views::ShaleRootView;
@@ -46,6 +47,7 @@ impl ShaleRootView {
         let response_text = qa.response.clone();
         let error_text = qa.error.clone();
         let is_streaming = qa.is_streaming;
+        let reduced_motion = self.is_reduced_motion(cx);
         let show_answer_pane = has_response || is_streaming || error_text.is_some();
         let is_focused = self
             .quick_ask_input
@@ -67,7 +69,6 @@ impl ShaleRootView {
             .bg(p.popover)
             .border_1()
             .border_color(if is_focused { p.primary } else { p.border })
-            .shadow(popover_shadow(p))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -396,7 +397,7 @@ impl ShaleRootView {
                                             .style(build_markdown_style(p))
                                             .blockquote_style(build_blockquote_style(p))
                                             .selectable(true)
-                                            .stream_fade(is_streaming)
+                                            .stream_fade(is_streaming && !reduced_motion)
                                             .code_block_actions(code_block_copy_actions),
                                     )
                                 })
@@ -409,6 +410,13 @@ impl ShaleRootView {
                                             .text_color(p.muted_foreground)
                                             .child("Thinking…"),
                                     )
+                                })
+                                .when(is_streaming, |el| {
+                                    el.child(div().pt(px(2.)).child(render_streaming_caret(
+                                        "stream-caret-quick-ask",
+                                        p.primary,
+                                        reduced_motion,
+                                    )))
                                 }),
                         ),
                 )

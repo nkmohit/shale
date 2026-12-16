@@ -11,12 +11,16 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, ElementId, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    div, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, build_side_by_side, compute_line_diff};
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
 
+use crate::motion::{
+    ARENA_COLUMN_SLIDE_PX, arena_column_total_duration, render_streaming_caret, staggered_ease_out,
+};
 use crate::state::{
     AppMode, MIN_ARENA_COLUMNS, ModelPickerTarget, SettingsTab, compute_arena_badges,
     short_model_label,
@@ -27,6 +31,32 @@ use crate::theme::{
 use crate::views::ShaleRootView;
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
+fn apply_arena_column_stagger<E>(
+    el: E,
+    col_idx: usize,
+    entrance_gen: u64,
+    reduced_motion: bool,
+) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if reduced_motion || entrance_gen == 0 {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        ElementId::Name(SharedString::from(format!(
+            "arena-col-stagger-{entrance_gen}-{col_idx}"
+        ))),
+        Animation::new(arena_column_total_duration(col_idx))
+            .with_easing(move |t| staggered_ease_out(t, col_idx)),
+        |el, progress| {
+            el.opacity(progress)
+                .mt(px((1.0 - progress) * ARENA_COLUMN_SLIDE_PX))
+        },
+    )
+    .into_any_element()
+}
+
 impl ShaleRootView {
     pub(crate) fn render_arena(
         &self,
@@ -35,6 +65,8 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let reduced_motion = self.is_reduced_motion(cx);
+        let entrance_gen = self.arena_entrance_generation;
         let vw: f32 = window.viewport_size().width.into();
         let sidebar_w = if self.state.sidebar_collapsed {
             48.0
@@ -766,11 +798,24 @@ impl ShaleRootView {
                                                         .style(md_style.clone())
                                                         .blockquote_style(bq_style.clone())
                                                         .selectable(true)
-                                                        .stream_fade(is_streaming)
+                                                        .stream_fade(
+                                                            is_streaming && !reduced_motion,
+                                                        )
                                                         .code_block_actions(
                                                             code_block_copy_actions,
                                                         ),
                                                 )
+                                                .when(is_streaming, |this| {
+                                                    this.child(div().pt(px(2.)).child(
+                                                        render_streaming_caret(
+                                                            SharedString::from(format!(
+                                                                "stream-caret-arena-{idx}"
+                                                            )),
+                                                            p.primary,
+                                                            reduced_motion,
+                                                        ),
+                                                    ))
+                                                })
                                                 .into_any_element()
                                         } else {
                                             render_arena_myers_diff(
@@ -784,13 +829,29 @@ impl ShaleRootView {
                                             .into_any_element()
                                         }
                                     } else {
-                                        TextView::markdown(md_id, col_content_shared())
+                                        let md = TextView::markdown(md_id, col_content_shared())
                                             .style(md_style.clone())
                                             .blockquote_style(bq_style.clone())
                                             .selectable(true)
-                                            .stream_fade(is_streaming)
-                                            .code_block_actions(code_block_copy_actions)
-                                            .into_any_element()
+                                            .stream_fade(is_streaming && !reduced_motion)
+                                            .code_block_actions(code_block_copy_actions);
+                                        if is_streaming {
+                                            v_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .gap(px(2.))
+                                                .child(md)
+                                                .child(render_streaming_caret(
+                                                    SharedString::from(format!(
+                                                        "stream-caret-arena-{idx}"
+                                                    )),
+                                                    p.primary,
+                                                    reduced_motion,
+                                                ))
+                                                .into_any_element()
+                                        } else {
+                                            md.into_any_element()
+                                        }
                                     }),
                             )
                             .child(
@@ -974,7 +1035,12 @@ impl ShaleRootView {
                             ),
                     );
 
-                cols_row = cols_row.child(col_el);
+                cols_row = cols_row.child(apply_arena_column_stagger(
+                    col_el,
+                    idx,
+                    entrance_gen,
+                    reduced_motion,
+                ));
             }
         } else if let Some(slots) = slots {
             for (idx, slot) in slots.iter().enumerate() {
@@ -1004,70 +1070,67 @@ impl ShaleRootView {
                         |c| c.display_name.clone(),
                     );
 
-                cols_row = cols_row.child(
-                    v_flex()
-                        .id(("arena-empty-col", idx))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .when(idx > 0, |this| this.border_l_1().border_color(p.border))
-                        .child(
-                            h_flex()
-                                .h(px(40.))
-                                .px(px(10.))
-                                .border_b_1()
-                                .border_color(p.border_subtle)
-                                .bg(p.surface)
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .flex_shrink_0()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("arena-col-model-{idx}")))
-                                        .test_support()
-                                        .aria_label(format!(
-                                            "Choose model for slot {}: {model_label}",
-                                            idx + 1
-                                        ))
-                                        .cursor_pointer()
-                                        .h(px(26.))
-                                        .px(px(6.))
-                                        .rounded(px(5.))
-                                        .hover(|s| s.bg(p.sidebar_hover))
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_model_picker(
-                                                ModelPickerTarget::ArenaSlot(idx),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(provider_dot(slot.provider_kind, cx))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.foreground)
-                                                .truncate()
-                                                .child(model_label.clone()),
-                                        )
-                                        .child(
-                                            Icon::new(IconName::ChevronDown)
-                                                .xsmall()
-                                                .text_color(p.tertiary),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "arena-remove-col-{idx}"
-                                    )))
+                let empty_col = v_flex()
+                    .id(("arena-empty-col", idx))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(idx > 0, |this| this.border_l_1().border_color(p.border))
+                    .child(
+                        h_flex()
+                            .h(px(40.))
+                            .px(px(10.))
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .bg(p.surface)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .test_support()
+                                    .aria_label(format!(
+                                        "Choose model for slot {}: {model_label}",
+                                        idx + 1
+                                    ))
+                                    .cursor_pointer()
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .rounded(px(5.))
+                                    .hover(|s| s.bg(p.sidebar_hover))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_model_picker(
+                                            ModelPickerTarget::ArenaSlot(idx),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(provider_dot(slot.provider_kind, cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .truncate()
+                                            .child(model_label.clone()),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .xsmall()
+                                            .text_color(p.tertiary),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("arena-remove-col-{idx}")))
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
@@ -1083,69 +1146,67 @@ impl ShaleRootView {
                                             cx.notify();
                                         }
                                     })),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .w_full()
-                                .px(px(14.))
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .font_family(mono.clone())
-                                        .text_color(p.tertiary)
-                                        .child(format!("Slot {}", idx + 1)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .max_w_full()
-                                        .child(provider_dot(slot.provider_kind, cx))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.foreground)
-                                                .truncate()
-                                                .child(model_label),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(p.muted_foreground)
-                                                .child(provider_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(status_color.opacity(0.12))
-                                                .border_1()
-                                                .border_color(status_color.opacity(0.35))
-                                                .text_size(px(10.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .font_family(mono.clone())
-                                                .text_color(status_color)
-                                                .whitespace_nowrap()
-                                                .child(status_label),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "arena-slot-choose-{idx}"
-                                    )))
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .px(px(14.))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono.clone())
+                                    .text_color(p.tertiary)
+                                    .child(format!("Slot {}", idx + 1)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .max_w_full()
+                                    .child(provider_dot(slot.provider_kind, cx))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .truncate()
+                                            .child(model_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.muted_foreground)
+                                            .child(provider_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(status_color.opacity(0.12))
+                                            .border_1()
+                                            .border_color(status_color.opacity(0.35))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono.clone())
+                                            .text_color(status_color)
+                                            .whitespace_nowrap()
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("arena-slot-choose-{idx}")))
                                     .outline()
                                     .xsmall()
                                     .label("Choose model")
@@ -1160,9 +1221,14 @@ impl ShaleRootView {
                                             cx,
                                         );
                                     })),
-                                ),
-                        ),
-                );
+                            ),
+                    );
+                cols_row = cols_row.child(apply_arena_column_stagger(
+                    empty_col,
+                    idx,
+                    entrance_gen,
+                    reduced_motion,
+                ));
             }
         }
 

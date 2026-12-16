@@ -105,6 +105,7 @@ pub struct ShaleRootView {
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
     arena_sync_in_progress: bool,
+    pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
@@ -714,6 +715,7 @@ impl ShaleRootView {
             arena_scroll_handles,
             arena_last_offsets,
             arena_sync_in_progress: false,
+            arena_entrance_generation: 0,
             sidebar_search_input,
             new_folder_input,
             rename_input,
@@ -790,6 +792,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, CoreEvent::ArenaStarted { .. }) {
+            self.bump_arena_entrance_generation();
+        }
         let effect = self.state.apply_core_event(event);
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
@@ -1007,6 +1012,17 @@ impl ShaleRootView {
         });
     }
 
+    /// Returns whether reduced motion is active via user preference or OS accessibility settings.
+    #[must_use]
+    pub(crate) fn is_reduced_motion(&self, cx: &gpui_kit::App) -> bool {
+        self.state.reduced_motion || cx.reduce_motion()
+    }
+
+    /// Advances the Arena column entrance generation so columns replay their 40 ms stagger.
+    pub(crate) fn bump_arena_entrance_generation(&mut self) {
+        self.arena_entrance_generation = self.arena_entrance_generation.wrapping_add(1).max(1);
+    }
+
     /// Returns whether the Inspector is effectively collapsed for the current window width.
     #[must_use]
     pub(crate) fn effective_inspector_collapsed(&self, window: &Window) -> bool {
@@ -1042,6 +1058,7 @@ impl ShaleRootView {
 
     /// Switches the active workspace mode (`Chat`, `Arena`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
+        let was_arena = self.state.mode == AppMode::Arena;
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.close_command_palette(window, cx);
@@ -1053,6 +1070,9 @@ impl ShaleRootView {
         }
         if mode == AppMode::Arena {
             self.state.sync_default_arena_slots();
+            if !was_arena {
+                self.bump_arena_entrance_generation();
+            }
         }
         cx.notify();
     }

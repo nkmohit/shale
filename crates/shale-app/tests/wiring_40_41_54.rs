@@ -798,6 +798,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
             show_perf_chip: true,
             sidebar_collapsed: true,
             inspector_collapsed: true,
+            reduced_motion: true,
             monthly_budget_usd: 42.5,
             knowledge_rag_enabled: false,
             // Include a bare tool name to verify server-scoped sanitization.

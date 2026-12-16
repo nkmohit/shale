@@ -1,6 +1,7 @@
 //! Right 320px collapsible Inspector with Model Parameters, Session Usage, Knowledge, MCP Servers, and Branch Map.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -13,6 +14,8 @@ use gpui_kit::{
 };
 use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
+use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
+use crate::state::format_branch_preview;
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
 
@@ -22,11 +25,42 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if self.effective_inspector_collapsed(window) {
+        let collapsed = self.effective_inspector_collapsed(window);
+        let reduced_motion = self.is_reduced_motion(cx);
+        let target_width = if collapsed {
+            INSPECTOR_COLLAPSED_WIDTH
+        } else {
+            INSPECTOR_EXPANDED_WIDTH
+        };
+        let inspector_width = spring(
+            "shale-inspector-width",
+            target_width,
+            panel_spring(reduced_motion),
+            window,
+            cx,
+        )
+        .clamp(INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH);
+
+        if collapsed {
+            if inspector_width < 1.0 {
+                return div()
+                    .id("shale-inspector-collapsed")
+                    .test_support()
+                    .aria_label("Inspector collapsed")
+                    .into_any_element();
+            }
+            let p = ShalePalette::from_app(cx);
             return div()
                 .id("shale-inspector-collapsed")
                 .test_support()
                 .aria_label("Inspector collapsed")
+                .w(px(inspector_width))
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .bg(p.surface)
+                .border_l_1()
+                .border_color(p.border)
                 .into_any_element();
         }
 
@@ -589,7 +623,7 @@ impl ShaleRootView {
                 let is_active = node.is_on_active_path;
                 let is_leaf = node.is_active_leaf;
                 let is_user = node.role == Role::User;
-                let preview = node.preview.clone();
+                let preview = format_branch_preview(&node.preview, 64);
                 let branch_tag = if node.sibling_count > 1 {
                     Some(format!("{}/{}", node.sibling_index + 1, node.sibling_count))
                 } else {
@@ -691,11 +725,11 @@ impl ShaleRootView {
             }
         }
 
-        v_flex()
+        let panel = v_flex()
             .id("shale-inspector")
             .test_support()
             .aria_label("Inspector panel")
-            .w(px(320.))
+            .w(px(INSPECTOR_EXPANDED_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(p.surface)
@@ -761,7 +795,14 @@ impl ShaleRootView {
                             .h(px(18.))
                             .bg(p.surface.opacity(0.72)),
                     ),
-            )
+            );
+
+        div()
+            .w(px(inspector_width))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(panel)
             .into_any_element()
     }
 }
@@ -797,14 +838,7 @@ fn bounded_branch_map(
         if sib_total > 1 {
             forks += sib_total - 1;
         }
-        let preview = msg
-            .content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(56)
-            .collect();
+        let preview = format_branch_preview(&msg.content, 56);
         nodes.push(shale_core::SubtreeNode {
             message_id: msg.id,
             parent_id: msg.parent_id,

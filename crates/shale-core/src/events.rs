@@ -64,6 +64,7 @@ pub struct AppPreferences {
     pub show_perf_chip: bool,
     pub sidebar_collapsed: bool,
     pub inspector_collapsed: bool,
+    pub reduced_motion: bool,
     pub monthly_budget_usd: f64,
     pub knowledge_rag_enabled: bool,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
@@ -86,7 +87,8 @@ impl Default for AppPreferences {
             compact_density: false,
             show_perf_chip: false,
             sidebar_collapsed: false,
-            inspector_collapsed: false,
+            inspector_collapsed: true,
+            reduced_motion: false,
             monthly_budget_usd: 25.0,
             knowledge_rag_enabled: true,
             always_allow_tools: Vec::new(),

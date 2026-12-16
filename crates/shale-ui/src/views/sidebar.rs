@@ -4,6 +4,7 @@
 
 use chrono::{Duration, Utc};
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -15,6 +16,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, ConversationSummary, FolderId};
 
 use crate::actions::NewChat;
+use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, relative_time_short};
 use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features};
 use crate::views::{ShaleRootView, keyed_focus_handle};
@@ -33,15 +35,30 @@ impl ShaleRootView {
         let section_pt = if compact { px(10.) } else { px(14.) };
         let active_bar_top = if compact { px(4.) } else { px(6.) };
         let active_bar_h = if compact { px(16.) } else { px(18.) };
+        let reduced_motion = self.is_reduced_motion(cx);
+        let target_width = if self.state.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_EXPANDED_WIDTH
+        };
+        let sidebar_width = spring(
+            "shale-sidebar-width",
+            target_width,
+            panel_spring(reduced_motion),
+            window,
+            cx,
+        )
+        .clamp(SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH);
 
         if self.state.sidebar_collapsed {
             return v_flex()
                 .id("shale-sidebar-collapsed")
                 .test_support()
                 .aria_label("Sidebar collapsed")
-                .w(px(48.))
+                .w(px(sidebar_width))
                 .h_full()
                 .flex_shrink_0()
+                .overflow_hidden()
                 .bg(p.surface)
                 .border_r_1()
                 .border_color(p.border)
@@ -917,9 +934,10 @@ impl ShaleRootView {
             .id("shale-sidebar")
             .test_support()
             .aria_label("Conversation sidebar")
-            .w(px(240.))
+            .w(px(sidebar_width))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .bg(p.surface)
             .border_r_1()
             .border_color(p.border)
