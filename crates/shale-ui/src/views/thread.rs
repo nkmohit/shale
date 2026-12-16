@@ -20,7 +20,7 @@ use gpui_kit::{
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
-    ToolCallRecord, estimate_cost_for_model,
+    ToolCallRecord,
 };
 
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
@@ -465,9 +465,7 @@ fn render_message_row(
         }
         if let Some(usage) = msg.usage {
             parts.push(format!("{} tok", format_number(usage.total_tokens())));
-            if let (Some(prov), Some(model_id)) = (msg.provider_id, msg.model_id.as_deref())
-                && let Some(cost) = estimate_cost_for_model(prov, model_id, &usage)
-            {
+            if let Some(cost) = msg.estimated_cost_usd() {
                 parts.push(format_usd(cost));
             }
         }

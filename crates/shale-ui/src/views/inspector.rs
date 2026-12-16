@@ -11,7 +11,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px, relative,
 };
-use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role, estimate_cost_for_model};
+use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
@@ -245,22 +245,17 @@ impl ShaleRootView {
             );
 
         // 2. Session Usage
-        let usage = self
+        let (usage, session_cost) = self
             .state
             .active_tree
             .as_ref()
-            .map(shale_core::ConversationTree::active_path_usage)
+            .map(shale_core::ConversationTree::active_path_usage_and_cost)
             .unwrap_or_default();
         let cached_in = usage.cached_tokens.min(usage.input_tokens);
         let uncached_in = usage.input_tokens.saturating_sub(cached_in);
         let output_tok = usage.output_tokens;
         let total_tokens = uncached_in + cached_in + output_tok;
-        let session_cost = estimate_cost_for_model(
-            self.state.active_provider,
-            &self.state.active_model_id,
-            &usage,
-        )
-        .unwrap_or(0.0);
+        let session_cost_label = format_usd(session_cost);
         let ctx_window = self
             .state
             .active_model_info()
@@ -298,13 +293,16 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
+                            .id("inspector-session-cost")
+                            .test_support()
+                            .aria_label(format!("Session cost {session_cost_label}"))
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .text_color(p.muted_foreground)
                             .whitespace_nowrap()
-                            .child(format_usd(session_cost)),
+                            .child(session_cost_label),
                     ),
             )
             .child(

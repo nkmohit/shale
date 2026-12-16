@@ -5677,3 +5677,144 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.inspector_collapsed = false;
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-sonnet-4-6".into();
+
+    // Build a multi-model conversation: Anthropic Sonnet + OpenAI GPT-4.1 + Ollama local.
+    let conv = shale_core::Conversation::new("Multi-model session");
+    let conv_id = conv.id;
+    let mut tree = shale_core::ConversationTree::new(conv);
+
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "First turn"))
+        .unwrap();
+    let sonnet_usage = shale_core::TokenUsage {
+        input_tokens: 100_000,
+        output_tokens: 20_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    };
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Sonnet reply",
+        MessageStatus::Complete,
+    );
+    a1.usage = Some(sonnet_usage);
+    let a1_id = tree.insert_message(a1).unwrap();
+
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1_id), "Second turn"))
+        .unwrap();
+    let gpt_usage = shale_core::TokenUsage {
+        input_tokens: 100_000,
+        output_tokens: 50_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    };
+    let mut a2 = Message::assistant(
+        conv_id,
+        Some(u2),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "GPT-4.1 reply",
+        MessageStatus::Complete,
+    );
+    a2.usage = Some(gpt_usage);
+    let a2_id = tree.insert_message(a2).unwrap();
+
+    let u3 = tree
+        .insert_message(Message::user(conv_id, Some(a2_id), "Local turn"))
+        .unwrap();
+    let local_usage = shale_core::TokenUsage {
+        input_tokens: 80_000,
+        output_tokens: 15_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    };
+    let mut a3 = Message::assistant(
+        conv_id,
+        Some(u3),
+        ProviderKind::Ollama,
+        "qwen4:35b-a3b",
+        "Local reply",
+        MessageStatus::Complete,
+    );
+    a3.usage = Some(local_usage);
+    tree.insert_message(a3).unwrap();
+
+    let expected_cost = shale_core::estimate_cost_for_model(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        &sonnet_usage,
+    )
+    .unwrap()
+        + shale_core::estimate_cost_for_model(ProviderKind::OpenAi, "gpt-4.1", &gpt_usage).unwrap();
+    let expected_aria = format!(
+        "Session cost {}",
+        shale_ui::theme::format_usd(expected_cost)
+    );
+
+    state.active_tree = Some(tree);
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+
+        // Initial render with Anthropic selected shows the true per-turn summed cost.
+        assert_eq!(
+            window.find("inspector-session-cost").label(),
+            Some(expected_aria.as_str())
+        );
+
+        // Clicking the composer model picker cycles through available models; historical
+        // session cost must remain unchanged on every switch.
+        let initial_model = view.read(cx).state().active_model_id.clone();
+        let mut saw_different_model = false;
+        for _ in 0..4 {
+            window.click("composer-model-picker", cx);
+            window.render_frame(cx);
+            if view.read(cx).state().active_model_id != initial_model {
+                saw_different_model = true;
+            }
+            assert_eq!(
+                window.find("inspector-session-cost").label(),
+                Some(expected_aria.as_str()),
+                "switching active model to {} must not alter historical session cost",
+                view.read(cx).state().active_model_id
+            );
+        }
+        assert!(
+            saw_different_model,
+            "clicking composer-model-picker should switch the active model"
+        );
+
+        // Explicitly switching the active composer model to a local Ollama model must
+        // NOT collapse historical Sonnet + GPT-4.1 session cost to $0.00.
+        view.update(cx, |v, cx| {
+            v.state_mut().active_provider = ProviderKind::Ollama;
+            v.state_mut().active_model_id = "qwen4:35b-a3b".into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("inspector-session-cost").label(),
+            Some(expected_aria.as_str())
+        );
+    })
+    .unwrap();
+}
