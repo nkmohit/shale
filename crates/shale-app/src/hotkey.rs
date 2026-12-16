@@ -1039,7 +1039,7 @@ pub fn parse_shortcut(input: &str) -> Result<GlobalShortcut, ShortcutParseError>
     }
 
     let parsed_key = key.ok_or(ShortcutParseError::MissingKey)?;
-    if modifiers.is_empty() {
+    if modifiers.is_empty() && !parsed_key.is_function_key() {
         return Err(ShortcutParseError::MissingModifier);
     }
 
@@ -1084,7 +1084,7 @@ pub fn parse_xdg_trigger(input: &str) -> Result<GlobalShortcut, ShortcutParseErr
     let Some(parsed_key) = KeyCode::parse_token(key_part) else {
         return Err(ShortcutParseError::UnknownToken(key_part.to_owned()));
     };
-    if modifiers.is_empty() {
+    if modifiers.is_empty() && !parsed_key.is_function_key() {
         return Err(ShortcutParseError::MissingModifier);
     }
 
@@ -1698,14 +1698,29 @@ impl HotkeyDaemon {
                 diagnostic: Some("Global hotkey daemon is not running.".to_owned()),
                 fallback_instructions: None,
             },
-            DaemonState::Running { backend } => shale_core::GlobalHotkeyStatus {
-                state: shale_core::GlobalHotkeyState::Active,
-                backend: backend.to_string(),
-                shortcut,
-                portal_trigger_description,
-                diagnostic: None,
-                fallback_instructions: None,
-            },
+            DaemonState::Running { backend } => {
+                if binding.is_some() {
+                    shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Active,
+                        backend: backend.to_string(),
+                        shortcut,
+                        portal_trigger_description,
+                        diagnostic: None,
+                        fallback_instructions: None,
+                    }
+                } else {
+                    shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Inactive,
+                        backend: backend.to_string(),
+                        shortcut,
+                        portal_trigger_description: None,
+                        diagnostic: Some(format!(
+                            "Global shortcut '{shortcut_id}' is not currently bound."
+                        )),
+                        fallback_instructions: None,
+                    }
+                }
+            }
             DaemonState::Degraded {
                 backend,
                 reason,
@@ -1725,6 +1740,105 @@ impl HotkeyDaemon {
                     portal_trigger_description,
                     diagnostic: Some(reason.clone()),
                     fallback_instructions: Some(fallback_instructions.clone()),
+                }
+            }
+        }
+    }
+
+    /// Parses, validates, and registers or rebinds the Quick Ask global shortcut
+    /// on this live [`HotkeyDaemon`], returning an honest status snapshot reflecting
+    /// the actual registration outcome.
+    pub fn apply_quick_ask_shortcut(
+        &mut self,
+        shortcut_str: &str,
+    ) -> shale_core::GlobalHotkeyStatus {
+        let platform = self.backend.platform();
+        let backend_name = self.backend.kind().to_string();
+
+        let parsed = match parse_shortcut(shortcut_str) {
+            Ok(shortcut) => shortcut,
+            Err(parse_err) => {
+                return shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: backend_name,
+                    shortcut: shortcut_str.to_owned(),
+                    portal_trigger_description: None,
+                    diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
+                    fallback_instructions: Some(
+                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space) or a function key (F1-F12)."
+                            .to_owned(),
+                    ),
+                };
+            }
+        };
+
+        let formatted_shortcut = parsed.format_for_platform(platform);
+        if let Err(validation_err) = parsed.validate_for_global_registration(platform) {
+            return shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Error,
+                backend: backend_name,
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(validation_err.to_string()),
+                fallback_instructions: Some(conflict_fallback_instructions(platform, parsed)),
+            };
+        }
+
+        let outcome = if self.bindings.contains_key(QUICK_ASK_SHORTCUT_ID) {
+            self.rebind(QUICK_ASK_SHORTCUT_ID, parsed)
+        } else {
+            self.register(ShortcutBinding::new(
+                QUICK_ASK_SHORTCUT_ID,
+                HotkeyAction::ToggleQuickAsk,
+                parsed,
+                HotkeyAction::ToggleQuickAsk.default_description(),
+            ))
+        };
+
+        match outcome {
+            Ok(_) => self.status_snapshot(QUICK_ASK_SHORTCUT_ID, shortcut_str),
+            Err(HotkeyError::PermissionDenied {
+                backend,
+                detail,
+                fallback_instructions,
+            }) => shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::PermissionDenied,
+                backend: backend.to_string(),
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(detail),
+                fallback_instructions: Some(fallback_instructions),
+            },
+            Err(HotkeyError::PortalUnavailable {
+                backend,
+                reason,
+                fallback_instructions,
+            }) => {
+                let state = if reason.to_ascii_lowercase().contains("permission")
+                    || reason.to_ascii_lowercase().contains("accessibility")
+                {
+                    shale_core::GlobalHotkeyState::PermissionDenied
+                } else {
+                    shale_core::GlobalHotkeyState::Degraded
+                };
+                shale_core::GlobalHotkeyStatus {
+                    state,
+                    backend: backend.to_string(),
+                    shortcut: formatted_shortcut,
+                    portal_trigger_description: None,
+                    diagnostic: Some(reason),
+                    fallback_instructions: Some(fallback_instructions),
+                }
+            }
+            Err(err) => {
+                let (_, fallback) = failure_details_from_error(&err, platform, parsed);
+                shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: backend_name,
+                    shortcut: formatted_shortcut,
+                    portal_trigger_description: None,
+                    diagnostic: Some(err.to_string()),
+                    fallback_instructions: Some(fallback),
                 }
             }
         }
@@ -3013,21 +3127,34 @@ impl HotkeyBackend for WaylandPortalBackend {
     }
 
     fn register(&mut self, binding: &ShortcutBinding) -> Result<RegisteredShortcut, HotkeyError> {
-        self.bindings.insert(binding.id.clone(), binding.clone());
+        let previous = self.bindings.insert(binding.id.clone(), binding.clone());
         if let Err(err) = self.sync_portal_bindings() {
-            self.bindings.remove(&binding.id);
+            if let Some(prev) = previous {
+                self.bindings.insert(binding.id.clone(), prev);
+            } else {
+                self.bindings.remove(&binding.id);
+            }
+            self.sync_signal_state();
             return Err(err);
         }
-        self.active
-            .get(&binding.id)
-            .cloned()
-            .ok_or_else(|| HotkeyError::BackendFailure {
-                backend: BackendKind::WaylandXdgPortal,
-                detail: format!(
-                    "portal BindShortcuts response omitted shortcut '{}'",
-                    binding.id
-                ),
-            })
+        match self.active.get(&binding.id).cloned() {
+            Some(registered) => Ok(registered),
+            None => {
+                if let Some(prev) = previous {
+                    self.bindings.insert(binding.id.clone(), prev);
+                } else {
+                    self.bindings.remove(&binding.id);
+                }
+                self.sync_signal_state();
+                Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::WaylandXdgPortal,
+                    detail: format!(
+                        "portal BindShortcuts response omitted shortcut '{}'",
+                        binding.id
+                    ),
+                })
+            }
+        }
     }
 
     fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
@@ -5312,11 +5439,13 @@ pub fn probe_default_hotkey_status(configured_shortcut: &str) -> shale_core::Glo
 
     match backend.availability() {
         BackendAvailability::Available => shale_core::GlobalHotkeyStatus {
-            state: shale_core::GlobalHotkeyState::Active,
+            state: shale_core::GlobalHotkeyState::Inactive,
             backend: backend_name,
             shortcut: formatted_shortcut,
             portal_trigger_description: Some(shortcut.format_xdg_trigger()),
-            diagnostic: None,
+            diagnostic: Some(
+                "Backend is available, but the global shortcut has not been bound yet.".to_owned(),
+            ),
             fallback_instructions: None,
         },
         BackendAvailability::Unavailable {

@@ -19,23 +19,33 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::hotkey::{
     BackendAvailability, BoundPortalShortcut, LinuxSessionKind, PortalRequest, PortalShortcutSpec,
-    PortalSignal, PortalSignalCallback, PortalTransport, SessionEnv,
-    XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH,
-    XDG_REQUEST_INTERFACE, XDG_SESSION_INTERFACE, parse_shortcut,
+    PortalSignalCallback, PortalTransport, SessionEnv, XDG_GLOBAL_SHORTCUTS_INTERFACE,
+    XDG_SESSION_INTERFACE, parse_shortcut,
+};
+#[cfg(unix)]
+use crate::hotkey::{
+    PortalSignal, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE,
 };
 
+#[cfg(unix)]
 const DBUS_BUS_NAME: &str = "org.freedesktop.DBus";
+#[cfg(unix)]
 const DBUS_OBJECT_PATH: &str = "/org/freedesktop/DBus";
+#[cfg(unix)]
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+#[cfg(unix)]
 const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
 const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const DEFAULT_BIND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DBUS_MESSAGE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DBUS_HEADER_FIELDS_BYTES: usize = 256 * 1024;
@@ -652,6 +662,9 @@ impl<'a> DbusReader<'a> {
             let val = self.read_variant()?;
             map.insert(key, val);
         }
+        if self.pos != end {
+            return Err("D-Bus a{sv} entry extended past array boundary".to_owned());
+        }
         Ok(map)
     }
 
@@ -689,6 +702,9 @@ impl<'a> DbusReader<'a> {
                 trigger_description,
                 effective_shortcut,
             });
+        }
+        if self.pos != end {
+            return Err("D-Bus a(sa{sv}) entry extended past array boundary".to_owned());
         }
         Ok(list)
     }
@@ -829,9 +845,16 @@ pub fn decode_message(raw: &[u8]) -> Result<DbusMessage, String> {
     let serial = read_u32_raw(&raw[8..12], little_endian);
     let fields_len = read_u32_raw(&raw[12..16], little_endian) as usize;
 
-    let fields_end = 16usize.saturating_add(fields_len);
+    if fields_len > MAX_DBUS_HEADER_FIELDS_BYTES {
+        return Err("D-Bus header fields exceed maximum size".to_owned());
+    }
+    if body_len > MAX_DBUS_MESSAGE_BODY_BYTES {
+        return Err("D-Bus message body exceeds maximum size".to_owned());
+    }
+
+    let fields_end = 16usize + fields_len;
     let header_total = align_up(fields_end, 8);
-    let total_len = header_total.saturating_add(body_len);
+    let total_len = header_total + body_len;
     if raw.len() < total_len {
         return Err("truncated D-Bus message".to_owned());
     }
@@ -972,6 +995,7 @@ struct PortalClientShared {
     pending_replies: PendingReplyMap,
     pending_responses: PendingResponseMap,
     signal_callback: Option<PortalSignalCallback>,
+    disconnected: Option<String>,
 }
 
 #[cfg(unix)]
@@ -1008,6 +1032,7 @@ impl LivePortalClient {
             pending_replies: HashMap::new(),
             pending_responses: HashMap::new(),
             signal_callback,
+            disconnected: None,
         }));
         let shared_for_reader = Arc::clone(&shared);
 
@@ -1066,6 +1091,9 @@ impl LivePortalClient {
                 .shared
                 .lock()
                 .map_err(|_| "D-Bus client state mutex poisoned".to_owned())?;
+            if let Some(reason) = &guard.disconnected {
+                return Err(reason.clone());
+            }
             guard.pending_replies.insert(serial, tx);
         }
 
@@ -1096,7 +1124,18 @@ impl LivePortalClient {
         match rx.recv_timeout(timeout) {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(err_text)) => Err(err_text),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.pending_replies.remove(&serial);
+                    if let Some(reason) = &guard.disconnected {
+                        return Err(reason.clone());
+                    }
+                }
+                Err(format!(
+                    "D-Bus session bus disconnected while waiting for reply to {interface}.{member}"
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut guard) = self.shared.lock() {
                     guard.pending_replies.remove(&serial);
                 }
@@ -1135,6 +1174,9 @@ impl LivePortalClient {
             .shared
             .lock()
             .map_err(|_| "D-Bus client state mutex poisoned".to_owned())?;
+        if let Some(reason) = &guard.disconnected {
+            return Err(reason.clone());
+        }
         guard.pending_responses.insert(request_path, tx);
         Ok(rx)
     }
@@ -1324,7 +1366,11 @@ fn read_next_dbus_message(stream: &mut UnixStream) -> Result<DbusMessage, String
 
 #[cfg(unix)]
 fn run_dbus_reader_loop(mut stream: UnixStream, shared: Arc<Mutex<PortalClientShared>>) {
-    while let Ok(msg) = read_next_dbus_message(&mut stream) {
+    let disconnect_reason = loop {
+        let msg = match read_next_dbus_message(&mut stream) {
+            Ok(msg) => msg,
+            Err(err) => break format!("D-Bus session bus disconnected: {err}"),
+        };
         match msg.msg_type {
             DbusMessageType::MethodReturn => {
                 if let Some(reply_serial) = msg.reply_serial
@@ -1360,6 +1406,14 @@ fn run_dbus_reader_loop(mut stream: UnixStream, shared: Arc<Mutex<PortalClientSh
             }
             DbusMessageType::MethodCall => {}
         }
+    };
+
+    if let Ok(mut guard) = shared.lock() {
+        guard.disconnected = Some(disconnect_reason.clone());
+        for (_, tx) in guard.pending_replies.drain() {
+            let _ = tx.send(Err(disconnect_reason.clone()));
+        }
+        guard.pending_responses.clear();
     }
 }
 
@@ -1433,10 +1487,13 @@ fn dispatch_incoming_signal(msg: &DbusMessage, shared: &Arc<Mutex<PortalClientSh
 pub struct LinuxDbusPortalTransport {
     env: SessionEnv,
     probe_timeout: Duration,
+    #[cfg(unix)]
     session_timeout: Duration,
+    #[cfg(unix)]
     bind_timeout: Duration,
     #[cfg(unix)]
     client: Option<LivePortalClient>,
+    #[cfg(unix)]
     signal_callback: Option<PortalSignalCallback>,
 }
 
@@ -1462,10 +1519,13 @@ impl LinuxDbusPortalTransport {
         Self {
             env,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            #[cfg(unix)]
             session_timeout: DEFAULT_SESSION_TIMEOUT,
+            #[cfg(unix)]
             bind_timeout: DEFAULT_BIND_TIMEOUT,
             #[cfg(unix)]
             client: None,
+            #[cfg(unix)]
             signal_callback: None,
         }
     }
@@ -1478,13 +1538,18 @@ impl LinuxDbusPortalTransport {
         session_timeout: Duration,
         bind_timeout: Duration,
     ) -> Self {
+        #[cfg(not(unix))]
+        let _ = (session_timeout, bind_timeout);
         Self {
             env,
             probe_timeout,
+            #[cfg(unix)]
             session_timeout,
+            #[cfg(unix)]
             bind_timeout,
             #[cfg(unix)]
             client: None,
+            #[cfg(unix)]
             signal_callback: None,
         }
     }
@@ -1553,10 +1618,16 @@ impl PortalTransport for LinuxDbusPortalTransport {
     }
 
     fn attach_signal_callback(&mut self, callback: PortalSignalCallback) {
-        self.signal_callback = Some(callback.clone());
         #[cfg(unix)]
-        if let Some(client) = &self.client {
-            client.set_signal_callback(Some(callback));
+        {
+            self.signal_callback = Some(callback.clone());
+            if let Some(client) = &self.client {
+                client.set_signal_callback(Some(callback));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = callback;
         }
     }
 
@@ -1608,9 +1679,18 @@ impl PortalTransport for LinuxDbusPortalTransport {
                 client.register_request_waiter(actual_req_path.clone())?
             };
 
-            let (code, results) = rx.recv_timeout(self.session_timeout).map_err(|_| {
+            let (code, results) = rx.recv_timeout(self.session_timeout).map_err(|err| {
                 client.unregister_request_waiter(&actual_req_path);
-                "timed out waiting for GlobalShortcuts.CreateSession portal response".to_owned()
+                match err {
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "D-Bus session bus disconnected while waiting for GlobalShortcuts.CreateSession portal response"
+                            .to_owned()
+                    }
+                    mpsc::RecvTimeoutError::Timeout => {
+                        "timed out waiting for GlobalShortcuts.CreateSession portal response"
+                            .to_owned()
+                    }
+                }
             })?;
 
             let session_handle = results
@@ -1688,9 +1768,18 @@ impl PortalTransport for LinuxDbusPortalTransport {
                 client.register_request_waiter(actual_req_path.clone())?
             };
 
-            let (code, results) = rx.recv_timeout(self.bind_timeout).map_err(|_| {
+            let (code, results) = rx.recv_timeout(self.bind_timeout).map_err(|err| {
                 client.unregister_request_waiter(&actual_req_path);
-                "timed out waiting for GlobalShortcuts.BindShortcuts portal response".to_owned()
+                match err {
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "D-Bus session bus disconnected while waiting for GlobalShortcuts.BindShortcuts portal response"
+                            .to_owned()
+                    }
+                    mpsc::RecvTimeoutError::Timeout => {
+                        "timed out waiting for GlobalShortcuts.BindShortcuts portal response"
+                            .to_owned()
+                    }
+                }
             })?;
 
             let bound = results

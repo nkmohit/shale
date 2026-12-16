@@ -4120,10 +4120,11 @@ pub fn validate_global_shortcut_input(raw: &str) -> Result<String, String> {
     }
 
     // Check conflicts with Shale's built-in in-app shortcuts.
-    let single_primary = (has_cmd_or_ctrl
-        || (cfg!(target_os = "macos") && has_super)
-        || (!cfg!(target_os = "macos") && has_ctrl))
-        && !has_alt;
+    let single_primary = if cfg!(target_os = "macos") {
+        eff_super && !eff_ctrl && !has_alt
+    } else {
+        eff_ctrl && !eff_super && !has_alt
+    };
     if single_primary && !has_shift {
         let conflicting_action = match key.as_str() {
             "K" => Some("Command Palette"),
@@ -7435,6 +7436,19 @@ mod tests {
         assert!(palette_err.contains("Command Palette"));
         let arena_err = validate_global_shortcut_input("CmdOrCtrl+Shift+A").unwrap_err();
         assert!(arena_err.contains("Multi-Model Arena"));
+
+        // Multi-primary shortcuts (e.g. Ctrl+Super+K) must NOT falsely conflict with single-primary shortcuts.
+        assert_eq!(
+            validate_global_shortcut_input("Ctrl+Super+K"),
+            Ok("Ctrl+Super+K".to_owned())
+        );
+        assert_eq!(
+            validate_global_shortcut_input("CmdOrCtrl+Super+K"),
+            Ok("CmdOrCtrl+Super+K".to_owned())
+        );
+
+        // Bare function keys pass UI validation (matching backend parse_shortcut).
+        assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
     }
 
     #[test]

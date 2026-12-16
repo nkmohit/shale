@@ -1,19 +1,16 @@
 //! End-to-end tests for the pure-Rust D-Bus wire codec and Wayland
 //! `org.freedesktop.portal.GlobalShortcuts` portal transport.
 
-use std::time::{Duration, Instant};
-
 use shale_app::hotkey::{
-    BackendAvailability, BackendKind, DaemonStartOutcome, HotkeyAction, HotkeyDaemon, HotkeyEvent,
-    LinuxDbusPortalTransport, QUICK_ASK_SHORTCUT_ID, SessionEnv, ShortcutBinding,
-    WaylandPortalBackend, XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_OBJECT_PATH,
-    XDG_REQUEST_INTERFACE,
+    HotkeyDaemon, MockHotkeyBackend, Platform, QUICK_ASK_SHORTCUT_ID, SessionEnv,
+    XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE, parse_shortcut,
+    parse_xdg_trigger, probe_default_hotkey_status,
 };
 use shale_app::portal_dbus::{
     DbusMessageType, DbusReader, DbusUnixEndpoint, DbusWriter, decode_message,
     decode_portal_activated_body, decode_portal_response_body, encode_bind_shortcuts_body,
-    encode_create_session_body, encode_method_call, encode_method_return, encode_signal,
-    parse_dbus_unix_endpoint, portal_sender_token, resolve_dbus_endpoint,
+    encode_create_session_body, encode_method_call, encode_signal, parse_dbus_unix_endpoint,
+    portal_sender_token, resolve_dbus_endpoint,
 };
 use shale_core::GlobalHotkeyState;
 
@@ -129,13 +126,77 @@ fn dbus_wire_codec_roundtrips_portal_calls_and_signals() {
     );
 }
 
+#[test]
+fn bare_function_keys_parse_and_bind_on_live_daemon() {
+    let parsed = parse_shortcut("F8").expect("bare F8 should parse");
+    assert_eq!(parsed.format_xdg_trigger(), "F8");
+    let xdg_parsed = parse_xdg_trigger("F8").expect("bare XDG F8 should parse");
+    assert_eq!(xdg_parsed, parsed);
+
+    let (backend, _ctl) = MockHotkeyBackend::new(Platform::Linux);
+    let (mut daemon, _rx) = HotkeyDaemon::new(Box::new(backend));
+
+    // Before binding, a started daemon must NOT falsely report Active.
+    let _ = daemon.start();
+    let unbound = daemon.status_snapshot(QUICK_ASK_SHORTCUT_ID, "F8");
+    assert_eq!(unbound.state, GlobalHotkeyState::Inactive);
+
+    // apply_quick_ask_shortcut genuinely binds F8 and then reports Active.
+    let bound = daemon.apply_quick_ask_shortcut("F8");
+    assert_eq!(bound.state, GlobalHotkeyState::Active);
+    assert_eq!(bound.shortcut, "F8");
+    assert!(daemon.get_binding(QUICK_ASK_SHORTCUT_ID).is_some());
+
+    // Probing without binding must never falsely claim Active.
+    let probed = probe_default_hotkey_status("CmdOrCtrl+Shift+Space");
+    assert_ne!(probed.state, GlobalHotkeyState::Active);
+}
+
+#[test]
+fn decode_message_rejects_oversized_headers_and_overlong_dict_entries() {
+    // Header declaring fields_len = 512 KiB (> 256 KiB cap) must be rejected cleanly.
+    let mut bad_header = vec![0u8; 16];
+    bad_header[0] = b'l';
+    bad_header[1] = 1; // MethodCall
+    bad_header[12..16].copy_from_slice(&(512u32 * 1024).to_le_bytes());
+    let err = decode_message(&bad_header).expect_err("oversized fields_len should fail");
+    assert!(err.contains("header fields exceed maximum size"));
+
+    // Header declaring body_len = 8 MiB (> 4 MiB cap) must be rejected cleanly.
+    let mut bad_body = vec![0u8; 16];
+    bad_body[0] = b'l';
+    bad_body[1] = 1;
+    bad_body[4..8].copy_from_slice(&(8u32 * 1024 * 1024).to_le_bytes());
+    let err = decode_message(&bad_body).expect_err("oversized body_len should fail");
+    assert!(err.contains("body exceeds maximum size"));
+
+    // a{sv} whose declared byte_len ends mid-entry must fail the exact boundary check.
+    let mut w = DbusWriter::new();
+    w.write_string_variant_dict(&[("key", "value")]);
+    let mut bytes = w.into_bytes();
+    // Shrink declared array byte_len by 2 bytes so the entry overruns `end`.
+    let orig_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    bytes[0..4].copy_from_slice(&(orig_len - 2).to_le_bytes());
+    let mut reader = DbusReader::new(&bytes, true);
+    let err = reader
+        .read_dict_sv()
+        .expect_err("over-long a{sv} entry should fail");
+    assert!(err.contains("past array boundary"));
+}
+
 #[cfg(unix)]
 mod unix_socket_portal_tests {
     use super::*;
+    use shale_app::hotkey::{
+        BackendAvailability, BackendKind, DaemonStartOutcome, HotkeyAction, HotkeyEvent,
+        LinuxDbusPortalTransport, ShortcutBinding, WaylandPortalBackend,
+    };
+    use shale_app::portal_dbus::encode_method_return;
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     fn read_sasl_line(stream: &mut UnixStream) -> Option<String> {
         let mut bytes = Vec::with_capacity(64);
@@ -545,5 +606,332 @@ mod unix_socket_portal_tests {
             BackendAvailability::Unavailable { ref reason, .. }
                 if reason.contains("Wayland")
         ));
+    }
+
+    #[test]
+    fn dbus_reader_disconnect_wakes_pending_bind_immediately() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = temp_dir.path().join("dbus-disconnect.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if !server_sasl_handshake(&mut stream) {
+                    continue;
+                }
+                let mut srv_serial = 100u32;
+                let session_handle = "/org/freedesktop/portal/desktop/session/1_77/sess_disc";
+
+                while let Some(msg) = read_msg(&mut stream) {
+                    let member = msg.member.as_deref().unwrap_or("");
+                    match member {
+                        "Hello" => {
+                            let mut b = DbusWriter::new();
+                            b.write_string(":1.77");
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "s", &b.into_bytes());
+                            let _ = stream.write_all(&reply);
+                        }
+                        "Get" => {
+                            let mut b = DbusWriter::new();
+                            b.write_variant_u32(1);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "v", &b.into_bytes());
+                            let _ = stream.write_all(&reply);
+                        }
+                        "AddMatch" => {
+                            srv_serial += 1;
+                            let reply = encode_method_return(srv_serial, msg.serial, "", &[]);
+                            let _ = stream.write_all(&reply);
+                        }
+                        "CreateSession" => {
+                            let mut r = DbusReader::new(&msg.body, msg.little_endian);
+                            let opts = r.read_dict_sv().expect("create session options");
+                            let token = opts
+                                .get("handle_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("req")
+                                .to_owned();
+                            let req_path =
+                                format!("/org/freedesktop/portal/desktop/request/1_77/{token}");
+
+                            let mut rb = DbusWriter::new();
+                            rb.write_object_path(&req_path);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "o", &rb.into_bytes());
+                            let _ = stream.write_all(&reply);
+
+                            let mut sb = DbusWriter::new();
+                            sb.write_u32(0);
+                            sb.write_string_variant_dict(&[("session_handle", session_handle)]);
+                            srv_serial += 1;
+                            let sig = encode_signal(
+                                srv_serial,
+                                &req_path,
+                                XDG_REQUEST_INTERFACE,
+                                "Response",
+                                "ua{sv}",
+                                &sb.into_bytes(),
+                            );
+                            let _ = stream.write_all(&sig);
+                        }
+                        "BindShortcuts" => {
+                            let mut r = DbusReader::new(&msg.body, msg.little_endian);
+                            let _sess = r.read_string().expect("session handle");
+                            let _shortcuts = r.read_portal_shortcut_list().expect("shortcuts");
+                            let _parent = r.read_string().expect("parent window");
+                            let opts = r.read_dict_sv().expect("bind options");
+                            let token = opts
+                                .get("handle_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("bind")
+                                .to_owned();
+                            let req_path =
+                                format!("/org/freedesktop/portal/desktop/request/1_77/{token}");
+
+                            // Acknowledge BindShortcuts with request handle, then abruptly drop the socket
+                            // without ever sending Request::Response.
+                            let mut rb = DbusWriter::new();
+                            rb.write_object_path(&req_path);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "o", &rb.into_bytes());
+                            let _ = stream.write_all(&reply);
+                            let _ = stream.flush();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let env = SessionEnv {
+            wayland_display: Some("wayland-0".to_owned()),
+            xdg_session_type: Some("wayland".to_owned()),
+            xdg_current_desktop: Some("GNOME".to_owned()),
+            dbus_session_bus_address: Some(format!("unix:path={}", sock_path.display())),
+            ..SessionEnv::default()
+        };
+        // Use a long 30s bind_timeout to prove disconnect wakes immediately instead of hanging.
+        let transport = LinuxDbusPortalTransport::with_timeouts(
+            env.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        );
+        let backend = WaylandPortalBackend::with_transport(env, Box::new(transport));
+        let (mut daemon, _rx) = HotkeyDaemon::new(Box::new(backend));
+
+        assert!(matches!(daemon.start(), DaemonStartOutcome::Active { .. }));
+
+        let started = Instant::now();
+        let status = daemon.apply_quick_ask_shortcut("CmdOrCtrl+Shift+Space");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "BindShortcuts waiter hung for {elapsed:?} instead of waking immediately on bus disconnect"
+        );
+        assert_eq!(status.state, GlobalHotkeyState::Degraded);
+        assert!(
+            status
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("disconnected")),
+            "expected disconnect diagnostic, got: {:?}",
+            status.diagnostic
+        );
+
+        server.join().expect("mock server thread");
+    }
+
+    #[test]
+    fn rejected_wayland_bind_clears_stale_signal_state() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = temp_dir.path().join("dbus-reject.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if !server_sasl_handshake(&mut stream) {
+                    continue;
+                }
+                let mut srv_serial = 100u32;
+                let session_handle = "/org/freedesktop/portal/desktop/session/1_88/sess_rej";
+
+                while let Some(msg) = read_msg(&mut stream) {
+                    let member = msg.member.as_deref().unwrap_or("");
+                    match member {
+                        "Hello" => {
+                            let mut b = DbusWriter::new();
+                            b.write_string(":1.88");
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "s", &b.into_bytes());
+                            let _ = stream.write_all(&reply);
+                        }
+                        "Get" => {
+                            let mut b = DbusWriter::new();
+                            b.write_variant_u32(1);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "v", &b.into_bytes());
+                            let _ = stream.write_all(&reply);
+                        }
+                        "AddMatch" => {
+                            srv_serial += 1;
+                            let reply = encode_method_return(srv_serial, msg.serial, "", &[]);
+                            let _ = stream.write_all(&reply);
+                        }
+                        "CreateSession" => {
+                            let mut r = DbusReader::new(&msg.body, msg.little_endian);
+                            let opts = r.read_dict_sv().expect("create session options");
+                            let token = opts
+                                .get("handle_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("req")
+                                .to_owned();
+                            let req_path =
+                                format!("/org/freedesktop/portal/desktop/request/1_88/{token}");
+
+                            let mut rb = DbusWriter::new();
+                            rb.write_object_path(&req_path);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "o", &rb.into_bytes());
+                            let _ = stream.write_all(&reply);
+
+                            let mut sb = DbusWriter::new();
+                            sb.write_u32(0);
+                            sb.write_string_variant_dict(&[("session_handle", session_handle)]);
+                            srv_serial += 1;
+                            let sig = encode_signal(
+                                srv_serial,
+                                &req_path,
+                                XDG_REQUEST_INTERFACE,
+                                "Response",
+                                "ua{sv}",
+                                &sb.into_bytes(),
+                            );
+                            let _ = stream.write_all(&sig);
+                        }
+                        "BindShortcuts" => {
+                            let mut r = DbusReader::new(&msg.body, msg.little_endian);
+                            let _sess = r.read_string().expect("session handle");
+                            let _shortcuts = r.read_portal_shortcut_list().expect("shortcuts");
+                            let _parent = r.read_string().expect("parent window");
+                            let opts = r.read_dict_sv().expect("bind options");
+                            let token = opts
+                                .get("handle_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("bind")
+                                .to_owned();
+                            let req_path =
+                                format!("/org/freedesktop/portal/desktop/request/1_88/{token}");
+
+                            let mut rb = DbusWriter::new();
+                            rb.write_object_path(&req_path);
+                            srv_serial += 1;
+                            let reply =
+                                encode_method_return(srv_serial, msg.serial, "o", &rb.into_bytes());
+                            let _ = stream.write_all(&reply);
+
+                            // User cancels the portal dialog (response code = 1).
+                            let mut sb = DbusWriter::new();
+                            sb.write_u32(1);
+                            sb.write_string_variant_dict(&[]);
+                            srv_serial += 1;
+                            let sig = encode_signal(
+                                srv_serial,
+                                &req_path,
+                                XDG_REQUEST_INTERFACE,
+                                "Response",
+                                "ua{sv}",
+                                &sb.into_bytes(),
+                            );
+                            let _ = stream.write_all(&sig);
+                            let _ = stream.flush();
+
+                            // Give client a moment to process rejection and roll back signal_state,
+                            // then send a spurious Activated signal for the rejected shortcut.
+                            std::thread::sleep(Duration::from_millis(50));
+                            let mut act = DbusWriter::new();
+                            act.write_object_path(session_handle);
+                            act.write_string(QUICK_ASK_SHORTCUT_ID);
+                            act.write_u64(42_000);
+                            act.write_string_variant_dict(&[]);
+                            srv_serial += 1;
+                            let act_sig = encode_signal(
+                                srv_serial,
+                                XDG_PORTAL_OBJECT_PATH,
+                                XDG_GLOBAL_SHORTCUTS_INTERFACE,
+                                "Activated",
+                                "osta{sv}",
+                                &act.into_bytes(),
+                            );
+                            let _ = stream.write_all(&act_sig);
+                            let _ = stream.flush();
+                        }
+                        "Close" => {
+                            srv_serial += 1;
+                            let reply = encode_method_return(srv_serial, msg.serial, "", &[]);
+                            let _ = stream.write_all(&reply);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let env = SessionEnv {
+            wayland_display: Some("wayland-0".to_owned()),
+            xdg_session_type: Some("wayland".to_owned()),
+            xdg_current_desktop: Some("GNOME".to_owned()),
+            dbus_session_bus_address: Some(format!("unix:path={}", sock_path.display())),
+            ..SessionEnv::default()
+        };
+        let transport = LinuxDbusPortalTransport::with_timeouts(
+            env.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let backend = WaylandPortalBackend::with_transport(env, Box::new(transport));
+        let (mut daemon, mut rx) = HotkeyDaemon::new(Box::new(backend));
+
+        assert!(matches!(daemon.start(), DaemonStartOutcome::Active { .. }));
+
+        let status = daemon.apply_quick_ask_shortcut("CmdOrCtrl+Shift+Space");
+        assert_ne!(status.state, GlobalHotkeyState::Active);
+
+        // Drain the RegistrationFailed event and wait past the server's spurious Activated signal.
+        let mut saw_triggered = false;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, HotkeyEvent::Triggered { .. }) {
+                    saw_triggered = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !saw_triggered,
+            "rejected shortcut must not remain active in signal_state.actions"
+        );
+
+        daemon.shutdown().expect("clean shutdown");
+        server.join().expect("mock server thread");
     }
 }

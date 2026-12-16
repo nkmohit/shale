@@ -98,6 +98,9 @@ impl ShaleRootView {
                     .items_center()
                     .gap(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.settings_tab != tab {
+                            this.state.recording_global_shortcut = false;
+                        }
                         this.state.settings_tab = tab;
                         cx.notify();
                     }))

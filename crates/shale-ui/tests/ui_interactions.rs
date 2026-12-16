@@ -8638,6 +8638,33 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
             )),
             "toggling keep-in-tray must emit SavePreferences with keep_in_tray=true"
         );
+
+        // 7. Navigating to another Settings tab or leaving Settings clears shortcut recording state.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().recording_global_shortcut,
+            "switching Settings tabs must cancel global shortcut recording"
+        );
+
+        window.click("settings-nav-Keybindings", cx);
+        window.render_frame(cx);
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().recording_global_shortcut,
+            "leaving Settings mode must cancel global shortcut recording"
+        );
     })
     .unwrap();
 }
