@@ -40,6 +40,10 @@ pub enum PromptError {
     #[error("unsupported prompt library schema version {found} (max supported {supported})")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
 
+    /// Another template with a different ID already uses this slash command.
+    #[error("slash command '{0}' is already in use by another template")]
+    DuplicateCommand(String),
+
     /// JSON serialization or deserialization failure.
     #[error("prompt library json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -58,6 +62,50 @@ pub enum PromptCategory {
     Git,
     #[default]
     Custom,
+}
+
+impl PromptCategory {
+    /// All prompt categories in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Coding,
+        Self::Review,
+        Self::Debugging,
+        Self::Testing,
+        Self::Writing,
+        Self::Data,
+        Self::Git,
+        Self::Custom,
+    ];
+
+    /// Parses a stored category string case-insensitively, defaulting to [`Self::Custom`].
+    #[must_use]
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coding" => Self::Coding,
+            "review" => Self::Review,
+            "debugging" => Self::Debugging,
+            "testing" => Self::Testing,
+            "writing" => Self::Writing,
+            "data" => Self::Data,
+            "git" => Self::Git,
+            _ => Self::Custom,
+        }
+    }
+
+    /// Human-readable title-cased label for UI chips and selectors.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Coding => "Coding",
+            Self::Review => "Review",
+            Self::Debugging => "Debugging",
+            Self::Testing => "Testing",
+            Self::Writing => "Writing",
+            Self::Data => "Data",
+            Self::Git => "Git",
+            Self::Custom => "Custom",
+        }
+    }
 }
 
 impl fmt::Display for PromptCategory {
@@ -167,6 +215,9 @@ pub struct PromptTemplate {
     /// Monotonic invocation counter used to boost frequently used prompts in search.
     #[serde(default)]
     pub use_count: u64,
+    /// Last modification timestamp in Unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 const fn default_true() -> bool {
@@ -194,6 +245,7 @@ impl PromptTemplate {
             is_global: true,
             is_builtin: false,
             use_count: 0,
+            updated_at: 0,
         }
     }
 
@@ -283,7 +335,8 @@ pub struct PromptSearchMatch<'a> {
 }
 
 /// Conflict resolution strategy for [`PromptLibrary::import_json`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptImportMode {
     /// Insert new commands and overwrite existing entries with the same normalized command.
     #[default]
@@ -331,6 +384,12 @@ impl PromptLibrary {
         }
     }
 
+    /// Creates a prompt library from an explicit list of templates.
+    #[must_use]
+    pub fn from_templates(templates: Vec<PromptTemplate>) -> Self {
+        Self { templates }
+    }
+
     /// Creates a prompt library pre-populated with curated developer defaults
     /// (`/explain`, `/refactor`, `/review`, `/test`, `/summarize`, `/fix`, `/sql`, `/commit`).
     #[must_use]
@@ -365,7 +424,11 @@ impl PromptLibrary {
         self.templates.iter().find(|t| t.command == normalized)
     }
 
-    /// Inserts a new template or replaces an existing one sharing the same normalized command.
+    /// Inserts a new template or updates an existing one matching `template.id`.
+    ///
+    /// Mirrors SQLite's `PRIMARY KEY(id)` + `UNIQUE(slug)` invariants: returns
+    /// [`PromptError::DuplicateCommand`] if a different template ID already owns
+    /// the normalized command slug.
     pub fn upsert(&mut self, mut template: PromptTemplate) -> Result<(), PromptError> {
         template.command = normalize_command(&template.command);
         if template.id.trim().is_empty() {
@@ -373,11 +436,15 @@ impl PromptLibrary {
         }
         template.validate()?;
 
-        if let Some(existing) = self
+        if self
             .templates
-            .iter_mut()
-            .find(|t| t.command == template.command)
+            .iter()
+            .any(|t| t.command == template.command && t.id != template.id)
         {
+            return Err(PromptError::DuplicateCommand(template.command));
+        }
+
+        if let Some(existing) = self.templates.iter_mut().find(|t| t.id == template.id) {
             *existing = template;
         } else {
             self.templates.push(template);
@@ -489,11 +556,14 @@ impl PromptLibrary {
             self.templates.clear();
         }
 
-        for tpl in normalized_batch {
-            if let Some(existing) = self.templates.iter_mut().find(|t| t.command == tpl.command) {
+        for mut tpl in normalized_batch {
+            if let Some(idx) = self.templates.iter().position(|t| t.command == tpl.command) {
                 match mode {
                     PromptImportMode::Merge | PromptImportMode::Replace => {
-                        *existing = tpl;
+                        if self.has_id_collision(&tpl.id, Some(idx)) {
+                            tpl.id = self.allocate_unique_id("imported", tpl.slug(), Some(idx));
+                        }
+                        self.templates[idx] = tpl;
                         report.updated += 1;
                     }
                     PromptImportMode::SkipExisting => {
@@ -501,12 +571,46 @@ impl PromptLibrary {
                     }
                 }
             } else {
+                if self.has_id_collision(&tpl.id, None) {
+                    tpl.id = self.allocate_unique_id("imported", tpl.slug(), None);
+                }
                 self.templates.push(tpl);
                 report.added += 1;
             }
         }
 
         Ok(report)
+    }
+
+    /// Returns `true` if another template (excluding `ignore_idx`) already owns `id`.
+    fn has_id_collision(&self, id: &str, ignore_idx: Option<usize>) -> bool {
+        self.templates
+            .iter()
+            .enumerate()
+            .any(|(i, t)| Some(i) != ignore_idx && t.id == id)
+    }
+
+    /// Generates a deterministic unique template ID (`{prefix}:{slug}`, `{prefix}:{slug}-2`, ...)
+    /// that does not collide with any existing template (excluding `ignore_idx`).
+    #[must_use]
+    pub fn allocate_unique_id(
+        &self,
+        prefix: &str,
+        slug: &str,
+        ignore_idx: Option<usize>,
+    ) -> String {
+        let base = format!("{prefix}:{slug}");
+        if !self.has_id_collision(&base, ignore_idx) {
+            return base;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            if !self.has_id_collision(&candidate, ignore_idx) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
     }
 }
 
@@ -543,6 +647,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:refactor".into(),
@@ -555,6 +660,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:review".into(),
@@ -567,6 +673,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:test".into(),
@@ -579,6 +686,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:summarize".into(),
@@ -591,6 +699,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:fix".into(),
@@ -603,6 +712,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:sql".into(),
@@ -615,6 +725,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:commit".into(),
@@ -627,6 +738,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
     ]
 }
@@ -996,4 +1108,89 @@ fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<u32> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_rejects_duplicate_command_owned_by_different_id() {
+        let mut lib = PromptLibrary::with_defaults();
+        let original = lib.get("/review").expect("builtin /review").clone();
+        let conflicting = PromptTemplate::new("/review", "My Review", "Custom body");
+        assert_ne!(conflicting.id, original.id);
+
+        let err = lib
+            .upsert(conflicting)
+            .expect_err("different ID claiming existing slug must fail");
+        assert!(matches!(err, PromptError::DuplicateCommand(cmd) if cmd == "/review"));
+        assert_eq!(lib.get("/review"), Some(&original));
+    }
+
+    #[test]
+    fn upsert_updates_in_place_on_slug_rename_by_id() {
+        let mut lib = PromptLibrary::new();
+        let mut tpl = PromptTemplate::new("/alpha", "Alpha", "Body A");
+        let id = tpl.id.clone();
+        lib.upsert(tpl.clone()).expect("initial insert");
+        assert_eq!(lib.len(), 1);
+
+        tpl.command = "/beta".into();
+        tpl.title = "Beta".into();
+        lib.upsert(tpl).expect("rename by id should succeed");
+
+        assert_eq!(
+            lib.len(),
+            1,
+            "rename must update in place without duplicating"
+        );
+        assert!(lib.get("/alpha").is_none());
+        let renamed = lib.get("/beta").expect("renamed template");
+        assert_eq!(renamed.id, id);
+        assert_eq!(renamed.title, "Beta");
+    }
+
+    #[test]
+    fn import_json_deduplicates_colliding_ids_across_distinct_commands() {
+        let mut lib = PromptLibrary::new();
+        let existing = PromptTemplate::new("/existing", "Existing", "Existing body");
+        let existing_id = existing.id.clone();
+        lib.upsert(existing).expect("insert existing");
+
+        let payload = serde_json::json!([
+            {
+                "id": "shared-id",
+                "command": "/alpha",
+                "title": "Alpha",
+                "body": "Body alpha"
+            },
+            {
+                "id": "shared-id",
+                "command": "/beta",
+                "title": "Beta",
+                "body": "Body beta"
+            },
+            {
+                "id": existing_id,
+                "command": "/gamma",
+                "title": "Gamma",
+                "body": "Body gamma"
+            }
+        ])
+        .to_string();
+
+        let report = lib
+            .import_json(&payload, PromptImportMode::Merge)
+            .expect("import should succeed");
+        assert_eq!(report.added, 3);
+        assert_eq!(lib.len(), 4);
+
+        let unique_ids: HashSet<&str> = lib.all().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            lib.len(),
+            "every imported template must have a distinct ID"
+        );
+    }
 }

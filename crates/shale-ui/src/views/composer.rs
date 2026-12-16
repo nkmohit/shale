@@ -6,7 +6,8 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -17,9 +18,7 @@ use shale_core::{
     AppCommand, AttachmentKind, MentionCategory, decode_base64_utf8, estimate_attachment_tokens,
 };
 
-use crate::state::{
-    MentionEntry, SendMode, ShaleUiState, filtered_slash_commands, short_preset_label,
-};
+use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
@@ -164,28 +163,88 @@ impl ShaleRootView {
         let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
 
-        // Floating Slash Command Picker (`/`)
-        let slash_commands = if self.state.slash_menu_open {
-            filtered_slash_commands(&text_value)
+        // Floating Slash Command Picker (`/`) grouped into PROMPTS and COMMANDS
+        let slash_items = if self.state.slash_menu_open {
+            self.state.filtered_slash_menu_items(&text_value)
         } else {
             Vec::new()
         };
-        let slash_selected = if slash_commands.is_empty() {
+        let slash_selected = if slash_items.is_empty() {
             0
         } else {
-            self.state.slash_menu_selected.min(slash_commands.len() - 1)
+            self.state.slash_menu_selected.min(slash_items.len() - 1)
         };
 
-        let slash_menu = (!slash_commands.is_empty()).then(|| {
-            let mut list = v_flex().w_full().py(px(6.));
-            for (idx, cmd) in slash_commands.iter().enumerate() {
+        let slash_menu = (!slash_items.is_empty()).then(|| {
+            let mut list = v_flex()
+                .w_full()
+                .py(px(6.))
+                .max_h(px(320.))
+                .overflow_y_scrollbar();
+            let mut rendered_prompts_hdr = false;
+            let mut rendered_commands_hdr = false;
+
+            for (idx, item) in slash_items.iter().enumerate() {
                 let is_sel = idx == slash_selected;
-                let cmd_name = cmd.name;
+                let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
+                if is_prompt && !rendered_prompts_hdr {
+                    rendered_prompts_hdr = true;
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(2.))
+                            .pb(px(4.))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.tertiary)
+                            .child("PROMPTS"),
+                    );
+                } else if !is_prompt && !rendered_commands_hdr {
+                    rendered_commands_hdr = true;
+                    list = list.child(
+                        div()
+                            .px(px(12.))
+                            .pt(if rendered_prompts_hdr { px(6.) } else { px(2.) })
+                            .pb(px(4.))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.tertiary)
+                            .child("COMMANDS"),
+                    );
+                }
+
+                let (cmd_name, description, badge_label, var_count): (
+                    String,
+                    String,
+                    String,
+                    usize,
+                ) = match item {
+                    SlashMenuItem::Prompt(tpl) => {
+                        let desc = if tpl.description.is_empty() {
+                            tpl.title.clone()
+                        } else {
+                            tpl.description.clone()
+                        };
+                        let badge = if tpl.use_count > 0 {
+                            format!("{} · {}×", tpl.category.label(), tpl.use_count)
+                        } else {
+                            tpl.category.label().to_owned()
+                        };
+                        (tpl.command.clone(), desc, badge, tpl.user_variables().len())
+                    }
+                    SlashMenuItem::Action(cmd) => (
+                        cmd.name.to_owned(),
+                        cmd.description.to_owned(),
+                        cmd.category.to_owned(),
+                        0,
+                    ),
+                };
+
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("slash-cmd-{idx}")))
                         .test_support()
-                        .aria_label(cmd_name)
+                        .aria_label(cmd_name.clone())
                         .relative()
                         .cursor_pointer()
                         .h(px(34.))
@@ -229,31 +288,51 @@ impl ShaleRootView {
                                         .text_color(if is_sel { p.primary } else { p.foreground })
                                         .whitespace_nowrap()
                                         .flex_shrink_0()
-                                        .child(cmd.name),
+                                        .child(cmd_name),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(p.muted_foreground)
                                         .truncate()
-                                        .child(cmd.description),
+                                        .child(description),
                                 ),
                         )
                         .child(
-                            div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .text_color(p.tertiary)
-                                .whitespace_nowrap()
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
                                 .flex_shrink_0()
-                                .child(cmd.category),
+                                .when(var_count > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(p.primary.opacity(0.12))
+                                            .text_size(px(10.5))
+                                            .font_family(mono.clone())
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child(format!("{{{{{var_count}}}}}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(mono.clone())
+                                        .text_color(p.tertiary)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .child(badge_label),
+                                ),
                         ),
                 );
             }
@@ -973,6 +1052,101 @@ impl ShaleRootView {
         let rag_toggle_focus = keyed_focus_handle("focus-composer-rag-toggle", window, cx);
         let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
         let paste_view = cx.entity().downgrade();
+
+        if let Some(ref active_vars) = self.active_prompt_vars {
+            let mut fields_row = h_flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.));
+            for (idx, (var, input_entity)) in active_vars
+                .variables
+                .iter()
+                .zip(active_vars.inputs.iter())
+                .enumerate()
+            {
+                fields_row = fields_row.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(mono.clone())
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .child(format!("{}:", var.name)),
+                        )
+                        .child(
+                            div().w(px(140.)).child(
+                                Input::new(input_entity)
+                                    .id(SharedString::from(format!("prompt-var-input-{idx}")))
+                                    .small()
+                                    .aria_label(format!("Template variable {}", var.name)),
+                            ),
+                        ),
+                );
+            }
+
+            card = card.child(
+                h_flex()
+                    .id("shale-prompt-var-bar")
+                    .test_support()
+                    .aria_label(format!(
+                        "Fill template variables for {}",
+                        active_vars.template.command
+                    ))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(p.primary.opacity(0.12))
+                            .text_size(px(11.))
+                            .font_family(mono.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .child(active_vars.template.command.clone()),
+                    )
+                    .child(fields_row)
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("prompt-var-insert-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Insert ↵")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_prompt_var_fill(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("prompt-var-cancel-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Esc")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_prompt_var_fill(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
 
         card = card
             .child(

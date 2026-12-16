@@ -24,11 +24,11 @@ use shale_core::{
     CoreEvent, CostPeriod, CostSummary, DiscoveredRuntimeSummary, ExportFormat,
     FALLBACK_CONVERSATION_TITLE, Folder, FolderId, ImportSummary, KnowledgeCitation,
     KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport, Message, MessageId,
-    MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId,
-    ProviderKind, ResponseLatency, Role, SecretKey, SecretStore, SpendGuardrail, SpendScope,
-    SpendStatus, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
-    build_compaction_prompt, builtin_model_catalog, estimate_context_usage,
-    estimate_cost_for_model, import_zed_theme_json,
+    MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptImportMode,
+    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role,
+    SecretKey, SecretStore, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolApprovalState,
+    ToolCallOutput, ToolCallRecord, UpdateCheckStatus, build_compaction_prompt,
+    builtin_model_catalog, estimate_context_usage, estimate_cost_for_model, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager, ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -2219,6 +2219,28 @@ impl EngineState {
         }
     }
 
+    async fn emit_prompt_templates_updated(self: &Arc<Self>) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.list_prompt_templates()).await {
+            Ok(Ok(templates)) => {
+                self.emit(CoreEvent::PromptTemplatesUpdated { templates });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Prompt Library Error",
+                    format!("Failed to load prompt templates: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "blocking task panicked while loading prompt templates"
+                );
+            }
+        }
+    }
+
     async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
@@ -3118,6 +3140,7 @@ fn spawn_bootstrap(
                 return;
             }
             preset_state.emit_presets_updated().await;
+            preset_state.emit_prompt_templates_updated().await;
         });
     }
 
@@ -3906,6 +3929,30 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Presets, async move {
                 handle_delete_preset(&s, preset_id).await;
+            });
+        }
+        AppCommand::SavePromptTemplate { template } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_save_prompt_template(&s, template).await;
+            });
+        }
+        AppCommand::DeletePromptTemplate { command } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_delete_prompt_template(&s, command).await;
+            });
+        }
+        AppCommand::RecordPromptTemplateUse { command } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_record_prompt_template_use(&s, command).await;
+            });
+        }
+        AppCommand::ImportPromptTemplates { json, mode } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_import_prompt_templates(&s, json, mode).await;
             });
         }
         AppCommand::SaveMcpServer { config } => {
@@ -8754,6 +8801,88 @@ async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     }
 }
 
+async fn handle_save_prompt_template(state: &Arc<EngineState>, mut template: PromptTemplate) {
+    let store = Arc::clone(&state.store);
+    template.updated_at = Utc::now().timestamp_millis();
+    match tokio::task::spawn_blocking(move || store.upsert_prompt_template(&template)).await {
+        Ok(Ok(())) => state.emit_prompt_templates_updated().await,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Prompt Template Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save prompt template panicked"),
+    }
+}
+
+async fn handle_delete_prompt_template(state: &Arc<EngineState>, command: String) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_prompt_template(&command)).await {
+        Ok(Ok(_)) => state.emit_prompt_templates_updated().await,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Prompt Template Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete prompt template panicked"),
+    }
+}
+
+async fn handle_record_prompt_template_use(state: &Arc<EngineState>, command: String) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.record_prompt_template_use(&command)).await {
+        Ok(Ok(true)) => state.emit_prompt_templates_updated().await,
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to record prompt template usage");
+        }
+        Err(err) => tracing::error!(error = %err, "record prompt template use panicked"),
+    }
+}
+
+async fn handle_import_prompt_templates(
+    state: &Arc<EngineState>,
+    json: String,
+    mode: PromptImportMode,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let existing = store
+            .list_prompt_templates()
+            .map_err(|err| err.to_string())?;
+        let mut library = PromptLibrary::from_templates(existing);
+        let report = library
+            .import_json(&json, mode)
+            .map_err(|err| err.to_string())?;
+        store
+            .replace_all_prompt_templates(library.all())
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>(report)
+    })
+    .await
+    {
+        Ok(Ok(report)) => {
+            state.emit_prompt_templates_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "Prompt Library Imported",
+                format!(
+                    "Added {}, updated {}, skipped {} templates.",
+                    report.added, report.updated, report.skipped
+                ),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Prompt Import Failed", err);
+        }
+        Err(err) => tracing::error!(error = %err, "import prompt templates panicked"),
+    }
+}
+
 async fn handle_delete_provider_config(state: &Arc<EngineState>, provider_id: ProviderId) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.delete_provider_config(provider_id)).await {
@@ -10047,5 +10176,53 @@ mod tests {
             state.cached_tree_clone(forked_id).is_some(),
             "fresh fork should populate tree_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_template_handlers_persist_and_emit_events() {
+        let (state, mut event_rx) = test_engine_state();
+
+        let custom = PromptTemplate::new(
+            "/release",
+            "Release Notes",
+            "Summarize changes for {{version|default=v1.0}} on {{date}}.",
+        );
+        handle_save_prompt_template(&state, custom).await;
+
+        let ev = event_rx.recv().await.expect("PromptTemplatesUpdated");
+        match ev {
+            CoreEvent::PromptTemplatesUpdated { templates } => {
+                assert!(templates.iter().any(|t| t.command == "/release"));
+            }
+            other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+        }
+
+        handle_record_prompt_template_use(&state, "/release".into()).await;
+        let ev = event_rx
+            .recv()
+            .await
+            .expect("PromptTemplatesUpdated after use");
+        match ev {
+            CoreEvent::PromptTemplatesUpdated { templates } => {
+                let rel = templates
+                    .iter()
+                    .find(|t| t.command == "/release")
+                    .expect("/release present");
+                assert_eq!(rel.use_count, 1);
+            }
+            other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+        }
+
+        handle_delete_prompt_template(&state, "/release".into()).await;
+        let ev = event_rx
+            .recv()
+            .await
+            .expect("PromptTemplatesUpdated after delete");
+        match ev {
+            CoreEvent::PromptTemplatesUpdated { templates } => {
+                assert!(templates.iter().all(|t| t.command != "/release"));
+            }
+            other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
+        }
     }
 }

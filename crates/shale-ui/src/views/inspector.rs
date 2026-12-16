@@ -3,7 +3,7 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Disableable as _, spring};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
@@ -248,35 +248,140 @@ impl ShaleRootView {
                             .child(effort_btn("High", Some(ReasoningEffort::High), cx)),
                     ),
             )
-            .child(
-                h_flex()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(5.))
+            .child({
+                let (scope_label, is_custom_override) = self.state.system_prompt_scope_label();
+                let sys_open = self.state.inspector_system_prompt_open;
+                v_flex()
+                    .w_full()
+                    .rounded(px(6.))
                     .bg(p.muted)
                     .border_1()
-                    .border_color(p.border_subtle)
-                    .items_center()
-                    .gap(px(6.))
+                    .border_color(if sys_open { p.primary } else { p.border_subtle })
+                    .overflow_hidden()
                     .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.tertiary)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .child("System:"),
+                        h_flex()
+                            .id("inspector-system-prompt-toggle")
+                            .test_support()
+                            .aria_label("Toggle inline system prompt editor")
+                            .cursor_pointer()
+                            .min_h(px(26.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .items_center()
+                            .gap(px(6.))
+                            .hover(|s| s.bg(p.sidebar_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_system_prompt_editor(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.tertiary)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .child("System:"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted_foreground)
+                                    .child(system_prompt.to_owned()),
+                            )
+                            .child(
+                                Icon::new(if sys_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(p.tertiary),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.muted_foreground)
-                            .child(system_prompt.to_owned()),
-                    ),
-            );
+                    .when(sys_open, |this| {
+                        this.child(
+                            v_flex()
+                                .id("inspector-system-prompt-editor")
+                                .test_support()
+                                .aria_label("Inline system prompt editor")
+                                .w_full()
+                                .px(px(8.))
+                                .pb(px(8.))
+                                .pt(px(4.))
+                                .gap(px(6.))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .bg(if is_custom_override {
+                                                    p.primary.opacity(0.12)
+                                                } else {
+                                                    p.surface
+                                                })
+                                                .border_1()
+                                                .border_color(if is_custom_override {
+                                                    p.primary
+                                                } else {
+                                                    p.border_subtle
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_custom_override {
+                                                    p.primary
+                                                } else {
+                                                    p.muted_foreground
+                                                })
+                                                .truncate()
+                                                .child(scope_label),
+                                        ),
+                                )
+                                .child(
+                                    Textarea::new(&self.inspector_system_prompt_input)
+                                        .aria_label("Active thread system prompt"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            Button::new("inspector-system-prompt-reset")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset to Preset")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reset_system_prompt_to_preset(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("inspector-system-prompt-save-preset")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Save as New Preset")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_system_prompt_as_new_preset(
+                                                        window, cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+            });
 
         // 2. Context Budget & Session Usage
         let draft_text = self.composer_input.read(cx).value();

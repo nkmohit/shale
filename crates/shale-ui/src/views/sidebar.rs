@@ -902,6 +902,7 @@ fn render_sidebar_row(
                                 != Some(conv_id)
                             {
                                 this.state.highlighted_message_id = None;
+                                this.active_prompt_vars = None;
                             }
                             cx.notify();
                         });

@@ -461,6 +461,8 @@ impl ReadPool {
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
 const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
+/// Setting flag recording that built-in `/` prompt templates were seeded once.
+const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
 
 /// Handle to the local Shale database.
 ///
@@ -690,6 +692,17 @@ impl Store {
                 crate::repo::set_setting_tx(tx, SEED_PROVIDERS_FLAG, "1")
             })?;
         }
+        if self.get_setting(SEED_PROMPT_TEMPLATES_FLAG)?.is_none() {
+            self.with_tx(|tx| {
+                if crate::repo::get_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG)?.is_some() {
+                    return Ok(());
+                }
+                for template in shale_core::builtin_prompt_templates() {
+                    crate::repo::upsert_prompt_template_tx(tx, &template)?;
+                }
+                crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
+            })?;
+        }
         Ok(())
     }
 }
@@ -836,5 +849,116 @@ mod tests {
         assert_eq!(store.load_tree(conv.id).unwrap().len(), 1);
         assert_eq!(store.search_messages("in-memory", 5).unwrap().0.len(), 1);
         assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
+    }
+
+    #[test]
+    fn prompt_templates_seed_unique_slug_and_crud_roundtrip() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+
+        // Built-in starter templates are seeded once on open.
+        let seeded = store.list_prompt_templates().unwrap();
+        assert!(
+            seeded.iter().any(|t| t.command == "/review"),
+            "expected built-in /review template"
+        );
+        assert!(
+            seeded.iter().any(|t| t.command == "/explain"),
+            "expected built-in /explain template"
+        );
+
+        // Insert custom template and verify CRUD roundtrip.
+        let mut custom = shale_core::PromptTemplate::new(
+            "/standup",
+            "Daily Standup",
+            "Draft a {{tone|default=concise}} standup for {{project}} on {{date}}.",
+        );
+        custom.description = "Summarize yesterday, today, blockers".into();
+        custom.category = shale_core::PromptCategory::Writing;
+        custom.tags = vec!["team".into(), "status".into()];
+        store.upsert_prompt_template(&custom).unwrap();
+
+        let loaded = store.get_prompt_template("/standup").unwrap();
+        assert_eq!(loaded.id, custom.id);
+        assert_eq!(loaded.command, "/standup");
+        assert_eq!(loaded.title, "Daily Standup");
+        assert_eq!(loaded.category, shale_core::PromptCategory::Writing);
+        assert_eq!(loaded.tags, vec!["team".to_owned(), "status".to_owned()]);
+        assert_eq!(loaded.use_count, 0);
+
+        // Unique slug enforcement: a distinct ID claiming the same slug must fail.
+        let mut duplicate_slug =
+            shale_core::PromptTemplate::new("/standup", "Conflicting Standup", "Body");
+        duplicate_slug.id = "custom:different-id".into();
+        assert!(
+            store.upsert_prompt_template(&duplicate_slug).is_err(),
+            "expected UNIQUE(slug) constraint violation for distinct ID"
+        );
+
+        // Update existing template in place by matching ID.
+        custom.title = "Updated Standup".into();
+        store.upsert_prompt_template(&custom).unwrap();
+        assert_eq!(
+            store.get_prompt_template("standup").unwrap().title,
+            "Updated Standup"
+        );
+
+        // Record use increments use_count and sorts it ahead of unused entries.
+        assert!(store.record_prompt_template_use("/standup").unwrap());
+        assert!(store.record_prompt_template_use("standup").unwrap());
+        let after_use = store.get_prompt_template("/standup").unwrap();
+        assert_eq!(after_use.use_count, 2);
+
+        // Delete removes it cleanly.
+        assert!(store.delete_prompt_template("/standup").unwrap());
+        assert!(store.get_prompt_template("/standup").is_err());
+    }
+
+    #[test]
+    fn prompt_templates_migration_upgrades_v2_database() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2.db");
+
+        // Build a genuine v2 database by applying only migrations 1 and 2.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version    INTEGER PRIMARY KEY NOT NULL,
+                    name       TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            for m in crate::migrations::MIGRATIONS
+                .iter()
+                .filter(|m| m.version <= 2)
+            {
+                conn.execute_batch(m.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                    rusqlite::params![m.version, m.name],
+                )
+                .unwrap();
+            }
+            assert_eq!(crate::migrations::current_version(&conn).unwrap(), 2);
+            conn.execute(
+                "INSERT INTO conversations (id, title, pinned, created_at, updated_at)
+                 VALUES ('00000000-0000-0000-0000-000000000001', 'Legacy v2 Chat', 0, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening via Store upgrades v2 -> latest (v7) and seeds prompt_templates cleanly.
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        let convs = store.list_conversations().unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].title, "Legacy v2 Chat");
+
+        let prompts = store.list_prompt_templates().unwrap();
+        assert!(
+            prompts.len() >= 6,
+            "expected seeded starter prompt templates after v2 -> v7 upgrade"
+        );
     }
 }

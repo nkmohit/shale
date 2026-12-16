@@ -374,6 +374,24 @@ CREATE INDEX idx_knowledge_chunks_semantic_model
     WHERE semantic_vector_blob IS NOT NULL;
 "#;
 
+/// Schema version 8: persisted `/` slash-command prompt template library.
+const V8_PROMPT_TEMPLATES: &str = r#"
+CREATE TABLE prompt_templates (
+    id          TEXT PRIMARY KEY NOT NULL,
+    slug        TEXT NOT NULL UNIQUE,
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT 'custom',
+    body        TEXT NOT NULL,
+    tags_json   TEXT NOT NULL DEFAULT '[]',
+    is_global   INTEGER NOT NULL DEFAULT 1,
+    is_builtin  INTEGER NOT NULL DEFAULT 0,
+    use_count   INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -410,6 +428,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "knowledge_semantic_embeddings",
         sql: V7_KNOWLEDGE_SEMANTIC_EMBEDDINGS,
+    },
+    Migration {
+        version: 8,
+        name: "prompt_templates",
+        sql: V8_PROMPT_TEMPLATES,
     },
 ];
 

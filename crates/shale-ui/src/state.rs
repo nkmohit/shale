@@ -21,12 +21,13 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
-    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
-    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts,
+    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
+    extract_tree_artifacts,
 };
 
 pub use shale_core::SendMode;
@@ -149,6 +150,72 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
         template: "",
     },
 ];
+
+/// Built-in slash action commands shown in the **COMMANDS** group of the Composer `/` menu.
+pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/fork",
+        description: "Fork the active conversation from the current branch",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/arena",
+        description: "Open 4-model side-by-side Arena comparison",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/system",
+        description: "Edit the active thread's system prompt inline",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/export",
+        description: "Open conversation export in Settings → Data",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/theme",
+        description: "Cycle to the next built-in color theme",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
+        name: "/clear",
+        description: "Start a fresh empty conversation",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+];
+
+/// Unified entry in the Composer `/` slash-command popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashMenuItem {
+    /// Reusable prompt template from [`PromptLibrary`].
+    Prompt(PromptTemplate),
+    /// Built-in workspace command (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    Action(SlashCommand),
+}
+
+impl SlashMenuItem {
+    /// Display command name (including leading `/`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Prompt(tpl) => &tpl.command,
+            Self::Action(cmd) => cmd.name,
+        }
+    }
+}
 
 /// Quick-add OpenAI-compatible provider preset shown in Settings -> Providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +355,7 @@ pub enum SettingsTab {
     Mcp,
     Appearance,
     Presets,
+    Prompts,
     Keybindings,
     UsageCost,
     Data,
@@ -301,6 +369,7 @@ impl SettingsTab {
         Self::Mcp,
         Self::Appearance,
         Self::Presets,
+        Self::Prompts,
         Self::Keybindings,
         Self::UsageCost,
         Self::Data,
@@ -315,6 +384,7 @@ impl SettingsTab {
             Self::Mcp => "MCP Servers",
             Self::Appearance => "Appearance",
             Self::Presets => "Presets",
+            Self::Prompts => "Prompts",
             Self::Keybindings => "Keybindings",
             Self::UsageCost => "Usage & Cost",
             Self::Data => "Data",
@@ -1336,6 +1406,7 @@ pub struct ShaleUiState {
     pub inspector_collapsed: bool,
     pub inspector_user_pinned_open: bool,
     pub artifact_pane: ArtifactPaneState,
+    pub inspector_system_prompt_open: bool,
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
     pub show_perf_chip: bool,
@@ -1428,6 +1499,7 @@ pub struct ShaleUiState {
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
+    pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
@@ -1495,6 +1567,7 @@ impl Default for ShaleUiState {
             inspector_collapsed: true,
             inspector_user_pinned_open: false,
             artifact_pane: ArtifactPaneState::default(),
+            inspector_system_prompt_open: false,
             reduced_motion: false,
             always_visible_focus_rings: false,
             show_perf_chip: false,
@@ -1577,6 +1650,7 @@ impl Default for ShaleUiState {
             last_external_config_import: None,
             presets,
             active_preset_id,
+            prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_enabled_in_composer: true,
@@ -2837,6 +2911,9 @@ impl ShaleUiState {
                 self.presets = presets;
                 self.active_preset_id = active_preset_id;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::PromptTemplatesUpdated { templates } => {
+                self.prompt_library = PromptLibrary::from_templates(templates);
             }
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
@@ -5028,6 +5105,61 @@ pub fn short_preset_label(name: &str) -> String {
                 let prefix: String = other.chars().take(12).collect();
                 format!("{prefix}…")
             }
+        }
+    }
+}
+
+impl ShaleUiState {
+    /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
+    /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    ///
+    /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
+    #[must_use]
+    pub fn filtered_slash_menu_items(&self, draft: &str) -> Vec<SlashMenuItem> {
+        let trimmed = draft.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        let mut items: Vec<SlashMenuItem> = self
+            .prompt_library
+            .search(trimmed)
+            .into_iter()
+            .map(|m| SlashMenuItem::Prompt(m.template.clone()))
+            .collect();
+
+        let rest = needle.trim_start_matches('/');
+        for cmd in BUILTIN_SLASH_ACTIONS {
+            if needle == "/"
+                || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                || cmd.description.to_ascii_lowercase().contains(rest)
+            {
+                items.push(SlashMenuItem::Action(*cmd));
+            }
+        }
+        items
+    }
+
+    /// Returns `(scope_chip_label, is_custom_override)` for the active thread's effective system prompt.
+    #[must_use]
+    pub fn system_prompt_scope_label(&self) -> (String, bool) {
+        let active_prompt = self
+            .model_params
+            .system_prompt
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+        if let Some(preset) = self.active_preset() {
+            let preset_prompt = preset.system_prompt.trim();
+            if active_prompt.is_empty() || active_prompt == preset_prompt {
+                return (format!("Inherited from {}", preset.name), false);
+            }
+            return ("Custom override".to_owned(), true);
+        }
+        if active_prompt.is_empty() {
+            ("Default".to_owned(), false)
+        } else {
+            ("Custom override".to_owned(), true)
         }
     }
 }

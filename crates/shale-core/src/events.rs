@@ -16,6 +16,7 @@ use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
 use crate::preset::AssistantPreset;
+use crate::prompts::{PromptImportMode, PromptTemplate};
 use crate::provider::{
     DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
     SecretKey, TokenUsage,
@@ -674,6 +675,17 @@ pub enum AppCommand {
     SavePreset { preset: AssistantPreset },
     /// Deletes an assistant preset by ID.
     DeletePreset { preset_id: PresetId },
+    /// Creates or updates a reusable `/` slash-command prompt template.
+    SavePromptTemplate { template: PromptTemplate },
+    /// Deletes a reusable prompt template by command or slug (e.g. `"/review"` or `"review"`).
+    DeletePromptTemplate { command: String },
+    /// Increments the persisted usage counter for a prompt template.
+    RecordPromptTemplateUse { command: String },
+    /// Imports prompt templates from a versioned JSON payload.
+    ImportPromptTemplates {
+        json: String,
+        mode: PromptImportMode,
+    },
     /// Saves or updates an MCP server definition.
     SaveMcpServer { config: McpServerConfig },
     /// Toggles an MCP server's enabled state without round-tripping credentials.
@@ -846,6 +858,8 @@ pub enum CoreEvent {
         presets: Vec<AssistantPreset>,
         active_preset_id: Option<PresetId>,
     },
+    /// Reusable `/` slash-command prompt templates updated.
+    PromptTemplatesUpdated { templates: Vec<PromptTemplate> },
     /// Persisted user preferences loaded or updated.
     PreferencesLoaded { preferences: AppPreferences },
     /// Registered local knowledge folders list updated.
