@@ -26,6 +26,9 @@ pub use shale_core::SendMode;
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
 
+/// Viewport width breakpoint below which the right Inspector auto-collapses unless pinned open.
+pub const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
+
 /// Built-in inline slash command surfaced in the Composer `/` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommand {
@@ -919,6 +922,38 @@ impl ShaleUiState {
                 _ => 0,
             })
             .sum()
+    }
+
+    /// Returns whether the right inspector is effectively collapsed for a given viewport width.
+    #[must_use]
+    pub fn effective_inspector_collapsed_for_width(&self, viewport_width: f32) -> bool {
+        if self.inspector_collapsed {
+            return true;
+        }
+        viewport_width < INSPECTOR_AUTO_COLLAPSE_WIDTH && !self.inspector_user_pinned_open
+    }
+
+    /// Toggles the right inspector for the given viewport width, respecting narrow auto-collapse
+    /// and manual user overrides.
+    pub fn toggle_inspector_for_width(&mut self, viewport_width: f32) {
+        let currently_collapsed = self.effective_inspector_collapsed_for_width(viewport_width);
+        if currently_collapsed {
+            self.inspector_collapsed = false;
+            self.inspector_user_pinned_open = viewport_width < INSPECTOR_AUTO_COLLAPSE_WIDTH;
+        } else {
+            self.inspector_collapsed = true;
+            self.inspector_user_pinned_open = false;
+        }
+    }
+
+    /// Synchronizes responsive inspector override state when the window is resized.
+    ///
+    /// Returning to a wide viewport clears any narrow-mode manual pin so that shrinking
+    /// below the breakpoint later will auto-hide the inspector again.
+    pub fn sync_responsive_inspector_for_width(&mut self, viewport_width: f32) {
+        if viewport_width >= INSPECTOR_AUTO_COLLAPSE_WIDTH {
+            self.inspector_user_pinned_open = false;
+        }
     }
 
     /// Cycles to the next available model in the catalog.
@@ -4442,5 +4477,44 @@ mod tests {
         }
 
         assert_eq!(state.select_preset_slot(10), None);
+    }
+
+    #[test]
+    fn responsive_inspector_auto_collapses_below_breakpoint_and_respects_manual_toggles() {
+        let mut state = ShaleUiState::default();
+        assert!(!state.effective_inspector_collapsed_for_width(1440.0));
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+
+        // Closing and re-opening while wide should NOT pin the inspector open for narrow widths.
+        state.toggle_inspector_for_width(1440.0);
+        assert!(state.inspector_collapsed);
+        assert!(state.effective_inspector_collapsed_for_width(1440.0));
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+
+        state.toggle_inspector_for_width(1440.0);
+        assert!(!state.inspector_collapsed);
+        assert!(!state.inspector_user_pinned_open);
+        assert!(!state.effective_inspector_collapsed_for_width(1440.0));
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+
+        // Manually opening while narrow pins it open across narrow resizes.
+        state.toggle_inspector_for_width(1024.0);
+        assert!(!state.inspector_collapsed);
+        assert!(state.inspector_user_pinned_open);
+        assert!(!state.effective_inspector_collapsed_for_width(1024.0));
+        assert!(!state.effective_inspector_collapsed_for_width(900.0));
+
+        // Widening past the breakpoint clears the narrow pin so shrinking again auto-hides.
+        state.sync_responsive_inspector_for_width(1440.0);
+        assert!(!state.inspector_user_pinned_open);
+        assert!(!state.effective_inspector_collapsed_for_width(1440.0));
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+
+        // Manually closing while wide stays closed across narrow and wide resizes.
+        state.toggle_inspector_for_width(1440.0);
+        state.sync_responsive_inspector_for_width(1024.0);
+        state.sync_responsive_inspector_for_width(1440.0);
+        assert!(state.effective_inspector_collapsed_for_width(1024.0));
+        assert!(state.effective_inspector_collapsed_for_width(1440.0));
     }
 }

@@ -7,10 +7,11 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::empty::{EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px,
+    Window, div, prelude::*, px, relative,
 };
 use shale_core::AppCommand;
 
@@ -269,49 +270,81 @@ impl ShaleRootView {
             .id("shale-empty-state")
             .test_support()
             .aria_label("New chat welcome")
-            .size_full()
+            .flex_1()
+            .h_full()
             .min_h_0()
             .min_w_0()
+            .overflow_hidden()
             .bg(p.background)
-            .justify_between()
             .child(
-                v_flex()
+                div()
+                    .id("empty-state-scroll")
+                    .test_support()
+                    .relative()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_center()
-                    .px_4()
+                    .overflow_hidden()
                     .child(
                         v_flex()
-                            .max_w(px(640.))
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap_3()
+                            .id("empty-state-scroll-content")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .px_4()
                             .child(
-                                EmptyHeader::new()
-                                    .media(
-                                        EmptyMedia::new().child(shale_strata_mark(
-                                            28.,
-                                            p.primary,
-                                            p.muted_foreground,
-                                        )),
+                                v_flex()
+                                    .w_full()
+                                    .min_h(relative(1.0))
+                                    .items_center()
+                                    .child(div().flex_1().min_h(px(16.)))
+                                    .child(
+                                        v_flex()
+                                            .id("empty-state-hero")
+                                            .test_support()
+                                            .max_w(px(640.))
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .id("empty-state-header")
+                                                    .test_support()
+                                                    .w_full()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(
+                                                        EmptyHeader::new()
+                                                            .media(EmptyMedia::new().child(
+                                                                shale_strata_mark(
+                                                                    28.,
+                                                                    p.primary,
+                                                                    p.muted_foreground,
+                                                                ),
+                                                            ))
+                                                            .title(
+                                                                EmptyTitle::new()
+                                                                    .text_size(px(15.))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child("What are we building?"),
+                                                            )
+                                                            .description(
+                                                                EmptyDescription::new()
+                                                                    .text_center()
+                                                                    .child(
+                                                                        "Local-first. Any model. Your keys stay in the OS keychain.",
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(cards_row)
+                                            .child(preset_row),
                                     )
-                                    .title(
-                                        EmptyTitle::new()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("What are we building?"),
-                                    )
-                                    .description(
-                                        EmptyDescription::new().text_center().child(
-                                            "Local-first. Any model. Your keys stay in the OS keychain.",
-                                        ),
-                                    ),
-                            )
-                            .child(cards_row)
-                            .child(preset_row),
+                                    .child(div().flex_1().min_h(px(16.))),
+                            ),
                     ),
             )
             .child(self.render_composer(window, cx))

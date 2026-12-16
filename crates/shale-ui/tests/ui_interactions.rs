@@ -5415,6 +5415,128 @@ fn issue_163_titlebar_simplified_no_duplicate_model_picker_and_perf_chip_off_by_
 }
 
 #[gpui_kit::test]
+fn resize_to_1024x700_auto_hides_inspector_and_keeps_empty_state_composer_in_bounds(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = false;
+
+    let (handle, _view, _commands) = mount_window(cx, state);
+
+    let assert_composer_and_header_in_bounds = |window: &gpui_kit::Window, vw: f32, vh: f32| {
+        let composer = window.find("shale-composer");
+        let card = window.find("shale-composer-card");
+        let send_btn = window.find("composer-send-btn");
+        let scroll = window.find("empty-state-scroll");
+        let header = window.find("empty-state-header");
+
+        let composer_top: f32 = composer.bounds().top().into();
+        let composer_bottom: f32 = composer.bounds().bottom().into();
+        let card_bottom: f32 = card.bounds().bottom().into();
+        let send_bottom: f32 = send_btn.bounds().bottom().into();
+        let send_right: f32 = send_btn.bounds().right().into();
+        let scroll_top: f32 = scroll.bounds().top().into();
+        let header_top: f32 = header.bounds().top().into();
+
+        assert!(
+            composer_top >= 0.0 && composer_bottom <= vh + 0.5,
+            "composer [{composer_top}..{composer_bottom}] must stay inside viewport height {vh}"
+        );
+        assert!(
+            card_bottom <= vh + 0.5,
+            "composer card bottom {card_bottom} must stay inside viewport height {vh}"
+        );
+        assert!(
+            send_bottom <= vh + 0.5 && send_right <= vw + 0.5,
+            "send button ({send_right}, {send_bottom}) must stay inside {vw}x{vh}"
+        );
+        assert!(
+            header_top >= scroll_top - 0.5,
+            "empty-state header top {header_top} must not be clipped above scroll top {scroll_top}"
+        );
+    };
+
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-empty-state").is_some());
+        assert!(window.try_find("shale-inspector").is_some());
+        assert_composer_and_header_in_bounds(window, 1440.0, 900.0);
+    })
+    .unwrap();
+
+    // Runtime resize from 1440x900 -> 1024x700 auto-hides the inspector.
+    cx.simulate_window_resize(win, size(px(1024.), px(700.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_none());
+        assert_composer_and_header_in_bounds(window, 1024.0, 700.0);
+
+        // User manually toggles inspector open at 1024x700: cards stack vertically,
+        // empty state scrolls, and composer + send button remain fully inside 1024x700.
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+        assert_composer_and_header_in_bounds(window, 1024.0, 700.0);
+    })
+    .unwrap();
+
+    // Resizing to an even narrower/shorter window respects the manual toggle
+    // and STILL keeps the composer inside the window bounds.
+    cx.simulate_window_resize(win, size(px(900.), px(600.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+        assert_composer_and_header_in_bounds(window, 900.0, 600.0);
+    })
+    .unwrap();
+
+    // Widening back to 1440x900 clears the narrow pin; shrinking back to 1024x700
+    // auto-hides the inspector again.
+    cx.simulate_window_resize(win, size(px(1440.), px(900.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+    })
+    .unwrap();
+
+    cx.simulate_window_resize(win, size(px(1024.), px(700.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_none());
+        assert_composer_and_header_in_bounds(window, 1024.0, 700.0);
+    })
+    .unwrap();
+
+    // Widening back to 1440x900, manually closing inspector, then resizing keeps it closed.
+    cx.simulate_window_resize(win, size(px(1440.), px(900.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_none());
+    })
+    .unwrap();
+
+    cx.simulate_window_resize(win, size(px(1024.), px(700.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_none());
+    })
+    .unwrap();
+
+    cx.simulate_window_resize(win, size(px(1440.), px(900.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_changes(
     cx: &mut TestAppContext,
 ) {
@@ -6795,6 +6917,62 @@ fn escape_dismisses_sidebar_menus_and_inline_edits_before_edit_and_branch(cx: &m
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
         assert!(view.read(cx).composer_input().read(cx).value().is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn slash_menu_overlay_on_empty_state_does_not_shift_header_or_composer(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    state.inspector_collapsed = false;
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let header_before = window.find("empty-state-header").bounds();
+        let composer_before = window.find("shale-composer-card").bounds();
+
+        let composer_input = view.read(cx).composer_input().clone();
+        composer_input.update(cx, |s, cx| {
+            s.set_value("/", window, cx);
+            s.focus(window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let slash_menu = window.find("shale-slash-menu");
+        let header_after = window.find("empty-state-header").bounds();
+        let composer_after = window.find("shale-composer-card").bounds();
+
+        let header_before_top: f32 = header_before.top().into();
+        let header_after_top: f32 = header_after.top().into();
+        let composer_before_top: f32 = composer_before.top().into();
+        let composer_after_top: f32 = composer_after.top().into();
+        let menu_top: f32 = slash_menu.bounds().top().into();
+        let menu_bottom: f32 = slash_menu.bounds().bottom().into();
+
+        assert!(
+            (header_before_top - header_after_top).abs() < 0.5,
+            "opening slash menu must not push empty-state header up ({header_before_top} -> {header_after_top})"
+        );
+        assert!(
+            (composer_before_top - composer_after_top).abs() < 0.5,
+            "opening slash menu must not shift composer ({composer_before_top} -> {composer_after_top})"
+        );
+        assert!(
+            menu_top >= 0.0 && menu_bottom <= composer_after_top + 1.0,
+            "slash menu [{menu_top}..{menu_bottom}] should float cleanly above composer top {composer_after_top}"
+        );
+
+        // Clicking a slash command in the overlay still applies it and closes the menu.
+        window.click("slash-cmd-0", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().slash_menu_open);
     })
     .unwrap();
 }

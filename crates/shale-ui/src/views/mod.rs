@@ -67,9 +67,6 @@ pub(crate) fn keyed_focus_handle(
         .clone()
 }
 
-/// Viewport width threshold below which the Inspector auto-collapses to keep the chat pane roomy.
-const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
-
 /// Selected transport mode in the `Settings → MCP Servers` add/edit form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum McpFormTransport {
@@ -668,6 +665,13 @@ impl ShaleRootView {
             });
         }));
 
+        // Re-evaluate responsive layout (e.g. inspector auto-collapse) whenever the window resizes.
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            let vw: f32 = window.viewport_size().width.into();
+            this.state.sync_responsive_inspector_for_width(vw);
+            cx.notify();
+        }));
+
         focus_handle.focus(window, cx);
 
         let mut view = Self {
@@ -966,11 +970,8 @@ impl ShaleRootView {
     /// Returns whether the Inspector is effectively collapsed for the current window width.
     #[must_use]
     pub(crate) fn effective_inspector_collapsed(&self, window: &Window) -> bool {
-        if self.state.inspector_collapsed {
-            return true;
-        }
         let vw: f32 = window.viewport_size().width.into();
-        vw < INSPECTOR_AUTO_COLLAPSE_WIDTH && !self.state.inspector_user_pinned_open
+        self.state.effective_inspector_collapsed_for_width(vw)
     }
 
     /// Estimates the center Chat pane width from the active viewport and open panels.
@@ -993,14 +994,8 @@ impl ShaleRootView {
 
     /// Toggles the Inspector panel cleanly across both wide and narrow viewports.
     pub fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let currently_collapsed = self.effective_inspector_collapsed(window);
-        if currently_collapsed {
-            self.state.inspector_collapsed = false;
-            self.state.inspector_user_pinned_open = true;
-        } else {
-            self.state.inspector_collapsed = true;
-            self.state.inspector_user_pinned_open = false;
-        }
+        let vw: f32 = window.viewport_size().width.into();
+        self.state.toggle_inspector_for_width(vw);
         self.persist_preferences();
         cx.notify();
     }
