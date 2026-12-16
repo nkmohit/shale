@@ -146,11 +146,15 @@ pub struct AppPreferences {
     pub active_theme_name: String,
     pub is_dark: bool,
     pub ui_font_scale: f32,
+    pub prose_size_px: f32,
+    pub code_size_px: f32,
+    pub line_height: f32,
     pub compact_density: bool,
     pub show_perf_chip: bool,
     pub sidebar_collapsed: bool,
     pub inspector_collapsed: bool,
     pub reduced_motion: bool,
+    pub always_visible_focus_rings: bool,
     pub monthly_budget_usd: f64,
     pub knowledge_rag_enabled: bool,
     /// Canonical portable accelerator string for the global Quick Ask shortcut
@@ -177,11 +181,15 @@ impl Default for AppPreferences {
             active_theme_name: "Shale Dark".into(),
             is_dark: true,
             ui_font_scale: 1.0,
+            prose_size_px: 14.0,
+            code_size_px: 13.0,
+            line_height: 1.55,
             compact_density: false,
             show_perf_chip: false,
             sidebar_collapsed: false,
             inspector_collapsed: true,
             reduced_motion: false,
+            always_visible_focus_rings: false,
             monthly_budget_usd: 25.0,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -203,7 +211,25 @@ impl AppPreferences {
         if !self.ui_font_scale.is_finite() {
             self.ui_font_scale = 1.0;
         } else {
-            self.ui_font_scale = self.ui_font_scale.clamp(0.75, 1.5);
+            self.ui_font_scale = self.ui_font_scale.clamp(0.85, 1.40);
+        }
+
+        if !self.prose_size_px.is_finite() {
+            self.prose_size_px = 14.0;
+        } else {
+            self.prose_size_px = self.prose_size_px.clamp(12.0, 20.0);
+        }
+
+        if !self.code_size_px.is_finite() {
+            self.code_size_px = 13.0;
+        } else {
+            self.code_size_px = self.code_size_px.clamp(11.0, 18.0);
+        }
+
+        if !self.line_height.is_finite() {
+            self.line_height = 1.55;
+        } else {
+            self.line_height = self.line_height.clamp(1.3, 1.9);
         }
 
         if !self.monthly_budget_usd.is_finite() || self.monthly_budget_usd < 0.0 {
@@ -621,6 +647,8 @@ pub enum AppCommand {
     RebindGlobalShortcut { shortcut: String },
     /// Requests re-probing the native global hotkey backend / XDG portal.
     RefreshGlobalHotkeyStatus,
+    /// Re-emits current conversations, folders, preferences, and presets to hydrate a newly opened window.
+    SyncWindowState,
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.

@@ -1532,7 +1532,7 @@ impl ShaleRootView {
         let active_name = self.state.active_theme_name.clone();
         let custom_themes = self.state.custom_themes.clone();
         let vw: f32 = window.viewport_size().width.into();
-        let cols_per_row = if vw < 1160.0 { 2 } else { 3 };
+        let cols_per_row = if vw < 1160.0 { 2 } else { 4 };
 
         let all_themes = builtin_all_themes();
         let mut grid = v_flex().w_full().gap(px(12.));
@@ -1590,6 +1590,417 @@ impl ShaleRootView {
             );
         }
 
+        let mono = cx.theme().mono_font_family.clone();
+        let prose_px = self.state.prose_size_px;
+        let code_px = self.state.code_size_px;
+        let line_height = self.state.line_height;
+        let zoom_pct = (self.state.ui_font_scale * 100.0).round() as u32;
+        let reduced_motion = self.state.reduced_motion;
+        let focus_rings = self.state.always_visible_focus_rings;
+        let theme_count = all_themes.len();
+
+        let typography_card = v_flex()
+            .id("settings-typography-card")
+            .test_support()
+            .aria_label("Typography and reading")
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .p(px(14.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Typography & Reading"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("Fine-tune prose size, code block size, line height, and interface zoom live."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child("Prose size (12–20 px)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("prose-size-dec")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-")
+                                    .accessibility_label("Decrease prose size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_prose_size_px(this.state.prose_size_px - 1.0, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("prose-size-val")
+                                    .test_support()
+                                    .aria_label(format!("Prose size {:.0}px", prose_px))
+                                    .w(px(44.))
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.foreground)
+                                    .child(format!("{:.0}px", prose_px)),
+                            )
+                            .child(
+                                Button::new("prose-size-inc")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+")
+                                    .accessibility_label("Increase prose size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_prose_size_px(this.state.prose_size_px + 1.0, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child("Code size (11–18 px)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("code-size-dec")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-")
+                                    .accessibility_label("Decrease code size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_code_size_px(this.state.code_size_px - 1.0, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("code-size-val")
+                                    .test_support()
+                                    .aria_label(format!("Code size {:.0}px", code_px))
+                                    .w(px(44.))
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.foreground)
+                                    .child(format!("{:.0}px", code_px)),
+                            )
+                            .child(
+                                Button::new("code-size-inc")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+")
+                                    .accessibility_label("Increase code size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_code_size_px(this.state.code_size_px + 1.0, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child("Line height (1.30–1.90)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("line-height-dec")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-")
+                                    .accessibility_label("Decrease line height")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_line_height(this.state.line_height - 0.05, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("line-height-val")
+                                    .test_support()
+                                    .aria_label(format!("Line height {:.2}", line_height))
+                                    .w(px(44.))
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.foreground)
+                                    .child(format!("{:.2}", line_height)),
+                            )
+                            .child(
+                                Button::new("line-height-inc")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+")
+                                    .accessibility_label("Increase line height")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_line_height(this.state.line_height + 0.05, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(format!(
+                                "UI Zoom ({} / {} / {})",
+                                platform_shortcut("⌘=", "Ctrl+="),
+                                platform_shortcut("⌘-", "Ctrl+-"),
+                                platform_shortcut("⌘0", "Ctrl+0"),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("ui-zoom-dec")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-")
+                                    .accessibility_label("Zoom out")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = this.state.ui_font_size_px() - 1.0;
+                                        this.set_ui_font_px(next, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("ui-zoom-val")
+                                    .test_support()
+                                    .aria_label(format!("UI zoom {zoom_pct}%"))
+                                    .w(px(46.))
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .font_features(tabular_mono_features())
+                                    .text_color(p.foreground)
+                                    .child(format!("{zoom_pct}%")),
+                            )
+                            .child(
+                                Button::new("ui-zoom-inc")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+")
+                                    .accessibility_label("Zoom in")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = this.state.ui_font_size_px() + 1.0;
+                                        this.set_ui_font_px(next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ui-zoom-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset")
+                                    .accessibility_label("Reset zoom")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_ui_font_px(14.0, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                // Live mini transcript preview card
+                v_flex()
+                    .id("settings-typography-preview")
+                    .test_support()
+                    .aria_label("Live typography preview")
+                    .m(px(14.))
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .bg(p.background)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.tertiary)
+                            .child("LIVE PREVIEW"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((prose_px * self.state.ui_font_scale).clamp(11.0, 24.0)))
+                            .line_height(gpui_kit::relative(line_height))
+                            .text_color(p.foreground)
+                            .child("Native desktop typography scales smoothly across prose, headings, and inline code."),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .bg(p.muted)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px((code_px * self.state.ui_font_scale).clamp(10.0, 22.0)))
+                            .font_family(mono)
+                            .text_color(p.foreground)
+                            .child("let contrast = fg.contrast_ratio(bg); // >= 7.0 WCAG AAA"),
+                    ),
+            );
+
+        let accessibility_card = v_flex()
+            .id("settings-accessibility-card")
+            .test_support()
+            .aria_label("Accessibility settings")
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .p(px(14.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Accessibility"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("Motion comfort and high-visibility keyboard focus indicators."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .p(px(14.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child("Reduced Motion"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child("Disable streaming text fade, sparkline animation, and panel spring travel."),
+                            ),
+                    )
+                    .child(
+                        Switch::new("settings-reduced-motion-switch")
+                            .small()
+                            .checked(reduced_motion)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.set_reduced_motion(*checked, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .p(px(14.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child("Always-Visible Focus Rings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted_foreground)
+                                    .child("Render crisp 2px high-contrast focus outlines across keyboard-navigated controls."),
+                            ),
+                    )
+                    .child(
+                        Switch::new("settings-focus-rings-switch")
+                            .small()
+                            .checked(focus_rings)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.set_always_visible_focus_rings(*checked, cx);
+                            })),
+                    ),
+            );
+
         v_flex()
             .id("settings-appearance-view")
             .test_support()
@@ -1598,7 +2009,7 @@ impl ShaleRootView {
             .gap(px(20.))
             .child(settings_page_heading(
                 "Appearance",
-                "Six built-in high-contrast palettes plus instant live Zed theme JSON import.",
+                "Built-in dark, light, and WCAG AAA high-contrast palettes, typography controls, and live Zed theme JSON import.",
                 p,
             ))
             .child(
@@ -1610,7 +2021,7 @@ impl ShaleRootView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("BUILT-IN THEMES (6)"),
+                            .child(format!("BUILT-IN THEMES ({theme_count})")),
                     )
                     .child(grid),
             )
@@ -1713,6 +2124,8 @@ impl ShaleRootView {
                         ),
                     ),
             )
+            .child(typography_card)
+            .child(accessibility_card)
     }
 
     fn render_settings_usage_cost(
@@ -2711,6 +3124,11 @@ impl ShaleRootView {
                 "Zoom In / Out / Reset",
                 platform_shortcut("⌘+ / ⌘- / ⌘0", "Ctrl++ / Ctrl+- / Ctrl+0"),
             ),
+            (
+                "Open New Workspace Window",
+                platform_shortcut("⌘⇧N", "Ctrl+Shift+N"),
+            ),
+            ("Cycle Workspace Regions", "F6 / Shift+F6"),
             ("Dismiss Overlay / Cancel Edit", "Esc"),
         ];
 

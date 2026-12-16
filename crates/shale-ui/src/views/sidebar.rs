@@ -859,6 +859,7 @@ fn render_sidebar_row(
                             this.state.mode = AppMode::Chat;
                             this.state.sidebar_focused_index = Some(row_idx);
                             this.sidebar_list_focus.focus(window, cx);
+                            this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
                             });
@@ -1063,6 +1064,23 @@ fn render_sidebar_row(
                             }),
                     );
                 }
+
+                let view_new_window = view.clone();
+                primary_row = primary_row.child(
+                    Button::new("thread-action-new-window")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label("Open in New Window")
+                        .accessibility_label("Open in New Window")
+                        .on_click(move |_, _, cx| {
+                            view_new_window.update(cx, |this, cx| {
+                                this.state.active_thread_menu_id = None;
+                                this.open_new_window(Some(conv_id), cx);
+                                cx.notify();
+                            });
+                        }),
+                );
 
                 primary_row = primary_row.child(
                     Button::new("thread-action-delete")

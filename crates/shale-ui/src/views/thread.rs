@@ -59,10 +59,13 @@ impl ShaleRootView {
         .with_row_style(row_style)
         .with_list_style(list_style);
 
+        let high_vis_ring = self.focus_ring_high_visibility();
         v_flex()
             .id("shale-thread-pane")
             .test_support()
             .aria_label("Chat thread")
+            .track_focus(&self.thread_focus)
+            .focus_visible(move |s| s.shadow(crate::theme::focus_ring_shadow_for(p, high_vis_ring)))
             .flex_1()
             .h_full()
             .min_h_0()
@@ -367,6 +370,7 @@ fn render_message_row(
         // Assistant telemetry strip (tabular mono >= 11px Medium)
         let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
         if is_assistant && is_streaming {
+            let reduced_motion = root.is_reduced_motion(cx);
             let sparkline_samples = root.state.token_rate_samples.clone();
             let current_tps = sparkline_samples
                 .last()
@@ -383,6 +387,13 @@ fn render_message_row(
             telemetry = telemetry
                 .child(
                     h_flex()
+                        .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
+                        .test_support()
+                        .aria_label(if reduced_motion {
+                            format!("Streaming rate {streaming_label} (reduced motion)")
+                        } else {
+                            format!("Streaming rate {streaming_label}")
+                        })
                         .h(px(20.))
                         .px(px(6.))
                         .gap(px(6.))
@@ -392,7 +403,9 @@ fn render_message_row(
                         .border_color(p.primary.opacity(0.28))
                         .items_center()
                         .flex_shrink_0()
-                        .child(render_sparkline(sparkline_samples, p.primary))
+                        .when(!reduced_motion, |this| {
+                            this.child(render_sparkline(sparkline_samples, p.primary))
+                        })
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -670,11 +683,13 @@ fn render_message_row(
             }
             pills
         });
+        let body_line_height = root.state.line_height.clamp(1.3, 1.9);
         let body_el = if (is_assistant && is_streaming) || artifact_pills_el.is_some() {
             v_flex()
                 .w_full()
                 .min_w_0()
                 .gap(px(4.))
+                .line_height(gpui_kit::relative(body_line_height))
                 .child(raw_body_el)
                 .when(is_assistant && is_streaming, |this| {
                     this.child(render_streaming_caret(
@@ -686,7 +701,12 @@ fn render_message_row(
                 .when_some(artifact_pills_el, |this, pills| this.child(pills))
                 .into_any_element()
         } else {
-            raw_body_el
+            div()
+                .w_full()
+                .min_w_0()
+                .line_height(gpui_kit::relative(body_line_height))
+                .child(raw_body_el)
+                .into_any_element()
         };
 
         // Error banner if message failed
@@ -2193,6 +2213,21 @@ fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoE
 /// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
 #[must_use]
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
+    build_markdown_style_with_typography(p, 14.0, 1.55)
+}
+
+/// Builds Shale's [`TextViewStyle`] scaled to the active `prose_size_px` (`12.0..=20.0`)
+/// and `line_height` (`1.3..=1.9`).
+#[must_use]
+pub fn build_markdown_style_with_typography(
+    p: ShalePalette,
+    prose_size_px: f32,
+    line_height: f32,
+) -> TextViewStyle {
+    let prose = prose_size_px.clamp(12.0, 20.0);
+    let lh = line_height.clamp(1.3, 1.9);
+    let gap_rem = (0.45 * (lh / 1.55)).clamp(0.32, 0.70);
+
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
         .pt(px(22.))
@@ -2215,13 +2250,13 @@ pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let table_head = StyleRefinement::default().bg(p.muted);
 
     TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.45))
-        .heading_font_size(|level, _base| match level {
-            1 => px(16.),
-            2 => px(15.),
-            3 => px(14.),
-            4 => px(13.),
-            _ => px(13.),
+        .paragraph_gap(gpui_kit::rems(gap_rem))
+        .heading_font_size(move |level, _base| match level {
+            1 => px((prose + 2.0).clamp(14.0, 24.0)),
+            2 => px((prose + 1.0).clamp(13.0, 22.0)),
+            3 => px(prose),
+            4 => px((prose - 1.0).clamp(11.0, 19.0)),
+            _ => px((prose - 1.0).clamp(11.0, 19.0)),
         })
         .code_block(code_block)
         .table(table)

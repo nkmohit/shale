@@ -44,11 +44,14 @@ use shale_store::{
     write_private_file_atomic,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::APP_VERSION;
 use crate::rss::sample_process_rss_bytes;
+
+/// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
+const EVENT_BROADCAST_CAPACITY: usize = 2048;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
@@ -200,6 +203,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
@@ -218,6 +222,20 @@ impl EngineHandle {
     #[must_use]
     pub fn command_sender(&self) -> mpsc::UnboundedSender<AppCommand> {
         self.cmd_tx.clone()
+    }
+
+    /// Subscribes an additional consumer (such as a secondary GPUI window) to the
+    /// shared [`CoreEvent`] broadcast stream without duplicating engine tasks.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.event_broadcast_tx.subscribe()
+    }
+
+    /// Clones the [`CoreEvent`] broadcast sender so multi-window coordinators can
+    /// subscribe newly spawned windows dynamically.
+    #[must_use]
+    pub fn event_broadcaster(&self) -> broadcast::Sender<CoreEvent> {
+        self.event_broadcast_tx.clone()
     }
 
     /// Returns a shared atomic holding the latest sampled process RSS in bytes.
@@ -863,6 +881,7 @@ struct EngineState {
     secrets: Arc<dyn SecretStore>,
     mcp: Arc<McpManager>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
+    event_broadcast_tx: broadcast::Sender<CoreEvent>,
     config: EngineConfig,
     shutdown: CancellationToken,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
@@ -974,6 +993,8 @@ impl ShaleEngine {
     ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_broadcast_tx, _initial_broadcast_rx) =
+            broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
@@ -996,6 +1017,7 @@ impl ShaleEngine {
             secrets,
             mcp: Arc::new(McpManager::new()),
             event_tx,
+            event_broadcast_tx: event_broadcast_tx.clone(),
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
@@ -1050,6 +1072,7 @@ impl ShaleEngine {
 
         let handle = EngineHandle {
             cmd_tx,
+            event_broadcast_tx,
             rss_bytes,
             active_arena_count,
             active_background_task_count,
@@ -1097,6 +1120,7 @@ fn reconcile_tree_in_progress_messages(
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
+        let _ = self.event_broadcast_tx.send(event.clone());
         let _ = self.event_tx.send(event);
     }
 
@@ -3826,6 +3850,49 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     fallback_instructions: None,
                 });
                 s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+            });
+        }
+        AppCommand::SyncWindowState => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                let store = Arc::clone(&s.store);
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let conversations = store.list_conversations().unwrap_or_default();
+                    let folders = store.list_folders().unwrap_or_default();
+                    let preferences = store
+                        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let presets = store.list_presets().unwrap_or_default();
+                    let active_preset_id = store
+                        .get_setting(ACTIVE_PRESET_SETTING_KEY)
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| raw.parse::<PresetId>().ok());
+                    (
+                        conversations,
+                        folders,
+                        preferences,
+                        presets,
+                        active_preset_id,
+                    )
+                })
+                .await;
+                if let Ok((conversations, folders, mut preferences, presets, active_preset_id)) =
+                    snapshot
+                {
+                    preferences.sanitize();
+                    s.emit(CoreEvent::ConversationsLoaded {
+                        conversations,
+                        folders,
+                    });
+                    s.emit(CoreEvent::PreferencesLoaded { preferences });
+                    s.emit(CoreEvent::PresetsUpdated {
+                        presets,
+                        active_preset_id,
+                    });
+                }
             });
         }
     }
@@ -7086,7 +7153,7 @@ async fn handle_import_chatgpt(
         return;
     }
     let store = Arc::clone(&state.store);
-    let event_tx = state.event_tx.clone();
+    let progress_state = Arc::clone(state);
     let path = PathBuf::from(&source_path);
     let cancel_flag = cancel.flag();
     let bridge_cancel = cancel.clone();
@@ -7099,7 +7166,7 @@ async fn handle_import_chatgpt(
         import_chatgpt_export_with_progress_cancellable(&store, &path, &cancel_flag, |report| {
             if report.imported_conversations >= last_reported + 25 {
                 last_reported = report.imported_conversations;
-                let _ = event_tx.send(CoreEvent::Notification {
+                progress_state.emit(CoreEvent::Notification {
                     level: NotificationLevel::Info,
                     title: "Importing ChatGPT Export".into(),
                     message: report.summary(),
@@ -8760,11 +8827,13 @@ mod tests {
         let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
             crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
         ));
+        let (event_broadcast_tx, _) = broadcast::channel(64);
         let state = Arc::new(EngineState {
             store,
             secrets,
             mcp: Arc::new(McpManager::new()),
             event_tx,
+            event_broadcast_tx,
             config: EngineConfig::default(),
             shutdown: CancellationToken::new(),
             streams: Mutex::new(StreamRegistry::new()),

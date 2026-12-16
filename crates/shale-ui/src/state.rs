@@ -1329,6 +1329,7 @@ pub struct ShaleUiState {
     pub inspector_user_pinned_open: bool,
     pub artifact_pane: ArtifactPaneState,
     pub reduced_motion: bool,
+    pub always_visible_focus_rings: bool,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -1369,8 +1370,16 @@ pub struct ShaleUiState {
     pub active_theme_name: String,
     pub custom_themes: Vec<ShaleThemeTokens>,
     pub ui_font_scale: f32,
+    pub prose_size_px: f32,
+    pub code_size_px: f32,
+    pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
+    /// conversations this window did not explicitly request.
+    pub multi_window_scoped: bool,
+    pub pending_conversation_id: Option<ConversationId>,
+    pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
     pub show_timestamps: bool,
     pub update_check_status: Option<String>,
@@ -1464,6 +1473,7 @@ impl Default for ShaleUiState {
             inspector_user_pinned_open: false,
             artifact_pane: ArtifactPaneState::default(),
             reduced_motion: false,
+            always_visible_focus_rings: false,
             show_perf_chip: false,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -1501,8 +1511,14 @@ impl Default for ShaleUiState {
             active_theme_name: "Shale Dark".into(),
             custom_themes: Vec::new(),
             ui_font_scale: 1.0,
+            prose_size_px: 14.0,
+            code_size_px: 13.0,
+            line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            multi_window_scoped: false,
+            pending_conversation_id: None,
+            awaiting_new_conversation: false,
             auto_title_conversations: true,
             show_timestamps: true,
             update_check_status: None,
@@ -2041,6 +2057,12 @@ impl ShaleUiState {
         self.active_path_cache.borrow().nodes.len()
     }
 
+    /// Returns the active conversation's ID, if a conversation is currently loaded.
+    #[must_use]
+    pub fn active_conversation_id(&self) -> Option<ConversationId> {
+        self.active_tree.as_ref().map(|t| t.conversation().id)
+    }
+
     /// Returns the active conversation title, or `"New chat"` when empty.
     #[must_use]
     pub fn active_conversation_title(&self) -> &str {
@@ -2267,6 +2289,23 @@ impl ShaleUiState {
                 let loaded_id = tree.conversation().id;
                 let switched_conversation =
                     self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
+                if self.multi_window_scoped {
+                    let active_matches = self
+                        .active_tree
+                        .as_ref()
+                        .is_some_and(|t| t.conversation().id == loaded_id);
+                    let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
+                        || self.awaiting_new_conversation
+                        || self.pending_send.is_some()
+                        || self.active_tree.is_none();
+                    if !active_matches && !explicitly_requested {
+                        return effect;
+                    }
+                }
+                if self.pending_conversation_id == Some(loaded_id) {
+                    self.pending_conversation_id = None;
+                }
+                self.awaiting_new_conversation = false;
                 self.active_tree = Some(*tree);
                 self.rebuild_active_path_cache();
                 if switched_conversation {
@@ -2709,11 +2748,15 @@ impl ShaleUiState {
                 self.active_theme_name = preferences.active_theme_name.clone();
                 self.is_dark = preferences.is_dark;
                 self.ui_font_scale = preferences.ui_font_scale;
+                self.prose_size_px = preferences.prose_size_px;
+                self.code_size_px = preferences.code_size_px;
+                self.line_height = preferences.line_height;
                 self.compact_density = preferences.compact_density;
                 self.show_perf_chip = preferences.show_perf_chip;
                 self.sidebar_collapsed = preferences.sidebar_collapsed;
                 self.inspector_collapsed = preferences.inspector_collapsed;
                 self.reduced_motion = preferences.reduced_motion;
+                self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
@@ -3502,11 +3545,15 @@ impl ShaleUiState {
             active_theme_name: self.active_theme_name.clone(),
             is_dark: self.is_dark,
             ui_font_scale: self.ui_font_scale,
+            prose_size_px: self.prose_size_px,
+            code_size_px: self.code_size_px,
+            line_height: self.line_height,
             compact_density: self.compact_density,
             show_perf_chip: self.show_perf_chip,
             sidebar_collapsed: self.sidebar_collapsed,
             inspector_collapsed: self.inspector_collapsed,
             reduced_motion: self.reduced_motion,
+            always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),

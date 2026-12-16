@@ -93,15 +93,27 @@ pub fn shale_light_tokens() -> ShaleThemeTokens {
     tokens
 }
 
-/// Returns all 6 built-in themes (`Shale Dark`, `Shale Light`, `Catppuccin Mocha`,
-/// `Gruvbox Dark`, `Tokyo Night`, and `Rosé Pine Dawn`) for the 3×2 Appearance grid and Command Palette.
+/// Returns all built-in themes (`Shale Dark`, `Shale Light`, `Shale High-Contrast Dark`,
+/// `Shale High-Contrast Light`, `Catppuccin Mocha`, `Gruvbox Dark`, `Tokyo Night`, and
+/// `Rosé Pine Dawn`) for the Appearance grid and Command Palette.
 #[must_use]
 pub fn builtin_all_themes() -> Vec<ShaleThemeTokens> {
-    let mut themes = Vec::with_capacity(6);
+    let mut themes = Vec::with_capacity(8);
     themes.push(shale_dark_tokens());
     themes.push(shale_light_tokens());
+    themes.push(ShaleThemeTokens::shale_high_contrast_dark());
+    themes.push(ShaleThemeTokens::shale_high_contrast_light());
     themes.extend(builtin_community_themes());
     themes
+}
+
+/// Returns `true` if `theme_name` refers to one of Shale's built-in WCAG AAA high-contrast palettes.
+#[must_use]
+pub fn is_high_contrast_theme_name(theme_name: &str) -> bool {
+    matches!(
+        theme_name,
+        "Shale High-Contrast Dark" | "Shale High-Contrast Light"
+    )
 }
 
 /// Converts a core [`RgbaColor`] to GPUI [`Hsla`].
@@ -245,7 +257,15 @@ fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
 /// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent.
 #[must_use]
 pub fn focus_ring_shadow(p: ShalePalette) -> Vec<BoxShadow> {
-    vec![box_shadow(0., 0., 0., 2., p.primary.opacity(0.35))]
+    focus_ring_shadow_for(p, false)
+}
+
+/// Returns a zero-layout-shift 2px focus ring shadow, using high-opacity contrast when
+/// `high_visibility` is enabled (high-contrast themes or Always-Visible Focus Rings).
+#[must_use]
+pub fn focus_ring_shadow_for(p: ShalePalette, high_visibility: bool) -> Vec<BoxShadow> {
+    let alpha = if high_visibility { 0.90 } else { 0.35 };
+    vec![box_shadow(0., 0., 0., 2., p.primary.opacity(alpha))]
 }
 
 /// Returns Indigo-tinted layered shadows for floating modals, popovers, and Quick Ask.
@@ -275,11 +295,35 @@ pub fn apply_shale_light(cx: &mut App) {
     apply_shale_theme(&shale_light_tokens(), cx);
 }
 
-/// Updates GPUI's global prose & mono font sizes live from a UI scale factor (`12px`–`18px`).
+/// Updates GPUI's global prose & mono font sizes live from a UI scale factor (`0.85`–`1.40`).
 pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
-    let clamped = scale.clamp(12.0 / 14.0, 18.0 / 14.0);
-    let prose = (14.0 * clamped).clamp(12.0, 18.0);
-    let mono = (13.0 * clamped).clamp(11.0, 17.0);
+    apply_typography_settings(14.0, 13.0, scale, cx);
+}
+
+/// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
+pub fn apply_typography_settings(
+    prose_size_px: f32,
+    code_size_px: f32,
+    ui_font_scale: f32,
+    cx: &mut App,
+) {
+    let clamped_scale = if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(0.85, 1.40)
+    } else {
+        1.0
+    };
+    let base_prose = if prose_size_px.is_finite() {
+        prose_size_px.clamp(12.0, 20.0)
+    } else {
+        14.0
+    };
+    let base_code = if code_size_px.is_finite() {
+        code_size_px.clamp(11.0, 18.0)
+    } else {
+        13.0
+    };
+    let prose = (base_prose * clamped_scale).clamp(11.0, 28.0);
+    let mono = (base_code * clamped_scale).clamp(10.0, 25.0);
     Theme::update(cx, |theme| {
         theme.font_size = px(prose);
         theme.mono_font_size = px(mono);
@@ -294,8 +338,25 @@ pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
     apply_shale_theme_with_scale(tokens, 1.0, cx);
 }
 
-/// Applies any [`ShaleThemeTokens`] with an explicit UI font scale factor (`12px`–`18px`).
+/// Applies any [`ShaleThemeTokens`] with an explicit UI font scale factor.
 pub fn apply_shale_theme_with_scale(tokens: &ShaleThemeTokens, ui_font_scale: f32, cx: &mut App) {
+    apply_shale_theme_with_typography(
+        tokens,
+        ui_font_scale,
+        tokens.typography.prose_size_px,
+        tokens.typography.code_size_px,
+        cx,
+    );
+}
+
+/// Applies any [`ShaleThemeTokens`] with explicit UI zoom scale, prose size, and code size.
+pub fn apply_shale_theme_with_typography(
+    tokens: &ShaleThemeTokens,
+    ui_font_scale: f32,
+    prose_size_px: f32,
+    code_size_px: f32,
+    cx: &mut App,
+) {
     let is_dark = tokens.appearance == ThemeAppearance::Dark;
     let mode = if is_dark {
         ThemeMode::Dark
@@ -491,9 +552,23 @@ pub fn apply_shale_theme_with_scale(tokens: &ShaleThemeTokens, ui_font_scale: f3
     let highlight_theme = build_highlight_theme(tokens, mode);
     let sans_font = SharedString::from(tokens.typography.sans_font.clone());
     let mono_font = SharedString::from(tokens.typography.mono_font.clone());
-    let clamped_scale = ui_font_scale.clamp(12.0 / 14.0, 18.0 / 14.0);
-    let font_size = px((tokens.typography.prose_size_px * clamped_scale).clamp(12.0, 18.0));
-    let mono_size = px((tokens.typography.code_size_px * clamped_scale).clamp(11.0, 17.0));
+    let clamped_scale = if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(0.85, 1.40)
+    } else {
+        1.0
+    };
+    let base_prose = if prose_size_px.is_finite() {
+        prose_size_px.clamp(12.0, 20.0)
+    } else {
+        14.0
+    };
+    let base_code = if code_size_px.is_finite() {
+        code_size_px.clamp(11.0, 18.0)
+    } else {
+        13.0
+    };
+    let font_size = px((base_prose * clamped_scale).clamp(11.0, 28.0));
+    let mono_size = px((base_code * clamped_scale).clamp(10.0, 25.0));
 
     Theme::update(cx, |theme| {
         theme.colors = colors;

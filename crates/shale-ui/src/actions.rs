@@ -44,6 +44,9 @@ gpui_kit::actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        NewWindow,
+        CyclePaneNext,
+        CyclePanePrev,
     ]
 );
 
@@ -60,6 +63,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-k", OpenCommandPalette, ctx),
         KeyBinding::new("cmd-shift-space", ToggleQuickAsk, ctx),
         KeyBinding::new("cmd-n", NewChat, ctx),
+        KeyBinding::new("cmd-shift-n", NewWindow, ctx),
         KeyBinding::new("cmd-enter", SendPrompt, ctx),
         KeyBinding::new("cmd-enter", ApprovePendingTool, approval_ctx),
         KeyBinding::new("cmd-backspace", DenyPendingTool, approval_ctx),
@@ -97,6 +101,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-+", ZoomIn, ctx),
         KeyBinding::new("cmd--", ZoomOut, ctx),
         KeyBinding::new("cmd-0", ZoomReset, ctx),
+        KeyBinding::new("f6", CyclePaneNext, ctx),
+        KeyBinding::new("shift-f6", CyclePanePrev, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
     ]);
 
@@ -105,6 +111,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-k", OpenCommandPalette, ctx),
         KeyBinding::new("ctrl-shift-space", ToggleQuickAsk, ctx),
         KeyBinding::new("ctrl-n", NewChat, ctx),
+        KeyBinding::new("ctrl-shift-n", NewWindow, ctx),
         KeyBinding::new("ctrl-enter", SendPrompt, ctx),
         KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_ctx),
         KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_ctx),
@@ -142,6 +149,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, ctx),
         KeyBinding::new("ctrl--", ZoomOut, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
+        KeyBinding::new("f6", CyclePaneNext, ctx),
+        KeyBinding::new("shift-f6", CyclePanePrev, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
     ]);
 }

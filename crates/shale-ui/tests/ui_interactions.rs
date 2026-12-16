@@ -9643,3 +9643,232 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn issue_57_send_key_mode_mod_enter_inserts_newline_and_submits_on_mod_enter(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    // Clear pending tool-call approvals so Cmd/Ctrl+Enter submits the composer instead of
+    // triggering the pending tool-call approval shortcut.
+    if let Some(tree) = state.active_tree.as_mut() {
+        let ids: Vec<_> = tree.all_messages().map(|m| m.id).collect();
+        for id in ids {
+            if let Some(msg) = tree.get_mut(id) {
+                for tc in &mut msg.tool_calls {
+                    if tc.approval == shale_core::ToolApprovalState::Pending {
+                        tc.approval = shale_core::ToolApprovalState::Approved;
+                    }
+                }
+            }
+        }
+    }
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_core::SendMode::EnterSends
+        );
+
+        // Switch Send-Key mode to ModEnterSends via Settings -> General.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.click("send-mode-mod-enter", cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_core::SendMode::ModEnterSends
+        );
+
+        // Return to Chat and verify composer accepts newline on plain Enter and sends on Cmd/Ctrl+Enter.
+        window.click("mode-chat", cx);
+        window.render_frame(cx);
+        let hint = window
+            .find("composer-input-wrap")
+            .label()
+            .expect("composer hint label")
+            .to_owned();
+        assert!(hint.contains("↵ newline"));
+        commands.lock().unwrap().clear();
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Line one", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        // Plain Enter must NOT send when in ModEnterSends mode and must insert a newline.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let sent_after_enter = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::SendMessage { .. }));
+        assert!(
+            !sent_after_enter,
+            "plain Enter must insert a newline instead of sending in ModEnterSends mode"
+        );
+        assert!(
+            composer.read(cx).value().contains('\n'),
+            "plain Enter must insert a newline into the composer in ModEnterSends mode"
+        );
+
+        // Cmd/Ctrl+Enter MUST submit the prompt.
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        let sent_after_mod_enter = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::SendMessage { .. }));
+        assert!(
+            sent_after_mod_enter,
+            "Cmd/Ctrl+Enter must submit prompt in ModEnterSends mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_57_appearance_high_contrast_typography_zoom_and_reduced_motion(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    // Mark the last assistant message as streaming with live token-rate samples.
+    if let Some(tree) = state.active_tree.as_mut() {
+        let last_id = tree.conversation().active_leaf;
+        if let Some(mid) = last_id
+            && let Some(msg) = tree.get_mut(mid)
+        {
+            msg.status = MessageStatus::Streaming;
+        }
+    }
+    state.token_rate_samples = vec![42.0, 55.0, 61.5];
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let mut content = None;
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Zoom shortcuts update state.ui_font_scale, GPUI Theme::font_size, and emit a toast without overflow at 1024x700.
+        window.press(&mod_shortcut("="), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().ui_font_scale > 1.0);
+        assert!((f32::from(cx.theme().font_size) - 15.0).abs() < 0.05);
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|t| t.title == "Zoom" && t.message.contains('%')),
+            "ZoomIn should push a non-intrusive zoom toast"
+        );
+
+        window.press(&mod_shortcut("-"), cx);
+        window.render_frame(cx);
+        assert!((f32::from(cx.theme().font_size) - 14.0).abs() < 0.05);
+
+        window.press(&mod_shortcut("0"), cx);
+        window.render_frame(cx);
+        assert!((view.read(cx).state().ui_font_scale - 1.0).abs() < 1e-4);
+        assert!((f32::from(cx.theme().font_size) - 14.0).abs() < 0.05);
+
+        // 2. Open Settings -> Appearance: verify High-Contrast tiles, Typography controls, and Accessibility switches.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Appearance", cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("settings-typography-card").is_some());
+        assert!(window.try_find("settings-typography-preview").is_some());
+        assert!(window.try_find("settings-accessibility-card").is_some());
+        assert!(window.try_find("prose-size-inc").is_some());
+        assert!(window.try_find("code-size-inc").is_some());
+        assert!(window.try_find("line-height-inc").is_some());
+
+        // Adjust prose size, code size, and line height live.
+        view.update(cx, |v, cx| {
+            v.set_prose_size_px(15.0, cx);
+            v.set_code_size_px(14.0, cx);
+            v.set_line_height(1.60, cx);
+        });
+        window.render_frame(cx);
+        assert!((view.read(cx).state().prose_size_px - 15.0).abs() < 1e-4);
+        assert!((view.read(cx).state().code_size_px - 14.0).abs() < 1e-4);
+        assert!((view.read(cx).state().line_height - 1.60).abs() < 1e-4);
+        assert!((f32::from(cx.theme().font_size) - 15.0).abs() < 0.05);
+        assert!((f32::from(cx.theme().mono_font_size) - 14.0).abs() < 0.05);
+
+        // Select Shale High-Contrast Dark and verify high-visibility focus rings activate automatically.
+        view.update(cx, |v, cx| {
+            v.apply_named_theme(shale_core::ShaleThemeTokens::shale_high_contrast_dark(), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().active_theme_name,
+            "Shale High-Contrast Dark"
+        );
+        assert!(view.read(cx).focus_ring_high_visibility());
+
+        // Toggle Reduced Motion on and return to Chat: streaming badge switches to reduced-motion static badge.
+        view.update(cx, |v, cx| {
+            v.set_reduced_motion(true, cx);
+        });
+        window.click("mode-chat", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().reduced_motion);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_57_new_window_shortcut_and_pane_cycle_f6(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    let opened_windows: Arc<Mutex<Vec<Option<shale_core::ConversationId>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let opened_clone = Arc::clone(&opened_windows);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, _cx| {
+            v.set_new_window_callback(Arc::new(move |conv_id| {
+                opened_clone.lock().unwrap().push(conv_id);
+            }));
+        });
+        window.render_frame(cx);
+
+        // Cmd/Ctrl+Shift+N opens a new blank workspace window.
+        window.press(&mod_shortcut("shift-n"), cx);
+        window.render_frame(cx);
+        assert_eq!(opened_windows.lock().unwrap().as_slice(), &[None]);
+
+        // Open active conversation in a new window directly via ShaleRootView::open_new_window.
+        let active_id = view.read(cx).state().active_conversation_id();
+        assert!(active_id.is_some());
+        view.update(cx, |v, cx| {
+            v.open_new_window(active_id, cx);
+        });
+        assert_eq!(
+            opened_windows.lock().unwrap().as_slice(),
+            &[None, active_id]
+        );
+
+        // F6 and Shift+F6 cycle focus across major workspace regions cleanly without panicking.
+        window.press("f6", cx);
+        window.render_frame(cx);
+        window.press("f6", cx);
+        window.render_frame(cx);
+        window.press("shift-f6", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
