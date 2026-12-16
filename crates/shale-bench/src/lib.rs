@@ -13,8 +13,10 @@ pub mod stats;
 
 pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 pub use compare::{
-    AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CompareConfig, CompareReport,
-    CompareRunRow, IsolatedLaunchSpec, build_isolated_launch_spec, candidate_paths_for_platform,
+    AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CacheDropOutcome, CacheDropPolicy,
+    CompareConfig, CompareDataset, CompareReport, CompareRunMode, CompareRunRow,
+    IsolatedLaunchSpec, LaunchPhase, PhaseComparisonStats, ProfileDatasetStatus,
+    attempt_drop_os_page_cache, build_isolated_launch_spec, candidate_paths_for_platform,
     format_compare_csv, format_compare_markdown, run_comparison,
 };
 pub use hardware::{

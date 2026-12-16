@@ -8,7 +8,8 @@ pub mod hotkey;
 pub mod rss;
 
 pub use cli::{
-    APP_VERSION, CliAction, CliConfig, default_db_path, help_text, parse_args, version_text,
+    APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,
+    default_db_path, help_text, parse_args, version_text, write_bench_ready_file,
 };
 pub use demo::seed_demo_data;
 pub use engine::{

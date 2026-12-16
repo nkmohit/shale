@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use shale_bench::{
-    AppTargetSpec, CiRunConfig, CompareConfig, DEFAULT_SEED, MockFaultInjection, MockServerConfig,
-    SeedConfig, SeedPreset, compare::apply_target_overrides, export_chatgpt_json,
-    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
-    format_compare_markdown, run_ci_suite, run_comparison, run_standalone_mock_server,
-    run_working_set_probe, seed_sqlite_database,
+    AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
+    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset,
+    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
+    format_ci_markdown, format_compare_csv, format_compare_markdown, run_ci_suite, run_comparison,
+    run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -474,8 +474,31 @@ fn cmd_compare(args: &[String]) -> Result<()> {
             "--startup-timeout-ms" => {
                 cfg.startup_timeout_ms = parse_next_u64(args, &mut i, "--startup-timeout-ms")?;
             }
+            "--dataset" => {
+                let raw = next_arg(args, &mut i, "--dataset")?;
+                cfg.dataset = CompareDataset::parse(raw)?;
+            }
+            "--seed" => {
+                cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            "--mode" => {
+                let raw = next_arg(args, &mut i, "--mode")?;
+                cfg.mode = CompareRunMode::parse(raw)?;
+            }
+            "--drop-caches" => {
+                let raw = next_arg(args, &mut i, "--drop-caches")?;
+                cfg.cache_drop = CacheDropPolicy::parse(raw)?;
+            }
+            "--profile" => {
+                let raw = next_arg(args, &mut i, "--profile")?;
+                let Some((name, dir)) = raw.split_once('=') else {
+                    bail!("--profile expects `name=/path/to/profile_dir`, got '{raw}'");
+                };
+                cfg.app_profiles
+                    .insert(name.trim().to_owned(), PathBuf::from(dir.trim()));
+            }
             "--warm-profile" => {
-                cfg.warm_profile = true;
+                cfg.mode = CompareRunMode::Warm;
             }
             "--strict" => {
                 cfg.strict = true;
@@ -648,12 +671,20 @@ OPTIONS:
                                 [default: shale,cherry-studio,chatbox]
     --bin <NAME=PATH>           Explicit executable path override (repeatable)
     --arg <NAME=FLAG>           Extra command-line argument for NAME (repeatable)
-    --runs <N>                  Number of cold launches per app [default: 20]
+    --dataset <SPEC>            Seeded dataset: none | 1k | 10k | 100k | custom:N | <PATH>
+                                [default: 10k]
+    --seed <U64>                Deterministic PRNG seed for generated datasets
+    --profile <NAME=DIR>        Pre-imported profile directory cloned into NAME's run profile
+                                (e.g. cherry-studio=./profiles/cherry-studio) (repeatable)
+    --mode <both|cold|warm>     Launch phases to run & report side-by-side [default: both]
+    --drop-caches <POLICY>      OS page-cache drop before cold runs: auto | never | require
+                                [default: auto]
+    --runs <N>                  Number of launches per phase per app [default: 20]
     --settle-ms <MS>            Idle settle delay before process-tree RSS walk [default: 5000]
     --startup-timeout-ms <MS>   Max startup readiness poll duration [default: 15000]
-    --warm-profile              Reuse profile directory across runs instead of isolated cold dir
+    --warm-profile              Deprecated alias for `--mode warm`
     --strict                    Fail if any requested application binary is not found
     --out <PATH>                Write 13-column per-run comparison CSV
-    --out-md <PATH>             Write Markdown disclosure & p50/p95 summary report"
+    --out-md <PATH>             Write Markdown disclosure & side-by-side summary report"
     );
 }
