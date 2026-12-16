@@ -17,13 +17,15 @@
 #   compare-versions <ref-name> <workspace-version>
 #   assert-tag-version
 #     Compares ${GITHUB_REF_NAME#v} to the cargo metadata workspace version.
+#   msi-version <semver>
+#     Prints the 4-part Windows Installer (MSI) version for <semver>.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
-  echo "usage: release_guards.sh <macos-plan|windows-plan|print-workspace-version|compare-versions|assert-tag-version>" >&2
+  echo "usage: release_guards.sh <macos-plan|windows-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version>" >&2
   exit 2
 }
 
@@ -210,6 +212,16 @@ assert_tag_version() {
   compare_versions "${ref_name}" "${workspace_version}"
 }
 
+msi_version() {
+  local version="$1"
+  local py
+  py="$(find_python)"
+  (
+    cd "${REPO_ROOT}"
+    "${py}" packaging/scripts/render_manifests.py --print-msi-version "${version}"
+  ) | tr -d '\r'
+}
+
 main() {
   local cmd="${1:-}"
   case "${cmd}" in
@@ -231,6 +243,13 @@ main() {
       ;;
     assert-tag-version)
       assert_tag_version
+      ;;
+    msi-version)
+      if [[ $# -ne 2 ]]; then
+        echo "usage: release_guards.sh msi-version <semver>" >&2
+        exit 2
+      fi
+      msi_version "$2"
       ;;
     *)
       usage

@@ -395,8 +395,8 @@ jobs:
             echo "::error::Invalid semantic version: ${VERSION}"
             exit 1
           fi
-          # Strip prerelease suffix for MSI semantic ProductVersion (MAJOR.MINOR.PATCH)
-          MSI_VERSION="${VERSION%%-*}"
+          # Map SemVer to a distinct 4-part MSI ProductVersion (prerelease < 65535, final = 65535)
+          MSI_VERSION="$(bash packaging/scripts/release_guards.sh msi-version "${VERSION}")"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "msi_version=${MSI_VERSION}" >> "$GITHUB_OUTPUT"
 

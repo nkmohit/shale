@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Shale.Shale
+PackageVersion: 0.1.0
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: shale.exe
+        PortableCommandAlias: shale
+    InstallerUrl: https://github.com/nkmohit/shale/releases/download/v0.1.0/shale-0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_X86_64_WINDOWS_ZIP_SHA256
+  - Architecture: x64
+    InstallerType: wix
+    Scope: user
+    InstallerUrl: https://github.com/nkmohit/shale/releases/download/v0.1.0/shale-0.1.0-x86_64.msi
+    InstallerSha256: REPLACE_WITH_X86_64_WINDOWS_MSI_SHA256
+    UpgradeBehavior: install
+    AppsAndFeaturesEntries:
+      - DisplayName: Shale
+        Publisher: Shale Contributors
+        DisplayVersion: 0.1.0.65535
+        UpgradeCode: '{6F92D674-4E5A-4F8B-A382-7A4D8D243C19}'
+ManifestType: installer
+ManifestVersion: 1.6.0
