@@ -281,3 +281,120 @@ fn failing_embedder_during_indexing_falls_back_to_lexical_without_failing() {
     assert_eq!(res.retrieval_mode, KnowledgeRetrievalMode::LexicalHybrid);
     assert_eq!(res.passages[0].relative_path, "notes.md");
 }
+
+#[test]
+fn failing_embedder_trips_per_run_circuit_breaker_across_multiple_files() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingFailingEmbedder {
+        calls: AtomicUsize,
+    }
+
+    impl KnowledgeEmbedder for CountingFailingEmbedder {
+        fn model_id(&self) -> &str {
+            "broken-embedder"
+        }
+
+        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err("simulated timeout".into())
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("many");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    for i in 0..5 {
+        fs::write(
+            docs_dir.join(format!("doc_{i}.md")),
+            format!("# Doc {i}\nContent for document number {i} with searchable keywords.\n"),
+        )
+        .expect("write doc");
+    }
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("open store");
+    let folder = store
+        .add_knowledge_folder("Many Docs", &docs_dir)
+        .expect("add");
+
+    let embedder = CountingFailingEmbedder {
+        calls: AtomicUsize::new(0),
+    };
+    let stats = store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&embedder))
+        .expect("indexing must complete via lexical fallback");
+
+    assert_eq!(stats.files_indexed, 5);
+    assert_eq!(
+        embedder.calls.load(Ordering::SeqCst),
+        1,
+        "circuit breaker must stop calling failing embedder after the first error"
+    );
+}
+
+#[test]
+fn trimmed_model_id_and_dimension_mismatch_and_enabled_chunk_checks() {
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(
+        docs_dir.join("sso.md"),
+        "# Sign-In\nOAuth2 PKCE tokens and signed session cookies.\n",
+    )
+    .expect("write");
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("open store");
+    assert!(!store.has_enabled_knowledge_chunks(None).expect("check"));
+    assert!(
+        !store
+            .has_enabled_semantic_chunks(None, "nomic-embed-text")
+            .expect("check")
+    );
+
+    let folder = store.add_knowledge_folder("Docs", &docs_dir).expect("add");
+    store
+        .index_knowledge_folder(&folder.id)
+        .expect("lexical index");
+    assert!(store.has_enabled_knowledge_chunks(None).expect("check"));
+    assert!(
+        !store
+            .has_enabled_semantic_chunks(None, "nomic-embed-text")
+            .expect("check")
+    );
+
+    // Custom embedder with leading/trailing whitespace in model_id must not
+    // cause redundant re-indexing on the second run.
+    let padded = ConceptEmbedder::new("  nomic-embed-text  ");
+    let first = store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&padded))
+        .expect("first semantic index");
+    assert_eq!(first.files_indexed, 1);
+
+    let second = store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&padded))
+        .expect("second semantic index should be a no-op");
+    assert_eq!(second.files_indexed, 0);
+    assert_eq!(second.files_skipped, 1);
+
+    assert!(
+        store
+            .has_enabled_semantic_chunks(None, "nomic-embed-text")
+            .expect("check")
+    );
+
+    // Querying with a vector of a different dimensionality under the same
+    // model_id must fall back honestly to LexicalHybrid.
+    let wrong_dim_res = store
+        .query_knowledge_with_semantic_vector(
+            None,
+            "OAuth2 PKCE",
+            3,
+            Some(("nomic-embed-text", &[1.0, 0.0])),
+        )
+        .expect("wrong dim fallback");
+    assert_eq!(
+        wrong_dim_res.retrieval_mode,
+        KnowledgeRetrievalMode::LexicalHybrid
+    );
+    assert_eq!(wrong_dim_res.passages[0].relative_path, "sso.md");
+}

@@ -389,7 +389,9 @@ impl Store {
                 raw_modified_unix
             }
         };
-        let requested_semantic_model = embedder.map(KnowledgeEmbedder::model_id);
+        let requested_semantic_model = embedder
+            .map(|e| e.model_id().trim())
+            .filter(|m| !m.is_empty());
 
         let (root_path, existing_docs) = self.with_read_snapshot(|conn| {
             let root: String = conn
@@ -480,6 +482,7 @@ impl Store {
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
+        let mut embedder_failed = false;
 
         for file in discovered {
             let Some(rel_path) = normalize_relative_path(&canonical_root, &file.path) else {
@@ -492,9 +495,10 @@ impl Store {
             // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
             // guarantees the previous run observed a strictly older mtime.
             // If semantic embeddings are enabled and this document lacks matching
-            // semantic vectors, re-index it so semantic vectors are populated.
+            // semantic vectors, re-index it so semantic vectors are populated —
+            // unless the embedder already failed during this run (circuit breaker).
             if let Some(prev) = existing_docs.get(&rel_path)
-                && prev.has_matching_semantic
+                && (prev.has_matching_semantic || embedder_failed)
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -521,7 +525,7 @@ impl Store {
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
-                && prev.has_matching_semantic
+                && (prev.has_matching_semantic || embedder_failed)
                 && prev.content_hash == content_hash
             {
                 let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
@@ -560,7 +564,12 @@ impl Store {
                 continue;
             }
 
-            let semantic_blobs = compute_semantic_chunk_blobs(&rel_path, &raw_chunks, embedder);
+            let semantic_blobs = compute_semantic_chunk_blobs(
+                &rel_path,
+                &raw_chunks,
+                embedder,
+                &mut embedder_failed,
+            );
 
             let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
             for (chunk, semantic_entry) in raw_chunks.into_iter().zip(semantic_blobs) {
@@ -828,6 +837,30 @@ impl Store {
         self.query_knowledge_with_semantic_vector(folder_ids, query, top_k, None)
     }
 
+    /// Returns `true` when at least one enabled knowledge folder has indexed chunks.
+    pub fn has_enabled_knowledge_chunks(&self, folder_ids: Option<&[String]>) -> StoreResult<bool> {
+        if matches!(folder_ids, Some([])) {
+            return Ok(false);
+        }
+        self.with_read_snapshot(|conn| Ok(count_eligible_chunks(conn, folder_ids)? > 0))
+    }
+
+    /// Returns `true` when at least one enabled knowledge folder has stored
+    /// semantic chunk vectors for `model_id`.
+    pub fn has_enabled_semantic_chunks(
+        &self,
+        folder_ids: Option<&[String]>,
+        model_id: &str,
+    ) -> StoreResult<bool> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() || matches!(folder_ids, Some([])) {
+            return Ok(false);
+        }
+        self.with_read_snapshot(|conn| {
+            Ok(count_eligible_semantic_chunks(conn, folder_ids, trimmed, None)? > 0)
+        })
+    }
+
     /// Queries the local knowledge base using an optional [`KnowledgeEmbedder`]
     /// for neural semantic retrieval fused with FTS5 BM25 via RRF.
     ///
@@ -850,37 +883,39 @@ impl Store {
         }
 
         let semantic_owned = match embedder {
-            Some(emb) => match emb.embed_batch(&[query]) {
-                Ok(mut vecs) if vecs.len() == 1 => {
-                    let vec = vecs.remove(0);
-                    if normalize_f32_vector(&vec).is_some() {
-                        Some((emb.model_id().to_owned(), vec))
-                    } else {
+            Some(emb) if self.has_enabled_semantic_chunks(folder_ids, emb.model_id())? => {
+                match emb.embed_batch(&[query]) {
+                    Ok(mut vecs) if vecs.len() == 1 => {
+                        let vec = vecs.remove(0);
+                        if normalize_f32_vector(&vec).is_some() {
+                            Some((emb.model_id().to_owned(), vec))
+                        } else {
+                            tracing::warn!(
+                                model = emb.model_id(),
+                                "semantic embedder returned empty/non-finite query vector; falling back to lexical retrieval"
+                            );
+                            None
+                        }
+                    }
+                    Ok(vecs) => {
                         tracing::warn!(
                             model = emb.model_id(),
-                            "semantic embedder returned empty/non-finite query vector; falling back to lexical retrieval"
+                            returned = vecs.len(),
+                            "semantic embedder returned unexpected batch size for query; falling back to lexical retrieval"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            model = emb.model_id(),
+                            error = %err,
+                            "semantic query embedding failed; falling back to lexical retrieval"
                         );
                         None
                     }
                 }
-                Ok(vecs) => {
-                    tracing::warn!(
-                        model = emb.model_id(),
-                        returned = vecs.len(),
-                        "semantic embedder returned unexpected batch size for query; falling back to lexical retrieval"
-                    );
-                    None
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        model = emb.model_id(),
-                        error = %err,
-                        "semantic query embedding failed; falling back to lexical retrieval"
-                    );
-                    None
-                }
-            },
-            None => None,
+            }
+            _ => None,
         };
 
         let semantic_ref = semantic_owned
@@ -947,8 +982,13 @@ impl Store {
             let active_semantic: Option<(&str, &[f32])> = if let Some((model_id, ref unit_vec)) =
                 normalized_semantic
             {
-                let semantic_chunks =
-                    count_eligible_semantic_chunks(conn, filtered_folders.as_deref(), model_id)?;
+                let expected_blob_len = unit_vec.len().saturating_mul(std::mem::size_of::<f32>());
+                let semantic_chunks = count_eligible_semantic_chunks(
+                    conn,
+                    filtered_folders.as_deref(),
+                    model_id,
+                    Some(expected_blob_len),
+                )?;
                 if semantic_chunks > 0 {
                     Some((model_id, unit_vec.as_slice()))
                 } else {
@@ -1791,13 +1831,19 @@ pub fn cosine_similarity_f32_le(query_unit: &[f32], blob: &[u8]) -> Option<f32> 
 }
 
 /// Computes optional semantic vector BLOBs for all chunks of a file in bounded
-/// batches, falling back cleanly to `None` entries on any embedder failure.
+/// batches, falling back cleanly to `None` entries on any embedder failure and
+/// tripping `embedder_failed` so subsequent files in the same indexing run skip
+/// the broken endpoint immediately.
 fn compute_semantic_chunk_blobs(
     relative_path: &str,
     chunks: &[LineChunk],
     embedder: Option<&dyn KnowledgeEmbedder>,
+    embedder_failed: &mut bool,
 ) -> Vec<Option<(Vec<u8>, String)>> {
     let mut results: Vec<Option<(Vec<u8>, String)>> = vec![None; chunks.len()];
+    if *embedder_failed {
+        return results;
+    }
     let Some(emb) = embedder else {
         return results;
     };
@@ -1834,13 +1880,14 @@ fn compute_semantic_chunk_blobs(
                 );
             }
             Err(err) => {
+                *embedder_failed = true;
                 tracing::warn!(
                     model = model_id,
                     path = relative_path,
                     error = %err,
-                    "semantic chunk embedding failed; falling back to lexical vectors"
+                    "semantic chunk embedding failed; tripping per-run circuit breaker and falling back to lexical vectors"
                 );
-                // Avoid hammering an unreachable endpoint for the remaining chunks of this file.
+                // Avoid hammering an unreachable endpoint for the remaining chunks and files in this run.
                 break;
             }
         }
@@ -2298,6 +2345,7 @@ fn count_eligible_semantic_chunks(
     conn: &rusqlite::Connection,
     folder_ids: Option<&[String]>,
     model_id: &str,
+    expected_blob_len: Option<usize>,
 ) -> StoreResult<i64> {
     let mut sql = String::from(
         "SELECT COUNT(*)
@@ -2309,6 +2357,14 @@ fn count_eligible_semantic_chunks(
     );
     let mut bind_values: Vec<SqlValue> = Vec::new();
     bind_values.push(SqlValue::Text(model_id.to_owned()));
+    if let Some(blob_len) = expected_blob_len {
+        let param_num = bind_values.len() + 1;
+        sql.push_str(" AND length(kc.semantic_vector_blob) = ?");
+        sql.push_str(&param_num.to_string());
+        bind_values.push(SqlValue::Integer(
+            i64::try_from(blob_len).unwrap_or(i64::MAX),
+        ));
+    }
     if let Some(ids) = folder_ids {
         sql.push_str(" AND kc.folder_id IN (");
         for (idx, id) in ids.iter().enumerate() {

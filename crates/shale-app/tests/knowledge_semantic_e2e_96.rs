@@ -301,3 +301,489 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
 
     handle.shutdown();
 }
+
+async fn spawn_mock_chat_sse_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind chat");
+    let addr = listener.local_addr().expect("local_addr");
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let sse = concat!(
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+async fn wait_for_preferences_endpoint(store: &Arc<Store>, expected_endpoint: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(Some(saved)) = store.get_setting_json::<AppPreferences>("ui.preferences.v1")
+                && saved.knowledge_embeddings.endpoint_url == expected_endpoint
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for SavePreferences persistence");
+}
+
+#[tokio::test]
+async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunks() {
+    use shale_core::MessageStatus;
+    use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("shale.db");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(
+        docs_dir.join("lexical_only.md"),
+        "Lexical document without semantic vectors.\n",
+    )
+    .expect("write doc");
+
+    let (embed_url, embed_hits, embed_server) = spawn_mock_embedding_http_server().await;
+    let (chat_url, chat_server) = spawn_mock_chat_sse_server().await;
+
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets)).expect("open store"));
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.base_url = chat_url;
+    store.upsert_provider_config(&cfg).expect("upsert provider");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Configure semantic embeddings pointing to mock server.
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: KnowledgeEmbeddingConfig {
+                    enabled: true,
+                    endpoint_url: embed_url.clone(),
+                    model: "mock-embed-v1".into(),
+                },
+                ..AppPreferences::default()
+            },
+        })
+        .expect("send SavePreferences");
+    wait_for_preferences_endpoint(&store, &embed_url).await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: None,
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("create conv");
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    // 1. With 0 enabled knowledge folders, sending a message with use_knowledge=true
+    // must NOT transmit the prompt to /v1/embeddings.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Private prompt with zero folders enabled".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-chat".into(),
+            params: ModelParams::default(),
+            use_knowledge: true,
+        })
+        .expect("send msg 1");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status,
+            ..
+        } if conversation_id == conv_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(())
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        embed_hits.load(Ordering::SeqCst),
+        0,
+        "must not call /v1/embeddings when 0 folders are enabled"
+    );
+
+    // 2. Add a folder indexed lexically only (no matching semantic_model chunks).
+    let folder = store
+        .add_knowledge_folder("Lexical Only", &docs_dir)
+        .expect("add folder");
+    store
+        .index_knowledge_folder(&folder.id)
+        .expect("lexical index");
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Lexical document query".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-chat".into(),
+            params: ModelParams::default(),
+            use_knowledge: true,
+        })
+        .expect("send msg 2");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status,
+            ..
+        } if conversation_id == conv_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(())
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        embed_hits.load(Ordering::SeqCst),
+        0,
+        "must not call /v1/embeddings when no enabled folder has matching semantic_model chunks"
+    );
+
+    embed_server.abort();
+    chat_server.abort();
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
+    use shale_core::MessageStatus;
+    use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind};
+    use tokio::sync::Notify;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("shale.db");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(
+        docs_dir.join("auth.md"),
+        "OAuth2 login flow and session tokens.\n",
+    )
+    .expect("write doc");
+
+    let (embed_url, _hits, embed_server) = spawn_mock_embedding_http_server().await;
+    let (chat_url, chat_server) = spawn_mock_chat_sse_server().await;
+
+    // Hanging /v1/embeddings server that signals when a request arrives, then stalls.
+    let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+    let hang_addr = hang_listener.local_addr().expect("hang addr");
+    let hang_url = format!("http://{hang_addr}/v1");
+    let request_arrived = Arc::new(Notify::new());
+    let request_arrived_bg = Arc::clone(&request_arrived);
+    let hang_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = hang_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            request_arrived_bg.notify_one();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets)).expect("open store"));
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.base_url = chat_url;
+    store.upsert_provider_config(&cfg).expect("upsert provider");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 1. Index a folder with semantic vectors for "mock-embed-v1".
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: KnowledgeEmbeddingConfig {
+                    enabled: true,
+                    endpoint_url: embed_url.clone(),
+                    model: "mock-embed-v1".into(),
+                },
+                ..AppPreferences::default()
+            },
+        })
+        .expect("save prefs 1");
+    wait_for_preferences_endpoint(&store, &embed_url).await;
+
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("add folder");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            files_indexed: 1, ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 2. Point embeddings at the hanging server (keeping same model_id so chunks match).
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: KnowledgeEmbeddingConfig {
+                    enabled: true,
+                    endpoint_url: hang_url.clone(),
+                    model: "mock-embed-v1".into(),
+                },
+                ..AppPreferences::default()
+            },
+        })
+        .expect("save prefs 2");
+    wait_for_preferences_endpoint(&store, &hang_url).await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: None,
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("create conv");
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    // 3. Send message, wait for hanging /v1/embeddings request to arrive, then cancel.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "How does OAuth2 login work?".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-chat".into(),
+            params: ModelParams::default(),
+            use_knowledge: true,
+        })
+        .expect("send msg");
+
+    tokio::time::timeout(Duration::from_secs(3), request_arrived.notified())
+        .await
+        .expect("timed out waiting for hanging embedding request");
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: None,
+        })
+        .expect("cancel stream");
+
+    // Must cancel promptly (well under the 30s HTTP timeout).
+    recv_until(&mut rx, Duration::from_secs(2), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status,
+            ..
+        } if conversation_id == conv_id => {
+            assert_eq!(status, MessageStatus::Cancelled);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    hang_server.abort();
+    embed_server.abort();
+    chat_server.abort();
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn resolve_knowledge_embedder_attaches_keychain_secret_for_full_embeddings_url() {
+    use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_auth_bg = Arc::clone(&seen_auth);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let auth_slot = Arc::clone(&seen_auth_bg);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                for line in headers_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        *auth_slot.lock().expect("lock") = Some(v.trim().to_owned());
+                    }
+                }
+                let resp_body = serde_json::to_vec(&json!({
+                    "object": "list",
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [1.0, 0.0, 0.0] }]
+                }))
+                .unwrap_or_default();
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp_head.as_bytes()).await;
+                let _ = stream.write_all(&resp_body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("shale.db");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(docs_dir.join("doc.md"), "Keychain bearer auth test.\n").expect("write");
+
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets)).expect("open store"));
+
+    let base_url = format!("http://{addr}/v1");
+    let full_embeddings_url = format!("http://{addr}/v1/embeddings");
+
+    // First matching provider config has NO keychain secret; second HAS one.
+    // find_map must skip the keyless config and find the second config's secret.
+    let mut cfg_no_key = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg_no_key.base_url = base_url.clone();
+    store
+        .upsert_provider_config(&cfg_no_key)
+        .expect("upsert keyless provider");
+
+    let mut cfg_with_key = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg_with_key.base_url = base_url;
+    store
+        .upsert_provider_config(&cfg_with_key)
+        .expect("upsert keyed provider");
+    secrets
+        .set(
+            &cfg_with_key.keychain_account,
+            &SecretKey::new("sk-full-url-secret".to_owned()),
+        )
+        .expect("set secret");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: KnowledgeEmbeddingConfig {
+                    enabled: true,
+                    endpoint_url: full_embeddings_url.clone(),
+                    model: "mock-embed-v1".into(),
+                },
+                ..AppPreferences::default()
+            },
+        })
+        .expect("save prefs");
+    wait_for_preferences_endpoint(&store, &full_embeddings_url).await;
+
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("add folder");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            files_indexed: 1, ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(
+        seen_auth.lock().expect("lock").as_deref(),
+        Some("Bearer sk-full-url-secret"),
+        "resolve_knowledge_embedder must strip /embeddings when matching provider base_url and attach keychain Bearer token"
+    );
+
+    server.abort();
+    handle.shutdown();
+}

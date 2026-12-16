@@ -58,6 +58,7 @@ impl OpenAiEmbeddingClient {
         model: &str,
         api_key: Option<SecretKey>,
     ) -> Result<Self, ProviderError> {
+        let endpoint_url = validate_endpoint_url(endpoint_url)?;
         let model = validate_model_name(model)?;
         let kind = validation_kind(&api_key);
         let base = validate_base_url(kind, endpoint_url, api_key.is_some())?;
@@ -83,6 +84,7 @@ impl OpenAiEmbeddingClient {
         api_key: Option<SecretKey>,
         pool: &HttpClientPool,
     ) -> Result<Self, ProviderError> {
+        let endpoint_url = validate_endpoint_url(endpoint_url)?;
         let model = validate_model_name(model)?;
         let kind = validation_kind(&api_key);
         let base = validate_base_url(kind, endpoint_url, api_key.is_some())?;
@@ -163,6 +165,16 @@ impl OpenAiEmbeddingClient {
         }
         Ok(map)
     }
+}
+
+fn validate_endpoint_url(raw: &str) -> Result<&str, ProviderError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProviderError::InvalidConfig(
+            "Embeddings: endpoint URL is required".into(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn validate_model_name(raw: &str) -> Result<String, ProviderError> {

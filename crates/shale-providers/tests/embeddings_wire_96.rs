@@ -145,6 +145,36 @@ async fn openai_embedding_client_rejects_mismatched_dimensions_and_http_errors()
 
 #[test]
 fn openai_embedding_client_validates_config_safely() {
+    let pool = shale_providers::HttpClientPool::new();
+
+    // Empty or whitespace endpoint_url must be rejected even when api_key is None
+    // (must NOT silently fall back to ProviderKind::Ollama's default URL).
+    assert!(matches!(
+        OpenAiEmbeddingClient::new("", "nomic-embed-text", None),
+        Err(shale_providers::ProviderError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        OpenAiEmbeddingClient::new("   ", "nomic-embed-text", None),
+        Err(shale_providers::ProviderError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        OpenAiEmbeddingClient::new_with_pool("", "nomic-embed-text", None, &pool),
+        Err(shale_providers::ProviderError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        OpenAiEmbeddingClient::new_with_pool("  \t ", "nomic-embed-text", None, &pool),
+        Err(shale_providers::ProviderError::InvalidConfig(_))
+    ));
+
+    // Full /v1/embeddings URLs are preserved without duplicating /embeddings.
+    let full = OpenAiEmbeddingClient::new(
+        "http://127.0.0.1:11434/v1/embeddings",
+        "nomic-embed-text",
+        None,
+    )
+    .expect("full /v1/embeddings url");
+    assert_eq!(full.endpoint_url(), "http://127.0.0.1:11434/v1/embeddings");
+
     assert!(OpenAiEmbeddingClient::new("http://127.0.0.1:11434/v1", "", None).is_err());
     assert!(
         OpenAiEmbeddingClient::new(

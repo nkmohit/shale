@@ -4761,82 +4761,128 @@ fn spawn_assistant_stream(
                 .map(|m| m.content.clone())
             && !query_text.trim().is_empty()
         {
-            let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
-                resolve_knowledge_embedder(&state).await
-            {
-                match client.embed(&[query_text.as_str()]).await {
-                    Ok(mut vecs) if vecs.len() == 1 => {
-                        Some((client.model_id().to_owned(), vecs.remove(0)))
-                    }
-                    Ok(_) => {
-                        tracing::warn!(
-                            model = client.model_id(),
-                            "semantic embedding endpoint returned unexpected batch size; falling back to lexical RAG"
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            model = client.model_id(),
-                            error = %err,
-                            "semantic query embedding failed; falling back to lexical RAG"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            let store_check = Arc::clone(&state.store);
+            let has_enabled_chunks =
+                tokio::task::spawn_blocking(move || store_check.has_enabled_knowledge_chunks(None))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
 
-            let store = Arc::clone(&state.store);
-            match tokio::task::spawn_blocking(move || {
-                let sem_ref = semantic_query
-                    .as_ref()
-                    .map(|(model, vec)| (model.as_str(), vec.as_slice()));
-                store.query_knowledge_with_semantic_vector(
-                    None,
-                    &query_text,
-                    DEFAULT_KNOWLEDGE_TOP_K,
-                    sem_ref,
-                )
-            })
-            .await
-            {
-                Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
-                    let cited_block =
-                        format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
-                    if !cited_block.is_empty() {
-                        match &mut params.system_prompt {
-                            Some(existing) if !existing.trim().is_empty() => {
-                                existing.push_str("\n\n");
-                                existing.push_str(&cited_block);
+            if has_enabled_chunks {
+                let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
+                    resolve_knowledge_embedder(&state).await
+                {
+                    let store_sem = Arc::clone(&state.store);
+                    let model_id_check = client.model_id().to_owned();
+                    let has_matching_semantic = tokio::task::spawn_blocking(move || {
+                        store_sem.has_enabled_semantic_chunks(None, &model_id_check)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+
+                    if has_matching_semantic {
+                        let query_slice = [query_text.as_str()];
+                        let embed_outcome = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => None,
+                            res = client.embed(&query_slice) => Some(res),
+                        };
+                        if cancel.is_cancelled() {
+                            finalize_cancelled(
+                                &state,
+                                &mut assistant_msg,
+                                total_usage,
+                                first_token_ms,
+                                overall_started,
+                                &suppress_events,
+                                &persist_lock,
+                            )
+                            .await;
+                            return;
+                        }
+                        match embed_outcome {
+                            Some(Ok(mut vecs)) if vecs.len() == 1 => {
+                                Some((client.model_id().to_owned(), vecs.remove(0)))
                             }
-                            _ => {
-                                params.system_prompt = Some(cited_block);
+                            Some(Ok(_)) => {
+                                tracing::warn!(
+                                    model = client.model_id(),
+                                    "semantic embedding endpoint returned unexpected batch size; falling back to lexical RAG"
+                                );
+                                None
+                            }
+                            Some(Err(err)) => {
+                                tracing::warn!(
+                                    model = client.model_id(),
+                                    error = %err,
+                                    "semantic query embedding failed; falling back to lexical RAG"
+                                );
+                                None
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let store = Arc::clone(&state.store);
+                match tokio::task::spawn_blocking(move || {
+                    let sem_ref = semantic_query
+                        .as_ref()
+                        .map(|(model, vec)| (model.as_str(), vec.as_slice()));
+                    store.query_knowledge_with_semantic_vector(
+                        None,
+                        &query_text,
+                        DEFAULT_KNOWLEDGE_TOP_K,
+                        sem_ref,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
+                        let cited_block = format_cited_context(
+                            &search_res.passages,
+                            DEFAULT_KNOWLEDGE_CONTEXT_CHARS,
+                        );
+                        if !cited_block.is_empty() {
+                            match &mut params.system_prompt {
+                                Some(existing) if !existing.trim().is_empty() => {
+                                    existing.push_str("\n\n");
+                                    existing.push_str(&cited_block);
+                                }
+                                _ => {
+                                    params.system_prompt = Some(cited_block);
+                                }
                             }
                         }
+                        if !suppress_events.load(Ordering::SeqCst)
+                            && !state.is_conversation_deleted(conversation_id)
+                        {
+                            let citations: Vec<KnowledgeCitation> = search_res
+                                .passages
+                                .into_iter()
+                                .map(cited_passage_to_citation)
+                                .collect();
+                            state.emit(CoreEvent::KnowledgeCitationsLoaded {
+                                conversation_id,
+                                message_id,
+                                citations,
+                            });
+                        }
                     }
-                    if !suppress_events.load(Ordering::SeqCst)
-                        && !state.is_conversation_deleted(conversation_id)
-                    {
-                        let citations: Vec<KnowledgeCitation> = search_res
-                            .passages
-                            .into_iter()
-                            .map(cited_passage_to_citation)
-                            .collect();
-                        state.emit(CoreEvent::KnowledgeCitationsLoaded {
-                            conversation_id,
-                            message_id,
-                            citations,
-                        });
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "local knowledge RAG query failed; continuing without citations");
                     }
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "local knowledge RAG query failed; continuing without citations");
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "local knowledge RAG query task panicked");
+                    Err(err) => {
+                        tracing::error!(error = %err, "local knowledge RAG query task panicked");
+                    }
                 }
             }
         }
@@ -7314,6 +7360,22 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
     }
 }
 
+/// Normalizes an embedding or provider base URL for keychain matching by
+/// trimming whitespace/trailing slashes and stripping an optional trailing
+/// `/embeddings` path segment (case-insensitively).
+fn normalize_embedding_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let suffix = "/embeddings";
+    let base = if trimmed.len() >= suffix.len()
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else {
+        trimmed
+    };
+    base.trim_end_matches('/').to_owned()
+}
+
 /// Resolves an optional [`OpenAiEmbeddingClient`] from persisted user
 /// preferences (`ui.preferences.v1`). Returns `None` when semantic embeddings
 /// are disabled, unconfigured, or invalid, triggering automatic lexical fallback.
@@ -7334,26 +7396,21 @@ async fn resolve_knowledge_embedder(
             return None;
         }
 
-        let endpoint_norm = prefs
-            .knowledge_embeddings
-            .endpoint_url
-            .trim_end_matches('/')
-            .to_owned();
-        let api_key = store
-            .list_provider_configs()
-            .ok()
-            .and_then(|configs| {
-                configs.into_iter().find(|cfg| {
-                    let raw_base = if cfg.base_url.trim().is_empty() {
-                        cfg.kind.default_base_url()
-                    } else {
-                        cfg.base_url.as_str()
-                    };
-                    let cfg_base = raw_base.trim().trim_end_matches('/');
-                    !cfg_base.is_empty() && cfg_base.eq_ignore_ascii_case(&endpoint_norm)
-                })
+        let endpoint_norm = normalize_embedding_base_url(&prefs.knowledge_embeddings.endpoint_url);
+        let api_key = store.list_provider_configs().ok().and_then(|configs| {
+            configs.into_iter().find_map(|cfg| {
+                let raw_base = if cfg.base_url.trim().is_empty() {
+                    cfg.kind.default_base_url()
+                } else {
+                    cfg.base_url.as_str()
+                };
+                let cfg_base = normalize_embedding_base_url(raw_base);
+                if cfg_base.is_empty() || !cfg_base.eq_ignore_ascii_case(&endpoint_norm) {
+                    return None;
+                }
+                secrets.get(&cfg.keychain_account).ok().flatten()
             })
-            .and_then(|cfg| secrets.get(&cfg.keychain_account).ok().flatten());
+        });
 
         Some((
             prefs.knowledge_embeddings.endpoint_url,
