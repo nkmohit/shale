@@ -31,10 +31,10 @@ use shale_core::{
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, FinishReason,
-    LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker, UpdateStatus,
-    build_provider, coalesce_stream, detect_and_import_external_config, detect_local_servers,
-    discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
-    find_provider_preset_by_url, read_api_key_from_env,
+    HttpClientPool, LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker,
+    UpdateStatus, build_provider_with_pool, coalesce_stream, detect_and_import_external_config,
+    detect_local_servers, discover_local_runtimes, discover_local_runtimes_at,
+    find_provider_preset, find_provider_preset_by_url, read_api_key_from_env, sha256,
 };
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
 use shale_store::{
@@ -466,6 +466,56 @@ impl SearchCoordinator {
     }
 }
 
+/// Cache lookup key for a resolved provider client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ProviderCacheKey {
+    ById(ProviderId),
+    DefaultKind(ProviderKind),
+}
+
+struct CachedProviderEntry {
+    config: ProviderConfig,
+    key_fingerprint: Option<[u8; 32]>,
+    client: Arc<dyn shale_providers::LlmProvider>,
+}
+
+/// In-memory cache of provider configurations and built [`LlmProvider`] clients,
+/// invalidated on provider settings or credential mutations.
+#[derive(Default)]
+struct ProviderClientCache {
+    generation: u64,
+    configs: Option<Vec<ProviderConfig>>,
+    entries: HashMap<ProviderCacheKey, CachedProviderEntry>,
+    in_flight: HashMap<ProviderCacheKey, Arc<watch::Sender<bool>>>,
+}
+
+/// RAII cleanup guard that releases an in-flight provider resolution slot and
+/// wakes any concurrent callers waiting on the same cache key.
+struct InFlightGuard {
+    state: Arc<EngineState>,
+    key: ProviderCacheKey,
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .state
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.tx))
+        {
+            cache.in_flight.remove(&self.key);
+        }
+        drop(cache);
+        let _ = self.tx.send(true);
+    }
+}
+
 /// Shared internal state owned by the background Tokio engine loop.
 struct EngineState {
     store: Arc<Store>,
@@ -483,6 +533,8 @@ struct EngineState {
     active_quick_ask: Mutex<Option<QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    provider_cache: Mutex<ProviderClientCache>,
+    http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
     active_cost_period: Mutex<CostPeriod>,
     rss_bytes: Arc<AtomicU64>,
@@ -598,6 +650,8 @@ impl ShaleEngine {
             active_quick_ask: Mutex::new(None),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
+            provider_cache: Mutex::new(ProviderClientCache::default()),
+            http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             rss_bytes: Arc::clone(&rss_bytes),
@@ -1289,6 +1343,11 @@ impl EngineState {
     }
 
     async fn emit_providers_updated(self: &Arc<Self>) {
+        let gen_before = self
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation;
         let store = Arc::clone(&self.store);
         let secrets = Arc::clone(&self.secrets);
         match tokio::task::spawn_blocking(move || {
@@ -1310,6 +1369,15 @@ impl EngineState {
         .await
         {
             Ok(Ok((providers, configured_keys, configured_provider_ids))) => {
+                {
+                    let mut cache = self
+                        .provider_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.generation == gen_before && cache.configs.is_none() {
+                        cache.configs = Some(providers.clone());
+                    }
+                }
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys,
@@ -1443,61 +1511,199 @@ impl EngineState {
         }
     }
 
-    /// Loads the matching [`ProviderConfig`] (by explicit `provider_id` when given,
-    /// falling back to `provider_kind`) and its [`SecretKey`] off-thread.
+    /// Invalidates cached provider configurations and built LLM clients.
+    ///
+    /// Called on any provider configuration or API key mutation so subsequent
+    /// turns, Arena columns, Quick Ask requests, and model refreshes observe the
+    /// updated settings and credentials immediately.
+    fn invalidate_provider_cache(&self) {
+        let waiters: Vec<Arc<watch::Sender<bool>>> = {
+            let mut cache = self
+                .provider_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.configs = None;
+            cache.entries.clear();
+            cache.in_flight.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in waiters {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Loads or reuses the matching [`ProviderConfig`] (by explicit `provider_id`
+    /// when given, falling back to `provider_kind`) and its [`LlmProvider`] client.
     async fn resolve_provider_client(
         self: &Arc<Self>,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
     ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
-        let store = Arc::clone(&self.store);
-        let secrets = Arc::clone(&self.secrets);
-        let (cfg, key) = tokio::task::spawn_blocking(move || {
-            let configs = store.list_provider_configs()?;
-            let cfg = if let Some(pid) = provider_id {
-                configs.into_iter().find(|c| c.id == pid).ok_or_else(|| {
-                    shale_store::StoreError::NotFound {
-                        entity: "provider",
-                        id: pid.to_string(),
+        enum LookupStep {
+            Hit(ProviderConfig, Arc<dyn shale_providers::LlmProvider>),
+            LoadConfigs(u64),
+            WaitInFlight(watch::Receiver<bool>),
+            Build {
+                generation: u64,
+                cache_key: ProviderCacheKey,
+                cfg: ProviderConfig,
+                guard: InFlightGuard,
+            },
+        }
+
+        let (generation, cache_key, cfg, _guard) = loop {
+            let step = {
+                let mut cache = self
+                    .provider_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let generation = cache.generation;
+                if let Some(configs) = cache.configs.as_ref() {
+                    let (cache_key, cfg) =
+                        select_provider_config(configs, provider_id, provider_kind)
+                            .map_err(|e| format!("failed to load provider config: {e}"))?;
+                    if let Some(entry) = cache.entries.get(&cache_key)
+                        && entry.config == cfg
+                    {
+                        tracing::trace!(
+                            provider_id = %cfg.id,
+                            key_fp = ?entry.key_fingerprint.map(|fp| [fp[0], fp[1], fp[2], fp[3]]),
+                            "reusing cached provider client"
+                        );
+                        LookupStep::Hit(entry.config.clone(), Arc::clone(&entry.client))
+                    } else if let Some(tx) = cache.in_flight.get(&cache_key) {
+                        LookupStep::WaitInFlight(tx.subscribe())
+                    } else {
+                        let (tx, _rx) = watch::channel(false);
+                        let tx = Arc::new(tx);
+                        cache.in_flight.insert(cache_key, Arc::clone(&tx));
+                        LookupStep::Build {
+                            generation,
+                            cache_key,
+                            cfg,
+                            guard: InFlightGuard {
+                                state: Arc::clone(self),
+                                key: cache_key,
+                                tx,
+                            },
+                        }
                     }
-                })?
-            } else {
-                let matching: Vec<ProviderConfig> = configs
-                    .into_iter()
-                    .filter(|c| c.kind == provider_kind)
-                    .collect();
-                matching
-                    .iter()
-                    .rev()
-                    .find(|c| c.enabled && !c.base_url.trim().is_empty())
-                    .or_else(|| {
-                        matching
-                            .iter()
-                            .rev()
-                            .find(|c| !c.base_url.trim().is_empty())
-                    })
-                    .or_else(|| matching.last())
-                    .cloned()
-                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind))
+                } else {
+                    LookupStep::LoadConfigs(generation)
+                }
             };
 
+            match step {
+                LookupStep::Hit(cfg, client) => return Ok((cfg, client)),
+                LookupStep::WaitInFlight(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+                LookupStep::LoadConfigs(generation) => {
+                    let store = Arc::clone(&self.store);
+                    let configs =
+                        tokio::task::spawn_blocking(move || store.list_provider_configs())
+                            .await
+                            .map_err(|e| format!("failed to load provider config: {e}"))?
+                            .map_err(|e| format!("failed to load provider config: {e}"))?;
+                    let mut cache = self
+                        .provider_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.generation == generation && cache.configs.is_none() {
+                        cache.configs = Some(configs);
+                    }
+                }
+                LookupStep::Build {
+                    generation,
+                    cache_key,
+                    cfg,
+                    guard,
+                } => break (generation, cache_key, cfg, guard),
+            }
+        };
+
+        let secrets = Arc::clone(&self.secrets);
+        let http_pool = Arc::clone(&self.http_client_pool);
+        let cfg_for_build = cfg.clone();
+        let (key_fingerprint, client) = tokio::task::spawn_blocking(move || {
             let mut key = secrets
-                .get(&cfg.keychain_account)
+                .get(&cfg_for_build.keychain_account)
                 .ok()
                 .flatten()
                 .filter(|k| !k.is_empty());
 
             if key.is_none() {
-                key = resolve_env_api_key(&cfg);
+                key = resolve_env_api_key(&cfg_for_build);
             }
-            Ok::<_, shale_store::StoreError>((cfg, key))
+            let key_fingerprint = key.as_ref().map(|k| sha256(k.expose().as_bytes()));
+            let client = build_provider_with_pool(&cfg_for_build, key, &http_pool)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((key_fingerprint, client))
         })
         .await
-        .map_err(|e| format!("failed to load provider config: {e}"))?
-        .map_err(|e| format!("failed to load provider config: {e}"))?;
+        .map_err(|e| format!("failed to load provider config: {e}"))??;
 
-        let client = build_provider(&cfg, key).map_err(|e| e.to_string())?;
+        {
+            let mut cache = self
+                .provider_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.generation == generation {
+                cache.entries.insert(
+                    cache_key,
+                    CachedProviderEntry {
+                        config: cfg.clone(),
+                        key_fingerprint,
+                        client: Arc::clone(&client),
+                    },
+                );
+            }
+        }
         Ok((cfg, client))
+    }
+}
+
+fn select_provider_config(
+    configs: &[ProviderConfig],
+    provider_id: Option<ProviderId>,
+    provider_kind: ProviderKind,
+) -> Result<(ProviderCacheKey, ProviderConfig), shale_store::StoreError> {
+    if let Some(pid) = provider_id {
+        let cfg = configs
+            .iter()
+            .find(|c| c.id == pid)
+            .cloned()
+            .ok_or_else(|| shale_store::StoreError::NotFound {
+                entity: "provider",
+                id: pid.to_string(),
+            })?;
+        Ok((ProviderCacheKey::ById(cfg.id), cfg))
+    } else {
+        let matching: Vec<&ProviderConfig> =
+            configs.iter().filter(|c| c.kind == provider_kind).collect();
+        let chosen = matching
+            .iter()
+            .rev()
+            .find(|c| c.enabled && !c.base_url.trim().is_empty())
+            .or_else(|| {
+                matching
+                    .iter()
+                    .rev()
+                    .find(|c| !c.base_url.trim().is_empty())
+            })
+            .or_else(|| matching.last())
+            .copied()
+            .cloned();
+        match chosen {
+            Some(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg)),
+            None => {
+                let fallback = ProviderConfig::default_configs()
+                    .into_iter()
+                    .find(|c| c.kind == provider_kind)
+                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+                Ok((ProviderCacheKey::DefaultKind(provider_kind), fallback))
+            }
+        }
     }
 }
 
@@ -2866,6 +3072,7 @@ async fn handle_save_provider_config(state: &Arc<EngineState>, mut config: Provi
     .await
     {
         Ok(Ok(())) => {
+            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
         }
         Ok(Err(err)) => {
@@ -2897,6 +3104,7 @@ async fn handle_save_api_key(
     .await
     {
         Ok(Ok(label)) => {
+            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Success,
@@ -2935,6 +3143,7 @@ async fn handle_delete_api_key(
     .await
     {
         Ok(Ok(label)) => {
+            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Info,
@@ -5745,6 +5954,7 @@ async fn handle_import_external_config(state: &Arc<EngineState>, source_path: St
                 state.emit_mcp_snapshot();
             }
             if providers_imported > 0 {
+                state.invalidate_provider_cache();
                 state.emit_providers_updated().await;
             }
             state.emit(CoreEvent::ExternalConfigImported {
@@ -5763,13 +5973,17 @@ async fn handle_import_external_config(state: &Arc<EngineState>, source_path: St
             );
         }
         Ok(Err(err)) => {
+            state.invalidate_provider_cache();
             state.notify(
                 NotificationLevel::Error,
                 "External Config Import Failed",
                 format!("{err}"),
             );
         }
-        Err(err) => tracing::error!(error = %err, "import_external_config task panicked"),
+        Err(err) => {
+            state.invalidate_provider_cache();
+            tracing::error!(error = %err, "import_external_config task panicked");
+        }
     }
 }
 
@@ -6244,6 +6458,7 @@ async fn handle_delete_provider_config(state: &Arc<EngineState>, provider_id: Pr
             if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                 by_id.remove(&provider_id);
             }
+            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
         }
         Ok(Err(err)) => {
@@ -6296,6 +6511,7 @@ async fn handle_install_provider_preset(state: &Arc<EngineState>, preset_id: Str
                     models: preset_models,
                 });
             }
+            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Success,
@@ -6598,5 +6814,21 @@ mod tests {
             MessageStatus::Cancelled,
         );
         assert_eq!(resolve_cancelled_usage(None, &empty), None);
+    }
+
+    #[test]
+    fn select_provider_config_default_kind_is_deterministic() {
+        for &kind in ProviderKind::ALL {
+            let (k1, cfg1) =
+                select_provider_config(&[], None, kind).expect("default fallback config");
+            let (k2, cfg2) =
+                select_provider_config(&[], None, kind).expect("default fallback config");
+            assert_eq!(k1, ProviderCacheKey::DefaultKind(kind));
+            assert_eq!(k1, k2);
+            assert_eq!(
+                cfg1, cfg2,
+                "DefaultKind fallback config must be deterministic so cache lookups hit"
+            );
+        }
     }
 }

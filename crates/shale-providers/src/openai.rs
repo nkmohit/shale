@@ -31,8 +31,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, ReqCtx, SseDecoder, build_provider_clients,
-    byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header, validate_base_url,
+    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
+    sensitive_header, validate_base_url,
 };
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
@@ -68,7 +69,20 @@ impl OpenAiProvider {
     /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
     /// violates the HTTPS policy, or if `kind` is not an OpenAI-family provider.
     pub fn new(config: &ProviderConfig, api_key: Option<SecretKey>) -> Result<Self, ProviderError> {
-        Self::build(config, api_key, None, None)
+        Self::build(config, api_key, None, None, None)
+    }
+
+    /// Constructs a validated client reusing hardened HTTP clients from `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
+    /// violates the HTTPS policy, or if `kind` is not an OpenAI-family provider.
+    pub fn new_with_pool(
+        config: &ProviderConfig,
+        api_key: Option<SecretKey>,
+        pool: &HttpClientPool,
+    ) -> Result<Self, ProviderError> {
+        Self::build(config, api_key, None, None, Some(pool))
     }
 
     /// Constructs a validated client backed by a custom inner DNS resolver
@@ -85,7 +99,7 @@ impl OpenAiProvider {
         api_key: Option<SecretKey>,
         resolver: Arc<dyn Resolve>,
     ) -> Result<Self, ProviderError> {
-        Self::build(config, api_key, Some(resolver), None)
+        Self::build(config, api_key, Some(resolver), None, None)
     }
 
     /// Like [`Self::new_with_resolver`], but sends every request through `proxy`
@@ -102,7 +116,7 @@ impl OpenAiProvider {
         resolver: Arc<dyn Resolve>,
         proxy: &str,
     ) -> Result<Self, ProviderError> {
-        Self::build(config, api_key, Some(resolver), Some(proxy))
+        Self::build(config, api_key, Some(resolver), Some(proxy), None)
     }
 
     fn build(
@@ -110,6 +124,7 @@ impl OpenAiProvider {
         api_key: Option<SecretKey>,
         resolver: Option<Arc<dyn Resolve>>,
         explicit_proxy: Option<&str>,
+        pool: Option<&HttpClientPool>,
     ) -> Result<Self, ProviderError> {
         if !matches!(
             config.kind,
@@ -128,8 +143,12 @@ impl OpenAiProvider {
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
         let bypass_proxy = config.kind.is_local() || base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
-        let (stream_client, meta_client) =
-            build_provider_clients(bypass_proxy, explicit_proxy, dns_policy, resolver)?;
+        let (stream_client, meta_client) = match (pool, explicit_proxy, resolver) {
+            (Some(pool), None, None) => pool.get_or_build(bypass_proxy, dns_policy)?,
+            (_, explicit_proxy, resolver) => {
+                build_provider_clients(bypass_proxy, explicit_proxy, dns_policy, resolver)?
+            }
+        };
         Ok(Self {
             kind: config.kind,
             base_url,
