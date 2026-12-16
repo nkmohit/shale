@@ -556,7 +556,7 @@ impl ShaleRootView {
             .state
             .active_tree
             .as_ref()
-            .map(|tree| bounded_branch_map(tree, 40))
+            .map(|tree| bounded_branch_map(&self.state, tree, 40))
             .unwrap_or_default();
         let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
 
@@ -767,6 +767,7 @@ impl ShaleRootView {
 }
 
 fn bounded_branch_map(
+    state: &crate::state::ShaleUiState,
     tree: &shale_core::ConversationTree,
     limit: usize,
 ) -> (Vec<shale_core::SubtreeNode>, usize) {
@@ -780,12 +781,19 @@ fn bounded_branch_map(
     }
 
     let active_leaf = tree.conversation().active_leaf;
-    let active_path = tree.current_active_path();
-    let start = active_path.len().saturating_sub(limit);
-    let mut nodes = Vec::with_capacity(limit);
+    let total = state.active_message_count();
+    let start = total.saturating_sub(limit);
+    let mut nodes = Vec::with_capacity(limit.min(total));
     let mut forks = 0usize;
-    for (offset, msg) in active_path[start..].iter().enumerate() {
-        let (sib_idx, sib_total, _) = tree.siblings(msg.id);
+    for (offset, row_ix) in (start..total).enumerate() {
+        let Some(cached) = state.active_path_node(row_ix) else {
+            continue;
+        };
+        let Some(msg) = tree.get(cached.message_id) else {
+            continue;
+        };
+        let sib_idx = cached.sibling_index;
+        let sib_total = cached.sibling_count;
         if sib_total > 1 {
             forks += sib_total - 1;
         }

@@ -3159,6 +3159,7 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
+        self.state.invalidate_active_path_cache();
         self.state.editing_message_id = None;
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
@@ -3187,11 +3188,14 @@ impl ShaleRootView {
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
         if let Some(target_id) = self.state.editing_message_id.take()
-            && let Some(tree) = &mut self.state.active_tree
+            && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
+                let conv_id = tree.conversation().id;
+                let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
+                conv_id
+            })
         {
-            let conv_id = tree.conversation().id;
-            let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
-            let count = tree.current_active_path().len();
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| {
                 s.reset(count, cx);
                 s.scroll_to_end(cx);
@@ -3321,11 +3325,13 @@ impl ShaleRootView {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tree) = &mut self.state.active_tree
-            && tree.conversation().id == conversation_id
-            && tree.switch_sibling(message_id, delta).is_ok()
-        {
-            let count = tree.current_active_path().len();
+        let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
+            tree.conversation().id == conversation_id
+                && tree.switch_sibling(message_id, delta).is_ok()
+        });
+        if switched {
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
         self.emit_command(AppCommand::SwitchBranch {
@@ -3342,11 +3348,12 @@ impl ShaleRootView {
         message_id: MessageId,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tree) = &mut self.state.active_tree
-            && tree.conversation().id == conversation_id
-            && tree.switch_to_branch(message_id).is_ok()
-        {
-            let count = tree.current_active_path().len();
+        let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
+            tree.conversation().id == conversation_id && tree.switch_to_branch(message_id).is_ok()
+        });
+        if switched {
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
         self.emit_command(AppCommand::SelectBranchNode {
@@ -3363,12 +3370,17 @@ impl ShaleRootView {
         tool_call_id: ToolCallId,
         cx: &mut Context<Self>,
     ) {
+        let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
             && let Some(msg) = tree.get_mut(message_id)
             && let Some(tc) = msg.tool_calls.iter_mut().find(|c| c.id == tool_call_id)
         {
             tc.approval = ToolApprovalState::Approved;
+            updated = true;
+        }
+        if updated {
+            self.state.invalidate_active_path_cache();
         }
         self.emit_command(AppCommand::ApproveToolCall {
             conversation_id,
@@ -3386,6 +3398,7 @@ impl ShaleRootView {
         reason: String,
         cx: &mut Context<Self>,
     ) {
+        let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
             && let Some(msg) = tree.get_mut(message_id)
@@ -3394,6 +3407,10 @@ impl ShaleRootView {
             tc.approval = ToolApprovalState::Denied {
                 reason: reason.clone(),
             };
+            updated = true;
+        }
+        if updated {
+            self.state.invalidate_active_path_cache();
         }
         self.emit_command(AppCommand::DenyToolCall {
             conversation_id,

@@ -191,6 +191,14 @@ impl ShaleRootView {
     }
 }
 
+struct ReasoningRowData {
+    tok_hint: String,
+    open: bool,
+    text: String,
+    find_matches: Vec<(usize, Range<usize>)>,
+    active_find_ix: usize,
+}
+
 fn render_message_row(
     view: &Entity<ShaleRootView>,
     ix: usize,
@@ -199,251 +207,237 @@ fn render_message_row(
 ) -> gpui_kit::AnyElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let row_group: SharedString = format!("msg-row-grp-{ix}").into();
 
-    let row_data = {
+    // Build all elements that only need `&App` while borrowing `&Message` directly from the
+    // active tree via `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec`
+    // allocations, `Message` clones, and `HashSet` clones.
+    let (
+        conv_id,
+        msg_id,
+        is_user,
+        compact,
+        highlighted,
+        show_assistant_actions_row,
+        header,
+        body_el,
+        error_banner,
+        actions_row,
+        reasoning_info,
+        citations_info,
+        tool_calls_info,
+    ) = {
         let root = view.read(cx);
         let Some(tree) = root.state.active_tree.as_ref() else {
             return div().into_any_element();
         };
-        let path = tree.current_active_path();
-        let Some(msg) = path.get(ix).copied() else {
+        let Some(node) = root.state.active_path_node(ix) else {
             return div().into_any_element();
         };
+        let Some(msg) = tree.get(node.message_id) else {
+            return div().into_any_element();
+        };
+
         let conv_id = tree.conversation().id;
-        let (sib_idx, sib_total, _) = tree.siblings(msg.id);
-        let is_first_branched = path
-            .iter()
-            .position(|m| tree.siblings(m.id).1 > 1)
-            .is_some_and(|first_ix| first_ix == ix);
-        let first_pending_call_id = path.iter().find_map(|m| {
-            m.tool_calls
-                .iter()
-                .find(|tc| tc.approval == ToolApprovalState::Pending)
-                .map(|tc| tc.id)
-        });
-        let reasoning_open = root.state.expanded_reasoning.contains(&msg.id);
-        let sources_open = root.state.expanded_sources.contains(&msg.id);
-        let citations = root
-            .state
-            .message_citations
-            .get(&msg.id)
-            .cloned()
-            .unwrap_or_default();
-        let copied = root.state.copied_message_id == Some(msg.id);
-        let copied_plain = root.state.copied_plain_message_id == Some(msg.id);
-        let highlighted = root.state.highlighted_message_id == Some(msg.id);
+        let msg_id = node.message_id;
+        let sib_idx = node.sibling_index;
+        let sib_total = node.sibling_count;
+        let is_first_branched = root.state.first_branched_row() == Some(ix);
+        let first_pending_call_id = root.state.first_pending_tool_call_id();
+        let is_last = ix + 1 == root.state.active_message_count();
+
+        let is_user = msg.role == Role::User;
+        let is_assistant = msg.role == Role::Assistant;
+        let is_streaming = matches!(
+            msg.status,
+            MessageStatus::Pending | MessageStatus::Streaming
+        );
+        let is_cancelled = matches!(msg.status, MessageStatus::Cancelled);
+
+        let copied = root.state.copied_message_id == Some(msg_id);
+        let copied_plain = root.state.copied_plain_message_id == Some(msg_id);
+        let highlighted = root.state.highlighted_message_id == Some(msg_id);
+        let compact = root.state.compact_density;
+        let show_timestamps = root.state.show_timestamps;
         let find_active =
             root.state.in_chat_find_open && !root.state.in_chat_find_query.trim().is_empty();
         let active_find_ix = root.state.in_chat_find_current;
         let content_find_matches = if find_active {
             root.state
-                .in_chat_find_matches_for_message(msg.id, InChatFindField::Content)
+                .in_chat_find_matches_for_message(msg_id, InChatFindField::Content)
         } else {
             Vec::new()
         };
-        let reasoning_find_matches = if find_active {
-            root.state
-                .in_chat_find_matches_for_message(msg.id, InChatFindField::Reasoning)
+
+        let timestamp = msg.created_at.format("%H:%M").to_string();
+
+        // Header bar
+        let role_glyph = if is_user {
+            div()
+                .size(px(16.))
+                .rounded_md()
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    Icon::new(IconName::CircleUser)
+                        .xsmall()
+                        .text_color(p.muted_foreground),
+                )
         } else {
-            Vec::new()
+            let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
+            let dot = provider_dot_color(kind, p.is_dark);
+            div()
+                .size(px(16.))
+                .rounded_md()
+                .bg(dot.opacity(0.18))
+                .border_1()
+                .border_color(dot.opacity(0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .font_family(mono.clone())
+                .font_weight(FontWeight::BOLD)
+                .text_color(dot)
+                .child(provider_short_badge(kind))
         };
-        let compact = root.state.compact_density;
-        let show_timestamps = root.state.show_timestamps;
-        let sparkline_samples = if matches!(
-            msg.status,
-            MessageStatus::Pending | MessageStatus::Streaming
-        ) {
-            root.state.token_rate_samples.clone()
-        } else {
-            Vec::new()
+
+        let role_name: String = match msg.role {
+            Role::User => "You".into(),
+            Role::Assistant => msg
+                .model_id
+                .as_deref()
+                .map(friendly_model_name)
+                .unwrap_or_else(|| "Assistant".into()),
+            Role::System => "System".into(),
+            Role::Tool => "Tool".into(),
         };
-        let expanded_outputs = root.state.expanded_tool_outputs.clone();
-        let always_allow = root.state.always_allow_tools.clone();
-        let is_last = ix + 1 == path.len();
-        (
-            conv_id,
-            msg.clone(),
-            sib_idx,
-            sib_total,
-            is_first_branched,
-            first_pending_call_id,
-            reasoning_open,
-            sources_open,
-            citations,
-            copied,
-            copied_plain,
-            highlighted,
-            active_find_ix,
-            content_find_matches,
-            reasoning_find_matches,
-            compact,
-            show_timestamps,
-            sparkline_samples,
-            expanded_outputs,
-            always_allow,
-            is_last,
-        )
-    };
 
-    let (
-        conv_id,
-        msg,
-        sib_idx,
-        sib_total,
-        is_first_branched,
-        first_pending_call_id,
-        reasoning_open,
-        sources_open,
-        citations,
-        copied,
-        copied_plain,
-        highlighted,
-        active_find_ix,
-        content_find_matches,
-        reasoning_find_matches,
-        compact,
-        show_timestamps,
-        sparkline_samples,
-        expanded_outputs,
-        always_allow,
-        is_last,
-    ) = row_data;
+        let provider_tag = msg.provider_id.map(|kind| {
+            Tag::custom(p.elevated, p.muted_foreground, p.border)
+                .outline()
+                .small()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .whitespace_nowrap()
+                        .child(kind.display_name().to_lowercase()),
+                )
+        });
 
-    let msg_id = msg.id;
-    let is_user = msg.role == Role::User;
-    let is_assistant = msg.role == Role::Assistant;
-    let is_streaming = matches!(
-        msg.status,
-        MessageStatus::Pending | MessageStatus::Streaming
-    );
-    let is_cancelled = matches!(msg.status, MessageStatus::Cancelled);
-    let timestamp = msg.created_at.format("%H:%M").to_string();
-    let row_group: SharedString = format!("msg-row-grp-{ix}").into();
+        let stopped_badge = is_cancelled.then(|| {
+            div()
+                .id(SharedString::from(format!("msg-stopped-badge-{ix}")))
+                .test_support()
+                .aria_label("Stopped")
+                .flex_shrink_0()
+                .child(
+                    Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
+                        .outline()
+                        .small()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .whitespace_nowrap()
+                                .child("Stopped"),
+                        ),
+                )
+        });
 
-    // Header bar
-    let role_glyph = if is_user {
-        div()
-            .size(px(16.))
-            .rounded_md()
-            .bg(p.elevated)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .child(
-                Icon::new(IconName::CircleUser)
-                    .xsmall()
-                    .text_color(p.muted_foreground),
-            )
-    } else {
-        let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
-        let dot = provider_dot_color(kind, p.is_dark);
-        div()
-            .size(px(16.))
-            .rounded_md()
-            .bg(dot.opacity(0.18))
-            .border_1()
-            .border_color(dot.opacity(0.45))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .text_size(px(11.))
-            .font_family(mono.clone())
-            .font_weight(FontWeight::BOLD)
-            .text_color(dot)
-            .child(provider_short_badge(kind))
-    };
-
-    let role_name: String = match msg.role {
-        Role::User => "You".into(),
-        Role::Assistant => msg
-            .model_id
-            .as_deref()
-            .map(friendly_model_name)
-            .unwrap_or_else(|| "Assistant".into()),
-        Role::System => "System".into(),
-        Role::Tool => "Tool".into(),
-    };
-
-    let provider_tag = msg.provider_id.map(|kind| {
-        Tag::custom(p.elevated, p.muted_foreground, p.border)
-            .outline()
-            .small()
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(mono.clone())
-                    .whitespace_nowrap()
-                    .child(kind.display_name().to_lowercase()),
-            )
-    });
-
-    let stopped_badge = is_cancelled.then(|| {
-        div()
-            .id(SharedString::from(format!("msg-stopped-badge-{ix}")))
-            .test_support()
-            .aria_label("Stopped")
-            .flex_shrink_0()
-            .child(
-                Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                    .outline()
-                    .small()
-                    .child(
+        // Assistant telemetry strip (tabular mono >= 11px Medium)
+        let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
+        if is_assistant && is_streaming {
+            let sparkline_samples = root.state.token_rate_samples.clone();
+            let current_tps = sparkline_samples
+                .last()
+                .copied()
+                .filter(|&tps| tps.is_finite() && tps >= 0.5)
+                .or_else(|| {
+                    msg.latency
+                        .map(|l| l.tokens_per_sec as f32)
+                        .filter(|&tps| tps.is_finite() && tps >= 0.5)
+                });
+            let streaming_label = current_tps
+                .and_then(|tps| format_tokens_per_sec(f64::from(tps)))
+                .unwrap_or_else(|| "Streaming…".into());
+            telemetry = telemetry
+                .child(
+                    h_flex()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .gap(px(6.))
+                        .rounded(px(5.))
+                        .bg(p.primary.opacity(0.10))
+                        .border_1()
+                        .border_color(p.primary.opacity(0.28))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(render_sparkline(sparkline_samples, p.primary))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.primary)
+                                .whitespace_nowrap()
+                                .child(streaming_label),
+                        ),
+                )
+                .when(show_timestamps, |this| {
+                    this.child(
                         div()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .font_family(mono.clone())
-                            .whitespace_nowrap()
-                            .child("Stopped"),
-                    ),
-            )
-    });
-
-    // Assistant telemetry strip (tabular mono >= 11px Medium)
-    let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
-    if is_assistant && is_streaming {
-        let current_tps = sparkline_samples
-            .last()
-            .copied()
-            .filter(|&tps| tps.is_finite() && tps >= 0.5)
-            .or_else(|| {
-                msg.latency
-                    .map(|l| l.tokens_per_sec as f32)
-                    .filter(|&tps| tps.is_finite() && tps >= 0.5)
-            });
-        let streaming_label = current_tps
-            .and_then(|tps| format_tokens_per_sec(f64::from(tps)))
-            .unwrap_or_else(|| "Streaming…".into());
-        telemetry = telemetry
-            .child(
-                h_flex()
-                    .h(px(20.))
-                    .px(px(6.))
-                    .gap(px(6.))
-                    .rounded(px(5.))
-                    .bg(p.primary.opacity(0.10))
-                    .border_1()
-                    .border_color(p.primary.opacity(0.28))
-                    .items_center()
-                    .flex_shrink_0()
-                    .child(render_sparkline(sparkline_samples, p.primary))
-                    .child(
-                        div()
-                            .text_size(px(11.))
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.primary)
+                            .text_color(p.tertiary)
                             .whitespace_nowrap()
-                            .child(streaming_label),
-                    ),
-            )
-            .when(show_timestamps, |this| {
-                this.child(
+                            .child(timestamp.clone()),
+                    )
+                });
+        } else if is_assistant {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(lat) = msg.latency {
+                parts.push(format!("{}ms", lat.ttft_ms));
+                if let Some(tps_label) = format_tokens_per_sec(lat.tokens_per_sec) {
+                    parts.push(tps_label);
+                }
+            }
+            if let Some(usage) = msg.usage {
+                parts.push(format!("{} tok", format_number(usage.total_tokens())));
+                if let Some(cost) = msg.estimated_cost_usd() {
+                    parts.push(format_usd(cost));
+                }
+            }
+            if !parts.is_empty() {
+                let telemetry_text = parts.join(" · ");
+                telemetry = telemetry.child(
+                    div()
+                        .id(SharedString::from(format!("msg-telemetry-{ix}")))
+                        .test_support()
+                        .aria_label(telemetry_text.clone())
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.tertiary)
+                        .whitespace_nowrap()
+                        .child(telemetry_text),
+                );
+            }
+            if show_timestamps {
+                telemetry = telemetry.child(
                     div()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
@@ -451,157 +445,504 @@ fn render_message_row(
                         .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
-                        .child(timestamp.clone()),
-                )
-            });
-    } else if is_assistant {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(lat) = msg.latency {
-            parts.push(format!("{}ms", lat.ttft_ms));
-            if let Some(tps_label) = format_tokens_per_sec(lat.tokens_per_sec) {
-                parts.push(tps_label);
+                        .child(timestamp),
+                );
+            }
+        } else {
+            if is_user {
+                let view_copy = view.clone();
+                let view_edit = view.clone();
+                telemetry = telemetry.child(
+                    h_flex()
+                        .id(SharedString::from(format!("user-header-actions-{ix}")))
+                        .gap(px(2.))
+                        .items_center()
+                        .opacity(0.0)
+                        .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                        .child(
+                            Button::new(("msg-copy", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(if copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                                .label(if copied { "Copied" } else { "Copy" })
+                                .tooltip("Copy message")
+                                .on_click(move |_, _, cx| {
+                                    view_copy.update(cx, |this, cx| {
+                                        if let Some(text) = this
+                                            .state
+                                            .active_tree
+                                            .as_ref()
+                                            .and_then(|t| t.get(msg_id))
+                                            .map(|m| m.content.clone())
+                                        {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(text),
+                                            );
+                                            this.state.copied_message_id = Some(msg_id);
+                                            this.state.copied_plain_message_id = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("msg-edit-branch", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Undo2)
+                                .label("Edit")
+                                .tooltip("Edit & branch")
+                                .on_click(move |_, window, cx| {
+                                    view_edit.update(cx, |this, cx| {
+                                        if let Some(content_for_edit) = this
+                                            .state
+                                            .active_tree
+                                            .as_ref()
+                                            .and_then(|t| t.get(msg_id))
+                                            .map(|m| m.content.clone())
+                                        {
+                                            this.state.editing_message_id = Some(msg_id);
+                                            this.composer_input.update(cx, |s, cx| {
+                                                s.set_value(content_for_edit, window, cx);
+                                                s.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                );
+            }
+            if show_timestamps {
+                telemetry = telemetry.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.tertiary)
+                        .whitespace_nowrap()
+                        .child(timestamp),
+                );
             }
         }
-        if let Some(usage) = msg.usage {
-            parts.push(format!("{} tok", format_number(usage.total_tokens())));
-            if let Some(cost) = msg.estimated_cost_usd() {
-                parts.push(format_usd(cost));
-            }
-        }
-        if !parts.is_empty() {
-            let telemetry_text = parts.join(" · ");
-            telemetry = telemetry.child(
-                div()
-                    .id(SharedString::from(format!("msg-telemetry-{ix}")))
-                    .test_support()
-                    .aria_label(telemetry_text.clone())
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(mono.clone())
-                    .font_features(tabular_mono_features())
-                    .text_color(p.tertiary)
-                    .whitespace_nowrap()
-                    .child(telemetry_text),
-            );
-        }
-        if show_timestamps {
-            telemetry = telemetry.child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(mono.clone())
-                    .font_features(tabular_mono_features())
-                    .text_color(p.tertiary)
-                    .whitespace_nowrap()
-                    .child(timestamp),
-            );
-        }
-    } else {
-        if is_user {
-            let copy_text = msg.content.clone();
-            let view_copy = view.clone();
-            let view_edit = view.clone();
-            let content_for_edit = msg.content.clone();
-            telemetry = telemetry.child(
+
+        let header = h_flex()
+            .h(px(20.))
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_w_0()
+            .child(
                 h_flex()
-                    .id(SharedString::from(format!("user-header-actions-{ix}")))
-                    .gap(px(2.))
+                    .gap_2()
                     .items_center()
-                    .opacity(0.0)
-                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .min_w_0()
+                    .child(role_glyph)
                     .child(
-                        Button::new(("msg-copy", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(if copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            })
-                            .label(if copied { "Copied" } else { "Copy" })
-                            .tooltip("Copy message")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    copy_text.clone(),
-                                ));
-                                view_copy.update(cx, |this, cx| {
-                                    this.state.copied_message_id = Some(msg_id);
-                                    this.state.copied_plain_message_id = None;
-                                    cx.notify();
-                                });
-                            }),
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(role_name),
+                    )
+                    .when_some(provider_tag, |this, tag| this.child(tag))
+                    .when_some(stopped_badge, |this, badge| this.child(badge)),
+            )
+            .child(telemetry);
+
+        // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
+        // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
+        let body_el = if content_find_matches.is_empty() {
+            crate::views::rich_blocks::render_rich_message_body(
+                msg_id,
+                ix,
+                &msg.content,
+                is_assistant,
+                is_streaming,
+                p,
+                cx,
+            )
+        } else {
+            render_highlighted_message_body(
+                msg_id,
+                ix,
+                &msg.content,
+                &content_find_matches,
+                active_find_ix,
+                is_assistant,
+                is_streaming,
+                p,
+                cx,
+            )
+        };
+
+        // Error banner if message failed
+        let error_banner = match &msg.status {
+            MessageStatus::Error(err) => Some(
+                h_flex()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(p.danger.opacity(0.10))
+                    .border_1()
+                    .border_color(p.danger.opacity(0.35))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(p.danger),
                     )
                     .child(
-                        Button::new(("msg-edit-branch", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Undo2)
-                            .label("Edit")
-                            .tooltip("Edit & branch")
-                            .on_click(move |_, window, cx| {
-                                view_edit.update(cx, |this, cx| {
-                                    this.state.editing_message_id = Some(msg_id);
-                                    this.composer_input.update(cx, |s, cx| {
-                                        s.set_value(content_for_edit.clone(), window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                });
-                            }),
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.danger)
+                            .child(err.clone()),
                     ),
-            );
-        }
-        if show_timestamps {
-            telemetry = telemetry.child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(mono.clone())
-                    .font_features(tabular_mono_features())
-                    .text_color(p.tertiary)
-                    .whitespace_nowrap()
-                    .child(timestamp),
-            );
-        }
-    }
+            ),
+            _ => None,
+        };
 
-    let header = h_flex()
-        .h(px(20.))
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .min_w_0()
-        .child(
+        // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
+        // for older messages while remaining immediately visible on the latest or stopped assistant message.
+        let always_show_secondary = is_assistant && (is_last || is_cancelled);
+
+        let branch_switcher = (sib_total > 1).then(|| {
+            let view_prev = view.clone();
+            let view_next = view.clone();
+            let prev_id: gpui_kit::ElementId = if is_first_branched {
+                "branch-prev".into()
+            } else {
+                ("branch-prev", ix).into()
+            };
+            let next_id: gpui_kit::ElementId = if is_first_branched {
+                "branch-next".into()
+            } else {
+                ("branch-next", ix).into()
+            };
+
             h_flex()
-                .gap_2()
+                .h(px(22.))
+                .px(px(4.))
+                .gap(px(2.))
+                .rounded(px(5.))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.border_subtle)
                 .items_center()
-                .min_w_0()
-                .child(role_glyph)
+                .flex_shrink_0()
+                .child(
+                    Button::new(prev_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronLeft)
+                        .accessibility_label("Previous branch")
+                        .disabled(sib_idx == 0)
+                        .on_click(move |_, _, cx| {
+                            view_prev.update(cx, |this, cx| {
+                                this.switch_branch(conv_id, msg_id, -1, cx);
+                            });
+                        }),
+                )
                 .child(
                     div()
-                        .text_xs()
+                        .id(if is_first_branched {
+                            gpui_kit::ElementId::from("branch-counter")
+                        } else {
+                            ("branch-counter", ix).into()
+                        })
+                        .test_support()
+                        .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
+                        .px(px(4.))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.muted_foreground)
-                        .truncate()
-                        .child(role_name),
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{}/{}", sib_idx + 1, sib_total)),
                 )
-                .when_some(provider_tag, |this, tag| this.child(tag))
-                .when_some(stopped_badge, |this, badge| this.child(badge)),
+                .child(
+                    Button::new(next_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronRight)
+                        .accessibility_label("Next branch")
+                        .disabled(sib_idx + 1 >= sib_total)
+                        .on_click(move |_, _, cx| {
+                            view_next.update(cx, |this, cx| {
+                                this.switch_branch(conv_id, msg_id, 1, cx);
+                            });
+                        }),
+                )
+        });
+
+        let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
+
+        if !is_user {
+            let view_copy = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(("msg-copy", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(if copied {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    })
+                    .label(if copied { "Copied" } else { "Copy" })
+                    .tooltip("Copy Markdown")
+                    .on_click(move |_, _, cx| {
+                        view_copy.update(cx, |this, cx| {
+                            if let Some(text) = this
+                                .state
+                                .active_tree
+                                .as_ref()
+                                .and_then(|t| t.get(msg_id))
+                                .map(|m| m.content.clone())
+                            {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                                this.state.copied_message_id = Some(msg_id);
+                                this.state.copied_plain_message_id = None;
+                                cx.notify();
+                            }
+                        });
+                    }),
+            );
+        }
+
+        if is_assistant {
+            let view_copy_plain = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(("msg-copy-plain", ix))
+                    .ghost()
+                    .xsmall()
+                    .label(if copied_plain {
+                        "Copied plain"
+                    } else {
+                        "Copy plain"
+                    })
+                    .tooltip("Copy plain text without Markdown formatting")
+                    .on_click(move |_, _, cx| {
+                        view_copy_plain.update(cx, |this, cx| {
+                            if let Some(plain_text) = this
+                                .state
+                                .active_tree
+                                .as_ref()
+                                .and_then(|t| t.get(msg_id))
+                                .map(|m| strip_markdown_plain(&m.content))
+                            {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    plain_text,
+                                ));
+                                this.state.copied_plain_message_id = Some(msg_id);
+                                this.state.copied_message_id = None;
+                                cx.notify();
+                            }
+                        });
+                    }),
+            );
+
+            let view_regen = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(("msg-regen", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Regenerate response")
+                    .on_click(move |_, _, cx| {
+                        view_regen.update(cx, |this, _cx| {
+                            let use_knowledge = this.state.knowledge_rag_enabled
+                                && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                            this.emit_command(AppCommand::Regenerate {
+                                conversation_id: conv_id,
+                                assistant_message_id: msg_id,
+                                provider_id: this.state.active_provider_id,
+                                provider: this.state.active_provider,
+                                model_id: this.state.active_model_id.clone(),
+                                params: this.state.model_params.clone(),
+                                use_knowledge,
+                            });
+                        });
+                    }),
+            );
+
+            let view_fork = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(("msg-fork", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label("Fork")
+                    .tooltip("Fork new conversation from here")
+                    .on_click(move |_, _, cx| {
+                        view_fork.update(cx, |this, _cx| {
+                            this.emit_command(AppCommand::ForkConversation {
+                                conversation_id: conv_id,
+                                pivot_message_id: msg_id,
+                                new_title: None,
+                            });
+                        });
+                    }),
+            );
+
+            if is_cancelled {
+                let view_continue = view.clone();
+                secondary_left = secondary_left.child(
+                    Button::new(SharedString::from(format!("msg-continue-{ix}")))
+                        .ghost()
+                        .xsmall()
+                        .label("Continue")
+                        .tooltip("Continue generating from where it stopped")
+                        .on_click(move |_, _, cx| {
+                            view_continue.update(cx, |this, _cx| {
+                                let use_knowledge = this.state.knowledge_rag_enabled
+                                    && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                                this.emit_command(AppCommand::SendMessage {
+                                    conversation_id: conv_id,
+                                    parent_id: Some(msg_id),
+                                    content: "Continue".into(),
+                                    attachments: Vec::new(),
+                                    provider_id: this.state.active_provider_id,
+                                    provider: this.state.active_provider,
+                                    model_id: this.state.active_model_id.clone(),
+                                    params: this.state.model_params.clone(),
+                                    use_knowledge,
+                                });
+                            });
+                        }),
+                );
+            }
+        }
+
+        let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
+            let words = word_count(&msg.content);
+            let toks = msg
+                .usage
+                .map(|u| u.output_tokens as usize)
+                .unwrap_or_else(|| estimate_tokens(&msg.content));
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(mono.clone())
+                .font_features(tabular_mono_features())
+                .text_color(p.tertiary)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(format!("{words} words · {toks} tok"))
+        });
+
+        let secondary_strip = h_flex()
+            .id(SharedString::from(format!("msg-actions-hover-{ix}")))
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .flex_wrap()
+            .opacity(if always_show_secondary { 1.0 } else { 0.0 })
+            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+            .child(secondary_left)
+            .when_some(word_tok_badge, |this, badge| this.child(badge));
+
+        // For User turns, keep hover actions compact inline or below the bordered card so the card
+        // itself stays tightly proportioned with symmetric vertical padding.
+        let show_assistant_actions_row = !is_user || sib_total > 1;
+        let actions_row = h_flex()
+            .min_h(px(24.))
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .when_some(branch_switcher, |this, sw| this.child(sw))
+            .child(secondary_strip);
+
+        // Extract only optional sub-blocks that require `&mut App` (focus handles / tool cards).
+        let reasoning_info = msg.reasoning.as_ref().map(|reasoning| {
+            let open = root.state.expanded_reasoning.contains(&msg_id);
+            let tok_hint = msg
+                .usage
+                .map(|u| u.reasoning_tokens)
+                .filter(|&t| t > 0)
+                .map(|t| format!("Thought · {t} tok"))
+                .unwrap_or_else(|| "Thought process".into());
+            let find_matches = if open && find_active {
+                root.state
+                    .in_chat_find_matches_for_message(msg_id, InChatFindField::Reasoning)
+            } else {
+                Vec::new()
+            };
+            ReasoningRowData {
+                tok_hint,
+                open,
+                text: if open {
+                    reasoning.clone()
+                } else {
+                    String::new()
+                },
+                find_matches,
+                active_find_ix,
+            }
+        });
+
+        let citations_info = root
+            .state
+            .message_citations
+            .get(&msg_id)
+            .filter(|c| !c.is_empty())
+            .map(|c| (c.clone(), root.state.expanded_sources.contains(&msg_id)));
+
+        let tool_calls_info = if msg.tool_calls.is_empty() {
+            Vec::new()
+        } else {
+            msg.tool_calls
+                .iter()
+                .map(|tc| {
+                    let is_primary_pending = first_pending_call_id == Some(tc.id);
+                    let output_open = root.state.expanded_tool_outputs.contains(&tc.id);
+                    let allowed = root
+                        .state
+                        .always_allow_tools
+                        .contains(&tc.scoped_tool_key());
+                    (tc.clone(), is_primary_pending, output_open, allowed)
+                })
+                .collect()
+        };
+
+        (
+            conv_id,
+            msg_id,
+            is_user,
+            compact,
+            highlighted,
+            show_assistant_actions_row,
+            header,
+            body_el,
+            error_banner,
+            actions_row,
+            reasoning_info,
+            citations_info,
+            tool_calls_info,
         )
-        .child(telemetry);
+    };
 
     // Optional collapsible reasoning disclosure
-    let reasoning_block = msg.reasoning.as_ref().map(|reasoning| {
+    let reasoning_block = reasoning_info.map(|info| {
         let view_toggle = view.clone();
-        let reasoning_text = reasoning.clone();
-        let tok_hint = msg
-            .usage
-            .map(|u| u.reasoning_tokens)
-            .filter(|&t| t > 0)
-            .map(|t| format!("Thought · {t} tok"))
-            .unwrap_or_else(|| "Thought process".into());
-
         let reasoning_focus = keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx);
         v_flex()
             .w_full()
@@ -610,7 +951,7 @@ fn render_message_row(
                 div()
                     .id(("reasoning-toggle", ix))
                     .test_support()
-                    .aria_label(tok_hint.clone())
+                    .aria_label(info.tok_hint.clone())
                     .track_focus(&reasoning_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -640,23 +981,23 @@ fn render_message_row(
                         });
                     })
                     .child(
-                        Icon::new(if reasoning_open {
+                        Icon::new(if info.open {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
                         })
                         .xsmall(),
                     )
-                    .child(tok_hint),
+                    .child(info.tok_hint),
             )
-            .when(reasoning_open, |this| {
-                let reasoning_body = if reasoning_find_matches.is_empty() {
-                    div().child(reasoning_text).into_any_element()
+            .when(info.open, |this| {
+                let reasoning_body = if info.find_matches.is_empty() {
+                    div().child(info.text).into_any_element()
                 } else {
                     let highlights = build_in_chat_highlight_styles(
-                        &reasoning_find_matches,
-                        active_find_ix,
-                        &reasoning_text,
+                        &info.find_matches,
+                        info.active_find_ix,
+                        &info.text,
                         p,
                     );
                     div()
@@ -666,9 +1007,9 @@ fn render_message_row(
                         .test_support()
                         .aria_label(format!(
                             "{} reasoning matches highlighted",
-                            reasoning_find_matches.len()
+                            info.find_matches.len()
                         ))
-                        .child(StyledText::new(reasoning_text).with_highlights(highlights))
+                        .child(StyledText::new(info.text).with_highlights(highlights))
                         .into_any_element()
                 };
                 this.child(
@@ -684,34 +1025,8 @@ fn render_message_row(
             })
     });
 
-    // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
-    // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
-    let body_el = if content_find_matches.is_empty() {
-        crate::views::rich_blocks::render_rich_message_body(
-            msg_id,
-            ix,
-            &msg.content,
-            is_assistant,
-            is_streaming,
-            p,
-            cx,
-        )
-    } else {
-        render_highlighted_message_body(
-            msg_id,
-            ix,
-            &msg.content,
-            &content_find_matches,
-            active_find_ix,
-            is_assistant,
-            is_streaming,
-            p,
-            cx,
-        )
-    };
-
     // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
-    let sources_block = (!citations.is_empty()).then(|| {
+    let sources_block = citations_info.map(|(citations, sources_open)| {
         let count = citations.len();
         let view_toggle = view.clone();
         let sources_focus = keyed_focus_handle(("focus-sources-toggle", ix), window, cx);
@@ -920,40 +1235,12 @@ fn render_message_row(
         drawer
     });
 
-    // Error banner if message failed
-    let error_banner = match &msg.status {
-        MessageStatus::Error(err) => Some(
-            h_flex()
-                .w_full()
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(p.danger.opacity(0.10))
-                .border_1()
-                .border_color(p.danger.opacity(0.35))
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .small()
-                        .text_color(p.danger),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(p.danger)
-                        .child(err.clone()),
-                ),
-        ),
-        _ => None,
-    };
-
     // Inline MCP Tool Approval Cards
+    let has_tool_calls = !tool_calls_info.is_empty();
     let mut tool_cards = v_flex().w_full().gap(px(10.));
-    for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
-        let is_primary_pending = first_pending_call_id == Some(tc.id);
-        let output_open = expanded_outputs.contains(&tc.id);
-        let allowed = always_allow.contains(&tc.scoped_tool_key());
+    for (tc_idx, (tc, is_primary_pending, output_open, allowed)) in
+        tool_calls_info.iter().enumerate()
+    {
         tool_cards = tool_cards.child(render_tool_call_card(
             view,
             conv_id,
@@ -961,257 +1248,13 @@ fn render_message_row(
             ix,
             tc_idx,
             tc,
-            is_primary_pending,
-            output_open,
-            allowed,
+            *is_primary_pending,
+            *output_open,
+            *allowed,
             window,
             cx,
         ));
     }
-
-    // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
-    // for older messages while remaining immediately visible on the latest or stopped assistant message.
-    let always_show_secondary = is_assistant && (is_last || is_cancelled);
-
-    let branch_switcher = (sib_total > 1).then(|| {
-        let view_prev = view.clone();
-        let view_next = view.clone();
-        let prev_id: gpui_kit::ElementId = if is_first_branched {
-            "branch-prev".into()
-        } else {
-            ("branch-prev", ix).into()
-        };
-        let next_id: gpui_kit::ElementId = if is_first_branched {
-            "branch-next".into()
-        } else {
-            ("branch-next", ix).into()
-        };
-
-        h_flex()
-            .h(px(22.))
-            .px(px(4.))
-            .gap(px(2.))
-            .rounded(px(5.))
-            .bg(p.elevated)
-            .border_1()
-            .border_color(p.border_subtle)
-            .items_center()
-            .flex_shrink_0()
-            .child(
-                Button::new(prev_id)
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ChevronLeft)
-                    .accessibility_label("Previous branch")
-                    .disabled(sib_idx == 0)
-                    .on_click(move |_, _, cx| {
-                        view_prev.update(cx, |this, cx| {
-                            this.switch_branch(conv_id, msg_id, -1, cx);
-                        });
-                    }),
-            )
-            .child(
-                div()
-                    .id(if is_first_branched {
-                        gpui_kit::ElementId::from("branch-counter")
-                    } else {
-                        ("branch-counter", ix).into()
-                    })
-                    .test_support()
-                    .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
-                    .px(px(4.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(mono.clone())
-                    .font_features(tabular_mono_features())
-                    .text_color(p.foreground)
-                    .whitespace_nowrap()
-                    .child(format!("{}/{}", sib_idx + 1, sib_total)),
-            )
-            .child(
-                Button::new(next_id)
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ChevronRight)
-                    .accessibility_label("Next branch")
-                    .disabled(sib_idx + 1 >= sib_total)
-                    .on_click(move |_, _, cx| {
-                        view_next.update(cx, |this, cx| {
-                            this.switch_branch(conv_id, msg_id, 1, cx);
-                        });
-                    }),
-            )
-    });
-
-    let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
-
-    if !is_user {
-        let copy_text = msg.content.clone();
-        let view_copy = view.clone();
-        secondary_left = secondary_left.child(
-            Button::new(("msg-copy", ix))
-                .ghost()
-                .xsmall()
-                .icon(if copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .label(if copied { "Copied" } else { "Copy" })
-                .tooltip("Copy Markdown")
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()));
-                    view_copy.update(cx, |this, cx| {
-                        this.state.copied_message_id = Some(msg_id);
-                        this.state.copied_plain_message_id = None;
-                        cx.notify();
-                    });
-                }),
-        );
-    }
-
-    if is_assistant {
-        let plain_text = strip_markdown_plain(&msg.content);
-        let view_copy_plain = view.clone();
-        secondary_left = secondary_left.child(
-            Button::new(("msg-copy-plain", ix))
-                .ghost()
-                .xsmall()
-                .label(if copied_plain {
-                    "Copied plain"
-                } else {
-                    "Copy plain"
-                })
-                .tooltip("Copy plain text without Markdown formatting")
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(plain_text.clone()));
-                    view_copy_plain.update(cx, |this, cx| {
-                        this.state.copied_plain_message_id = Some(msg_id);
-                        this.state.copied_message_id = None;
-                        cx.notify();
-                    });
-                }),
-        );
-
-        let view_regen = view.clone();
-        secondary_left = secondary_left.child(
-            Button::new(("msg-regen", ix))
-                .ghost()
-                .xsmall()
-                .icon(IconName::RefreshCw)
-                .tooltip("Regenerate response")
-                .on_click(move |_, _, cx| {
-                    view_regen.update(cx, |this, _cx| {
-                        let use_knowledge = this.state.knowledge_rag_enabled
-                            && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                        this.emit_command(AppCommand::Regenerate {
-                            conversation_id: conv_id,
-                            assistant_message_id: msg_id,
-                            provider_id: this.state.active_provider_id,
-                            provider: this.state.active_provider,
-                            model_id: this.state.active_model_id.clone(),
-                            params: this.state.model_params.clone(),
-                            use_knowledge,
-                        });
-                    });
-                }),
-        );
-
-        let view_fork = view.clone();
-        secondary_left = secondary_left.child(
-            Button::new(("msg-fork", ix))
-                .ghost()
-                .xsmall()
-                .icon(IconName::ExternalLink)
-                .label("Fork")
-                .tooltip("Fork new conversation from here")
-                .on_click(move |_, _, cx| {
-                    view_fork.update(cx, |this, _cx| {
-                        this.emit_command(AppCommand::ForkConversation {
-                            conversation_id: conv_id,
-                            pivot_message_id: msg_id,
-                            new_title: None,
-                        });
-                    });
-                }),
-        );
-
-        if is_cancelled {
-            let view_continue = view.clone();
-            secondary_left = secondary_left.child(
-                Button::new(SharedString::from(format!("msg-continue-{ix}")))
-                    .ghost()
-                    .xsmall()
-                    .label("Continue")
-                    .tooltip("Continue generating from where it stopped")
-                    .on_click(move |_, _, cx| {
-                        view_continue.update(cx, |this, _cx| {
-                            let use_knowledge = this.state.knowledge_rag_enabled
-                                && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                            this.emit_command(AppCommand::SendMessage {
-                                conversation_id: conv_id,
-                                parent_id: Some(msg_id),
-                                content: "Continue".into(),
-                                attachments: Vec::new(),
-                                provider_id: this.state.active_provider_id,
-                                provider: this.state.active_provider,
-                                model_id: this.state.active_model_id.clone(),
-                                params: this.state.model_params.clone(),
-                                use_knowledge,
-                            });
-                        });
-                    }),
-            );
-        }
-    }
-
-    let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-        let words = word_count(&msg.content);
-        let toks = msg
-            .usage
-            .map(|u| u.output_tokens as usize)
-            .unwrap_or_else(|| estimate_tokens(&msg.content));
-        div()
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(4.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border_subtle)
-            .text_size(px(11.))
-            .font_weight(FontWeight::MEDIUM)
-            .font_family(mono)
-            .font_features(tabular_mono_features())
-            .text_color(p.tertiary)
-            .whitespace_nowrap()
-            .flex_shrink_0()
-            .child(format!("{words} words · {toks} tok"))
-    });
-
-    let secondary_strip = h_flex()
-        .id(SharedString::from(format!("msg-actions-hover-{ix}")))
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .flex_wrap()
-        .opacity(if always_show_secondary { 1.0 } else { 0.0 })
-        .group_hover(row_group.clone(), |s| s.opacity(1.0))
-        .child(secondary_left)
-        .when_some(word_tok_badge, |this, badge| this.child(badge));
-
-    // For User turns, keep hover actions compact inline or below the bordered card so the card
-    // itself stays tightly proportioned with symmetric vertical padding.
-    let show_assistant_actions_row = !is_user || sib_total > 1;
-    let actions_row = h_flex()
-        .min_h(px(24.))
-        .w_full()
-        .items_center()
-        .gap(px(6.))
-        .flex_wrap()
-        .when_some(branch_switcher, |this, sw| this.child(sw))
-        .child(secondary_strip);
 
     let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {
@@ -1231,7 +1274,7 @@ fn render_message_row(
             .gap(row_gap)
             .child(header)
             .when_some(reasoning_block, |this, block| this.child(block))
-            .when(!msg.tool_calls.is_empty(), |this| this.child(tool_cards))
+            .when(has_tool_calls, |this| this.child(tool_cards))
             .child(body_el)
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
