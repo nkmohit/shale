@@ -198,6 +198,34 @@ const V3_MCP_TOOL_TIMEOUT: &str = r#"
 ALTER TABLE mcp_servers ADD COLUMN tool_timeout_secs INTEGER;
 "#;
 
+/// Schema version 4: deduplicate any pre-existing `knowledge_folders` rows
+/// sharing the same canonical `root_path` and enforce uniqueness going forward.
+const V4_KNOWLEDGE_FOLDERS_UNIQUE_ROOT_PATH: &str = r#"
+DELETE FROM knowledge_chunks
+WHERE folder_id IN (
+    SELECT kf.id FROM knowledge_folders kf
+    WHERE kf.rowid NOT IN (
+        SELECT MIN(rowid) FROM knowledge_folders GROUP BY root_path
+    )
+);
+
+DELETE FROM knowledge_documents
+WHERE folder_id IN (
+    SELECT kf.id FROM knowledge_folders kf
+    WHERE kf.rowid NOT IN (
+        SELECT MIN(rowid) FROM knowledge_folders GROUP BY root_path
+    )
+);
+
+DELETE FROM knowledge_folders
+WHERE rowid NOT IN (
+    SELECT MIN(rowid) FROM knowledge_folders GROUP BY root_path
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_folders_root_path
+    ON knowledge_folders(root_path);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -214,6 +242,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "mcp_tool_timeout",
         sql: V3_MCP_TOOL_TIMEOUT,
+    },
+    Migration {
+        version: 4,
+        name: "knowledge_folders_unique_root_path",
+        sql: V4_KNOWLEDGE_FOLDERS_UNIQUE_ROOT_PATH,
     },
 ];
 

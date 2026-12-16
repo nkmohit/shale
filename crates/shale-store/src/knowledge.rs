@@ -177,7 +177,9 @@ impl Store {
     /// Registers a local directory as a knowledge folder.
     ///
     /// The path must exist and refer to a directory. It is canonicalized before
-    /// being stored so incremental re-indexing has a stable root.
+    /// being stored so incremental re-indexing has a stable root. Registering a
+    /// directory whose canonical path is already present returns the existing
+    /// folder idempotently.
     pub fn add_knowledge_folder(
         &self,
         name: &str,
@@ -203,27 +205,38 @@ impl Store {
             trimmed_name.to_owned()
         };
 
-        let folder = KnowledgeFolder {
-            id: Uuid::now_v7().to_string(),
-            name: final_name,
-            root_path: root_str,
-            enabled: true,
-            doc_count: 0,
-            chunk_count: 0,
-            last_indexed_at: None,
-        };
+        self.with_tx(|tx| {
+            let existing = tx
+                .query_row(
+                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                     FROM knowledge_folders
+                     WHERE root_path = ?1",
+                    params![root_str],
+                    read_folder_row,
+                )
+                .optional()?;
+            if let Some(row) = existing {
+                return row.into_folder();
+            }
 
-        self.with_conn(|conn| {
-            conn.execute(
+            let folder = KnowledgeFolder {
+                id: Uuid::now_v7().to_string(),
+                name: final_name,
+                root_path: root_str,
+                enabled: true,
+                doc_count: 0,
+                chunk_count: 0,
+                last_indexed_at: None,
+            };
+
+            tx.execute(
                 "INSERT INTO knowledge_folders
                     (id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at)
                  VALUES (?1, ?2, ?3, ?4, 0, 0, NULL)",
                 params![folder.id, folder.name, folder.root_path, 1_i64],
             )?;
-            Ok(())
-        })?;
-
-        Ok(folder)
+            Ok(folder)
+        })
     }
 
     /// Lists all registered knowledge folders ordered by name then id.
@@ -303,6 +316,14 @@ impl Store {
     /// from disk are pruned from SQLite and FTS5.
     pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
         let started = Instant::now();
+        let started_unix = Utc::now().timestamp();
+        let persistable_modified_unix = |raw_modified_unix: i64| -> i64 {
+            if raw_modified_unix >= started_unix {
+                0
+            } else {
+                raw_modified_unix
+            }
+        };
 
         let (root_path, existing_docs) = self.with_conn(|conn| {
             let root: String = conn
@@ -315,7 +336,7 @@ impl Store {
                 .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
 
             let mut stmt = conn.prepare(
-                "SELECT id, relative_path, content_hash
+                "SELECT id, relative_path, content_hash, byte_size, modified_unix
                  FROM knowledge_documents
                  WHERE folder_id = ?1",
             )?;
@@ -325,17 +346,21 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut map = HashMap::with_capacity(rows.len());
-            for (doc_id, rel_path, content_hash) in rows {
+            for (doc_id, rel_path, content_hash, byte_size, modified_unix) in rows {
                 map.insert(
                     rel_path,
                     ExistingDoc {
                         id: doc_id,
                         content_hash,
+                        byte_size,
+                        modified_unix,
                     },
                 );
             }
@@ -363,10 +388,12 @@ impl Store {
             )));
         }
 
-        // Walk disk, read, hash, redact, chunk, and embed outside the write lock.
+        // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
+        // and embed outside the write lock.
         let discovered = walk_indexable_files(&canonical_root)?;
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
+        let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
 
         for file in discovered {
@@ -375,12 +402,53 @@ impl Store {
                 continue;
             };
 
+            // Fast-path unchanged files using stored (byte_size, modified_unix).
+            // Files written during the same second as the run that indexed them are
+            // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
+            // guarantees the previous run observed a strictly older mtime.
+            if let Some(prev) = existing_docs.get(&rel_path)
+                && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
+                    &canonical_root,
+                    &file.path,
+                    MAX_INDEXABLE_FILE_BYTES,
+                )
+                && prev.byte_size == byte_size
+                && prev.modified_unix == modified_unix
+                && modified_unix > 0
+                && modified_unix < started_unix
+            {
+                seen_paths.insert(rel_path);
+                files_skipped += 1;
+                continue;
+            }
+
             let Some((bytes, meta)) =
                 read_file_safely_within_root(&canonical_root, &file.path, MAX_INDEXABLE_FILE_BYTES)
             else {
                 files_skipped += 1;
                 continue;
             };
+
+            // Compute content hash before UTF-8/PDF parsing so unchanged files
+            // inside the same-second window or with touched mtime skip parsing.
+            let content_hash = content_hash_hex(&bytes);
+            if let Some(prev) = existing_docs.get(&rel_path)
+                && prev.content_hash == content_hash
+            {
+                let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
+                if prev.byte_size != byte_size || prev.modified_unix != modified_unix {
+                    pending_stat_updates.push((
+                        rel_path.clone(),
+                        content_hash,
+                        byte_size,
+                        modified_unix,
+                    ));
+                }
+                seen_paths.insert(rel_path);
+                files_skipped += 1;
+                continue;
+            }
 
             let content_opt = if file.is_pdf {
                 extract_pdf_text(&bytes)
@@ -392,15 +460,7 @@ impl Store {
                 continue;
             };
 
-            let content_hash = content_hash_hex(&bytes);
             seen_paths.insert(rel_path.clone());
-
-            if let Some(prev) = existing_docs.get(&rel_path)
-                && prev.content_hash == content_hash
-            {
-                files_skipped += 1;
-                continue;
-            }
 
             // Redact high-confidence secrets before chunking, embedding, or persisting to SQLite.
             let redacted_text = redact_secrets(&text);
@@ -424,21 +484,14 @@ impl Store {
                 });
             }
 
-            let modified_unix = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .and_then(|d| i64::try_from(d.as_secs()).ok())
-                .unwrap_or(0);
+            let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
 
             let doc_id = existing_docs
                 .get(&rel_path)
                 .map_or_else(|| Uuid::now_v7().to_string(), |prev| prev.id.clone());
-            let is_update = existing_docs.contains_key(&rel_path);
 
             pending_writes.push(PendingDoc {
                 id: doc_id,
-                is_update,
                 relative_path: rel_path,
                 content_hash,
                 byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
@@ -459,6 +512,16 @@ impl Store {
         let mut chunks_written: usize = 0;
 
         self.with_tx(|tx| {
+            // 0. Verify the folder still exists (guards concurrent remove_knowledge_folder).
+            let folder_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM knowledge_folders WHERE id = ?1)",
+                params![folder_id],
+                |r| r.get(0),
+            )?;
+            if !folder_exists {
+                return Err(StoreError::not_found("knowledge folder", folder_id));
+            }
+
             // 1. Prune removed documents and their chunks.
             if !removed_doc_ids.is_empty() {
                 let mut del_chunks =
@@ -471,8 +534,12 @@ impl Store {
                 }
             }
 
-            // 2. Upsert new and modified documents and replace their chunks.
+            // 2. Idempotently upsert new and modified documents and replace their chunks.
             if !pending_writes.is_empty() {
+                let mut find_doc = tx.prepare_cached(
+                    "SELECT id FROM knowledge_documents
+                     WHERE folder_id = ?1 AND relative_path = ?2",
+                )?;
                 let mut del_chunks =
                     tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
                 let mut insert_doc = tx.prepare_cached(
@@ -492,15 +559,20 @@ impl Store {
                 )?;
 
                 for doc in &pending_writes {
-                    if doc.is_update {
-                        del_chunks.execute(params![doc.id])?;
+                    let existing_id: Option<String> = find_doc
+                        .query_row(params![folder_id, doc.relative_path], |r| r.get(0))
+                        .optional()?;
+
+                    let target_doc_id = if let Some(live_id) = existing_id {
+                        del_chunks.execute(params![live_id])?;
                         update_doc.execute(params![
                             doc.content_hash,
                             doc.byte_size,
                             doc.modified_unix,
                             doc.line_count,
-                            doc.id,
+                            live_id,
                         ])?;
+                        live_id
                     } else {
                         insert_doc.execute(params![
                             doc.id,
@@ -511,13 +583,14 @@ impl Store {
                             doc.modified_unix,
                             doc.line_count,
                         ])?;
-                    }
+                        doc.id.clone()
+                    };
 
                     for chunk in &doc.chunks {
                         insert_chunk.execute(params![
                             chunk.id,
                             folder_id,
-                            doc.id,
+                            target_doc_id,
                             doc.relative_path,
                             i64::try_from(chunk.start_line).unwrap_or(i64::MAX),
                             i64::try_from(chunk.end_line).unwrap_or(i64::MAX),
@@ -526,6 +599,25 @@ impl Store {
                         ])?;
                         chunks_written += 1;
                     }
+                }
+            }
+
+            // 2b. Refresh (byte_size, modified_unix) for unchanged files whose content hash matched
+            //     so previously racily-clean or touched files can take the fast path on later runs.
+            if !pending_stat_updates.is_empty() {
+                let mut refresh_stat = tx.prepare_cached(
+                    "UPDATE knowledge_documents
+                     SET byte_size = ?1, modified_unix = ?2
+                     WHERE folder_id = ?3 AND relative_path = ?4 AND content_hash = ?5",
+                )?;
+                for (rel_path, content_hash, byte_size, modified_unix) in &pending_stat_updates {
+                    refresh_stat.execute(params![
+                        byte_size,
+                        modified_unix,
+                        folder_id,
+                        rel_path,
+                        content_hash,
+                    ])?;
                 }
             }
 
@@ -658,6 +750,37 @@ impl Store {
                             fts_rank: None,
                             cosine_sim: cos,
                         });
+                }
+            }
+
+            // Stage 1c: CJK substring lexical fallback (FTS5 `porter unicode61`
+            // treats unspaced CJK sentences as a single token, missing 2-char words).
+            if fts_order.len() < fts_limit {
+                let cjk_terms = extract_cjk_query_terms(query);
+                if !cjk_terms.is_empty() {
+                    let hits = run_cjk_substring_candidates(
+                        conn,
+                        &cjk_terms,
+                        filtered_folders.as_deref(),
+                        fts_limit,
+                    )?;
+                    for hit in hits {
+                        if seen_fts.insert(hit.rowid) {
+                            fts_order.push(hit.rowid);
+                        }
+                        let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                        candidates
+                            .entry(hit.rowid)
+                            .or_insert_with(|| CandidateChunk {
+                                folder_id: hit.folder_id,
+                                relative_path: hit.relative_path,
+                                start_line: hit.start_line,
+                                end_line: hit.end_line,
+                                content: hit.content,
+                                fts_rank: None,
+                                cosine_sim: cos,
+                            });
+                    }
                 }
             }
 
@@ -934,26 +1057,74 @@ pub fn chunk_document(content: &str) -> Vec<LineChunk> {
         let end = choose_chunk_end(&lines, start);
         let raw = lines[start..end].join("\n");
         if !raw.trim().is_empty() {
-            let clamped = if raw.chars().count() > MAX_CHUNK_CHARS {
-                truncate_chars(&raw, MAX_CHUNK_CHARS).to_owned()
+            if raw.chars().count() > MAX_CHUNK_CHARS {
+                for segment in split_long_chunk(&raw, MAX_CHUNK_CHARS) {
+                    chunks.push(LineChunk {
+                        start_line: start + 1,
+                        end_line: end,
+                        content: segment,
+                    });
+                }
             } else {
-                raw
-            };
-            chunks.push(LineChunk {
-                start_line: start + 1,
-                end_line: end,
-                content: clamped,
-            });
+                chunks.push(LineChunk {
+                    start_line: start + 1,
+                    end_line: end,
+                    content: raw,
+                });
+            }
         }
 
         if end >= lines.len() {
             break;
         }
-        let next_start = end.saturating_sub(CHUNK_OVERLAP_LINES);
+        let chunk_lines = end.saturating_sub(start);
+        let overlap = (chunk_lines / 2).min(CHUNK_OVERLAP_LINES);
+        let next_start = end.saturating_sub(overlap);
         start = next_start.max(start + 1);
     }
 
     chunks
+}
+
+/// Splits an oversized single-line or multi-line string into consecutive
+/// UTF-8-safe segments of at most `max_chars` Unicode scalar values without
+/// silently dropping trailing text.
+fn split_long_chunk(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let hard_split = rest
+            .char_indices()
+            .nth(max_chars)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let split_byte = if hard_split < rest.len() {
+            // Prefer splitting right after a nearby whitespace boundary so prose
+            // words are not sliced in half, while falling back to the exact
+            // character boundary on minified/unspaced text.
+            let candidate_slice = &rest[..hard_split];
+            let min_lookback_byte = hard_split.saturating_sub(256);
+            candidate_slice
+                .char_indices()
+                .rev()
+                .take_while(|&(idx, _)| idx >= min_lookback_byte)
+                .find(|&(_, ch)| ch.is_whitespace())
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .filter(|&end_idx| end_idx > 0 && end_idx <= hard_split)
+                .unwrap_or(hard_split)
+        } else {
+            hard_split
+        };
+
+        let segment = &rest[..split_byte];
+        if !segment.trim().is_empty() {
+            segments.push(segment.to_owned());
+        }
+        rest = &rest[split_byte..];
+    }
+    segments
 }
 
 fn choose_chunk_end(lines: &[&str], start: usize) -> usize {
@@ -1082,6 +1253,43 @@ fn accumulate_features(buckets: &mut [f32; EMBEDDING_DIM], text: &str, weight_sc
     let mut prev_content_tok: Option<&str> = None;
 
     for tok in &tokens {
+        let chars: Vec<char> = tok.chars().collect();
+        if chars.iter().any(|&c| is_cjk(c)) {
+            // CJK text is typically unspaced; emit character bigrams as primary
+            // lexical features so 2-character CJK queries match strongly inside
+            // longer sentences, alongside unigrams and trigrams.
+            let mut ngram_buf = [0u8; 16];
+            if chars.len() == 1 {
+                let len = chars[0].encode_utf8(&mut ngram_buf).len();
+                hash_add(buckets, b"u:", &ngram_buf[..len], 1.5 * weight_scale);
+            } else {
+                for &ch in &chars {
+                    let len = ch.encode_utf8(&mut ngram_buf).len();
+                    hash_add(buckets, b"u:", &ngram_buf[..len], 0.45 * weight_scale);
+                }
+                for win in chars.windows(2) {
+                    let mut len = 0usize;
+                    for &ch in win {
+                        let encoded = ch.encode_utf8(&mut ngram_buf[len..]);
+                        len += encoded.len();
+                    }
+                    hash_add(buckets, b"g:", &ngram_buf[..len], 1.8 * weight_scale);
+                }
+                if chars.len() >= 3 {
+                    for win in chars.windows(3) {
+                        let mut len = 0usize;
+                        for &ch in win {
+                            let encoded = ch.encode_utf8(&mut ngram_buf[len..]);
+                            len += encoded.len();
+                        }
+                        hash_add(buckets, b"t:", &ngram_buf[..len], 0.75 * weight_scale);
+                    }
+                }
+            }
+            prev_content_tok = Some(tok.as_str());
+            continue;
+        }
+
         let is_stop = is_stop_word(tok);
         let word_weight = if is_stop { 0.15 } else { 2.0 } * weight_scale;
         hash_add(buckets, b"w:", tok.as_bytes(), word_weight);
@@ -1100,7 +1308,6 @@ fn accumulate_features(buckets: &mut [f32; EMBEDDING_DIM], text: &str, weight_sc
 
             // Character trigrams capture morphological variants, partial
             // identifiers, and minor typos.
-            let chars: Vec<char> = tok.chars().collect();
             if chars.len() >= 3 {
                 let mut padded = Vec::with_capacity(chars.len() + 2);
                 padded.push('^');
@@ -1235,7 +1442,7 @@ fn content_hash_hex(bytes: &[u8]) -> String {
 }
 
 /// Tokenizes prose and source code identifiers, emitting lowercased words as
-/// well as split `camelCase` and `snake_case` sub-tokens.
+/// well as split `camelCase`, `snake_case`, and CJK script-run sub-tokens.
 fn tokenize_with_identifiers(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
@@ -1252,16 +1459,19 @@ fn tokenize_with_identifiers(text: &str) -> Vec<String> {
         }
 
         if sub_tokens.len() > 1 {
-            if whole_lower.chars().count() >= 2 && whole_lower.chars().any(char::is_alphanumeric) {
+            if !whole_lower.chars().any(is_cjk)
+                && whole_lower.chars().count() >= 2
+                && whole_lower.chars().any(char::is_alphanumeric)
+            {
                 out.push(whole_lower);
             }
             for sub in sub_tokens {
-                if sub.chars().count() >= 2 {
+                if sub.chars().count() >= 2 || sub.chars().any(is_cjk) {
                     out.push(sub);
                 }
             }
         } else if let Some(single) = sub_tokens.into_iter().next()
-            && single.chars().count() >= 2
+            && (single.chars().count() >= 2 || single.chars().any(is_cjk))
         {
             out.push(single);
         }
@@ -1279,7 +1489,8 @@ fn split_camel_case(ident: &str, out: &mut Vec<String>) {
         let prev = chars[i - 1];
         let curr = chars[i];
         let next = chars.get(i + 1).copied();
-        let boundary = (prev.is_lowercase() && curr.is_uppercase())
+        let boundary = (is_cjk(prev) != is_cjk(curr))
+            || (prev.is_lowercase() && curr.is_uppercase())
             || (prev.is_alphabetic() && curr.is_numeric())
             || (prev.is_numeric() && curr.is_alphabetic())
             || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
@@ -1301,6 +1512,21 @@ fn split_camel_case(ident: &str, out: &mut Vec<String>) {
     if !tail.is_empty() {
         out.push(tail);
     }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0xAC00..=0xD7AF
+            | 0x1100..=0x11FF
+            | 0x20000..=0x2A6DF
+    )
 }
 
 fn is_stop_word(word: &str) -> bool {
@@ -1409,6 +1635,115 @@ fn run_fts_candidates(
 
     let limit_param = bind_values.len() + 1;
     sql.push_str(" ORDER BY knowledge_chunks_fts.rank ASC LIMIT ?");
+    sql.push_str(&limit_param.to_string());
+    bind_values.push(SqlValue::Integer(limit_sql));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Vec<u8>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(rowid, folder_id, relative_path, start_line, end_line, content, vector_blob)| {
+                FtsHitRow {
+                    rowid,
+                    folder_id,
+                    relative_path,
+                    start_line: usize::try_from(start_line).unwrap_or(1),
+                    end_line: usize::try_from(end_line).unwrap_or(1),
+                    content,
+                    vector_blob,
+                }
+            },
+        )
+        .collect())
+}
+
+fn extract_cjk_query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split(|c: char| !is_cjk(c)) {
+        if raw.is_empty() {
+            continue;
+        }
+        if seen.insert(raw.to_owned()) {
+            terms.push(raw.to_owned());
+            if terms.len() >= MAX_OR_TERMS {
+                break;
+            }
+        }
+    }
+    terms
+}
+
+fn run_cjk_substring_candidates(
+    conn: &rusqlite::Connection,
+    cjk_terms: &[String],
+    folder_ids: Option<&[String]>,
+    limit: usize,
+) -> StoreResult<Vec<FtsHitRow>> {
+    if cjk_terms.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut bind_values: Vec<SqlValue> = Vec::with_capacity(cjk_terms.len() + 4);
+    for term in cjk_terms {
+        bind_values.push(SqlValue::Text(term.clone()));
+    }
+
+    let mut score_expr = String::new();
+    let mut where_expr = String::new();
+    for idx in 0..cjk_terms.len() {
+        let p = idx + 1;
+        if idx > 0 {
+            score_expr.push_str(" + ");
+            where_expr.push_str(" OR ");
+        }
+        score_expr.push_str(&format!(
+            "(CASE WHEN instr(kc.content, ?{p}) > 0 OR instr(kc.relative_path, ?{p}) > 0 THEN 1 ELSE 0 END)"
+        ));
+        where_expr.push_str(&format!(
+            "instr(kc.content, ?{p}) > 0 OR instr(kc.relative_path, ?{p}) > 0"
+        ));
+    }
+
+    let mut sql = format!(
+        "SELECT kc.seq, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
+                kc.content, kc.vector_blob, ({score_expr}) AS match_hits
+         FROM knowledge_chunks kc
+         JOIN knowledge_folders kf ON kf.id = kc.folder_id
+         WHERE kf.enabled = 1
+           AND ({where_expr})"
+    );
+
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND kc.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = bind_values.len() + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+
+    let limit_param = bind_values.len() + 1;
+    sql.push_str(" ORDER BY match_hits DESC, kc.seq ASC LIMIT ?");
     sql.push_str(&limit_param.to_string());
     bind_values.push(SqlValue::Integer(limit_sql));
 
@@ -1607,11 +1942,12 @@ struct DiscoveredFile {
 struct ExistingDoc {
     id: String,
     content_hash: String,
+    byte_size: i64,
+    modified_unix: i64,
 }
 
 struct PendingDoc {
     id: String,
-    is_update: bool,
     relative_path: String,
     content_hash: String,
     byte_size: i64,
@@ -1820,6 +2156,44 @@ fn has_symlink_ancestor(canonical_root: &Path, path: &Path) -> bool {
         }
     }
     false
+}
+
+fn metadata_modified_unix(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Safely inspects a regular file's `(byte_size, modified_unix)` guaranteed to
+/// reside inside `canonical_root` without following symlinks or reading bytes.
+fn stat_file_safely_within_root(
+    canonical_root: &Path,
+    file_path: &Path,
+    max_bytes: u64,
+) -> Option<(i64, i64)> {
+    if has_symlink_ancestor(canonical_root, file_path) {
+        return None;
+    }
+
+    let lstat_meta = fs::symlink_metadata(file_path).ok()?;
+    if lstat_meta.file_type().is_symlink() || !lstat_meta.is_file() {
+        return None;
+    }
+    let declared_size = lstat_meta.len();
+    if declared_size == 0 || declared_size > max_bytes {
+        return None;
+    }
+
+    let canonical_file = fs::canonicalize(file_path).ok()?;
+    if !canonical_file.starts_with(canonical_root) || canonical_file != file_path {
+        return None;
+    }
+
+    let byte_size = i64::try_from(declared_size).ok()?;
+    let modified_unix = metadata_modified_unix(&lstat_meta);
+    Some((byte_size, modified_unix))
 }
 
 /// Safely reads a regular file guaranteed to reside inside `canonical_root`
