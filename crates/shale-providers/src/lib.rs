@@ -51,7 +51,9 @@ pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
-pub use http::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip};
+pub use http::{
+    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
+};
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
@@ -95,5 +97,33 @@ pub fn build_provider(
         | ProviderKind::LmStudio => Ok(Arc::new(OpenAiProvider::new(config, api_key)?)),
         ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new(config, api_key)?)),
         ProviderKind::Google => Ok(Arc::new(GeminiProvider::new(config, api_key)?)),
+    }
+}
+
+/// Builds a concrete [`LlmProvider`] for any [`ProviderKind`], reusing hardened
+/// HTTP clients from `pool` keyed by `(bypass_proxy, DnsPolicy, proxy_env_fingerprint)`.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if the configured `base_url` is
+/// malformed or violates transport security rules.
+pub fn build_provider_with_pool(
+    config: &ProviderConfig,
+    api_key: Option<SecretKey>,
+    pool: &HttpClientPool,
+) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    match config.kind {
+        ProviderKind::OpenAi
+        | ProviderKind::OpenRouter
+        | ProviderKind::OpenAiCompatible
+        | ProviderKind::Ollama
+        | ProviderKind::LmStudio => Ok(Arc::new(OpenAiProvider::new_with_pool(
+            config, api_key, pool,
+        )?)),
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::new_with_pool(
+            config, api_key, pool,
+        )?)),
+        ProviderKind::Google => Ok(Arc::new(GeminiProvider::new_with_pool(
+            config, api_key, pool,
+        )?)),
     }
 }

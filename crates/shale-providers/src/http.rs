@@ -54,7 +54,7 @@ pub(crate) enum HostClass {
 }
 
 /// Connect-time IP validation policy enforced by [`ValidatingDnsResolver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DnsPolicy {
     /// Allow only globally routable public IPs: blocks metadata/special-use
     /// ranges ([`is_blocked_ip`]), RFC 1918 / ULA private IPs ([`is_private_ip`]),
@@ -620,6 +620,117 @@ pub(crate) fn build_provider_clients(
         resolver,
     )?;
     Ok((stream, meta))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ClientPoolKey {
+    bypass_proxy: bool,
+    policy: DnsPolicy,
+    proxy_env_fingerprint: [u8; 32],
+}
+
+/// Computes a SHA-256 fingerprint of the process proxy environment variables
+/// inspected by `reqwest` so proxy URLs/credentials are never retained in pool
+/// keys while any proxy env change still produces a fresh client.
+fn proxy_env_fingerprint() -> [u8; 32] {
+    const VARS: &[&str] = &[
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ];
+    let mut buf = Vec::new();
+    for name in VARS {
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(b'=');
+        match std::env::var(name) {
+            Ok(val) => {
+                buf.push(1);
+                buf.extend_from_slice(val.as_bytes());
+            }
+            Err(_) => {
+                buf.push(0);
+            }
+        }
+        buf.push(0);
+    }
+    crate::updater::sha256(&buf)
+}
+
+/// Scoped pool of hardened `(stream, meta)` HTTP client pairs keyed by
+/// `(bypass_proxy, DnsPolicy, proxy_env_fingerprint)`.
+///
+/// Reusing an `HttpClientPool` across provider constructions avoids rebuilding
+/// TLS root stores and TCP/HTTP2 connection pools while strictly segregating
+/// clients by [`DnsPolicy`] and proxy mode so connect-time DNS pinning
+/// ([`ValidatingDnsResolver`]) and SSRF invariants are preserved.
+#[derive(Debug, Default)]
+pub struct HttpClientPool {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<ClientPoolKey, (HardenedClient, HardenedClient)>,
+    >,
+}
+
+impl HttpClientPool {
+    /// Creates an empty scoped HTTP client pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of cached `(stream, meta)` client pairs in this pool.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` if no clients have been cached in this pool yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a cloned `(stream, meta)` [`HardenedClient`] pair matching
+    /// `(bypass_proxy, policy)`, building and caching it on first use.
+    pub(crate) fn get_or_build(
+        &self,
+        bypass_proxy: bool,
+        policy: DnsPolicy,
+    ) -> Result<(HardenedClient, HardenedClient), ProviderError> {
+        let key = ClientPoolKey {
+            bypass_proxy,
+            policy,
+            proxy_env_fingerprint: if bypass_proxy {
+                [0u8; 32]
+            } else {
+                proxy_env_fingerprint()
+            },
+        };
+        {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((stream, meta)) = guard.get(&key) {
+                return Ok((stream.clone(), meta.clone()));
+            }
+        }
+        let built = build_provider_clients(bypass_proxy, None, policy, None)?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(key).or_insert(built);
+        Ok((entry.0.clone(), entry.1.clone()))
+    }
 }
 
 /// Builds a hardened client with an explicit [`ProxyMode`].
@@ -1876,5 +1987,153 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn http_client_pool_reuses_same_policy_and_segregates_dns_policies() {
+        use shale_core::provider::ProviderConfig;
+
+        let pool = HttpClientPool::new();
+        assert!(pool.is_empty());
+
+        let openai = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        let anthropic = ProviderConfig::for_kind(ProviderKind::Anthropic);
+        let google = ProviderConfig::for_kind(ProviderKind::Google);
+
+        let _p1 = crate::build_provider_with_pool(&openai, Some(SecretKey::new("sk-1")), &pool)
+            .expect("openai");
+        assert_eq!(pool.len(), 1);
+
+        let _p2 = crate::build_provider_with_pool(&anthropic, Some(SecretKey::new("sk-2")), &pool)
+            .expect("anthropic");
+        let _p3 = crate::build_provider_with_pool(&google, Some(SecretKey::new("sk-3")), &pool)
+            .expect("google");
+        assert_eq!(
+            pool.len(),
+            1,
+            "public cloud providers must share one pooled (stream, meta) client pair"
+        );
+
+        let mut ollama_loopback = ProviderConfig::for_kind(ProviderKind::Ollama);
+        ollama_loopback.base_url = "http://127.0.0.1:11434".to_owned();
+        let _p4 = crate::build_provider_with_pool(&ollama_loopback, None, &pool)
+            .expect("ollama loopback");
+        assert_eq!(
+            pool.len(),
+            2,
+            "loopback policy must be segregated from public policy"
+        );
+
+        let mut ollama_lan = ProviderConfig::for_kind(ProviderKind::Ollama);
+        ollama_lan.base_url = "http://192.168.1.50:11434".to_owned();
+        let _p5 = crate::build_provider_with_pool(&ollama_lan, None, &pool).expect("ollama lan");
+        assert_eq!(
+            pool.len(),
+            3,
+            "local-network policy must be segregated from loopback and public policies"
+        );
+
+        let mut custom_lan_https = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        custom_lan_https.base_url = "https://192.168.1.50/v1".to_owned();
+        let _p6 = crate::build_provider_with_pool(
+            &custom_lan_https,
+            Some(SecretKey::new("sk-lan")),
+            &pool,
+        )
+        .expect("custom lan https");
+        assert_eq!(
+            pool.len(),
+            4,
+            "PrivateOrPublic policy must be segregated from all other policies"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_pool_reuses_tcp_keepalive_connection_across_rebuilt_providers() {
+        use std::sync::atomic::AtomicUsize;
+
+        use shale_core::provider::ProviderConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let auth_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let accepts_srv = Arc::clone(&accepts);
+        let requests_srv = Arc::clone(&requests);
+        let auth_srv = Arc::clone(&auth_headers);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let requests_conn = Arc::clone(&requests_srv);
+                let auth_conn = Arc::clone(&auth_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        for line in req_text.lines() {
+                            if let Some(val) = line
+                                .strip_prefix("authorization: ")
+                                .or_else(|| line.strip_prefix("Authorization: "))
+                            {
+                                auth_conn.lock().expect("lock").push(val.trim().to_owned());
+                            }
+                        }
+                        requests_conn.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"data":[{"id":"gpt-4o"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = HttpClientPool::new();
+        let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        cfg.base_url = format!("http://{addr}/v1");
+
+        let p1 = crate::build_provider_with_pool(&cfg, Some(SecretKey::new("sk-first")), &pool)
+            .expect("provider 1");
+        let p2 = crate::build_provider_with_pool(&cfg, Some(SecretKey::new("sk-second")), &pool)
+            .expect("provider 2");
+        assert_eq!(pool.len(), 1);
+
+        let m1 = p1.list_models().await.expect("list_models 1");
+        let m2 = p2.list_models().await.expect("list_models 2");
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m2.len(), 1);
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "rebuilt providers sharing HttpClientPool must reuse the keep-alive TCP connection"
+        );
+        let seen = auth_headers.lock().expect("lock").clone();
+        assert_eq!(seen, vec!["Bearer sk-first", "Bearer sk-second"]);
+
+        server.abort();
     }
 }

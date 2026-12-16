@@ -26,8 +26,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, ReqCtx, SseDecoder, build_provider_clients,
-    byte_stream, drive_sse, get_json, join_url, send_request, sensitive_header, validate_base_url,
+    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
+    sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -67,7 +68,20 @@ impl AnthropicProvider {
     /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
     /// `config.kind` is not [`ProviderKind::Anthropic`].
     pub fn new(config: &ProviderConfig, api_key: Option<SecretKey>) -> Result<Self, ProviderError> {
-        Self::build(config, api_key, None)
+        Self::build(config, api_key, None, None)
+    }
+
+    /// Constructs a validated Anthropic client reusing hardened HTTP clients from `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] if `config.base_url` is invalid or
+    /// `config.kind` is not [`ProviderKind::Anthropic`].
+    pub fn new_with_pool(
+        config: &ProviderConfig,
+        api_key: Option<SecretKey>,
+        pool: &HttpClientPool,
+    ) -> Result<Self, ProviderError> {
+        Self::build(config, api_key, None, Some(pool))
     }
 
     /// Constructs a validated Anthropic client backed by a custom inner DNS
@@ -84,13 +98,14 @@ impl AnthropicProvider {
         api_key: Option<SecretKey>,
         resolver: Arc<dyn Resolve>,
     ) -> Result<Self, ProviderError> {
-        Self::build(config, api_key, Some(resolver))
+        Self::build(config, api_key, Some(resolver), None)
     }
 
     fn build(
         config: &ProviderConfig,
         api_key: Option<SecretKey>,
         resolver: Option<Arc<dyn Resolve>>,
+        pool: Option<&HttpClientPool>,
     ) -> Result<Self, ProviderError> {
         if config.kind != ProviderKind::Anthropic {
             return Err(ProviderError::InvalidConfig(format!(
@@ -102,8 +117,10 @@ impl AnthropicProvider {
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
-        let (stream_client, meta_client) =
-            build_provider_clients(bypass_proxy, None, dns_policy, resolver)?;
+        let (stream_client, meta_client) = match (pool, resolver) {
+            (Some(pool), None) => pool.get_or_build(bypass_proxy, dns_policy)?,
+            (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
+        };
         Ok(Self {
             base_url,
             api_key,
