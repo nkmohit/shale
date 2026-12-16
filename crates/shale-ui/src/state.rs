@@ -673,7 +673,7 @@ pub struct ActivePathNode {
 /// Recomputed once per tree update, branch switch, or tool-call approval change
 /// so frame rendering performs `O(1)` lookups with zero per-row path walks or
 /// sibling `Vec` allocations.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 struct ActivePathCache {
     valid: bool,
     conversation_id: Option<ConversationId>,
@@ -683,6 +683,8 @@ struct ActivePathCache {
     row_index_by_id: HashMap<MessageId, usize>,
     first_branched_row: Option<usize>,
     first_pending_tool_call: Option<(MessageId, ToolCallId)>,
+    active_usage: TokenUsage,
+    active_cost_usd: f64,
     rebuild_count: u64,
 }
 
@@ -708,6 +710,8 @@ impl ActivePathCache {
         self.row_index_by_id.clear();
         self.first_branched_row = None;
         self.first_pending_tool_call = None;
+        self.active_usage = TokenUsage::default();
+        self.active_cost_usd = 0.0;
 
         match tree {
             None => {
@@ -719,6 +723,10 @@ impl ActivePathCache {
                 self.conversation_id = Some(t.conversation().id);
                 self.active_leaf = t.conversation().active_leaf;
                 self.tree_len = t.len();
+
+                let (usage, cost_usd) = t.active_path_usage_and_cost();
+                self.active_usage = usage;
+                self.active_cost_usd = cost_usd;
 
                 let path = t.current_active_path();
                 self.nodes.reserve(path.len());
@@ -818,6 +826,326 @@ impl ArenaTextCache {
                 }
             }
         }
+    }
+}
+
+/// A single flattened display row in the virtualized sidebar list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarDisplayRow {
+    /// Inline input row when creating a new folder.
+    CreateFolderInput,
+    /// Static section heading (`"PINNED"`, `"TODAY"`, `"YESTERDAY"`, `"EARLIER"`).
+    SectionHeader(&'static str),
+    /// `"FOLDERS"` section heading with the `+` add-folder button.
+    FoldersHeader,
+    /// Folder row with its index in `folders`, ID, name, item count, and collapsed flag.
+    Folder {
+        folder_index: usize,
+        folder_id: FolderId,
+        name: String,
+        item_count: usize,
+        collapsed: bool,
+    },
+    /// Conversation row with its index in `conversations`, keyboard-nav flat index,
+    /// recency flag, folder-indentation flag, and cached relative time label.
+    Conversation {
+        conversation_index: usize,
+        conversation_id: ConversationId,
+        flat_index: usize,
+        is_today: bool,
+        in_folder: bool,
+        relative_time: String,
+    },
+}
+
+/// Cached grouped/filtered sidebar display rows and visible conversation IDs.
+///
+/// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
+/// streaming token deltas never re-lowercase titles, call `Utc::now()`, or regroup
+/// thousands of conversations.
+#[derive(Debug, Clone, Default)]
+struct SidebarCache {
+    valid: bool,
+    generation: u64,
+    conversations_len: usize,
+    folders_len: usize,
+    collapsed_folders_len: usize,
+    creating_folder: bool,
+    search_query: String,
+    rows: Arc<Vec<SidebarDisplayRow>>,
+    visible_conversation_ids: Vec<ConversationId>,
+    flat_to_display_row: Vec<usize>,
+    rebuild_count: u64,
+}
+
+impl SidebarCache {
+    fn is_fresh_for(&self, state: &ShaleUiState) -> bool {
+        self.valid
+            && self.generation == state.sidebar_generation
+            && self.conversations_len == state.conversations.len()
+            && self.folders_len == state.folders.len()
+            && self.collapsed_folders_len == state.collapsed_folders.len()
+            && self.creating_folder == state.creating_folder
+            && self.search_query == state.sidebar_search_query
+    }
+
+    fn rebuild_from(&mut self, state: &ShaleUiState) {
+        let query = state.sidebar_search_query.trim().to_lowercase();
+        let now = Utc::now();
+
+        let mut pinned: Vec<usize> = Vec::new();
+        let mut foldered: HashMap<FolderId, Vec<usize>> = HashMap::new();
+        let mut today: Vec<usize> = Vec::new();
+        let mut yesterday: Vec<usize> = Vec::new();
+        let mut earlier: Vec<usize> = Vec::new();
+
+        for (conv_idx, conv) in state.conversations.iter().enumerate() {
+            if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
+                continue;
+            }
+            if conv.pinned {
+                pinned.push(conv_idx);
+            } else if let Some(fid) = conv.folder_id {
+                foldered.entry(fid).or_default().push(conv_idx);
+            } else {
+                let age = now - conv.updated_at;
+                if age < Duration::hours(24) {
+                    today.push(conv_idx);
+                } else if age < Duration::hours(48) {
+                    yesterday.push(conv_idx);
+                } else {
+                    earlier.push(conv_idx);
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(state.conversations.len() + state.folders.len() + 6);
+        let mut visible_ids = Vec::with_capacity(state.conversations.len());
+        let mut flat_to_display = Vec::with_capacity(state.conversations.len());
+
+        let push_conv = |rows: &mut Vec<SidebarDisplayRow>,
+                         visible_ids: &mut Vec<ConversationId>,
+                         flat_to_display: &mut Vec<usize>,
+                         conv_idx: usize,
+                         is_today: bool,
+                         in_folder: bool| {
+            let conv = &state.conversations[conv_idx];
+            let flat_index = visible_ids.len();
+            let display_ix = rows.len();
+            visible_ids.push(conv.id);
+            flat_to_display.push(display_ix);
+            rows.push(SidebarDisplayRow::Conversation {
+                conversation_index: conv_idx,
+                conversation_id: conv.id,
+                flat_index,
+                is_today,
+                in_folder,
+                relative_time: relative_time_short_at(conv.updated_at, now),
+            });
+        };
+
+        if state.creating_folder {
+            rows.push(SidebarDisplayRow::CreateFolderInput);
+        }
+
+        if !pinned.is_empty() {
+            rows.push(SidebarDisplayRow::SectionHeader("PINNED"));
+            for conv_idx in pinned {
+                push_conv(
+                    &mut rows,
+                    &mut visible_ids,
+                    &mut flat_to_display,
+                    conv_idx,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        if !state.folders.is_empty() {
+            rows.push(SidebarDisplayRow::FoldersHeader);
+            for (folder_index, folder) in state.folders.iter().enumerate() {
+                let items = foldered.get(&folder.id).map(Vec::as_slice).unwrap_or(&[]);
+                let collapsed = state.collapsed_folders.contains(&folder.id);
+                rows.push(SidebarDisplayRow::Folder {
+                    folder_index,
+                    folder_id: folder.id,
+                    name: folder.name.clone(),
+                    item_count: items.len(),
+                    collapsed,
+                });
+                if !collapsed {
+                    for &conv_idx in items {
+                        push_conv(
+                            &mut rows,
+                            &mut visible_ids,
+                            &mut flat_to_display,
+                            conv_idx,
+                            true,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !today.is_empty() {
+            rows.push(SidebarDisplayRow::SectionHeader("TODAY"));
+            for conv_idx in today {
+                push_conv(
+                    &mut rows,
+                    &mut visible_ids,
+                    &mut flat_to_display,
+                    conv_idx,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        if !yesterday.is_empty() {
+            rows.push(SidebarDisplayRow::SectionHeader("YESTERDAY"));
+            for conv_idx in yesterday {
+                push_conv(
+                    &mut rows,
+                    &mut visible_ids,
+                    &mut flat_to_display,
+                    conv_idx,
+                    false,
+                    false,
+                );
+            }
+        }
+
+        if !earlier.is_empty() {
+            rows.push(SidebarDisplayRow::SectionHeader("EARLIER"));
+            for conv_idx in earlier {
+                push_conv(
+                    &mut rows,
+                    &mut visible_ids,
+                    &mut flat_to_display,
+                    conv_idx,
+                    false,
+                    false,
+                );
+            }
+        }
+
+        self.valid = true;
+        self.generation = state.sidebar_generation;
+        self.conversations_len = state.conversations.len();
+        self.folders_len = state.folders.len();
+        self.collapsed_folders_len = state.collapsed_folders.len();
+        self.creating_folder = state.creating_folder;
+        self.search_query = state.sidebar_search_query.clone();
+        self.rows = Arc::new(rows);
+        self.visible_conversation_ids = visible_ids;
+        self.flat_to_display_row = flat_to_display;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+    }
+}
+
+/// Cached bounded branch-map layout for the right Inspector panel.
+///
+/// Keyed by [`ShaleUiState::branch_map_generation`] and active-tree identity so
+/// streaming token deltas do not walk `ConversationTree::subtree_map()` or allocate
+/// previews and child vectors every frame.
+#[derive(Debug, Clone, Default)]
+struct BranchMapCache {
+    valid: bool,
+    generation: u64,
+    conversation_id: Option<ConversationId>,
+    active_leaf: Option<MessageId>,
+    tree_len: usize,
+    limit: usize,
+    nodes: Arc<Vec<shale_core::SubtreeNode>>,
+    fork_count: usize,
+    rebuild_count: u64,
+}
+
+impl BranchMapCache {
+    fn is_fresh_for(&self, state: &ShaleUiState, limit: usize) -> bool {
+        if !self.valid || self.generation != state.branch_map_generation || self.limit != limit {
+            return false;
+        }
+        match state.active_tree.as_ref() {
+            None => {
+                self.conversation_id.is_none() && self.active_leaf.is_none() && self.tree_len == 0
+            }
+            Some(t) => {
+                self.conversation_id == Some(t.conversation().id)
+                    && self.active_leaf == t.conversation().active_leaf
+                    && self.tree_len == t.len()
+            }
+        }
+    }
+
+    fn rebuild_from(&mut self, state: &ShaleUiState, limit: usize) {
+        let (nodes, forks) = match state.active_tree.as_ref() {
+            None => {
+                self.conversation_id = None;
+                self.active_leaf = None;
+                self.tree_len = 0;
+                (Vec::new(), 0)
+            }
+            Some(tree) => {
+                self.conversation_id = Some(tree.conversation().id);
+                self.active_leaf = tree.conversation().active_leaf;
+                self.tree_len = tree.len();
+
+                if tree.len() <= 200 {
+                    let mut nodes = tree.subtree_map();
+                    let forks = nodes
+                        .iter()
+                        .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
+                        .count();
+                    nodes.truncate(limit);
+                    (nodes, forks)
+                } else {
+                    let active_leaf = tree.conversation().active_leaf;
+                    let total = state.active_message_count();
+                    let start = total.saturating_sub(limit);
+                    let mut nodes = Vec::with_capacity(limit.min(total));
+                    let mut forks = 0usize;
+                    for (offset, row_ix) in (start..total).enumerate() {
+                        let Some(cached) = state.active_path_node(row_ix) else {
+                            continue;
+                        };
+                        let Some(msg) = tree.get(cached.message_id) else {
+                            continue;
+                        };
+                        let sib_idx = cached.sibling_index;
+                        let sib_total = cached.sibling_count;
+                        if sib_total > 1 {
+                            forks += sib_total - 1;
+                        }
+                        let preview = format_branch_preview(&msg.content, 56);
+                        nodes.push(shale_core::SubtreeNode {
+                            message_id: msg.id,
+                            parent_id: msg.parent_id,
+                            role: msg.role,
+                            preview,
+                            depth: offset.min(6),
+                            sibling_index: sib_idx,
+                            sibling_count: sib_total,
+                            is_on_active_path: true,
+                            is_active_leaf: active_leaf == Some(msg.id),
+                            model_id: msg.model_id.clone(),
+                            status: msg.status.clone(),
+                            children: tree.children_of(Some(msg.id)).to_vec(),
+                        });
+                    }
+                    (nodes, forks)
+                }
+            }
+        };
+
+        self.valid = true;
+        self.generation = state.branch_map_generation;
+        self.limit = limit;
+        self.nodes = Arc::new(nodes);
+        self.fork_count = forks;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
 
@@ -932,8 +1260,12 @@ pub struct ShaleUiState {
     pub secret_store_volatile: bool,
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
+    sidebar_generation: u64,
+    branch_map_generation: u64,
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
+    sidebar_cache: RefCell<SidebarCache>,
+    branch_map_cache: RefCell<BranchMapCache>,
 }
 
 impl Default for ShaleUiState {
@@ -1045,8 +1377,12 @@ impl Default for ShaleUiState {
             secret_store_volatile: false,
             pending_send: None,
             next_toast_id: 1,
+            sidebar_generation: 1,
+            branch_map_generation: 1,
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
+            sidebar_cache: RefCell::new(SidebarCache::default()),
+            branch_map_cache: RefCell::new(BranchMapCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -1149,17 +1485,92 @@ impl ShaleUiState {
         self.arena_text_cache.borrow().prompt_allocations
     }
 
-    /// Marks the cached active path and sibling metadata dirty so the next read recomputes it.
+    /// Marks the cached active path, sibling metadata, and branch map dirty so the next read recomputes them.
     pub fn invalidate_active_path_cache(&mut self) {
         self.active_path_cache.get_mut().valid = false;
+        self.invalidate_branch_map_cache();
     }
 
     /// Recomputes the cached active path, per-node sibling metadata, first branched row,
-    /// and first pending tool call from the current [`Self::active_tree`].
+    /// first pending tool call, and active-path usage/cost from the current [`Self::active_tree`],
+    /// and invalidates the inspector branch-map cache.
     pub fn rebuild_active_path_cache(&mut self) {
         self.active_path_cache
             .get_mut()
             .rebuild_from(self.active_tree.as_ref());
+        self.invalidate_branch_map_cache();
+    }
+
+    /// Increments the sidebar generation counter and marks the grouped sidebar cache dirty.
+    pub fn bump_sidebar_generation(&mut self) {
+        self.sidebar_generation = self.sidebar_generation.saturating_add(1);
+        self.sidebar_cache.get_mut().valid = false;
+    }
+
+    /// Returns the monotonic generation counter for sidebar grouping inputs.
+    #[must_use]
+    pub const fn sidebar_generation(&self) -> u64 {
+        self.sidebar_generation
+    }
+
+    fn ensure_sidebar_cache(&self) {
+        let is_fresh = self.sidebar_cache.borrow().is_fresh_for(self);
+        if !is_fresh {
+            self.sidebar_cache.borrow_mut().rebuild_from(self);
+        }
+    }
+
+    /// Returns the cached flattened sidebar display rows in `O(1)` time on cache hits.
+    #[must_use]
+    pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
+        self.ensure_sidebar_cache();
+        Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
+    #[must_use]
+    pub fn sidebar_display_row_for_flat_index(&self, flat_index: usize) -> Option<usize> {
+        self.ensure_sidebar_cache();
+        self.sidebar_cache
+            .borrow()
+            .flat_to_display_row
+            .get(flat_index)
+            .copied()
+    }
+
+    /// Returns how many times the grouped sidebar cache has been rebuilt.
+    #[must_use]
+    pub fn sidebar_cache_rebuilds(&self) -> u64 {
+        self.sidebar_cache.borrow().rebuild_count
+    }
+
+    /// Increments the branch-map generation counter and marks the inspector branch-map cache dirty.
+    pub fn invalidate_branch_map_cache(&mut self) {
+        self.branch_map_generation = self.branch_map_generation.saturating_add(1);
+        self.branch_map_cache.get_mut().valid = false;
+    }
+
+    /// Returns the monotonic generation counter for inspector branch-map topology.
+    #[must_use]
+    pub const fn branch_map_generation(&self) -> u64 {
+        self.branch_map_generation
+    }
+
+    /// Returns the cached bounded inspector branch map and fork count in `O(1)` time on cache hits.
+    #[must_use]
+    pub fn cached_branch_map(&self, limit: usize) -> (Arc<Vec<shale_core::SubtreeNode>>, usize) {
+        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self, limit);
+        if !is_fresh {
+            self.branch_map_cache.borrow_mut().rebuild_from(self, limit);
+        }
+        let cache = self.branch_map_cache.borrow();
+        (Arc::clone(&cache.nodes), cache.fork_count)
+    }
+
+    /// Returns how many times the inspector branch-map cache has been rebuilt.
+    #[must_use]
+    pub fn branch_map_cache_rebuilds(&self) -> u64 {
+        self.branch_map_cache.borrow().rebuild_count
     }
 
     fn ensure_active_path_cache(&self) {
@@ -1207,6 +1618,14 @@ impl ShaleUiState {
             .borrow()
             .first_pending_tool_call
             .map(|(_, tc_id)| tc_id)
+    }
+
+    /// Returns the cached aggregated token usage and USD cost along the active branch in `O(1)` time.
+    #[must_use]
+    pub fn active_path_usage_and_cost(&self) -> (TokenUsage, f64) {
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        (cache.active_usage, cache.active_cost_usd)
     }
 
     /// Returns how many times the active-path cache has been rebuilt.
@@ -1459,6 +1878,7 @@ impl ShaleUiState {
             } => {
                 self.conversations = conversations;
                 self.folders = folders;
+                self.bump_sidebar_generation();
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
@@ -1498,6 +1918,7 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(self.active_message_count());
                 }
                 let mut needs_sort = false;
+                let mut sidebar_changed = false;
                 if let Some(summary) = self
                     .conversations
                     .iter_mut()
@@ -1505,6 +1926,9 @@ impl ShaleUiState {
                 {
                     needs_sort = summary.pinned != conversation.pinned
                         || summary.updated_at != conversation.updated_at;
+                    sidebar_changed = needs_sort
+                        || summary.title != conversation.title
+                        || summary.folder_id != conversation.folder_id;
                     summary.title = conversation.title;
                     summary.folder_id = conversation.folder_id;
                     summary.pinned = conversation.pinned;
@@ -1514,6 +1938,9 @@ impl ShaleUiState {
                 if needs_sort {
                     sort_conversation_summaries(&mut self.conversations);
                 }
+                if sidebar_changed {
+                    self.bump_sidebar_generation();
+                }
             }
             CoreEvent::ConversationSummaryUpdated { summary } => {
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
@@ -1522,9 +1949,11 @@ impl ShaleUiState {
                     self.conversations.push(summary);
                 }
                 sort_conversation_summaries(&mut self.conversations);
+                self.bump_sidebar_generation();
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.conversations.retain(|c| c.id != conversation_id);
+                self.bump_sidebar_generation();
                 if self
                     .active_tree
                     .as_ref()
@@ -1558,6 +1987,7 @@ impl ShaleUiState {
                 {
                     summary.message_count += 1;
                     summary.updated_at = Utc::now();
+                    self.bump_sidebar_generation();
                 }
             }
             CoreEvent::StreamDelta {
@@ -1613,8 +2043,17 @@ impl ShaleUiState {
                     }
                     matched_active = true;
                 }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
-                    effect.remeasure_row = Some(ix);
+                if matched_active {
+                    if let Some(tree) = self.active_tree.as_ref() {
+                        let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
+                        let cache = self.active_path_cache.get_mut();
+                        cache.active_usage = active_usage;
+                        cache.active_cost_usd = active_cost_usd;
+                    }
+                    self.invalidate_branch_map_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
+                        effect.remeasure_row = Some(ix);
+                    }
                 }
             }
             CoreEvent::StreamError {
@@ -1631,8 +2070,11 @@ impl ShaleUiState {
                     }
                     matched_active = true;
                 }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
-                    effect.remeasure_row = Some(ix);
+                if matched_active {
+                    self.invalidate_branch_map_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
+                        effect.remeasure_row = Some(ix);
+                    }
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
@@ -2271,61 +2713,8 @@ impl ShaleUiState {
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
     #[must_use]
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
-        let query = self.sidebar_search_query.trim().to_lowercase();
-        let filtered: Vec<&ConversationSummary> = self
-            .conversations
-            .iter()
-            .filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query))
-            .collect();
-
-        let now = Utc::now();
-        let mut pinned = Vec::new();
-        let mut foldered = Vec::new();
-        let mut today = Vec::new();
-        let mut yesterday = Vec::new();
-        let mut earlier = Vec::new();
-
-        for conv in filtered {
-            if conv.pinned {
-                pinned.push(conv);
-            } else if conv.folder_id.is_some() {
-                foldered.push(conv);
-            } else {
-                let age = now - conv.updated_at;
-                if age < Duration::hours(24) {
-                    today.push(conv);
-                } else if age < Duration::hours(48) {
-                    yesterday.push(conv);
-                } else {
-                    earlier.push(conv);
-                }
-            }
-        }
-
-        let mut ordered = Vec::with_capacity(self.conversations.len());
-        for conv in pinned {
-            ordered.push(conv.id);
-        }
-        for folder in &self.folders {
-            if self.collapsed_folders.contains(&folder.id) {
-                continue;
-            }
-            for conv in &foldered {
-                if conv.folder_id == Some(folder.id) {
-                    ordered.push(conv.id);
-                }
-            }
-        }
-        for conv in today {
-            ordered.push(conv.id);
-        }
-        for conv in yesterday {
-            ordered.push(conv.id);
-        }
-        for conv in earlier {
-            ordered.push(conv.id);
-        }
-        ordered
+        self.ensure_sidebar_cache();
+        self.sidebar_cache.borrow().visible_conversation_ids.clone()
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.
@@ -3944,10 +4333,10 @@ pub fn short_model_label(model_id: &str) -> String {
     }
 }
 
-/// Formats relative elapsed time concisely for sidebar thread rows (`2m`, `2h`, `3d`).
+/// Formats relative elapsed time concisely against an explicit `now` timestamp (`2m`, `2h`, `3d`).
 #[must_use]
-pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
-    let secs = (Utc::now() - ts).num_seconds().max(0);
+pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
+    let secs = (now - ts).num_seconds().max(0);
     if secs < 60 {
         "now".into()
     } else if secs < 3600 {
@@ -3957,6 +4346,12 @@ pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     } else {
         format!("{}d", secs / 86_400)
     }
+}
+
+/// Formats relative elapsed time concisely for sidebar thread rows (`2m`, `2h`, `3d`).
+#[must_use]
+pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
+    relative_time_short_at(ts, Utc::now())
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -6549,5 +6944,211 @@ mod tests {
             "Second prompt"
         );
         assert_eq!(state.arena_prompt_cache_allocations(), 2);
+    }
+
+    #[test]
+    fn sidebar_cache_memoizes_grouping_across_stream_deltas_and_invalidates_on_updates() {
+        let mut state = ShaleUiState::default();
+        let now = Utc::now();
+        let folder = Folder::new("Projects", 0);
+        let folder_id = folder.id;
+
+        let mut convs = Vec::with_capacity(500);
+        for i in 0..500usize {
+            let (pinned, fid, updated_at) = match i {
+                0 => (true, None, now - Duration::minutes(1)),
+                1 => (false, Some(folder_id), now - Duration::minutes(2)),
+                2 => (false, None, now - Duration::hours(30)),
+                3 => (false, None, now - Duration::days(5)),
+                _ => (false, None, now - Duration::minutes(10 + i as i64)),
+            };
+            convs.push(ConversationSummary {
+                id: ConversationId::new(),
+                title: format!("Conversation {i:04}"),
+                folder_id: fid,
+                pinned,
+                preset_id: None,
+                created_at: updated_at,
+                updated_at,
+                message_count: 2,
+                preview: None,
+            });
+        }
+
+        let active_conv = Conversation::new("Active");
+        let active_conv_id = active_conv.id;
+        let mut tree = ConversationTree::new(active_conv);
+        let u1 = Message::user(active_conv_id, None, "Hello");
+        let u1_id = u1.id;
+        tree.insert_message(u1).expect("insert user");
+        let a1 = Message::assistant(
+            active_conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            DEFAULT_MODEL_ID,
+            "",
+            MessageStatus::Streaming,
+        );
+        let a1_id = a1.id;
+        tree.insert_message(a1).expect("insert assistant");
+
+        state.apply_core_event(CoreEvent::ConversationsLoaded {
+            conversations: convs,
+            folders: vec![folder],
+        });
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        let rows = state.sidebar_display_rows();
+        let rebuilds_after_load = state.sidebar_cache_rebuilds();
+        assert_eq!(rebuilds_after_load, 1);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("PINNED")))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, SidebarDisplayRow::FoldersHeader))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("TODAY")))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("YESTERDAY")))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, SidebarDisplayRow::SectionHeader("EARLIER")))
+        );
+        assert_eq!(state.visible_sidebar_conversation_ids().len(), 500);
+        assert_eq!(state.sidebar_cache_rebuilds(), rebuilds_after_load);
+
+        // 50 streaming token deltas must never rebuild the grouped sidebar cache.
+        for i in 0..50 {
+            state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: active_conv_id,
+                message_id: a1_id,
+                text_delta: format!("tok{i} "),
+                reasoning_delta: None,
+            });
+            let _ = state.sidebar_display_rows();
+            let _ = state.visible_sidebar_conversation_ids();
+        }
+        assert_eq!(
+            state.sidebar_cache_rebuilds(),
+            rebuilds_after_load,
+            "StreamDelta must not recompute grouped sidebar rows"
+        );
+
+        // Collapsing a folder invalidates the cache and hides foldered threads.
+        state.collapsed_folders.insert(folder_id);
+        state.bump_sidebar_generation();
+        assert_eq!(state.visible_sidebar_conversation_ids().len(), 499);
+        assert_eq!(state.sidebar_cache_rebuilds(), rebuilds_after_load + 1);
+
+        // Filtering via sidebar_search_query rebuilds once and narrows results.
+        state.sidebar_search_query = "0499".into();
+        state.bump_sidebar_generation();
+        let filtered = state.visible_sidebar_conversation_ids();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(state.sidebar_cache_rebuilds(), rebuilds_after_load + 2);
+    }
+
+    #[test]
+    fn branch_map_cache_and_usage_skip_rebuilds_on_stream_deltas() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Branched");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        let u1 = Message::user(conv_id, None, "Compare schedulers");
+        let u1_id = u1.id;
+        tree.insert_message(u1).expect("insert user");
+
+        let a1 = Message::assistant(
+            conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            DEFAULT_MODEL_ID,
+            "First branch",
+            MessageStatus::Complete,
+        );
+        tree.insert_message(a1).expect("insert branch 1");
+
+        let a2 = Message::assistant(
+            conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            DEFAULT_MODEL_ID,
+            "",
+            MessageStatus::Streaming,
+        );
+        let a2_id = a2.id;
+        tree.insert_message(a2).expect("insert branch 2");
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        let (nodes, forks) = state.cached_branch_map(40);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(forks, 1);
+        let branch_rebuilds = state.branch_map_cache_rebuilds();
+        let path_rebuilds = state.active_path_cache_rebuilds();
+        assert_eq!(branch_rebuilds, 1);
+
+        // 50 streaming deltas must NOT rebuild branch map or active path caches.
+        for i in 0..50 {
+            state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: a2_id,
+                text_delta: format!("word{i} "),
+                reasoning_delta: None,
+            });
+            let _ = state.cached_branch_map(40);
+            let _ = state.active_path_usage_and_cost();
+        }
+        assert_eq!(
+            state.branch_map_cache_rebuilds(),
+            branch_rebuilds,
+            "StreamDelta must not recompute inspector branch map"
+        );
+        assert_eq!(
+            state.active_path_cache_rebuilds(),
+            path_rebuilds,
+            "StreamDelta must not rebuild active path cache"
+        );
+
+        // StreamFinished updates cached usage/cost and refreshes branch map once.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: a2_id,
+            usage: Some(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 250,
+                cached_tokens: 200,
+                reasoning_tokens: 0,
+                ..TokenUsage::default()
+            }),
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        let (usage, cost) = state.active_path_usage_and_cost();
+        assert_eq!(usage.input_tokens, 1_000);
+        assert_eq!(usage.output_tokens, 250);
+        assert!(cost > 0.0);
+
+        let (nodes_after, forks_after) = state.cached_branch_map(40);
+        assert_eq!(nodes_after.len(), 3);
+        assert_eq!(forks_after, 1);
+        assert_eq!(state.branch_map_cache_rebuilds(), branch_rebuilds + 1);
+        assert!(
+            nodes_after
+                .iter()
+                .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
+        );
     }
 }

@@ -8080,3 +8080,171 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn virtualized_sidebar_and_inspector_caches_avoid_rebuilds_during_streaming(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+
+    let now = chrono::Utc::now();
+    let mut convs = Vec::with_capacity(1_000);
+    for i in 0..1_000usize {
+        let updated_at = now - chrono::Duration::minutes(i as i64);
+        convs.push(shale_core::ConversationSummary {
+            id: shale_core::ConversationId::new(),
+            title: format!("Imported thread #{i:04}"),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: updated_at,
+            updated_at,
+            message_count: 2,
+            preview: None,
+        });
+    }
+    state.conversations = convs;
+
+    let conv = shale_core::Conversation::new("Streaming bench");
+    let conv_id = conv.id;
+    let mut tree = shale_core::ConversationTree::new(conv);
+    let u1 = shale_core::Message::user(conv_id, None, "Explain virtualization");
+    let u1_id = u1.id;
+    tree.insert_message(u1).expect("insert user");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1_id),
+        ProviderKind::Anthropic,
+        shale_core::DEFAULT_MODEL_ID,
+        "First draft",
+        MessageStatus::Complete,
+    );
+    tree.insert_message(a1).expect("insert branch 1");
+    let a2 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1_id),
+        ProviderKind::Anthropic,
+        shale_core::DEFAULT_MODEL_ID,
+        "",
+        MessageStatus::Streaming,
+    );
+    let a2_id = a2.id;
+    tree.insert_message(a2).expect("insert branch 2");
+    state.active_tree = Some(tree);
+
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Virtualized sidebar renders visible top rows without materializing off-screen rows.
+        assert!(
+            window.try_find("sidebar-thread-0").is_some(),
+            "top visible sidebar thread must be rendered"
+        );
+        assert!(
+            window.try_find("sidebar-thread-950").is_none(),
+            "far off-screen sidebar thread must be virtualized away"
+        );
+
+        let sidebar_rebuilds_before = view.read(cx).state().sidebar_cache_rebuilds();
+        let branch_rebuilds_before = view.read(cx).state().branch_map_cache_rebuilds();
+        let path_rebuilds_before = view.read(cx).state().active_path_cache_rebuilds();
+        assert!(sidebar_rebuilds_before >= 1);
+        assert!(branch_rebuilds_before >= 1);
+
+        // Stream 40 tokens and render a frame for each token: none of the caches may rebuild.
+        for i in 0..40 {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamDelta {
+                        conversation_id: conv_id,
+                        message_id: a2_id,
+                        text_delta: format!("token-{i} "),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        }
+
+        assert_eq!(
+            view.read(cx).state().sidebar_cache_rebuilds(),
+            sidebar_rebuilds_before,
+            "sidebar grouping cache must not rebuild on StreamDelta frames"
+        );
+        assert_eq!(
+            view.read(cx).state().branch_map_cache_rebuilds(),
+            branch_rebuilds_before,
+            "inspector branch-map cache must not rebuild on StreamDelta frames"
+        );
+        assert_eq!(
+            view.read(cx).state().active_path_cache_rebuilds(),
+            path_rebuilds_before,
+            "active-path cache must not rebuild on StreamDelta frames"
+        );
+
+        // StreamFinished refreshes inspector usage & branch map without rebuilding sidebar.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: a2_id,
+                    usage: Some(shale_core::TokenUsage {
+                        input_tokens: 2_000,
+                        output_tokens: 500,
+                        cached_tokens: 0,
+                        reasoning_tokens: 0,
+                        ..shale_core::TokenUsage::default()
+                    }),
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            view.read(cx).state().sidebar_cache_rebuilds(),
+            sidebar_rebuilds_before,
+            "StreamFinished should not rebuild sidebar grouping"
+        );
+        assert_eq!(
+            view.read(cx).state().branch_map_cache_rebuilds(),
+            branch_rebuilds_before + 1,
+            "StreamFinished should refresh inspector branch map once"
+        );
+        let cost_label = window
+            .find("inspector-session-cost")
+            .label()
+            .expect("inspector session cost label")
+            .to_string();
+        assert_ne!(
+            cost_label, "Session cost $0.00",
+            "inspector session cost must reflect finished usage"
+        );
+
+        // Filtering via sidebar search invalidates sidebar cache and surfaces thread #0950 at row 0.
+        let search_input = view.read(cx).sidebar_search_input().clone();
+        search_input.update(cx, |input, cx| {
+            input.set_value("#0950", window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx).state().sidebar_cache_rebuilds() > sidebar_rebuilds_before,
+            "filtering sidebar must rebuild cached grouped rows"
+        );
+        assert_eq!(
+            window.find("sidebar-thread-0").label(),
+            Some("Imported thread #0950")
+        );
+    })
+    .unwrap();
+}
