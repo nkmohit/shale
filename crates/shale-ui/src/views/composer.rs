@@ -447,6 +447,7 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-model-picker")
+                                    .test_support()
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
