@@ -3970,7 +3970,25 @@ impl Render for ShaleRootView {
                 this.set_show_perf_chip(!this.state.show_perf_chip, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.state.quick_ask_open
+                    && !this.state.command_palette_open
+                    && this.state.model_picker_target.is_none()
+                    && !this.state.global_search_open
+                    && !this.state.keyboard_cheatsheet_open
+                {
+                    if this.state.quick_ask.model_picker_open {
+                        this.state.quick_ask.model_picker_open = false;
+                        this.quick_ask_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                        return;
+                    }
+                    this.dismiss_quick_ask(window, cx);
+                    return;
+                }
                 let dismissed_transient = this.state.command_palette_open
+                    || this.state.model_picker_target.is_some()
+                    || this.state.quick_ask_open
                     || this.state.global_search_open
                     || this.state.keyboard_cheatsheet_open
                     || this.state.slash_menu_open
@@ -3997,27 +4015,52 @@ impl Render for ShaleRootView {
                 }
                 if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);
-                } else if !dismissed_transient && this.state.artifact_pane.open {
+                } else if !dismissed_transient
+                    && this.state.mode == AppMode::Chat
+                    && this.state.artifact_pane.open
+                {
                     if this.state.artifact_pane.dropdown_open {
                         this.state.artifact_pane.dropdown_open = false;
                     } else {
                         this.close_artifact_pane(cx);
                     }
                 }
-                if this.state.quick_ask_open {
-                    if this.state.quick_ask.model_picker_open {
-                        this.state.quick_ask.model_picker_open = false;
-                        this.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                        return;
-                    }
-                    this.dismiss_quick_ask(window, cx);
-                    return;
-                }
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
+                        if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                            this.state.artifact_pane.resizing_anchor = None;
+                            cx.notify();
+                            return;
+                        }
+                        let cur_x: f32 = event.position.x.into();
+                        let delta = start_x - cur_x;
+                        this.state.artifact_pane.set_width(start_w + delta);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, cx| {
+                    if this.state.artifact_pane.resizing_anchor.is_some() {
+                        this.state.artifact_pane.resizing_anchor = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, cx| {
+                    if this.state.artifact_pane.resizing_anchor.is_some() {
+                        this.state.artifact_pane.resizing_anchor = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_titlebar(window, cx))
             .child(
                 div()

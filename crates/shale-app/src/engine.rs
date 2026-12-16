@@ -617,6 +617,7 @@ enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    ExportArtifact(u64),
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
@@ -3550,12 +3551,15 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::ExportArtifact { filename, content } => {
             let s = Arc::clone(state);
             let export_dir_override = state.config.export_dir_override.clone();
-            tokio::spawn(async move {
-                let safe_name = shale_core::sanitize_artifact_filename(
-                    &filename,
-                    None,
-                    shale_core::ArtifactKind::Code,
-                );
+            let safe_name = shale_core::sanitize_artifact_filename(
+                &filename,
+                None,
+                shale_core::ArtifactKind::Code,
+            );
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&safe_name, &mut hasher);
+            let task_key = BackgroundTaskKey::ExportArtifact(std::hash::Hasher::finish(&hasher));
+            if !state.try_spawn_background_task(task_key, move |_cancel| async move {
                 let res = tokio::task::spawn_blocking(move || {
                     let base = default_export_dir(export_dir_override.as_deref());
                     let target = base.join(&safe_name);
@@ -3586,7 +3590,12 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         );
                     }
                 }
-            });
+            }) {
+                tracing::debug!(
+                    filename = %filename,
+                    "deduplicated in-flight ExportArtifact request"
+                );
+            }
         }
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);

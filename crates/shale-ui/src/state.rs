@@ -1261,6 +1261,36 @@ impl ArtifactPaneState {
             self.width_px = width.clamp(ARTIFACT_PANE_MIN_WIDTH, ARTIFACT_PANE_MAX_WIDTH);
         }
     }
+
+    /// Resets conversation-scoped artifact selection state while preserving user
+    /// layout preferences (`open`, `width_px`, `restore_inspector_on_close`).
+    pub fn reset_for_conversation_change(&mut self) {
+        self.selected_artifact_id = None;
+        self.ad_hoc_artifact = None;
+        self.selected_version_idx = 0;
+        self.view_mode = ArtifactViewMode::Code;
+        self.dropdown_open = false;
+        self.active_hunk_idx = 0;
+        self.clear_selection();
+        self.resizing_anchor = None;
+    }
+
+    /// Clamps a stored [`ArtifactViewMode`] to a mode supported by the active revision,
+    /// falling back to [`ArtifactViewMode::Code`] when diff or preview is unavailable.
+    #[must_use]
+    pub fn effective_view_mode(
+        stored: ArtifactViewMode,
+        can_diff: bool,
+        can_preview: bool,
+    ) -> ArtifactViewMode {
+        match stored {
+            ArtifactViewMode::UnifiedDiff | ArtifactViewMode::SplitDiff if !can_diff => {
+                ArtifactViewMode::Code
+            }
+            ArtifactViewMode::Preview if !can_preview => ArtifactViewMode::Code,
+            other => other,
+        }
+    }
 }
 
 /// Complete presentation state for [`crate::ShaleRootView`].
@@ -1788,11 +1818,10 @@ impl ShaleUiState {
         extract_tree_artifacts(tree)
     }
 
-    /// Returns the currently selected [`ArtifactHistory`] for the side pane,
-    /// falling back to the ad-hoc opened block or the latest branch artifact.
+    /// Resolves the active [`ArtifactHistory`] from a precomputed branch artifact list,
+    /// avoiding redundant tree scans during rendering.
     #[must_use]
-    pub fn active_artifact(&self) -> Option<ArtifactHistory> {
-        let branch = self.branch_artifacts();
+    pub fn active_artifact_in(&self, branch: &[ArtifactHistory]) -> Option<ArtifactHistory> {
         if let Some(ref target_id) = self.artifact_pane.selected_artifact_id {
             if let Some(found) = branch.iter().find(|h| h.id == *target_id) {
                 return Some(found.clone());
@@ -1806,13 +1835,25 @@ impl ShaleUiState {
         if let Some(ref ad_hoc) = self.artifact_pane.ad_hoc_artifact {
             return Some(ad_hoc.clone());
         }
-        branch.into_iter().last()
+        branch.last().cloned()
     }
 
-    /// Returns the active [`ArtifactHistory`] paired with its clamped selected [`ArtifactRevision`].
+    /// Returns the currently selected [`ArtifactHistory`] for the side pane,
+    /// falling back to the ad-hoc opened block or the latest branch artifact.
     #[must_use]
-    pub fn active_artifact_revision(&self) -> Option<(ArtifactHistory, ArtifactRevision)> {
-        let history = self.active_artifact()?;
+    pub fn active_artifact(&self) -> Option<ArtifactHistory> {
+        let branch = self.branch_artifacts();
+        self.active_artifact_in(&branch)
+    }
+
+    /// Resolves the active [`ArtifactHistory`] paired with its clamped selected
+    /// [`ArtifactRevision`] from a precomputed branch artifact list.
+    #[must_use]
+    pub fn active_artifact_revision_in(
+        &self,
+        branch: &[ArtifactHistory],
+    ) -> Option<(ArtifactHistory, ArtifactRevision)> {
+        let history = self.active_artifact_in(branch)?;
         if history.revisions.is_empty() {
             return None;
         }
@@ -1822,6 +1863,48 @@ impl ShaleUiState {
             .min(history.revisions.len().saturating_sub(1));
         let rev = history.revisions.get(idx)?.clone();
         Some((history, rev))
+    }
+
+    /// Returns the active [`ArtifactHistory`] paired with its clamped selected [`ArtifactRevision`].
+    #[must_use]
+    pub fn active_artifact_revision(&self) -> Option<(ArtifactHistory, ArtifactRevision)> {
+        let branch = self.branch_artifacts();
+        self.active_artifact_revision_in(&branch)
+    }
+
+    /// Reconciles Artifact Pane selection and view mode after a branch switch or
+    /// same-conversation reload so stale ad-hoc blocks, line selections, revision
+    /// indices, or unsupported view modes never persist.
+    pub fn reconcile_artifact_pane_for_active_branch(&mut self) {
+        self.artifact_pane.ad_hoc_artifact = None;
+        self.artifact_pane.dropdown_open = false;
+        self.artifact_pane.active_hunk_idx = 0;
+        self.artifact_pane.clear_selection();
+
+        let branch = self.branch_artifacts();
+        if let Some(ref target_id) = self.artifact_pane.selected_artifact_id
+            && !branch.iter().any(|h| h.id == *target_id)
+        {
+            self.artifact_pane.selected_artifact_id = None;
+            self.artifact_pane.selected_version_idx = 0;
+        }
+
+        if let Some((history, rev)) = self.active_artifact_revision_in(&branch) {
+            let clamped_idx = self
+                .artifact_pane
+                .selected_version_idx
+                .min(history.revisions.len().saturating_sub(1));
+            self.artifact_pane.selected_version_idx = clamped_idx;
+            let can_diff = history.can_diff(clamped_idx);
+            self.artifact_pane.view_mode = ArtifactPaneState::effective_view_mode(
+                self.artifact_pane.view_mode,
+                can_diff,
+                rev.supports_preview(),
+            );
+        } else {
+            self.artifact_pane.selected_version_idx = 0;
+            self.artifact_pane.view_mode = ArtifactViewMode::Code;
+        }
     }
 
     /// Cycles the Artifact Pane view mode across the modes supported by the active revision.
@@ -2143,8 +2226,15 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
+                let switched_conversation =
+                    self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 self.active_tree = Some(*tree);
                 self.rebuild_active_path_cache();
+                if switched_conversation {
+                    self.artifact_pane.reset_for_conversation_change();
+                } else {
+                    self.reconcile_artifact_pane_for_active_branch();
+                }
                 let count = self.active_message_count();
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
@@ -2176,6 +2266,7 @@ impl ShaleUiState {
                 }
                 if leaf_changed {
                     self.rebuild_active_path_cache();
+                    self.reconcile_artifact_pane_for_active_branch();
                     effect.reset_scroller = Some(self.active_message_count());
                 }
                 let mut needs_sort = false;
@@ -2222,6 +2313,7 @@ impl ShaleUiState {
                 {
                     self.active_tree = None;
                     self.invalidate_active_path_cache();
+                    self.artifact_pane.reset_for_conversation_change();
                     effect.reset_scroller = Some(0);
                 }
             }
@@ -7738,5 +7830,151 @@ mod tests {
         restored.apply_core_event(CoreEvent::PreferencesLoaded { preferences: prefs });
         assert_eq!(restored.global_quick_ask_shortcut, "Alt+Space");
         assert!(restored.keep_in_tray);
+    }
+
+    #[test]
+    fn artifact_pane_state_resets_on_conversation_switch_delete_and_branch_switch() {
+        let mut state = ShaleUiState::default();
+
+        // Conversation A with two revisions of `app.rs` on branch 1 and a single-revision
+        // sibling branch 2 (where `can_diff == false`).
+        let conv_a = Conversation::new("Conv A");
+        let conv_a_id = conv_a.id;
+        let mut tree_a = ConversationTree::new(conv_a.clone());
+        let u1_id = tree_a
+            .insert_message(Message::user(conv_a_id, None, "write app.rs"))
+            .unwrap();
+        let a1_id = tree_a
+            .insert_message(Message::assistant(
+                conv_a_id,
+                Some(u1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                "```rust:app.rs\nfn main() {\n    println!(\"v1\");\n}\n```",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let a2_id = tree_a
+            .insert_message(Message::assistant(
+                conv_a_id,
+                Some(a1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                "```rust:app.rs\nfn main() {\n    println!(\"v2\");\n}\n```",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        // Sibling branch off u1 with only a single plain-text code block (no diff, no preview).
+        let a_alt_id = tree_a
+            .insert_message(Message::assistant(
+                conv_a_id,
+                Some(u1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                "```rust:other.rs\nfn alt() {}\n```",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        tree_a.conversation_mut().active_leaf = Some(a2_id);
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+
+        // Populate artifact pane with ad-hoc block, selection, hunk, and SplitDiff view mode.
+        let ad_hoc =
+            shale_core::ArtifactHistory::from_ad_hoc(a2_id, 0, Some("rust"), "let x = 1;", true);
+        state.artifact_pane.open = true;
+        state.artifact_pane.ad_hoc_artifact = Some(ad_hoc);
+        state.artifact_pane.selected_artifact_id = Some("file:app.rs".to_owned());
+        state.artifact_pane.selected_version_idx = 1;
+        state.artifact_pane.view_mode = ArtifactViewMode::SplitDiff;
+        state.artifact_pane.active_hunk_idx = 2;
+        state.artifact_pane.select_line(3, false);
+
+        // 1. Branch switch within Conv A to `a_alt` clears ad_hoc, line selection, hunk,
+        // missing selected_artifact_id, and clamps SplitDiff -> Code since `other.rs` has only v1.
+        let mut updated_conv_a = conv_a;
+        updated_conv_a.active_leaf = Some(a_alt_id);
+        state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: updated_conv_a,
+        });
+        assert!(state.artifact_pane.ad_hoc_artifact.is_none());
+        assert!(state.artifact_pane.selected_artifact_id.is_none());
+        assert_eq!(state.artifact_pane.selected_version_idx, 0);
+        assert_eq!(state.artifact_pane.active_hunk_idx, 0);
+        assert!(state.artifact_pane.selected_line_range().is_none());
+        assert_eq!(state.artifact_pane.view_mode, ArtifactViewMode::Code);
+
+        // 2. Switching to Conversation B clears ad_hoc_artifact and all selection state.
+        state.artifact_pane.ad_hoc_artifact = Some(shale_core::ArtifactHistory::from_ad_hoc(
+            a_alt_id,
+            0,
+            Some("python"),
+            "print(1)",
+            true,
+        ));
+        state.artifact_pane.selected_artifact_id = Some("file:other.rs".to_owned());
+        state.artifact_pane.selected_version_idx = 3;
+        state.artifact_pane.view_mode = ArtifactViewMode::Preview;
+        state.artifact_pane.active_hunk_idx = 1;
+        state.artifact_pane.select_line(1, false);
+
+        let conv_b = Conversation::new("Conv B");
+        let conv_b_id = conv_b.id;
+        let tree_b = ConversationTree::new(conv_b);
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert!(state.artifact_pane.ad_hoc_artifact.is_none());
+        assert!(state.artifact_pane.selected_artifact_id.is_none());
+        assert_eq!(state.artifact_pane.selected_version_idx, 0);
+        assert_eq!(state.artifact_pane.active_hunk_idx, 0);
+        assert!(state.artifact_pane.selected_line_range().is_none());
+        assert_eq!(state.artifact_pane.view_mode, ArtifactViewMode::Code);
+
+        // 3. Deleting the active conversation clears stale ad_hoc_artifact and selection state.
+        state.artifact_pane.ad_hoc_artifact = Some(shale_core::ArtifactHistory::from_ad_hoc(
+            a_alt_id,
+            0,
+            Some("python"),
+            "print(2)",
+            true,
+        ));
+        state.artifact_pane.selected_artifact_id = Some("stale".to_owned());
+        state.artifact_pane.view_mode = ArtifactViewMode::UnifiedDiff;
+        state.artifact_pane.select_line(2, false);
+
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_b_id,
+        });
+        assert!(state.artifact_pane.ad_hoc_artifact.is_none());
+        assert!(state.artifact_pane.selected_artifact_id.is_none());
+        assert!(state.artifact_pane.selected_line_range().is_none());
+        assert_eq!(state.artifact_pane.view_mode, ArtifactViewMode::Code);
+    }
+
+    #[test]
+    fn artifact_pane_effective_view_mode_clamps_unsupported_modes() {
+        assert_eq!(
+            ArtifactPaneState::effective_view_mode(ArtifactViewMode::UnifiedDiff, false, false),
+            ArtifactViewMode::Code
+        );
+        assert_eq!(
+            ArtifactPaneState::effective_view_mode(ArtifactViewMode::SplitDiff, false, true),
+            ArtifactViewMode::Code
+        );
+        assert_eq!(
+            ArtifactPaneState::effective_view_mode(ArtifactViewMode::Preview, true, false),
+            ArtifactViewMode::Code
+        );
+        assert_eq!(
+            ArtifactPaneState::effective_view_mode(ArtifactViewMode::SplitDiff, true, false),
+            ArtifactViewMode::SplitDiff
+        );
+        assert_eq!(
+            ArtifactPaneState::effective_view_mode(ArtifactViewMode::Preview, false, true),
+            ArtifactViewMode::Preview
+        );
     }
 }

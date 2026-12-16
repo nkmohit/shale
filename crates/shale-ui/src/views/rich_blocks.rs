@@ -641,11 +641,30 @@ pub(crate) fn render_mermaid_diagram_card(
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
+    render_mermaid_diagram_card_with_id_suffix(
+        &format!("r{row_ix}-b{block_idx}"),
+        source,
+        closed,
+        p,
+        cx,
+    )
+}
+
+/// Renders a Mermaid fenced block with a caller-supplied element ID suffix so
+/// non-thread surfaces (such as the Artifact Pane preview) never collide with
+/// chat row element IDs.
+pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
+    id_suffix: &str,
+    source: &str,
+    closed: bool,
+    p: ShalePalette,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let mono = cx.theme().mono_font_family.clone();
     let trimmed = source.trim();
     let copy_source = trimmed.to_owned();
-    let card_id: SharedString = format!("mermaid-card-r{row_ix}-b{block_idx}").into();
-    let copy_id: SharedString = format!("copy-mermaid-r{row_ix}-b{block_idx}").into();
+    let card_id: SharedString = format!("mermaid-card-{id_suffix}").into();
+    let copy_id: SharedString = format!("copy-mermaid-{id_suffix}").into();
 
     if !closed {
         return render_mermaid_fallback_card(
@@ -686,7 +705,7 @@ pub(crate) fn render_mermaid_diagram_card(
     };
     let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
 
-    let diagram_body = render_mermaid_canvas(&graph, row_ix, block_idx, p, &mono);
+    let diagram_body = render_mermaid_canvas(&graph, id_suffix, p, &mono);
 
     v_flex()
         .id(card_id)
@@ -843,8 +862,7 @@ fn render_mermaid_fallback_card(
 
 fn render_mermaid_canvas(
     graph: &LayoutGraph,
-    row_ix: usize,
-    block_idx: usize,
+    id_suffix: &str,
     p: ShalePalette,
     mono: &SharedString,
 ) -> impl IntoElement + use<> {
@@ -982,7 +1000,7 @@ fn render_mermaid_canvas(
         let node_el = match node.shape {
             NodeShape::StateStart => div()
                 .id(SharedString::from(format!(
-                    "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                    "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .absolute()
                 .left(px(nx))
@@ -996,7 +1014,7 @@ fn render_mermaid_canvas(
                 .into_any_element(),
             NodeShape::StateEnd => div()
                 .id(SharedString::from(format!(
-                    "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                    "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .absolute()
                 .left(px(nx))
@@ -1044,7 +1062,7 @@ fn render_mermaid_canvas(
 
                 div()
                     .id(SharedString::from(format!(
-                        "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                        "mermaid-node-{id_suffix}-{n_idx}"
                     )))
                     .absolute()
                     .left(px(nx))
@@ -1096,7 +1114,7 @@ fn render_mermaid_canvas(
         stage = stage.child(
             div()
                 .id(SharedString::from(format!(
-                    "mermaid-edge-lbl-r{row_ix}-b{block_idx}-{e_idx}"
+                    "mermaid-edge-lbl-{id_suffix}-{e_idx}"
                 )))
                 .absolute()
                 .left(px(lx))
@@ -1121,9 +1139,7 @@ fn render_mermaid_canvas(
     }
 
     div()
-        .id(SharedString::from(format!(
-            "mermaid-scroll-r{row_ix}-b{block_idx}"
-        )))
+        .id(SharedString::from(format!("mermaid-scroll-{id_suffix}")))
         .w_full()
         .overflow_x_scroll()
         .p(px(12.))

@@ -8980,3 +8980,240 @@ fn artifact_pane_keyboard_shortcuts_and_live_streaming_update(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[gpui::test]
+fn artifact_pane_esc_precedence_and_mode_guard(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Esc Precedence"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "write code"))
+        .expect("u1");
+    let _a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```rust:main.rs\nfn main() {\n    println!(\"hi\");\n}\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id("file:main.rs".to_owned(), None, None, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().artifact_pane.open);
+
+        // 1. Open Quick Ask while Artifact Pane is open -> Esc dismisses Quick Ask ONLY.
+        view.update(cx, |v, cx| v.toggle_quick_ask(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert!(view.read(cx).state().artifact_pane.open);
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().quick_ask_open,
+            "Esc should dismiss Quick Ask"
+        );
+        assert!(
+            view.read(cx).state().artifact_pane.open,
+            "Esc dismissing Quick Ask must NOT close Artifact Pane"
+        );
+
+        // 2. Open Model Picker while Artifact Pane is open -> Esc closes Model Picker ONLY.
+        view.update(cx, |v, cx| {
+            v.state_mut().model_picker_target = Some(shale_ui::ModelPickerTarget::ActiveChat);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().model_picker_target.is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().model_picker_target.is_none(),
+            "Esc should close Model Picker"
+        );
+        assert!(
+            view.read(cx).state().artifact_pane.open,
+            "Esc closing Model Picker must NOT close Artifact Pane"
+        );
+
+        // 3. In Arena mode, Artifact Pane is hidden -> Esc must NOT close it.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().artifact_pane.open,
+            "Esc in Arena mode must NOT close hidden Artifact Pane"
+        );
+
+        // 4. Back in Chat mode with no transient overlays -> Esc closes Artifact Pane.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().artifact_pane.open,
+            "Esc in Chat mode with no overlays should close Artifact Pane"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn artifact_pane_left_edge_drag_resize_and_release_outside_pane(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Drag Resize"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "write code"))
+        .expect("u1");
+    let _a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```rust:resize.rs\nfn main() {\n    println!(\"resize\");\n}\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _captured) = mount_window(cx, state);
+
+    let (initial_w, pane_bounds) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_artifact_by_id("file:resize.rs".to_owned(), None, None, window, cx);
+            });
+            window.render_frame(cx);
+            let initial_w = view.read(cx).state().artifact_pane.width_px;
+            let pane_bounds = window
+                .try_find("shale-artifact-pane")
+                .expect("artifact pane must render")
+                .bounds();
+            (initial_w, pane_bounds)
+        })
+        .unwrap();
+
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+    // Mouse down on the left-edge resize handle (2px inside left edge of pane).
+    let handle_pt = point(pane_bounds.origin.x + px(2.), pane_bounds.center().y);
+    vcx.simulate_mouse_down(
+        handle_pt,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| view
+            .read(cx)
+            .state()
+            .artifact_pane
+            .resizing_anchor
+            .is_some()),
+        "mouse down on resize handle should set resizing_anchor"
+    );
+
+    // Drag LEFT by 80px (outside #shale-artifact-pane's hitbox, into chat thread).
+    let drag_left_pt = point(pane_bounds.origin.x - px(78.), pane_bounds.center().y);
+    vcx.simulate_mouse_move(
+        drag_left_pt,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    let widened_w = vcx.read(|cx| view.read(cx).state().artifact_pane.width_px);
+    assert!(
+        widened_w > initial_w + 50.0,
+        "dragging left outside pane must widen pane (initial={initial_w}, widened={widened_w})"
+    );
+
+    // Release mouse outside #shale-artifact-pane -> must clear resizing_anchor.
+    vcx.simulate_mouse_up(
+        drag_left_pt,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| view
+            .read(cx)
+            .state()
+            .artifact_pane
+            .resizing_anchor
+            .is_none()),
+        "releasing mouse outside pane must clear resizing_anchor"
+    );
+
+    // Subsequent hover move without mouse button must NOT alter pane width.
+    let hover_pt = point(pane_bounds.origin.x + px(100.), pane_bounds.center().y);
+    vcx.simulate_mouse_move(hover_pt, None, gpui_kit::Modifiers::default());
+    vcx.run_until_parked();
+    let after_hover_w = vcx.read(|cx| view.read(cx).state().artifact_pane.width_px);
+    assert!(
+        (after_hover_w - widened_w).abs() < 0.01,
+        "hovering after release must not hijack pane width"
+    );
+}
+
+#[gpui::test]
+fn artifact_pane_mermaid_preview_does_not_collide_with_row_zero(cx: &mut TestAppContext) {
+    // Put a Mermaid diagram in message row 0 (first message in thread) AND open it in
+    // Artifact Pane Preview mode so both render simultaneously in ShaleRootView.
+    let mut tree = ConversationTree::new(Conversation::new("Mermaid Row 0"));
+    let conv_id = tree.conversation().id;
+    let _m0 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```mermaid\nflowchart TD\n    A[Start] --> B[Finish]\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("m0");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let branch = v.state().branch_artifacts();
+            let mermaid_id = branch
+                .first()
+                .expect("mermaid artifact should be extracted from row 0")
+                .id
+                .clone();
+            v.open_artifact_by_id(
+                mermaid_id,
+                Some(0),
+                Some(shale_ui::ArtifactViewMode::Preview),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().artifact_pane.view_mode,
+            shale_ui::ArtifactViewMode::Preview
+        );
+        assert!(
+            window.try_find("artifact-preview-view").is_some(),
+            "artifact preview must render cleanly alongside row-0 Mermaid card"
+        );
+    })
+    .unwrap();
+}

@@ -19,23 +19,42 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, SharedString,
-    Styled as _, StyledText, Window, div, prelude::*, px,
+    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _, StyledText, Window,
+    div, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES,
-    DiffLine, NotificationLevel, SideCell, SideCellKind, format_line_quote,
+    DiffLine, NotificationLevel, SideCell, SideCellKind, build_side_by_side_hunks,
+    format_line_quote,
 };
 
-use crate::state::{ARTIFACT_PANE_MIN_WIDTH, ArtifactViewMode};
+use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
-use crate::views::rich_blocks::render_mermaid_diagram_card;
+use crate::views::rich_blocks::render_mermaid_diagram_card_with_id_suffix;
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
 /// frame pacing well under 8.3 ms even for very large pasted files.
 const MAX_VISIBLE_ARTIFACT_LINES: usize = 2_000;
+
+/// Computes the rendered width of the Artifact Pane while reserving at least
+/// `360px` for the center Chat thread across all viewport sizes (including
+/// `1280px` when both the Inspector and Artifact Pane are open).
+#[must_use]
+pub(crate) fn compute_artifact_pane_effective_width(
+    viewport_w: f32,
+    sidebar_collapsed: bool,
+    inspector_visible: bool,
+    desired_w: f32,
+) -> f32 {
+    let sidebar_w: f32 = if sidebar_collapsed { 0.0 } else { 248.0 };
+    let inspector_w: f32 = if inspector_visible { 320.0 } else { 0.0 };
+    let max_safe_w = (viewport_w - sidebar_w - inspector_w - 360.0).max(300.0);
+    desired_w
+        .min(max_safe_w)
+        .clamp(300.0, crate::state::ARTIFACT_PANE_MAX_WIDTH)
+}
 
 impl ShaleRootView {
     /// Opens the right-hand Artifact Pane to a specific branch artifact revision,
@@ -248,24 +267,17 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let viewport_w: f32 = window.viewport_size().width.into();
-        let sidebar_w: f32 = if self.state.sidebar_collapsed {
-            0.0
-        } else {
-            248.0
-        };
-        // Reserve at least 360px for the chat thread so narrow viewports (e.g. 1024x700)
-        // never clip horizontally when the Artifact Pane is open.
-        let max_safe_w = (viewport_w - sidebar_w - 360.0).max(ARTIFACT_PANE_MIN_WIDTH);
-        let effective_w = self
-            .state
-            .artifact_pane
-            .width_px
-            .min(max_safe_w)
-            .clamp(300.0, crate::state::ARTIFACT_PANE_MAX_WIDTH);
+        let inspector_visible = viewport_w >= crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH
+            && !self.effective_inspector_collapsed(window);
+        let effective_w = compute_artifact_pane_effective_width(
+            viewport_w,
+            self.state.sidebar_collapsed,
+            inspector_visible,
+            self.state.artifact_pane.width_px,
+        );
 
         let branch_artifacts = self.state.branch_artifacts();
-        let active_pair = self.state.active_artifact_revision();
-        let view_mode = self.state.artifact_pane.view_mode;
+        let active_pair = self.state.active_artifact_revision_in(&branch_artifacts);
         let dropdown_open = self.state.artifact_pane.dropdown_open;
         let selected_range = self.state.artifact_pane.selected_line_range();
         let active_hunk_idx = self.state.artifact_pane.active_hunk_idx;
@@ -282,24 +294,7 @@ impl ShaleRootView {
             .bg(p.surface)
             .border_l_1()
             .border_color(p.border)
-            .overflow_hidden()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
-                    let cur_x: f32 = event.position.x.into();
-                    let delta = start_x - cur_x;
-                    this.state.artifact_pane.set_width(start_w + delta);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.state.artifact_pane.resizing_anchor.is_some() {
-                        this.state.artifact_pane.resizing_anchor = None;
-                        cx.notify();
-                    }
-                }),
-            );
+            .overflow_hidden();
 
         // Left-edge drag handle for resizing (360px–680px).
         let drag_handle = div()
@@ -354,7 +349,16 @@ impl ShaleRootView {
                 .selected_version_idx
                 .min(history.revisions.len().saturating_sub(1));
             let can_diff = history.can_diff(clamped_idx);
-            let hunks = if can_diff {
+            let view_mode = ArtifactPaneState::effective_view_mode(
+                self.state.artifact_pane.view_mode,
+                can_diff,
+                rev.supports_preview(),
+            );
+            let hunks = if can_diff
+                && matches!(
+                    view_mode,
+                    ArtifactViewMode::UnifiedDiff | ArtifactViewMode::SplitDiff
+                ) {
                 history.hunks_for_revision(clamped_idx, DEFAULT_DIFF_CONTEXT_LINES)
             } else {
                 Vec::new()
@@ -384,8 +388,7 @@ impl ShaleRootView {
                     self.render_unified_diff_body(&hunks, active_hunk_idx, p, mono),
                 ),
                 ArtifactViewMode::SplitDiff => {
-                    let sbs_hunks = history
-                        .side_by_side_hunks_for_revision(clamped_idx, DEFAULT_DIFF_CONTEXT_LINES);
+                    let sbs_hunks = build_side_by_side_hunks(&hunks);
                     (
                         "artifact-diff-split",
                         self.render_split_diff_body(&sbs_hunks, active_hunk_idx, p, mono),
@@ -1248,9 +1251,14 @@ impl ShaleRootView {
         }
 
         if rev.kind == ArtifactKind::Mermaid {
-            container = container.child(render_mermaid_diagram_card(
-                0,
-                rev.block_index,
+            let id_suffix = format!(
+                "artifact-{}-v{}-b{}",
+                rev.message_id.as_uuid(),
+                rev.version,
+                rev.block_index
+            );
+            container = container.child(render_mermaid_diagram_card_with_id_suffix(
+                &id_suffix,
                 &rev.content,
                 rev.closed,
                 p,
@@ -1475,7 +1483,15 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
     if line.is_empty() {
         return StyledText::new(" ");
     }
+    let highlights = compute_code_line_highlights(line, lang, p);
+    StyledText::new(line.to_owned()).with_highlights(highlights)
+}
 
+fn compute_code_line_highlights(
+    line: &str,
+    lang: &str,
+    p: ShalePalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let style_color = |color: Hsla| HighlightStyle {
         color: Some(color),
@@ -1490,7 +1506,7 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
         } else if line.starts_with("@@") {
             highlights.push((0..line.len(), style_color(p.primary)));
         }
-        return StyledText::new(line.to_owned()).with_highlights(highlights);
+        return highlights;
     }
 
     let bytes = line.as_bytes();
@@ -1511,6 +1527,47 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
         {
             highlights.push((i..len, style_color(p.tertiary)));
             break;
+        }
+
+        // Rust lifetimes (`'a`, `'static`, `'_`) vs char literals (`'x'`, `'\n'`, `'\''`)
+        if bytes[i] == b'\'' && matches!(lang, "rs" | "rust") {
+            let start = i;
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                let mut j = i + 3;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    highlights.push((start..j, style_color(p.success)));
+                    i = j;
+                    continue;
+                }
+            } else if let Some(ch) = line.get(i + 1..).and_then(|s| s.chars().next()) {
+                let after_ch = i + 1 + ch.len_utf8();
+                if after_ch < len && bytes[after_ch] == b'\'' {
+                    let end = after_ch + 1;
+                    highlights.push((start..end, style_color(p.success)));
+                    i = end;
+                    continue;
+                }
+            }
+            if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                let mut j = i + 2;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                highlights.push((start..j, style_color(p.syntax_type_or_accent())));
+                i = j;
+                continue;
+            }
+            i += 1;
+            continue;
         }
 
         // Quoted strings (`"..."` or `'...'`)
@@ -1573,7 +1630,7 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
         i = i.saturating_add(ch_len);
     }
 
-    StyledText::new(line.to_owned()).with_highlights(highlights)
+    highlights
 }
 
 impl ShalePalette {
@@ -1679,5 +1736,137 @@ fn extract_tag_inner(source: &str, tag: &str) -> Option<String> {
         None
     } else {
         Some(inner.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artifact_pane_width_reserves_chat_space_at_1280px_with_inspector() {
+        // 1280 - 248 (sidebar) - 320 (inspector) - 360 (min chat) = 352px max safe width
+        let w = compute_artifact_pane_effective_width(1280.0, false, true, 680.0);
+        assert!(
+            (w - 352.0).abs() < 0.01,
+            "expected 352px at 1280px with inspector open, got {w}"
+        );
+        let remaining_chat = 1280.0 - 248.0 - 320.0 - w;
+        assert!(
+            remaining_chat >= 359.9,
+            "chat column must retain at least 360px, got {remaining_chat}"
+        );
+
+        // With inspector collapsed at 1280px, up to 672px is available.
+        let w_no_inspector = compute_artifact_pane_effective_width(1280.0, false, false, 680.0);
+        assert!(
+            (w_no_inspector - 672.0).abs() < 0.01,
+            "expected 672px at 1280px with inspector collapsed, got {w_no_inspector}"
+        );
+
+        // At 1440px with inspector open: 1440 - 248 - 320 - 360 = 512px.
+        let w_1440 = compute_artifact_pane_effective_width(1440.0, false, true, 680.0);
+        assert!(
+            (w_1440 - 512.0).abs() < 0.01,
+            "expected 512px at 1440px with inspector open, got {w_1440}"
+        );
+
+        // At 1024px (inspector auto-hidden): 1024 - 248 - 360 = 416px.
+        let w_1024 = compute_artifact_pane_effective_width(1024.0, false, false, 680.0);
+        assert!(
+            (w_1024 - 416.0).abs() < 0.01,
+            "expected 416px at 1024px, got {w_1024}"
+        );
+    }
+
+    fn test_palette() -> ShalePalette {
+        let c = gpui_kit::hsla(0.0, 0.0, 0.5, 1.0);
+        ShalePalette {
+            is_dark: true,
+            background: c,
+            surface: c,
+            sidebar_hover: c,
+            elevated: c,
+            popover: c,
+            muted: c,
+            border: c,
+            border_subtle: c,
+            input_border: c,
+            foreground: c,
+            muted_foreground: c,
+            tertiary: gpui_kit::hsla(0.0, 0.0, 0.4, 1.0),
+            primary: gpui_kit::hsla(0.6, 0.8, 0.6, 1.0),
+            primary_hover: c,
+            primary_foreground: c,
+            ring: c,
+            selection: c,
+            success: gpui_kit::hsla(0.35, 0.7, 0.5, 1.0),
+            warning: gpui_kit::hsla(0.12, 0.8, 0.55, 1.0),
+            danger: gpui_kit::hsla(0.0, 0.8, 0.55, 1.0),
+            info: c,
+            syntax_key: c,
+            syntax_string: c,
+            syntax_number: c,
+            syntax_punct: c,
+        }
+    }
+
+    #[test]
+    fn highlight_code_line_handles_rust_lifetimes_and_char_literals() {
+        let p = test_palette();
+        let line = "fn parse<'a>(s: &'static str) -> char { 'x' }";
+        let spans = compute_code_line_highlights(line, "rs", p);
+
+        let lifetime_a_start = line.find("'a").unwrap();
+        let lifetime_static_start = line.find("'static").unwrap();
+        let char_lit_start = line.find("'x'").unwrap();
+
+        // `'a` should NOT swallow the remainder of the line as a string literal.
+        assert!(
+            !spans
+                .iter()
+                .any(|(range, _)| range.start == lifetime_a_start
+                    && range.end > lifetime_a_start + 2),
+            "lifetime 'a must not consume the rest of the line: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, _)| *range == (lifetime_a_start..lifetime_a_start + 2)),
+            "lifetime 'a should be highlighted as its own token: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, _)| *range == (lifetime_static_start..lifetime_static_start + 7)),
+            "lifetime 'static should be highlighted as its own token: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(
+                |(range, style)| *range == (char_lit_start..char_lit_start + 3)
+                    && style.color == Some(p.success)
+            ),
+            "char literal 'x' should still highlight as a literal: {spans:?}"
+        );
+
+        // Escaped single-quote char literal `'\''` should also terminate cleanly.
+        let esc_line = "let q = '\\''; let n = 42;";
+        let esc_spans = compute_code_line_highlights(esc_line, "rust", p);
+        let q_start = esc_line.find("'\\''").unwrap();
+        assert!(
+            esc_spans
+                .iter()
+                .any(|(range, style)| *range == (q_start..q_start + 4)
+                    && style.color == Some(p.success)),
+            "escaped char literal should terminate at closing quote: {esc_spans:?}"
+        );
+        let num_start = esc_line.find("42").unwrap();
+        assert!(
+            esc_spans
+                .iter()
+                .any(|(range, style)| *range == (num_start..num_start + 2)
+                    && style.color == Some(p.warning)),
+            "tokens after escaped char literal should still highlight: {esc_spans:?}"
+        );
     }
 }
