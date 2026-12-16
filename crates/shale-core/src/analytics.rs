@@ -18,6 +18,52 @@ pub struct SearchHit {
     pub created_at: DateTime<Utc>,
 }
 
+/// Time window for filtering usage and cost analytics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostPeriod {
+    /// Rolling last 7 days (`now - 7 days`).
+    Last7Days,
+    /// Rolling last 30 days (`now - 30 days`).
+    #[default]
+    Last30Days,
+    /// All recorded messages with no date cutoff.
+    AllTime,
+}
+
+impl CostPeriod {
+    /// Computes the inclusive UTC lower bound (`created_at >= since`) relative
+    /// to `now`, or `None` for [`CostPeriod::AllTime`].
+    #[must_use]
+    pub fn since(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Last7Days => Some(now - chrono::Duration::days(7)),
+            Self::Last30Days => Some(now - chrono::Duration::days(30)),
+            Self::AllTime => None,
+        }
+    }
+
+    /// Short chip label shown in the Settings → Usage & Cost period selector.
+    #[must_use]
+    pub const fn chip_label(self) -> &'static str {
+        match self {
+            Self::Last7Days => "7d",
+            Self::Last30Days => "30d",
+            Self::AllTime => "All",
+        }
+    }
+
+    /// Heading label shown on the total spend card for this period.
+    #[must_use]
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Last7Days => "Last 7 days",
+            Self::Last30Days => "This month",
+            Self::AllTime => "All time",
+        }
+    }
+}
+
 /// Aggregated token usage and USD spend for one provider/model pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelCostBreakdown {

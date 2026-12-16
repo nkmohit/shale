@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
-    ConversationSummary, ConversationTree, CoreError, CostSummary, Folder, FolderId,
+    ConversationSummary, ConversationTree, CoreError, CostPeriod, CostSummary, Folder, FolderId,
     McpServerConfig, McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId,
     ProviderConfig, ProviderId, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
     ToolCallRecord, estimate_cost_for_model,
@@ -1527,54 +1527,112 @@ impl Store {
     /// known pricing contribute tokens and increment `unpriced_requests` instead
     /// of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
+        self.compute_cost_summary_since(None)
+    }
+
+    /// Aggregates request counts, token usage, and USD cost per provider/model
+    /// for a [`CostPeriod`] evaluated relative to `now`.
+    pub fn compute_cost_summary_for_period(
+        &self,
+        period: CostPeriod,
+        now: DateTime<Utc>,
+    ) -> StoreResult<CostSummary> {
+        self.compute_cost_summary_since(period.since(now))
+    }
+
+    /// Aggregates request counts, token usage, and USD cost per provider/model
+    /// from stored messages and arena sessions created at or after `since` (or
+    /// all time when `since` is `None`).
+    pub fn compute_cost_summary_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> StoreResult<CostSummary> {
         self.with_conn(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
-
-            let mut msg_stmt = conn.prepare(
-                "SELECT provider_id, model_id, usage_json FROM messages
-                 WHERE usage_json IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL",
-            )?;
-            let mut msg_rows = msg_stmt.query([])?;
-            while let Some(row) = msg_rows.next()? {
-                let provider: String = row.get(0)?;
-                let model: String = row.get(1)?;
-                let usage_json: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
-                    continue;
-                };
-                let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
-                    continue;
-                };
-                let cost = estimate_cost_for_model(kind, &model, &usage);
-                record_cost_entry(&mut acc, kind, model, usage, cost);
-            }
-
-            let mut arena_stmt = conn.prepare("SELECT columns_json FROM arena_sessions")?;
-            let mut arena_rows = arena_stmt.query([])?;
-            while let Some(row) = arena_rows.next()? {
-                let columns_json: String = row.get(0)?;
-                let Ok(columns) = serde_json::from_str::<Vec<ArenaColumn>>(&columns_json) else {
-                    continue;
-                };
-                for col in columns {
-                    let Some(usage) = col.usage else {
-                        continue;
+            let accumulate_message_row =
+                |acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
+                 row: &Row<'_>|
+                 -> rusqlite::Result<()> {
+                    let provider: String = row.get(0)?;
+                    let model: String = row.get(1)?;
+                    let usage_json: String = row.get(2)?;
+                    let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
+                    else {
+                        return Ok(());
                     };
-                    if col.model_id.is_empty() {
-                        continue;
+                    let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
+                        return Ok(());
+                    };
+                    let cost = estimate_cost_for_model(kind, &model, &usage);
+                    record_cost_entry(acc, kind, model, usage, cost);
+                    Ok(())
+                };
+            let accumulate_arena_row =
+                |acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
+                 row: &Row<'_>|
+                 -> rusqlite::Result<()> {
+                    let columns_json: String = row.get(0)?;
+                    let Ok(columns) = serde_json::from_str::<Vec<ArenaColumn>>(&columns_json)
+                    else {
+                        return Ok(());
+                    };
+                    for col in columns {
+                        let Some(usage) = col.usage else {
+                            continue;
+                        };
+                        if col.model_id.is_empty() {
+                            continue;
+                        }
+                        let cost = col
+                            .cost_usd
+                            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                            .or_else(|| {
+                                estimate_cost_for_model(col.provider_kind, &col.model_id, &usage)
+                            });
+                        record_cost_entry(acc, col.provider_kind, col.model_id, usage, cost);
                     }
-                    let cost = col
-                        .cost_usd
-                        .filter(|usd| usd.is_finite() && *usd >= 0.0)
-                        .or_else(|| {
-                            estimate_cost_for_model(col.provider_kind, &col.model_id, &usage)
-                        });
-                    record_cost_entry(&mut acc, col.provider_kind, col.model_id, usage, cost);
+                    Ok(())
+                };
+
+            if let Some(cutoff) = since {
+                let cutoff_micros = to_micros(cutoff);
+                let mut msg_stmt = conn.prepare(
+                    "SELECT provider_id, model_id, usage_json FROM messages
+                     WHERE usage_json IS NOT NULL
+                       AND provider_id IS NOT NULL
+                       AND model_id IS NOT NULL
+                       AND created_at >= ?1",
+                )?;
+                let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
+                while let Some(row) = msg_rows.next()? {
+                    accumulate_message_row(&mut acc, row)?;
+                }
+
+                let mut arena_stmt =
+                    conn.prepare("SELECT columns_json FROM arena_sessions WHERE created_at >= ?1")?;
+                let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
+                while let Some(row) = arena_rows.next()? {
+                    accumulate_arena_row(&mut acc, row)?;
+                }
+            } else {
+                let mut msg_stmt = conn.prepare(
+                    "SELECT provider_id, model_id, usage_json FROM messages
+                     WHERE usage_json IS NOT NULL
+                       AND provider_id IS NOT NULL
+                       AND model_id IS NOT NULL",
+                )?;
+                let mut msg_rows = msg_stmt.query([])?;
+                while let Some(row) = msg_rows.next()? {
+                    accumulate_message_row(&mut acc, row)?;
+                }
+
+                let mut arena_stmt = conn.prepare("SELECT columns_json FROM arena_sessions")?;
+                let mut arena_rows = arena_stmt.query([])?;
+                while let Some(row) = arena_rows.next()? {
+                    accumulate_arena_row(&mut acc, row)?;
                 }
             }
-
             let breakdowns = acc
                 .into_iter()
                 .map(

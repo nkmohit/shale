@@ -13,7 +13,7 @@ use shale_bench::{
     export_chatgpt_json, spawn_mock_server,
 };
 use shale_core::{
-    AppCommand, ArenaTarget, CoreEvent, ExportFormat, MessageStatus, ModelParams,
+    AppCommand, ArenaTarget, CoreEvent, CostPeriod, ExportFormat, MessageStatus, ModelParams,
     NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
 };
 use shale_store::{MemorySecretStore, Store};
@@ -3254,9 +3254,17 @@ async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
     wait_bootstrap(&mut rx).await;
 
     // Baseline cost summary via engine.
-    handle.send(AppCommand::RequestCostSummary).unwrap();
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
     let baseline = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::AllTime,
+            summary,
+            ..
+        } => Some(summary),
         _ => None,
     })
     .await;
@@ -3297,9 +3305,17 @@ async fn fork_and_reimport_do_not_inflate_engine_cost_summary() {
     assert_eq!(dup_report.conversations_imported, 1);
 
     // Cost summary requested through the engine must remain identical (no double-counting).
-    handle.send(AppCommand::RequestCostSummary).unwrap();
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
     let after = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::AllTime,
+            summary,
+            ..
+        } => Some(summary),
         _ => None,
     })
     .await;
@@ -4127,9 +4143,13 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
     .await;
 
     // 1. Baseline cost summary is empty.
-    handle.send(AppCommand::RequestCostSummary).unwrap();
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
     let baseline = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        CoreEvent::CostSummaryUpdated { summary, .. } => Some(summary),
         _ => None,
     })
     .await;
@@ -4196,7 +4216,7 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
                     assert_eq!(status, MessageStatus::Complete);
                     finished_cols.insert(column_index, (usage, cost_usd));
                 }
-                CoreEvent::CostSummaryUpdated { summary } => {
+                CoreEvent::CostSummaryUpdated { summary, .. } => {
                     latest_cost_summary = Some(summary);
                 }
                 _ => {}
@@ -4285,9 +4305,13 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
     assert_eq!(promoted_tree.len(), 2);
 
     // 4. Request cost summary again: continuing winner must NOT double-count.
-    handle.send(AppCommand::RequestCostSummary).unwrap();
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
     let after_continue = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        CoreEvent::CostSummaryUpdated { summary, .. } => Some(summary),
         _ => None,
     })
     .await;
@@ -4297,4 +4321,120 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
 
     handle.shutdown();
     mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary() {
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let now = chrono::Utc::now();
+
+    let conv = shale_core::Conversation::new("Engine Cost Periods");
+    store.create_conversation(&conv).unwrap();
+
+    for (days_ago, input_tokens) in [(2_i64, 1_000_000_u64), (15, 2_000_000), (60, 4_000_000)] {
+        let mut msg = shale_core::Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-5.4",
+            format!("msg {days_ago}d ago"),
+            MessageStatus::Complete,
+        );
+        msg.created_at = now - chrono::Duration::days(days_ago);
+        msg.usage = Some(shale_core::TokenUsage {
+            input_tokens,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        });
+        store.insert_message(&msg).unwrap();
+    }
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let unit_cost_1m = shale_core::estimate_cost_for_model(
+        ProviderKind::OpenAi,
+        "gpt-5.4",
+        &shale_core::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        },
+    )
+    .expect("gpt-5.4 has pricing");
+
+    // 7d: only 2d-ago message (1M input tokens)
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::Last7Days,
+        })
+        .unwrap();
+    let (s7, m7) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::Last7Days,
+            summary,
+            monthly_summary,
+        } => Some((summary, monthly_summary)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(s7.total_requests, 1);
+    assert_eq!(s7.total_usage.input_tokens, 1_000_000);
+    assert!((s7.total_cost_usd - unit_cost_1m).abs() < 1e-9);
+    let m7 = m7.expect("monthly_summary populated for sidebar meter");
+    assert_eq!(m7.total_requests, 2);
+    assert_eq!(m7.total_usage.input_tokens, 3_000_000);
+    assert!((m7.total_cost_usd - 3.0 * unit_cost_1m).abs() < 1e-9);
+
+    // 30d: 2d + 15d messages (3M input tokens)
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::Last30Days,
+        })
+        .unwrap();
+    let (s30, m30) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::Last30Days,
+            summary,
+            monthly_summary,
+        } => Some((summary, monthly_summary)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(s30.total_requests, 2);
+    assert_eq!(s30.total_usage.input_tokens, 3_000_000);
+    assert!((s30.total_cost_usd - 3.0 * unit_cost_1m).abs() < 1e-9);
+    assert_eq!(m30.expect("monthly_summary"), s30);
+
+    // All: 2d + 15d + 60d messages (7M input tokens), while monthly stays 3M
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::AllTime,
+        })
+        .unwrap();
+    let (s_all, m_all) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::AllTime,
+            summary,
+            monthly_summary,
+        } => Some((summary, monthly_summary)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(s_all.total_requests, 3);
+    assert_eq!(s_all.total_usage.input_tokens, 7_000_000);
+    assert!((s_all.total_cost_usd - 7.0 * unit_cost_1m).abs() < 1e-9);
+    assert_eq!(m_all.expect("monthly_summary"), s30);
+
+    drop(handle);
 }

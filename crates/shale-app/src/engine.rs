@@ -21,12 +21,12 @@ use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     AssistantPreset, Attachment, Conversation, ConversationId, ConversationTree, CoreEvent,
-    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary, KnowledgeCitation,
-    KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport, Message, MessageId,
-    MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId,
-    ProviderKind, ResponseLatency, Role, SecretKey, SecretStore, TokenUsage, ToolApprovalState,
-    ToolCallOutput, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
-    import_zed_theme_json,
+    CostPeriod, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary,
+    KnowledgeCitation, KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport,
+    Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId,
+    ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role, SecretKey, SecretStore,
+    TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
+    builtin_model_catalog, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
@@ -473,6 +473,7 @@ struct EngineState {
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     saved_always_allow: Mutex<Vec<String>>,
+    active_cost_period: Mutex<CostPeriod>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -576,6 +577,7 @@ impl ShaleEngine {
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             saved_always_allow: Mutex::new(Vec::new()),
+            active_cost_period: Mutex::new(CostPeriod::Last30Days),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 
@@ -1335,10 +1337,34 @@ impl EngineState {
     }
 
     async fn emit_cost_summary(self: &Arc<Self>) {
+        let period = self
+            .active_cost_period
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+        self.emit_cost_summary_for_period(period).await;
+    }
+
+    async fn emit_cost_summary_for_period(self: &Arc<Self>, period: CostPeriod) {
         let store = Arc::clone(&self.store);
-        match tokio::task::spawn_blocking(move || store.compute_cost_summary()).await {
-            Ok(Ok(summary)) => {
-                self.emit(CoreEvent::CostSummaryUpdated { summary });
+        let now = Utc::now();
+        match tokio::task::spawn_blocking(move || {
+            let summary = store.compute_cost_summary_for_period(period, now)?;
+            let monthly_summary = if period == CostPeriod::Last30Days {
+                summary.clone()
+            } else {
+                store.compute_cost_summary_for_period(CostPeriod::Last30Days, now)?
+            };
+            Ok::<_, shale_store::StoreError>((summary, monthly_summary))
+        })
+        .await
+        {
+            Ok(Ok((summary, monthly_summary))) => {
+                self.emit(CoreEvent::CostSummaryUpdated {
+                    period,
+                    summary,
+                    monthly_summary: Some(monthly_summary),
+                });
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "failed to compute cost summary");
@@ -2283,10 +2309,13 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_import_zed_theme(&s, json).await;
             });
         }
-        AppCommand::RequestCostSummary => {
+        AppCommand::RequestCostSummary { period } => {
+            if let Ok(mut active) = state.active_cost_period.lock() {
+                *active = period;
+            }
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                s.emit_cost_summary().await;
+                s.emit_cost_summary_for_period(period).await;
             });
         }
     }
