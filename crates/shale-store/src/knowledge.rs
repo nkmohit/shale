@@ -316,7 +316,14 @@ impl Store {
     /// from disk are pruned from SQLite and FTS5.
     pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
         let started = Instant::now();
-        let now_unix = Utc::now().timestamp();
+        let started_unix = Utc::now().timestamp();
+        let persistable_modified_unix = |raw_modified_unix: i64| -> i64 {
+            if raw_modified_unix >= started_unix {
+                0
+            } else {
+                raw_modified_unix
+            }
+        };
 
         let (root_path, existing_docs) = self.with_conn(|conn| {
             let root: String = conn
@@ -386,6 +393,7 @@ impl Store {
         let discovered = walk_indexable_files(&canonical_root)?;
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
+        let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
 
         for file in discovered {
@@ -394,8 +402,10 @@ impl Store {
                 continue;
             };
 
-            // Fast-path unchanged files using stored (byte_size, modified_unix)
-            // when mtime is strictly older than the current second (racy-git guard).
+            // Fast-path unchanged files using stored (byte_size, modified_unix).
+            // Files written during the same second as the run that indexed them are
+            // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
+            // guarantees the previous run observed a strictly older mtime.
             if let Some(prev) = existing_docs.get(&rel_path)
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
@@ -405,7 +415,7 @@ impl Store {
                 && prev.byte_size == byte_size
                 && prev.modified_unix == modified_unix
                 && modified_unix > 0
-                && modified_unix < now_unix
+                && modified_unix < started_unix
             {
                 seen_paths.insert(rel_path);
                 files_skipped += 1;
@@ -425,6 +435,16 @@ impl Store {
             if let Some(prev) = existing_docs.get(&rel_path)
                 && prev.content_hash == content_hash
             {
+                let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
+                if prev.byte_size != byte_size || prev.modified_unix != modified_unix {
+                    pending_stat_updates.push((
+                        rel_path.clone(),
+                        content_hash,
+                        byte_size,
+                        modified_unix,
+                    ));
+                }
                 seen_paths.insert(rel_path);
                 files_skipped += 1;
                 continue;
@@ -464,7 +484,7 @@ impl Store {
                 });
             }
 
-            let modified_unix = metadata_modified_unix(&meta);
+            let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
 
             let doc_id = existing_docs
                 .get(&rel_path)
@@ -579,6 +599,25 @@ impl Store {
                         ])?;
                         chunks_written += 1;
                     }
+                }
+            }
+
+            // 2b. Refresh (byte_size, modified_unix) for unchanged files whose content hash matched
+            //     so previously racily-clean or touched files can take the fast path on later runs.
+            if !pending_stat_updates.is_empty() {
+                let mut refresh_stat = tx.prepare_cached(
+                    "UPDATE knowledge_documents
+                     SET byte_size = ?1, modified_unix = ?2
+                     WHERE folder_id = ?3 AND relative_path = ?4 AND content_hash = ?5",
+                )?;
+                for (rel_path, content_hash, byte_size, modified_unix) in &pending_stat_updates {
+                    refresh_stat.execute(params![
+                        byte_size,
+                        modified_unix,
+                        folder_id,
+                        rel_path,
+                        content_hash,
+                    ])?;
                 }
             }
 

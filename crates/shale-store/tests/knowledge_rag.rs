@@ -1117,7 +1117,7 @@ fn issue_60_incremental_fast_skip_and_concurrent_reindex_and_remove_safety() {
     let folder2 = store.add_knowledge_folder("ToRemove", &root).unwrap();
     assert_eq!(folder2.id, folder.id);
     let fid_index = folder.id.clone();
-    let fid_remove = folder.id.clone();
+    let fid_remove = folder.id;
     let db_idx = db_path.clone();
     let db_rem = db_path.clone();
 
@@ -1138,4 +1138,64 @@ fn issue_60_incremental_fast_skip_and_concurrent_reindex_and_remove_safety() {
         Err(other) => panic!("unexpected error during concurrent remove/re-index: {other:?}"),
     }
     verify_fts_integrity(&db_path);
+}
+
+#[test]
+fn issue_60_same_second_same_size_edit_detected_after_sleep() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("racy_mtime_knowledge.db");
+    let root = dir.path().join("docs");
+    fs::create_dir_all(&root).unwrap();
+
+    let note_path = root.join("note.md");
+    fs::write(&note_path, "alpha_one\n").unwrap();
+
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    let folder = store.add_knowledge_folder("RacyMtime", &root).unwrap();
+
+    // Run A: index in the same second the file was written.
+    let stats1 = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(stats1.files_indexed, 1);
+    assert_eq!(stats1.files_skipped, 0);
+
+    // Overwrite with the exact same byte length in the same second.
+    fs::write(&note_path, "bravo_two\n").unwrap();
+
+    // Wait >1s so Run B starts in a strictly later second than the file's mtime.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // Run B must NOT fast-skip the racily-clean file from Run A.
+    let stats2 = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(
+        stats2.files_indexed, 1,
+        "same-second same-size edit must still be detected after >1s sleep"
+    );
+    assert_eq!(stats2.files_skipped, 0);
+
+    let bravo_hits = store.query_knowledge(None, "bravo_two", 5).unwrap();
+    assert_eq!(bravo_hits.passages.len(), 1);
+    assert_eq!(bravo_hits.passages[0].relative_path, "note.md");
+    assert!(bravo_hits.passages[0].excerpt.contains("bravo_two"));
+
+    let alpha_hits = store.query_knowledge(None, "alpha_one", 5).unwrap();
+    assert!(alpha_hits.passages.is_empty());
+
+    // Now that Run B observed an mtime strictly older than Run B's start time,
+    // the stored modified_unix is non-zero and Run C takes the fast-skip path.
+    let conn = Connection::open(&db_path).unwrap();
+    let stored_mtime: i64 = conn
+        .query_row(
+            "SELECT modified_unix FROM knowledge_documents WHERE relative_path = 'note.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        stored_mtime > 0,
+        "expected non-zero stored modified_unix after clean re-index, got {stored_mtime}"
+    );
+
+    let stats3 = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(stats3.files_indexed, 0);
+    assert_eq!(stats3.files_skipped, 1);
 }
