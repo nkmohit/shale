@@ -137,6 +137,8 @@ pub struct ShaleRootView {
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
     pub(crate) provider_url_inputs: HashMap<ProviderId, Entity<InputState>>,
     pub(crate) knowledge_folder_input: Entity<InputState>,
+    pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
+    pub(crate) knowledge_embed_model_input: Entity<InputState>,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -327,6 +329,20 @@ impl ShaleRootView {
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
         let knowledge_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
+        let knowledge_embed_endpoint_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("http://127.0.0.1:11434/v1");
+            if !state.knowledge_embeddings.endpoint_url.is_empty() {
+                input.set_value(state.knowledge_embeddings.endpoint_url.clone(), window, cx);
+            }
+            input
+        });
+        let knowledge_embed_model_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("nomic-embed-text");
+            if !state.knowledge_embeddings.model.is_empty() {
+                input.set_value(state.knowledge_embeddings.model.clone(), window, cx);
+            }
+            input
+        });
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
                 "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
@@ -751,6 +767,8 @@ impl ShaleRootView {
             provider_key_inputs,
             provider_url_inputs,
             knowledge_folder_input,
+            knowledge_embed_endpoint_input,
+            knowledge_embed_model_input,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -863,6 +881,24 @@ impl ShaleRootView {
             if self.monthly_budget_input.read(cx).value().as_ref() != formatted.as_str() {
                 self.monthly_budget_input
                     .update(cx, |s, cx| s.set_value(formatted, window, cx));
+            }
+        }
+        if effect.sync_knowledge_embeddings {
+            let endpoint = self.state.knowledge_embeddings.endpoint_url.clone();
+            if self
+                .knowledge_embed_endpoint_input
+                .read(cx)
+                .value()
+                .as_ref()
+                != endpoint.as_str()
+            {
+                self.knowledge_embed_endpoint_input
+                    .update(cx, |s, cx| s.set_value(endpoint, window, cx));
+            }
+            let model = self.state.knowledge_embeddings.model.clone();
+            if self.knowledge_embed_model_input.read(cx).value().as_ref() != model.as_str() {
+                self.knowledge_embed_model_input
+                    .update(cx, |s, cx| s.set_value(model, window, cx));
             }
         }
         if effect.sync_provider_urls {
@@ -1466,7 +1502,40 @@ impl ShaleRootView {
         self.state.push_notification(
             NotificationLevel::Info,
             "Indexing knowledge folder",
-            format!("Queued {path} for local hybrid indexing."),
+            format!("Queued {path} for local knowledge indexing."),
+        );
+        cx.notify();
+    }
+
+    /// Saves the optional semantic embedding endpoint and model inputs to persisted preferences.
+    pub(crate) fn save_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let endpoint = self
+            .knowledge_embed_endpoint_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let model = self
+            .knowledge_embed_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        self.state.knowledge_embeddings.endpoint_url = endpoint;
+        self.state.knowledge_embeddings.model = model;
+        self.state.knowledge_embeddings.sanitize();
+        self.persist_preferences();
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Knowledge embedding settings saved",
+            if self.state.knowledge_embeddings.is_configured() {
+                format!(
+                    "Semantic embeddings configured ({}). Reindex folders to populate semantic vectors.",
+                    self.state.knowledge_embeddings.model
+                )
+            } else {
+                "Using built-in lexical BM25 + hashed feature-vector retrieval.".into()
+            },
         );
         cx.notify();
     }

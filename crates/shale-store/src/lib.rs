@@ -32,9 +32,11 @@ pub use importers::{
     detect_import_format, import_auto, import_auto_file, import_auto_reader,
 };
 pub use knowledge::{
-    CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeFolder, KnowledgeSearchResult, LineChunk,
-    MAX_INDEXABLE_FILE_BYTES, chunk_document, cosine_similarity_quantized, embed_text,
-    extract_pdf_text, format_cited_context, quantize_embedding,
+    CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
+    KnowledgeRetrievalMode, KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES,
+    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
+    encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
+    quantize_embedding,
 };
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};

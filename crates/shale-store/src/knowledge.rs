@@ -1,9 +1,17 @@
 //! Local folder knowledge base: safe file ingestion, line-aware chunking,
-//! pure-Rust on-device embeddings, hybrid BM25 + vector retrieval, and cited
+//! built-in lexical BM25 + feature-hashed vector retrieval, optional neural
+//! semantic embeddings via external/local `/v1/embeddings` endpoints, and cited
 //! prompt context formatting.
 //!
-//! All indexing and retrieval run 100% offline inside Shale's local SQLite
-//! database with zero external model downloads or native vector extensions.
+//! By default, all indexing and retrieval run 100% offline inside Shale's local
+//! SQLite database using FTS5 BM25 + 256-dimensional quantized `i8` **lexical
+//! feature-hashed vectors** (hashed words, identifier sub-tokens, bigrams, and
+//! character/CJK n-grams — not a learned neural embedding model). When an
+//! optional [`KnowledgeEmbedder`] (such as Ollama or an OpenAI-compatible
+//! `/v1/embeddings` endpoint) is configured, Shale also stores L2-normalized
+//! `f32` neural semantic embeddings for paraphrased retrieval and automatically
+//! falls back to the built-in lexical backend if the endpoint is disabled or
+//! unavailable.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -23,7 +31,8 @@ use crate::error::{StoreError, StoreResult};
 use crate::repo::{from_micros, to_micros};
 use crate::search::sanitize_fts_query;
 
-/// Dimensionality of the compact on-device feature-hashed embedding vector.
+/// Dimensionality of the built-in 256-dim lexical feature-hashed vector
+/// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
 pub const EMBEDDING_DIM: usize = 256;
 
 /// Maximum single-file size eligible for indexing (2 MiB).
@@ -68,8 +77,12 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
-/// Minimum cosine similarity required for a pure-vector (non-FTS5) hit.
+/// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
 const MIN_VECTOR_SIMILARITY: f32 = 0.16;
+/// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
+const MIN_SEMANTIC_SIMILARITY: f32 = 0.20;
+/// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
+const EMBED_BATCH_SIZE: usize = 32;
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
 const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
 /// Upper bound on rows scanned during pure-vector fallback for very large indexes.
@@ -97,13 +110,41 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "html", "md", "markdown", "txt", "rst", "toml", "json", "yaml", "yml",
 ];
 
-/// Common English stop words de-emphasized in vector hashing and OR-fallback FTS5.
+/// Common English stop words de-emphasized in lexical vector hashing and OR-fallback FTS5.
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from",
     "has", "have", "how", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the",
     "their", "then", "there", "these", "they", "this", "to", "was", "were", "what", "when",
     "where", "which", "who", "why", "will", "with", "you", "your",
 ];
+
+/// Synchronous backend interface for optional neural semantic embeddings
+/// (e.g. backed by an Ollama or OpenAI-compatible `/v1/embeddings` endpoint).
+///
+/// Errors returned by [`KnowledgeEmbedder::embed_batch`] never abort indexing or
+/// retrieval: [`Store`] logs a warning and falls back cleanly to its built-in
+/// lexical BM25 + 256-dim feature-hashed vectors.
+pub trait KnowledgeEmbedder: Send + Sync {
+    /// Stable model identifier stored alongside semantic vectors in SQLite so
+    /// queries only compare vectors produced in the same embedding space.
+    fn model_id(&self) -> &str;
+
+    /// Computes one dense `f32` embedding vector per input text in order.
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String>;
+}
+
+/// Retrieval backend actually used to score a [`KnowledgeSearchResult`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum KnowledgeRetrievalMode {
+    /// Built-in zero-dependency lexical FTS5 BM25 + 256-dim feature-hashed vectors
+    /// (not neural semantic embeddings).
+    #[default]
+    LexicalHybrid,
+    /// FTS5 BM25 fused with neural semantic cosine similarity from `model_id`
+    /// (falling back to lexical vectors for chunks lacking matching semantic vectors).
+    SemanticHybrid { model_id: String },
+}
 
 /// A registered local directory indexed into Shale's knowledge base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,11 +192,15 @@ pub struct CitedPassage {
     pub score: f32,
 }
 
-/// Result of [`Store::query_knowledge`].
+/// Result of [`Store::query_knowledge`] and semantic query variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeSearchResult {
     pub passages: Vec<CitedPassage>,
     pub elapsed_ms: u64,
+    /// Indicates whether retrieval used neural semantic embeddings or the
+    /// built-in lexical BM25 + feature-hashed fallback.
+    #[serde(default)]
+    pub retrieval_mode: KnowledgeRetrievalMode,
 }
 
 /// One line-accurate chunk produced by [`chunk_document`].
@@ -309,12 +354,28 @@ impl Store {
         })
     }
 
-    /// Incrementally indexes all eligible files under a registered knowledge folder.
+    /// Incrementally indexes all eligible files under a registered knowledge folder
+    /// using the built-in zero-dependency lexical FTS5 BM25 + 256-dim feature-hashed
+    /// vector backend.
     ///
     /// Unchanged files (matching deterministic 128-bit content hash) are skipped,
     /// modified files have their chunks atomically replaced, and files deleted
     /// from disk are pruned from SQLite and FTS5.
     pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
+        self.index_knowledge_folder_with_embedder(folder_id, None)
+    }
+
+    /// Incrementally indexes all eligible files under a registered knowledge folder,
+    /// optionally computing neural semantic embeddings via `embedder` alongside the
+    /// built-in lexical FTS5 BM25 + 256-dim feature-hashed vectors.
+    ///
+    /// If `embedder` fails on any batch, indexing logs a warning and falls back
+    /// cleanly to the built-in lexical vectors without failing the run.
+    pub fn index_knowledge_folder_with_embedder(
+        &self,
+        folder_id: &str,
+        embedder: Option<&dyn KnowledgeEmbedder>,
+    ) -> StoreResult<IndexStats> {
         const DELETE_BATCH_DOCS: usize = 64;
         const WRITE_BATCH_DOCS: usize = 32;
         const STAT_BATCH_DOCS: usize = 64;
@@ -328,6 +389,7 @@ impl Store {
                 raw_modified_unix
             }
         };
+        let requested_semantic_model = embedder.map(KnowledgeEmbedder::model_id);
 
         let (root_path, existing_docs) = self.with_read_snapshot(|conn| {
             let root: String = conn
@@ -338,6 +400,22 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
+
+            let mut docs_with_matching_semantic: HashSet<String> = HashSet::new();
+            if let Some(model_id) = requested_semantic_model {
+                let mut sem_stmt = conn.prepare(
+                    "SELECT document_id
+                     FROM knowledge_chunks
+                     WHERE folder_id = ?1
+                     GROUP BY document_id
+                     HAVING COUNT(*) > 0
+                        AND SUM(CASE WHEN semantic_model = ?2 AND semantic_vector_blob IS NOT NULL THEN 1 ELSE 0 END) = COUNT(*)",
+                )?;
+                let sem_rows = sem_stmt
+                    .query_map(params![folder_id, model_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                docs_with_matching_semantic.extend(sem_rows);
+            }
 
             let mut stmt = conn.prepare(
                 "SELECT id, relative_path, content_hash, byte_size, modified_unix
@@ -358,6 +436,8 @@ impl Store {
 
             let mut map = HashMap::with_capacity(rows.len());
             for (doc_id, rel_path, content_hash, byte_size, modified_unix) in rows {
+                let has_matching_semantic = requested_semantic_model
+                    .is_none_or(|_| docs_with_matching_semantic.contains(&doc_id));
                 map.insert(
                     rel_path,
                     ExistingDoc {
@@ -365,6 +445,7 @@ impl Store {
                         content_hash,
                         byte_size,
                         modified_unix,
+                        has_matching_semantic,
                     },
                 );
             }
@@ -410,7 +491,10 @@ impl Store {
             // Files written during the same second as the run that indexed them are
             // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
             // guarantees the previous run observed a strictly older mtime.
+            // If semantic embeddings are enabled and this document lacks matching
+            // semantic vectors, re-index it so semantic vectors are populated.
             if let Some(prev) = existing_docs.get(&rel_path)
+                && prev.has_matching_semantic
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -437,6 +521,7 @@ impl Store {
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
+                && prev.has_matching_semantic
                 && prev.content_hash == content_hash
             {
                 let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
@@ -475,16 +560,24 @@ impl Store {
                 continue;
             }
 
+            let semantic_blobs = compute_semantic_chunk_blobs(&rel_path, &raw_chunks, embedder);
+
             let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
-            for chunk in raw_chunks {
+            for (chunk, semantic_entry) in raw_chunks.into_iter().zip(semantic_blobs) {
                 let vector = embed_chunk(&rel_path, &chunk.content);
                 let quantized = quantize_embedding(&vector);
+                let (semantic_vector_blob, semantic_model) = match semantic_entry {
+                    Some((blob, model)) => (Some(blob), Some(model)),
+                    None => (None, None),
+                };
                 prepared_chunks.push(PreparedChunk {
                     id: Uuid::now_v7().to_string(),
                     start_line: chunk.start_line,
                     end_line: chunk.end_line,
                     content: chunk.content,
                     vector_blob: quantized.to_vec(),
+                    semantic_vector_blob,
+                    semantic_model,
                 });
             }
 
@@ -567,8 +660,8 @@ impl Store {
             )?;
             let mut insert_chunk = tx.prepare_cached(
                     "INSERT INTO knowledge_chunks
-                        (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob, semantic_vector_blob, semantic_model)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
 
             let mut written = 0usize;
@@ -610,6 +703,8 @@ impl Store {
                         i64::try_from(chunk.end_line).unwrap_or(i64::MAX),
                         chunk.content,
                         chunk.vector_blob,
+                        chunk.semantic_vector_blob,
+                        chunk.semantic_model,
                     ])?;
                     written += 1;
                 }
@@ -716,8 +811,9 @@ impl Store {
         })
     }
 
-    /// Queries the local knowledge base using hybrid FTS5 BM25 + on-device
-    /// vector cosine similarity fused with Reciprocal Rank Fusion (RRF).
+    /// Queries the local knowledge base using the built-in zero-dependency
+    /// lexical FTS5 BM25 + 256-dim feature-hashed vector retrieval fused with
+    /// Reciprocal Rank Fusion (RRF).
     ///
     /// * When `folder_ids` is `None`, all enabled knowledge folders are searched.
     /// * When `folder_ids` is `Some(ids)`, only enabled folders whose id appears
@@ -729,11 +825,91 @@ impl Store {
         query: &str,
         top_k: usize,
     ) -> StoreResult<KnowledgeSearchResult> {
+        self.query_knowledge_with_semantic_vector(folder_ids, query, top_k, None)
+    }
+
+    /// Queries the local knowledge base using an optional [`KnowledgeEmbedder`]
+    /// for neural semantic retrieval fused with FTS5 BM25 via RRF.
+    ///
+    /// Automatically falls back to built-in lexical BM25 + 256-dim feature-hashed
+    /// retrieval if `embedder` is `None`, fails to embed the query, or no stored
+    /// chunks match the embedder's model identifier.
+    pub fn query_knowledge_with_embedder(
+        &self,
+        folder_ids: Option<&[String]>,
+        query: &str,
+        top_k: usize,
+        embedder: Option<&dyn KnowledgeEmbedder>,
+    ) -> StoreResult<KnowledgeSearchResult> {
+        if top_k == 0 || !query.chars().any(char::is_alphanumeric) {
+            return Ok(KnowledgeSearchResult {
+                passages: Vec::new(),
+                elapsed_ms: 0,
+                retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
+            });
+        }
+
+        let semantic_owned = match embedder {
+            Some(emb) => match emb.embed_batch(&[query]) {
+                Ok(mut vecs) if vecs.len() == 1 => {
+                    let vec = vecs.remove(0);
+                    if normalize_f32_vector(&vec).is_some() {
+                        Some((emb.model_id().to_owned(), vec))
+                    } else {
+                        tracing::warn!(
+                            model = emb.model_id(),
+                            "semantic embedder returned empty/non-finite query vector; falling back to lexical retrieval"
+                        );
+                        None
+                    }
+                }
+                Ok(vecs) => {
+                    tracing::warn!(
+                        model = emb.model_id(),
+                        returned = vecs.len(),
+                        "semantic embedder returned unexpected batch size for query; falling back to lexical retrieval"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        model = emb.model_id(),
+                        error = %err,
+                        "semantic query embedding failed; falling back to lexical retrieval"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let semantic_ref = semantic_owned
+            .as_ref()
+            .map(|(model, vec)| (model.as_str(), vec.as_slice()));
+        self.query_knowledge_with_semantic_vector(folder_ids, query, top_k, semantic_ref)
+    }
+
+    /// Queries the local knowledge base with an optional pre-computed neural
+    /// semantic query vector `(model_id, raw_vector)`.
+    ///
+    /// Designed for async callers (such as `shale-app`) that compute the query
+    /// embedding asynchronously before entering a blocking SQLite read snapshot.
+    /// Falls back transparently to built-in lexical BM25 + feature-hashed
+    /// retrieval if `semantic_query` is `None`, invalid, or has no matching
+    /// semantic chunk vectors in the enabled folders.
+    pub fn query_knowledge_with_semantic_vector(
+        &self,
+        folder_ids: Option<&[String]>,
+        query: &str,
+        top_k: usize,
+        semantic_query: Option<(&str, &[f32])>,
+    ) -> StoreResult<KnowledgeSearchResult> {
         let started = Instant::now();
         if top_k == 0 || !query.chars().any(char::is_alphanumeric) {
             return Ok(KnowledgeSearchResult {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
+                retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
             });
         }
 
@@ -748,8 +924,18 @@ impl Store {
             return Ok(KnowledgeSearchResult {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
+                retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
             });
         }
+
+        let normalized_semantic: Option<(&str, Vec<f32>)> =
+            semantic_query.and_then(|(model_id, raw_vec)| {
+                let trimmed = model_id.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                normalize_f32_vector(raw_vec).map(|unit| (trimmed, unit))
+            });
 
         let query_vec = embed_text(query);
         let strict_fts = sanitize_fts_query(query);
@@ -757,7 +943,35 @@ impl Store {
         let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
         let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
 
-        let passages = self.with_read_snapshot(|conn| {
+        let (passages, retrieval_mode) = self.with_read_snapshot(|conn| {
+            let active_semantic: Option<(&str, &[f32])> = if let Some((model_id, ref unit_vec)) =
+                normalized_semantic
+            {
+                let semantic_chunks =
+                    count_eligible_semantic_chunks(conn, filtered_folders.as_deref(), model_id)?;
+                if semantic_chunks > 0 {
+                    Some((model_id, unit_vec.as_slice()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let score_hit_similarity = |hit: &FtsHitRow| -> (f32, bool) {
+                if let Some((model_id, unit_vec)) = active_semantic
+                    && hit.semantic_model.as_deref() == Some(model_id)
+                    && let Some(ref sem_blob) = hit.semantic_vector_blob
+                    && let Some(sim) = cosine_similarity_f32_le(unit_vec, sem_blob)
+                {
+                    return (sim, true);
+                }
+                (
+                    cosine_similarity_quantized(&query_vec, &hit.vector_blob),
+                    false,
+                )
+            };
+
             let mut candidates: HashMap<i64, CandidateChunk> = HashMap::new();
             let mut fts_order: Vec<i64> = Vec::new();
             let mut seen_fts: HashSet<i64> = HashSet::new();
@@ -770,7 +984,7 @@ impl Store {
                     if seen_fts.insert(hit.rowid) {
                         fts_order.push(hit.rowid);
                     }
-                    let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                    let (cos, is_semantic) = score_hit_similarity(&hit);
                     candidates
                         .entry(hit.rowid)
                         .or_insert_with(|| CandidateChunk {
@@ -781,6 +995,7 @@ impl Store {
                             content: hit.content,
                             fts_rank: None,
                             cosine_sim: cos,
+                            is_semantic,
                         });
                 }
             }
@@ -796,7 +1011,7 @@ impl Store {
                     if seen_fts.insert(hit.rowid) {
                         fts_order.push(hit.rowid);
                     }
-                    let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                    let (cos, is_semantic) = score_hit_similarity(&hit);
                     candidates
                         .entry(hit.rowid)
                         .or_insert_with(|| CandidateChunk {
@@ -807,6 +1022,7 @@ impl Store {
                             content: hit.content,
                             fts_rank: None,
                             cosine_sim: cos,
+                            is_semantic,
                         });
                 }
             }
@@ -826,7 +1042,7 @@ impl Store {
                         if seen_fts.insert(hit.rowid) {
                             fts_order.push(hit.rowid);
                         }
-                        let cos = cosine_similarity_quantized(&query_vec, &hit.vector_blob);
+                        let (cos, is_semantic) = score_hit_similarity(&hit);
                         candidates
                             .entry(hit.rowid)
                             .or_insert_with(|| CandidateChunk {
@@ -837,6 +1053,7 @@ impl Store {
                                 content: hit.content,
                                 fts_rank: None,
                                 cosine_sim: cos,
+                                is_semantic,
                             });
                     }
                 }
@@ -848,31 +1065,58 @@ impl Store {
                 }
             }
 
-            // Stage 2: On-device vector candidate augmentation (catches trigram /
-            // morphological / identifier similarity even when FTS5 stems miss).
-            let eligible_chunk_count = count_eligible_chunks(conn, filtered_folders.as_deref())?;
-            let need_vector_scan = eligible_chunk_count > 0
-                && (eligible_chunk_count <= VECTOR_FULL_SCAN_THRESHOLD
-                    || fts_order.len() < (top_k.saturating_mul(3)).max(15));
-
-            if need_vector_scan {
-                let top_vec_rowids = scan_vector_candidates(
+            // Stage 2: Vector candidate augmentation.
+            // When neural semantic embeddings are available for the active model,
+            // scan them directly so paraphrased queries with zero lexical overlap
+            // retrieve the right passages. Otherwise run the built-in lexical
+            // feature-hashed vector scan.
+            if let Some((model_id, unit_vec)) = active_semantic {
+                let top_sem_rowids = scan_semantic_vector_candidates(
                     conn,
-                    &query_vec,
+                    unit_vec,
+                    model_id,
                     filtered_folders.as_deref(),
                     vec_limit,
                     MAX_VECTOR_FALLBACK_SCAN,
                 )?;
 
-                let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
+                let missing_rowids: Vec<(i64, f32)> = top_sem_rowids
                     .into_iter()
                     .filter(|(rowid, _)| !candidates.contains_key(rowid))
                     .collect();
 
                 if !missing_rowids.is_empty() {
-                    let fetched = fetch_chunks_by_rowids(conn, &missing_rowids)?;
+                    let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, true)?;
                     for (rowid, cand) in fetched {
                         candidates.entry(rowid).or_insert(cand);
+                    }
+                }
+            } else {
+                let eligible_chunk_count =
+                    count_eligible_chunks(conn, filtered_folders.as_deref())?;
+                let need_vector_scan = eligible_chunk_count > 0
+                    && (eligible_chunk_count <= VECTOR_FULL_SCAN_THRESHOLD
+                        || fts_order.len() < (top_k.saturating_mul(3)).max(15));
+
+                if need_vector_scan {
+                    let top_vec_rowids = scan_vector_candidates(
+                        conn,
+                        &query_vec,
+                        filtered_folders.as_deref(),
+                        vec_limit,
+                        MAX_VECTOR_FALLBACK_SCAN,
+                    )?;
+
+                    let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
+                        .into_iter()
+                        .filter(|(rowid, _)| !candidates.contains_key(rowid))
+                        .collect();
+
+                    if !missing_rowids.is_empty() {
+                        let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, false)?;
+                        for (rowid, cand) in fetched {
+                            candidates.entry(rowid).or_insert(cand);
+                        }
                     }
                 }
             }
@@ -889,11 +1133,19 @@ impl Store {
                 vec_rank_map.insert(*rowid, idx + 1);
             }
 
+            let use_semantic = active_semantic.is_some();
             let mut scored: Vec<(f32, CandidateChunk)> = candidates
                 .into_iter()
                 .filter_map(|(rowid, cand)| {
-                    if cand.fts_rank.is_none() && cand.cosine_sim < MIN_VECTOR_SIMILARITY {
-                        return None;
+                    if cand.fts_rank.is_none() {
+                        let min_sim = if cand.is_semantic {
+                            MIN_SEMANTIC_SIMILARITY
+                        } else {
+                            MIN_VECTOR_SIMILARITY
+                        };
+                        if cand.cosine_sim < min_sim {
+                            return None;
+                        }
                     }
                     let rrf_fts = cand
                         .fts_rank
@@ -903,10 +1155,13 @@ impl Store {
                             .get(&rowid)
                             .map_or(0.0_f32, |&r| 1.0_f32 / (RRF_K + r as f32))
                     } else {
-                        0.0_f32
+                        0.0
                     };
-                    let score =
-                        0.60 * rrf_fts + 0.40 * rrf_vec + 0.02 * cand.cosine_sim.max(0.0_f32);
+                    let score = if use_semantic {
+                        0.45 * rrf_fts + 0.55 * rrf_vec + 0.05 * cand.cosine_sim.max(0.0_f32)
+                    } else {
+                        0.60 * rrf_fts + 0.40 * rrf_vec + 0.02 * cand.cosine_sim.max(0.0_f32)
+                    };
                     Some((score, cand))
                 })
                 .collect();
@@ -932,12 +1187,20 @@ impl Store {
                 })
                 .collect();
 
-            Ok(passages)
+            let mode = match active_semantic {
+                Some((model_id, _)) => KnowledgeRetrievalMode::SemanticHybrid {
+                    model_id: model_id.to_owned(),
+                },
+                None => KnowledgeRetrievalMode::LexicalHybrid,
+            };
+
+            Ok((passages, mode))
         })?;
 
         Ok(KnowledgeSearchResult {
             passages,
             elapsed_ms: elapsed_ms(started),
+            retrieval_mode,
         })
     }
 }
@@ -1286,12 +1549,17 @@ fn is_heading_or_symbol_start(trimmed: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust on-device embeddings (word + identifier + char-trigram hashing)
+// Built-in lexical feature-hashing vectors (word + identifier + n-gram hashing)
 // ---------------------------------------------------------------------------
 
-/// Computes an L2-normalized 256-dimensional local feature-hashed embedding
-/// combining whole words, split camelCase/snake_case sub-tokens, word bigrams,
-/// and character trigrams.
+/// Computes an L2-normalized 256-dimensional **lexical feature-hashed vector**
+/// combining whole words, split `camelCase`/`snake_case` sub-tokens, word
+/// bigrams, and character/CJK n-grams.
+///
+/// This is a deterministic, zero-dependency lexical fallback (not a learned
+/// neural semantic embedding). For paraphrased/semantic retrieval, configure a
+/// [`KnowledgeEmbedder`] backed by an Ollama or OpenAI-compatible
+/// `/v1/embeddings` endpoint.
 #[must_use]
 pub fn embed_text(text: &str) -> [f32; EMBEDDING_DIM] {
     let mut raw = [0.0_f32; EMBEDDING_DIM];
@@ -1405,8 +1673,8 @@ fn finalize_embedding(mut raw: [f32; EMBEDDING_DIM]) -> [f32; EMBEDDING_DIM] {
     raw
 }
 
-/// Quantizes an embedding vector into a compact 256-byte `i8` blob preserving
-/// full 8-bit dynamic range for cosine similarity.
+/// Quantizes a 256-dimensional lexical feature-hashed vector into a compact
+/// 256-byte `i8` blob preserving full 8-bit dynamic range for cosine similarity.
 #[must_use]
 pub fn quantize_embedding(vec: &[f32; EMBEDDING_DIM]) -> [u8; EMBEDDING_DIM] {
     let max_abs = vec
@@ -1424,8 +1692,8 @@ pub fn quantize_embedding(vec: &[f32; EMBEDDING_DIM]) -> [u8; EMBEDDING_DIM] {
     out
 }
 
-/// Computes exact cosine similarity between an L2-normalized query vector and
-/// a quantized 256-byte chunk vector blob.
+/// Computes exact cosine similarity between an L2-normalized 256-dim lexical
+/// query vector and a quantized 256-byte lexical chunk vector blob.
 #[must_use]
 pub fn cosine_similarity_quantized(query: &[f32; EMBEDDING_DIM], blob: &[u8]) -> f32 {
     if blob.len() != EMBEDDING_DIM {
@@ -1444,6 +1712,141 @@ pub fn cosine_similarity_quantized(query: &[f32; EMBEDDING_DIM], blob: &[u8]) ->
     } else {
         0.0
     }
+}
+
+/// L2-normalizes a variable-dimension `f32` semantic embedding vector.
+///
+/// Returns `None` if `vec` is empty, contains any non-finite (`NaN`/`Inf`)
+/// component, or has zero norm.
+#[must_use]
+pub fn normalize_f32_vector(vec: &[f32]) -> Option<Vec<f32>> {
+    if vec.is_empty() {
+        return None;
+    }
+    let mut norm_sq = 0.0_f64;
+    for &v in vec {
+        if !v.is_finite() {
+            return None;
+        }
+        let vf = f64::from(v);
+        norm_sq += vf * vf;
+    }
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= f64::from(f32::EPSILON) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vec.len());
+    for &v in vec {
+        out.push((f64::from(v) / norm) as f32);
+    }
+    Some(out)
+}
+
+/// Encodes a variable-dimension semantic embedding as an L2-normalized
+/// little-endian `f32` BLOB for storage in `knowledge_chunks.semantic_vector_blob`.
+///
+/// Returns `None` if `vec` is empty, non-finite, or has zero norm.
+#[must_use]
+pub fn encode_semantic_vector(vec: &[f32]) -> Option<Vec<u8>> {
+    let unit = normalize_f32_vector(vec)?;
+    let mut bytes = Vec::with_capacity(unit.len().saturating_mul(4));
+    for v in unit {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Computes exact cosine similarity between an L2-normalized `f32` query vector
+/// and a stored little-endian `f32` semantic vector BLOB of matching dimension.
+///
+/// Returns `None` if `blob` has a mismatched dimensionality, contains non-finite
+/// values, or has zero norm.
+#[must_use]
+pub fn cosine_similarity_f32_le(query_unit: &[f32], blob: &[u8]) -> Option<f32> {
+    if query_unit.is_empty() || blob.len() != query_unit.len().saturating_mul(4) {
+        return None;
+    }
+    let (chunks, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_sq = 0.0_f64;
+    for (&q, &chunk) in query_unit.iter().zip(chunks) {
+        let v = f32::from_le_bytes(chunk);
+        if !v.is_finite() || !q.is_finite() {
+            return None;
+        }
+        let qf = f64::from(q);
+        let vf = f64::from(v);
+        dot += qf * vf;
+        norm_sq += vf * vf;
+    }
+    let denom = norm_sq.sqrt();
+    if denom.is_finite() && denom > f64::from(f32::EPSILON) {
+        Some(((dot / denom) as f32).clamp(-1.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Computes optional semantic vector BLOBs for all chunks of a file in bounded
+/// batches, falling back cleanly to `None` entries on any embedder failure.
+fn compute_semantic_chunk_blobs(
+    relative_path: &str,
+    chunks: &[LineChunk],
+    embedder: Option<&dyn KnowledgeEmbedder>,
+) -> Vec<Option<(Vec<u8>, String)>> {
+    let mut results: Vec<Option<(Vec<u8>, String)>> = vec![None; chunks.len()];
+    let Some(emb) = embedder else {
+        return results;
+    };
+    let model_id = emb.model_id().trim();
+    if model_id.is_empty() {
+        return results;
+    }
+
+    let formatted: Vec<String> = chunks
+        .iter()
+        .map(|c| format!("{relative_path}\n{}", c.content))
+        .collect();
+
+    for (batch_idx, batch) in formatted.chunks(EMBED_BATCH_SIZE).enumerate() {
+        let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+        let base_offset = batch_idx * EMBED_BATCH_SIZE;
+        match emb.embed_batch(&refs) {
+            Ok(vectors) if vectors.len() == batch.len() => {
+                for (i, vec) in vectors.into_iter().enumerate() {
+                    if let Some(blob) = encode_semantic_vector(&vec)
+                        && let Some(slot) = results.get_mut(base_offset + i)
+                    {
+                        *slot = Some((blob, model_id.to_owned()));
+                    }
+                }
+            }
+            Ok(vectors) => {
+                tracing::warn!(
+                    model = model_id,
+                    path = relative_path,
+                    expected = batch.len(),
+                    returned = vectors.len(),
+                    "semantic embedder returned mismatched batch size; falling back to lexical vectors for batch"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    model = model_id,
+                    path = relative_path,
+                    error = %err,
+                    "semantic chunk embedding failed; falling back to lexical vectors"
+                );
+                // Avoid hammering an unreachable endpoint for the remaining chunks of this file.
+                break;
+            }
+        }
+    }
+
+    results
 }
 
 fn hash_add(buckets: &mut [f32; EMBEDDING_DIM], prefix: &[u8], bytes: &[u8], weight: f32) {
@@ -1645,6 +2048,8 @@ struct FtsHitRow {
     end_line: usize,
     content: String,
     vector_blob: Vec<u8>,
+    semantic_vector_blob: Option<Vec<u8>>,
+    semantic_model: Option<String>,
 }
 
 struct CandidateChunk {
@@ -1655,6 +2060,7 @@ struct CandidateChunk {
     content: String,
     fts_rank: Option<usize>,
     cosine_sim: f32,
+    is_semantic: bool,
 }
 
 fn run_fts_candidates(
@@ -1666,7 +2072,7 @@ fn run_fts_candidates(
     let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut sql = String::from(
         "SELECT kc.seq, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
-                kc.content, kc.vector_blob
+                kc.content, kc.vector_blob, kc.semantic_vector_blob, kc.semantic_model
          FROM knowledge_chunks_fts
          JOIN knowledge_chunks kc ON kc.seq = knowledge_chunks_fts.rowid
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
@@ -1707,6 +2113,8 @@ fn run_fts_candidates(
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, Option<Vec<u8>>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1714,16 +2122,26 @@ fn run_fts_candidates(
     Ok(rows
         .into_iter()
         .map(
-            |(rowid, folder_id, relative_path, start_line, end_line, content, vector_blob)| {
-                FtsHitRow {
-                    rowid,
-                    folder_id,
-                    relative_path,
-                    start_line: usize::try_from(start_line).unwrap_or(1),
-                    end_line: usize::try_from(end_line).unwrap_or(1),
-                    content,
-                    vector_blob,
-                }
+            |(
+                rowid,
+                folder_id,
+                relative_path,
+                start_line,
+                end_line,
+                content,
+                vector_blob,
+                semantic_vector_blob,
+                semantic_model,
+            )| FtsHitRow {
+                rowid,
+                folder_id,
+                relative_path,
+                start_line: usize::try_from(start_line).unwrap_or(1),
+                end_line: usize::try_from(end_line).unwrap_or(1),
+                content,
+                vector_blob,
+                semantic_vector_blob,
+                semantic_model,
             },
         )
         .collect())
@@ -1779,7 +2197,8 @@ fn run_cjk_substring_candidates(
 
     let mut sql = format!(
         "SELECT kc.seq, kc.folder_id, kc.relative_path, kc.start_line, kc.end_line,
-                kc.content, kc.vector_blob, ({score_expr}) AS match_hits
+                kc.content, kc.vector_blob, kc.semantic_vector_blob, kc.semantic_model,
+                ({score_expr}) AS match_hits
          FROM knowledge_chunks kc
          JOIN knowledge_folders kf ON kf.id = kc.folder_id
          WHERE kf.enabled = 1
@@ -1816,6 +2235,8 @@ fn run_cjk_substring_candidates(
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, Option<Vec<u8>>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1823,16 +2244,26 @@ fn run_cjk_substring_candidates(
     Ok(rows
         .into_iter()
         .map(
-            |(rowid, folder_id, relative_path, start_line, end_line, content, vector_blob)| {
-                FtsHitRow {
-                    rowid,
-                    folder_id,
-                    relative_path,
-                    start_line: usize::try_from(start_line).unwrap_or(1),
-                    end_line: usize::try_from(end_line).unwrap_or(1),
-                    content,
-                    vector_blob,
-                }
+            |(
+                rowid,
+                folder_id,
+                relative_path,
+                start_line,
+                end_line,
+                content,
+                vector_blob,
+                semantic_vector_blob,
+                semantic_model,
+            )| FtsHitRow {
+                rowid,
+                folder_id,
+                relative_path,
+                start_line: usize::try_from(start_line).unwrap_or(1),
+                end_line: usize::try_from(end_line).unwrap_or(1),
+                content,
+                vector_blob,
+                semantic_vector_blob,
+                semantic_model,
             },
         )
         .collect())
@@ -1861,6 +2292,108 @@ fn count_eligible_chunks(
     }
     let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
     Ok(total)
+}
+
+fn count_eligible_semantic_chunks(
+    conn: &rusqlite::Connection,
+    folder_ids: Option<&[String]>,
+    model_id: &str,
+) -> StoreResult<i64> {
+    let mut sql = String::from(
+        "SELECT COUNT(*)
+         FROM knowledge_chunks kc
+         JOIN knowledge_folders kf ON kf.id = kc.folder_id
+         WHERE kf.enabled = 1
+           AND kc.semantic_model = ?1
+           AND kc.semantic_vector_blob IS NOT NULL",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    bind_values.push(SqlValue::Text(model_id.to_owned()));
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND kc.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = bind_values.len() + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+    let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
+    Ok(total)
+}
+
+fn scan_semantic_vector_candidates(
+    conn: &rusqlite::Connection,
+    query_unit: &[f32],
+    model_id: &str,
+    folder_ids: Option<&[String]>,
+    top_n: usize,
+    max_scan: i64,
+) -> StoreResult<Vec<(i64, f32)>> {
+    let mut sql = String::from(
+        "SELECT kc.seq, kc.semantic_vector_blob
+         FROM knowledge_chunks kc
+         JOIN knowledge_folders kf ON kf.id = kc.folder_id
+         WHERE kf.enabled = 1
+           AND kc.semantic_model = ?1
+           AND kc.semantic_vector_blob IS NOT NULL",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    bind_values.push(SqlValue::Text(model_id.to_owned()));
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND kc.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = bind_values.len() + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+    let limit_param = bind_values.len() + 1;
+    sql.push_str(" LIMIT ?");
+    sql.push_str(&limit_param.to_string());
+    bind_values.push(SqlValue::Integer(max_scan));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(bind_values))?;
+
+    let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
+    let mut min_kept = MIN_SEMANTIC_SIMILARITY;
+
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let blob = row
+            .get_ref(1)?
+            .as_blob_or_null()
+            .map_err(|e| StoreError::corrupt("knowledge chunk semantic_vector_blob", e))?;
+        let Some(blob) = blob else { continue };
+        let Some(sim) = cosine_similarity_f32_le(query_unit, blob) else {
+            continue;
+        };
+        if sim < min_kept {
+            continue;
+        }
+        top.push((rowid, sim));
+        if top.len() > top_n.saturating_mul(2) {
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            top.truncate(top_n);
+            if let Some(&(_, lowest)) = top.last() {
+                min_kept = lowest.max(MIN_SEMANTIC_SIMILARITY);
+            }
+        }
+    }
+
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    top.truncate(top_n);
+    Ok(top)
 }
 
 fn scan_vector_candidates(
@@ -1930,6 +2463,7 @@ fn scan_vector_candidates(
 fn fetch_chunks_by_rowids(
     conn: &rusqlite::Connection,
     rowids: &[(i64, f32)],
+    is_semantic: bool,
 ) -> StoreResult<Vec<(i64, CandidateChunk)>> {
     if rowids.is_empty() {
         return Ok(Vec::new());
@@ -1981,6 +2515,7 @@ fn fetch_chunks_by_rowids(
                         content,
                         fts_rank: None,
                         cosine_sim,
+                        is_semantic,
                     },
                 )
             },
@@ -2002,6 +2537,7 @@ struct ExistingDoc {
     content_hash: String,
     byte_size: i64,
     modified_unix: i64,
+    has_matching_semantic: bool,
 }
 
 struct PendingDoc {
@@ -2020,6 +2556,8 @@ struct PreparedChunk {
     end_line: usize,
     content: String,
     vector_blob: Vec<u8>,
+    semantic_vector_blob: Option<Vec<u8>>,
+    semantic_model: Option<String>,
 }
 
 fn walk_indexable_files(root: &Path) -> StoreResult<Vec<DiscoveredFile>> {

@@ -31,15 +31,17 @@ use shale_core::{
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager, ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, FinishReason,
-    HttpClientPool, LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker,
-    UpdateStatus, build_provider_with_pool, coalesce_stream, detect_and_import_external_config,
-    detect_local_servers, discover_local_runtimes, discover_local_runtimes_at,
-    find_provider_preset, find_provider_preset_by_url, read_api_key_from_env, sha256,
+    HttpClientPool, LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, OpenAiEmbeddingClient,
+    ProviderError, UpdateChecker, UpdateStatus, build_provider_with_pool, coalesce_stream,
+    detect_and_import_external_config, detect_local_servers, discover_local_runtimes,
+    discover_local_runtimes_at, find_provider_preset, find_provider_preset_by_url,
+    read_api_key_from_env, sha256,
 };
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
-    ImportOptions, MemorySecretStore, Store, default_secret_store, export_conversation_json,
-    export_conversation_markdown, format_cited_context, write_private_file_atomic,
+    ImportOptions, KnowledgeEmbedder, MemorySecretStore, Store, default_secret_store,
+    export_conversation_json, export_conversation_markdown, format_cited_context,
+    write_private_file_atomic,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
@@ -4746,9 +4748,11 @@ fn spawn_assistant_stream(
             }
         };
 
-        // Optional offline Local Knowledge RAG retrieval: search enabled folders,
-        // inject prompt-injection-hardened `<retrieved_document>` citations into
-        // the system prompt, and emit `KnowledgeCitationsLoaded`.
+        // Optional Local Knowledge RAG retrieval: search enabled folders using
+        // configured semantic embeddings when available (with automatic lexical
+        // BM25 + feature-hashed fallback), inject prompt-injection-hardened
+        // `<retrieved_document>` citations into the system prompt, and emit
+        // `KnowledgeCitationsLoaded`.
         if use_knowledge
             && let Some(query_text) = history
                 .iter()
@@ -4757,9 +4761,44 @@ fn spawn_assistant_stream(
                 .map(|m| m.content.clone())
             && !query_text.trim().is_empty()
         {
+            let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
+                resolve_knowledge_embedder(&state).await
+            {
+                match client.embed(&[query_text.as_str()]).await {
+                    Ok(mut vecs) if vecs.len() == 1 => {
+                        Some((client.model_id().to_owned(), vecs.remove(0)))
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            model = client.model_id(),
+                            "semantic embedding endpoint returned unexpected batch size; falling back to lexical RAG"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            model = client.model_id(),
+                            error = %err,
+                            "semantic query embedding failed; falling back to lexical RAG"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             let store = Arc::clone(&state.store);
             match tokio::task::spawn_blocking(move || {
-                store.query_knowledge(None, &query_text, DEFAULT_KNOWLEDGE_TOP_K)
+                let sem_ref = semantic_query
+                    .as_ref()
+                    .map(|(model, vec)| (model.as_str(), vec.as_slice()));
+                store.query_knowledge_with_semantic_vector(
+                    None,
+                    &query_text,
+                    DEFAULT_KNOWLEDGE_TOP_K,
+                    sem_ref,
+                )
             })
             .await
             {
@@ -7255,7 +7294,104 @@ async fn handle_import_external_config(state: &Arc<EngineState>, source_path: St
     }
 }
 
+struct TokioEmbeddingAdapter {
+    client: Arc<OpenAiEmbeddingClient>,
+    handle: RuntimeHandle,
+}
+
+impl KnowledgeEmbedder for TokioEmbeddingAdapter {
+    fn model_id(&self) -> &str {
+        self.client.model_id()
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        let owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
+        let client = Arc::clone(&self.client);
+        self.handle.block_on(async move {
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            client.embed(&refs).await.map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Resolves an optional [`OpenAiEmbeddingClient`] from persisted user
+/// preferences (`ui.preferences.v1`). Returns `None` when semantic embeddings
+/// are disabled, unconfigured, or invalid, triggering automatic lexical fallback.
+async fn resolve_knowledge_embedder(
+    state: &Arc<EngineState>,
+) -> Option<Arc<OpenAiEmbeddingClient>> {
+    let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let http_pool = Arc::clone(&state.http_client_pool);
+
+    let resolved = tokio::task::spawn_blocking(move || {
+        let Ok(Some(mut prefs)) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+        else {
+            return None;
+        };
+        prefs.sanitize();
+        if !prefs.knowledge_embeddings.is_configured() {
+            return None;
+        }
+
+        let endpoint_norm = prefs
+            .knowledge_embeddings
+            .endpoint_url
+            .trim_end_matches('/')
+            .to_owned();
+        let api_key = store
+            .list_provider_configs()
+            .ok()
+            .and_then(|configs| {
+                configs.into_iter().find(|cfg| {
+                    let raw_base = if cfg.base_url.trim().is_empty() {
+                        cfg.kind.default_base_url()
+                    } else {
+                        cfg.base_url.as_str()
+                    };
+                    let cfg_base = raw_base.trim().trim_end_matches('/');
+                    !cfg_base.is_empty() && cfg_base.eq_ignore_ascii_case(&endpoint_norm)
+                })
+            })
+            .and_then(|cfg| secrets.get(&cfg.keychain_account).ok().flatten());
+
+        Some((
+            prefs.knowledge_embeddings.endpoint_url,
+            prefs.knowledge_embeddings.model,
+            api_key,
+        ))
+    })
+    .await;
+
+    let (endpoint_url, model, api_key) = match resolved {
+        Ok(Some(tuple)) => tuple,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::error!(error = %err, "resolve_knowledge_embedder task panicked");
+            return None;
+        }
+    };
+
+    match OpenAiEmbeddingClient::new_with_pool(&endpoint_url, &model, api_key, &http_pool) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                model = %model,
+                "invalid semantic embedding configuration; falling back to built-in lexical retrieval"
+            );
+            None
+        }
+    }
+}
+
 async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
+    let embedder = resolve_knowledge_embedder(state)
+        .await
+        .map(|client| TokioEmbeddingAdapter {
+            client,
+            handle: RuntimeHandle::current(),
+        });
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
@@ -7275,7 +7411,9 @@ async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
             Some(existing) => existing,
             None => store.add_knowledge_folder("", &canonical)?,
         };
-        let stats = store.index_knowledge_folder(&folder.id)?;
+        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
+            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
+        let stats = store.index_knowledge_folder_with_embedder(&folder.id, embedder_ref)?;
         Ok::<_, shale_store::StoreError>((folder, stats))
     })
     .await;
@@ -7350,9 +7488,21 @@ async fn handle_toggle_knowledge_folder(
 }
 
 async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
+    let embedder = resolve_knowledge_embedder(state)
+        .await
+        .map(|client| TokioEmbeddingAdapter {
+            client,
+            handle: RuntimeHandle::current(),
+        });
     let store = Arc::clone(&state.store);
     let fid = folder_id.clone();
-    match tokio::task::spawn_blocking(move || store.index_knowledge_folder(&fid)).await {
+    match tokio::task::spawn_blocking(move || {
+        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
+            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
+        store.index_knowledge_folder_with_embedder(&fid, embedder_ref)
+    })
+    .await
+    {
         Ok(Ok(stats)) => {
             state.emit(CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
