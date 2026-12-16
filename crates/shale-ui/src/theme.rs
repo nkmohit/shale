@@ -155,6 +155,39 @@ pub struct ShalePalette {
     pub syntax_string: Hsla,
     pub syntax_number: Hsla,
     pub syntax_punct: Hsla,
+    /// True when High-Contrast theme or Always-Visible Focus Rings is active.
+    pub high_visibility_focus_ring: bool,
+    /// True when Always-Visible Focus Rings is enabled (rings also show on pointer focus).
+    pub always_visible_focus_rings: bool,
+}
+
+/// Global focus-ring accessibility preferences synced with the active theme and user settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShaleFocusRingConfig {
+    pub high_contrast_theme: bool,
+    pub always_visible_focus_rings: bool,
+}
+
+impl gpui_kit::Global for ShaleFocusRingConfig {}
+
+/// Updates the global `always_visible_focus_rings` preference read by [`ShalePalette::from_app`].
+pub fn set_always_visible_focus_rings_global(enabled: bool, cx: &mut App) {
+    let mut cfg = cx
+        .try_global::<ShaleFocusRingConfig>()
+        .copied()
+        .unwrap_or_default();
+    cfg.always_visible_focus_rings = enabled;
+    cx.set_global(cfg);
+}
+
+/// Updates the global high-contrast theme flag read by [`ShalePalette::from_app`].
+pub fn set_high_contrast_theme_global(enabled: bool, cx: &mut App) {
+    let mut cfg = cx
+        .try_global::<ShaleFocusRingConfig>()
+        .copied()
+        .unwrap_or_default();
+    cfg.high_contrast_theme = enabled;
+    cx.set_global(cfg);
 }
 
 impl ShalePalette {
@@ -197,6 +230,14 @@ impl ShalePalette {
             )
         };
 
+        let focus_cfg = cx
+            .try_global::<ShaleFocusRingConfig>()
+            .copied()
+            .unwrap_or_default();
+        let high_visibility_focus_ring =
+            focus_cfg.always_visible_focus_rings || focus_cfg.high_contrast_theme;
+        let always_visible_focus_rings = focus_cfg.always_visible_focus_rings;
+
         Self {
             is_dark,
             background: t.background,
@@ -224,6 +265,8 @@ impl ShalePalette {
             syntax_string,
             syntax_number,
             syntax_punct,
+            high_visibility_focus_ring,
+            always_visible_focus_rings,
         }
     }
 
@@ -254,10 +297,12 @@ fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
     (a.h - b.h).abs() < 0.01 && (a.s - b.s).abs() < 0.01 && (a.l - b.l).abs() < 0.01
 }
 
-/// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent.
+/// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent,
+/// automatically using high-visibility contrast when High-Contrast theme or
+/// Always-Visible Focus Rings is enabled on `p`.
 #[must_use]
 pub fn focus_ring_shadow(p: ShalePalette) -> Vec<BoxShadow> {
-    focus_ring_shadow_for(p, false)
+    focus_ring_shadow_for(p, p.high_visibility_focus_ring)
 }
 
 /// Returns a zero-layout-shift 2px focus ring shadow, using high-opacity contrast when
@@ -266,6 +311,45 @@ pub fn focus_ring_shadow(p: ShalePalette) -> Vec<BoxShadow> {
 pub fn focus_ring_shadow_for(p: ShalePalette, high_visibility: bool) -> Vec<BoxShadow> {
     let alpha = if high_visibility { 0.90 } else { 0.35 };
     vec![box_shadow(0., 0., 0., 2., p.primary.opacity(alpha))]
+}
+
+/// Extension trait applying consistent `:focus-visible` and Always-Visible focus rings
+/// across interactive Shale controls.
+pub trait ShaleFocusRingExt: Sized {
+    /// Applies a 2px accent border + focus ring shadow on `:focus-visible`, and also on
+    /// `.focus(...)` (including pointer focus) when `p.always_visible_focus_rings` is enabled.
+    fn shale_focus_ring(self, p: ShalePalette) -> Self;
+
+    /// Applies a 2px focus ring shadow (without overriding border color) on `:focus-visible`,
+    /// and also on `.focus(...)` when `p.always_visible_focus_rings` is enabled.
+    fn shale_focus_ring_shadow_only(self, p: ShalePalette) -> Self;
+}
+
+impl<E> ShaleFocusRingExt for E
+where
+    E: gpui_kit::StatefulInteractiveElement,
+{
+    fn shale_focus_ring(self, p: ShalePalette) -> Self {
+        let el =
+            self.focus_visible(move |s| s.border_color(p.primary).shadow(focus_ring_shadow(p)));
+        if p.always_visible_focus_rings {
+            el.focus(move |s| {
+                s.border_color(p.primary)
+                    .shadow(focus_ring_shadow_for(p, true))
+            })
+        } else {
+            el
+        }
+    }
+
+    fn shale_focus_ring_shadow_only(self, p: ShalePalette) -> Self {
+        let el = self.focus_visible(move |s| s.shadow(focus_ring_shadow(p)));
+        if p.always_visible_focus_rings {
+            el.focus(move |s| s.shadow(focus_ring_shadow_for(p, true)))
+        } else {
+            el
+        }
+    }
 }
 
 /// Returns Indigo-tinted layered shadows for floating modals, popovers, and Quick Ask.
@@ -365,6 +449,7 @@ pub fn apply_shale_theme_with_typography(
     };
 
     Theme::change(mode, None, cx);
+    set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
 
     let bg = core_rgba_to_hsla(tokens.background);
     let surface = core_rgba_to_hsla(tokens.surface);

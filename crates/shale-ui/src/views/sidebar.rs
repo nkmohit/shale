@@ -17,7 +17,9 @@ use shale_core::{AppCommand, FolderId};
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
-use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features};
+use crate::theme::{
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+};
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -308,9 +310,7 @@ impl ShaleRootView {
                             .rounded(px(4.))
                             .border_1()
                             .border_color(gpui_kit::transparent_black())
-                            .focus_visible(|s| {
-                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                            })
+                            .shale_focus_ring(p)
                             .gap(px(4.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.settings_tab = SettingsTab::UsageCost;
@@ -565,7 +565,7 @@ fn render_sidebar_row(
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .hover(|s| s.bg(p.sidebar_hover))
-                .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                .shale_focus_ring(p)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -833,7 +833,7 @@ fn render_sidebar_row(
                         gpui_kit::transparent_black()
                     })
                     .when(is_kbd_focused, |this| this.shadow(focus_ring_shadow(p)))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .flex()
                     .items_center()
                     .justify_between()

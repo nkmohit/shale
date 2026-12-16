@@ -1120,8 +1120,12 @@ fn reconcile_tree_in_progress_messages(
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
-        let _ = self.event_broadcast_tx.send(event.clone());
-        let _ = self.event_tx.send(event);
+        if self.event_broadcast_tx.receiver_count() > 0 {
+            let _ = self.event_broadcast_tx.send(event.clone());
+        }
+        if !self.event_tx.is_closed() {
+            let _ = self.event_tx.send(event);
+        }
     }
 
     fn notify(
@@ -3855,6 +3859,9 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::SyncWindowState => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
+                if s.shutdown.is_cancelled() {
+                    return;
+                }
                 let store = Arc::clone(&s.store);
                 let snapshot = tokio::task::spawn_blocking(move || {
                     let conversations = store.list_conversations().unwrap_or_default();
@@ -3870,18 +3877,35 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         .ok()
                         .flatten()
                         .and_then(|raw| raw.parse::<PresetId>().ok());
+                    let themes = store
+                        .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
+                            IMPORTED_THEMES_SETTING_KEY,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     (
                         conversations,
                         folders,
                         preferences,
                         presets,
                         active_preset_id,
+                        themes,
                     )
                 })
                 .await;
-                if let Ok((conversations, folders, mut preferences, presets, active_preset_id)) =
-                    snapshot
+                if let Ok((
+                    conversations,
+                    folders,
+                    mut preferences,
+                    presets,
+                    active_preset_id,
+                    themes,
+                )) = snapshot
                 {
+                    if s.shutdown.is_cancelled() {
+                        return;
+                    }
                     preferences.sanitize();
                     s.emit(CoreEvent::ConversationsLoaded {
                         conversations,
@@ -3892,7 +3916,54 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         presets,
                         active_preset_id,
                     });
+                    if !themes.is_empty() {
+                        s.emit(CoreEvent::ThemesImported { themes });
+                    }
                 }
+                if s.shutdown.is_cancelled() {
+                    return;
+                }
+
+                // Emit current model catalogs (built-in / provider-kind and custom per-provider).
+                let kind_models: Vec<(ProviderKind, Vec<ModelInfo>)> = s
+                    .model_catalog
+                    .lock()
+                    .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
+                    .unwrap_or_default();
+                for (provider, models) in kind_models {
+                    s.emit(CoreEvent::ModelsUpdated {
+                        provider_id: None,
+                        provider,
+                        models,
+                    });
+                }
+                let provider_models: Vec<(ProviderId, Vec<ModelInfo>)> = s
+                    .model_catalog_by_provider
+                    .lock()
+                    .map(|m| m.iter().map(|(&id, v)| (id, v.clone())).collect())
+                    .unwrap_or_default();
+                for (provider_id, models) in provider_models {
+                    let provider = models
+                        .first()
+                        .map_or(ProviderKind::OpenAiCompatible, |m| m.provider_kind);
+                    s.emit(CoreEvent::ModelsUpdated {
+                        provider_id: Some(provider_id),
+                        provider,
+                        models,
+                    });
+                }
+
+                // Emit providers, knowledge folders, MCP servers, and cost summary.
+                s.emit_providers_updated().await;
+                if s.shutdown.is_cancelled() {
+                    return;
+                }
+                s.emit_knowledge_folders_updated().await;
+                if s.shutdown.is_cancelled() {
+                    return;
+                }
+                s.emit_mcp_snapshot();
+                s.emit_cost_summary().await;
             });
         }
     }

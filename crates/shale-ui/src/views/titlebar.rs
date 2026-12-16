@@ -10,7 +10,8 @@ use gpui_kit::{
 
 use crate::state::AppMode;
 use crate::theme::{
-    ShalePalette, focus_ring_shadow, platform_shortcut, shale_strata_mark, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, platform_shortcut, shale_strata_mark,
+    tabular_mono_features,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -80,7 +81,7 @@ impl ShaleRootView {
                         this.text_color(p.muted_foreground)
                             .hover(|s| s.text_color(p.foreground))
                     })
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_mode(mode, window, cx);
                     }))

@@ -234,6 +234,7 @@ impl ShaleRootView {
                 cx,
             );
         }
+        crate::theme::set_always_visible_focus_rings_global(state.always_visible_focus_rings, cx);
 
         let focus_handle = cx.focus_handle();
         let sidebar_list_focus = cx.focus_handle();
@@ -963,6 +964,10 @@ impl ShaleRootView {
                     cx,
                 );
             }
+            crate::theme::set_always_visible_focus_rings_global(
+                self.state.always_visible_focus_rings,
+                cx,
+            );
         }
         if let Some(mode) = effect.sync_send_mode {
             let submit_on_enter = mode == SendMode::EnterSends;
@@ -1412,6 +1417,34 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Updates global UI zoom factor (`0.85..=1.40`, i.e. `85%`–`140%`), live-applies
+    /// typography scaling, and persists preferences.
+    pub fn set_ui_font_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.state.set_ui_font_scale(scale);
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Steps global UI zoom factor by `delta` (`±0.05`), rounding to the nearest `5%`
+    /// increment and clamping to `0.85..=1.40`.
+    pub fn step_ui_font_scale(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.state.step_ui_font_scale(delta);
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
     /// Updates base prose font size (`12.0..=20.0 px`) live and persists preferences.
     pub fn set_prose_size_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
         self.state.prose_size_px = if px_size.is_finite() {
@@ -1467,6 +1500,7 @@ impl ShaleRootView {
     /// Toggles Always-Visible Focus Rings live and persists preferences.
     pub fn set_always_visible_focus_rings(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.always_visible_focus_rings = enabled;
+        crate::theme::set_always_visible_focus_rings_global(enabled, cx);
         self.persist_preferences();
         cx.notify();
     }
@@ -4574,8 +4608,7 @@ impl Render for ShaleRootView {
                 }),
             )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                let next = this.state.ui_font_size_px() + 1.0;
-                this.set_ui_font_px(next, cx);
+                this.step_ui_font_scale(0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
                 this.state.push_notification(
                     NotificationLevel::Info,
@@ -4585,8 +4618,7 @@ impl Render for ShaleRootView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                let next = this.state.ui_font_size_px() - 1.0;
-                this.set_ui_font_px(next, cx);
+                this.step_ui_font_scale(-0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
                 this.state.push_notification(
                     NotificationLevel::Info,
@@ -4596,7 +4628,7 @@ impl Render for ShaleRootView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
-                this.set_ui_font_px(14.0, cx);
+                this.set_ui_font_scale(1.0, cx);
                 this.state
                     .push_notification(NotificationLevel::Info, "Zoom", "Zoom 100%");
                 cx.notify();

@@ -1595,12 +1595,15 @@ fn compact_density_and_ui_font_scale_zoom_apply_live(cx: &mut TestAppContext) {
         window.click("font-size-16", cx);
         assert_eq!(f32::from(cx.theme().font_size), 16.0);
 
-        // Zoom In (+1px -> 17px), Zoom Out (-1px -> 16px), Zoom Reset (14px)
+        // Zoom In (+5% snapped -> 120% = 16.8px), Zoom Out (-5% -> 115% = 16.1px), Zoom Reset (100% = 14px)
         window.press(&mod_shortcut("="), cx);
-        assert_eq!(f32::from(cx.theme().font_size), 17.0);
+        assert!((view.read(cx).state().ui_font_scale - 1.20).abs() < 1e-4);
+        assert!((f32::from(cx.theme().font_size) - 16.8).abs() < 0.05);
         window.press(&mod_shortcut("-"), cx);
-        assert_eq!(f32::from(cx.theme().font_size), 16.0);
+        assert!((view.read(cx).state().ui_font_scale - 1.15).abs() < 1e-4);
+        assert!((f32::from(cx.theme().font_size) - 16.1).abs() < 0.05);
         window.press(&mod_shortcut("0"), cx);
+        assert!((view.read(cx).state().ui_font_scale - 1.0).abs() < 1e-4);
         assert_eq!(f32::from(cx.theme().font_size), 14.0);
 
         // Enable compact density and re-render Chat + Sidebar + Inspector without panic
@@ -9761,11 +9764,11 @@ fn issue_57_appearance_high_contrast_typography_zoom_and_reduced_motion(cx: &mut
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
 
-        // 1. Zoom shortcuts update state.ui_font_scale, GPUI Theme::font_size, and emit a toast without overflow at 1024x700.
+        // 1. Zoom shortcuts update state.ui_font_scale (+5% -> 105% = 14.7px), GPUI Theme::font_size, and emit a toast without overflow at 1024x700.
         window.press(&mod_shortcut("="), cx);
         window.render_frame(cx);
-        assert!(view.read(cx).state().ui_font_scale > 1.0);
-        assert!((f32::from(cx.theme().font_size) - 15.0).abs() < 0.05);
+        assert!((view.read(cx).state().ui_font_scale - 1.05).abs() < 1e-4);
+        assert!((f32::from(cx.theme().font_size) - 14.7).abs() < 0.05);
         assert!(
             view.read(cx)
                 .state()
@@ -9869,6 +9872,77 @@ fn issue_57_new_window_shortcut_and_pane_cycle_f6(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.press("shift-f6", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. ZoomIn steps by 5% all the way to 140%, and ZoomOut from 140% lands on 135%.
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.0, cx);
+        });
+        for expected in [105u32, 110, 115, 120, 125, 130, 135, 140] {
+            view.update(cx, |v, cx| {
+                v.step_ui_font_scale(0.05, cx);
+            });
+            let pct = (view.read(cx).state().ui_font_scale * 100.0).round() as u32;
+            assert_eq!(pct, expected);
+        }
+        view.update(cx, |v, cx| {
+            v.step_ui_font_scale(-0.05, cx);
+        });
+        assert_eq!(
+            (view.read(cx).state().ui_font_scale * 100.0).round() as u32,
+            135
+        );
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.0, cx);
+        });
+
+        // 2. Always-Visible Focus Rings propagates to ShalePalette::from_app and focus_ring_shadow.
+        let p_default = shale_ui::ShalePalette::from_app(cx);
+        assert!(!p_default.always_visible_focus_rings);
+        assert!(!p_default.high_visibility_focus_ring);
+        assert!(shale_ui::focus_ring_shadow(p_default)[0].color.a < 0.5);
+
+        view.update(cx, |v, cx| {
+            v.set_always_visible_focus_rings(true, cx);
+        });
+        window.render_frame(cx);
+        let p_always = shale_ui::ShalePalette::from_app(cx);
+        assert!(p_always.always_visible_focus_rings);
+        assert!(p_always.high_visibility_focus_ring);
+        assert!(shale_ui::focus_ring_shadow(p_always)[0].color.a >= 0.85);
+
+        // High-Contrast theme also activates high-visibility focus rings even when always_visible is off.
+        view.update(cx, |v, cx| {
+            v.set_always_visible_focus_rings(false, cx);
+            let hc = shale_ui::builtin_all_themes()
+                .into_iter()
+                .find(|t| t.name == "Shale High-Contrast Dark")
+                .expect("Shale High-Contrast Dark must be present in builtin_all_themes");
+            v.apply_named_theme(hc, cx);
+        });
+        window.render_frame(cx);
+        let p_hc = shale_ui::ShalePalette::from_app(cx);
+        assert!(!p_hc.always_visible_focus_rings);
+        assert!(p_hc.high_visibility_focus_ring);
+        assert!(shale_ui::focus_ring_shadow(p_hc)[0].color.a >= 0.85);
+
+        // 3. Updating prose_size_px and line_height renders thread messages cleanly with typography style.
+        view.update(cx, |v, cx| {
+            v.set_prose_size_px(18.0, cx);
+            v.set_line_height(1.80, cx);
+        });
+        window.render_frame(cx);
+        assert!((view.read(cx).state().prose_size_px - 18.0).abs() < 1e-6);
+        assert!((view.read(cx).state().line_height - 1.80).abs() < 1e-6);
     })
     .unwrap();
 }

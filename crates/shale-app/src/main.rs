@@ -336,11 +336,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         quick_ask_mode: config.quick_ask,
         ..EngineConfig::default()
     };
-    let (engine_handle, _legacy_event_rx) =
+    let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
 
     let event_broadcaster = engine_handle.event_broadcaster();
-    let initial_event_rx = event_broadcaster.subscribe();
     let cmd_tx = engine_handle.command_sender();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
         if let Err(err) = cmd_tx.send(cmd) {
@@ -400,6 +399,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
             let mut initial_state = ShaleUiState::default();
             initial_state.multi_window_scoped = true;
+            initial_state.accept_initial_conversation = !quick_ask;
             let initial_rss = rss_atomic.load(Ordering::Relaxed);
             initial_state.perf.rss_mb = if initial_rss > 0 {
                 (initial_rss as f64 / (1024.0 * 1024.0)) as f32
@@ -522,6 +522,25 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                         continue;
                     };
 
+                    // Hydrate SecretStoreStatus on the secondary window without duplicating
+                    // the startup warning notification toast.
+                    let probe_view = win_view.clone();
+                    let probe_secrets = Arc::clone(&win_secrets);
+                    let probe_win = win_handle;
+                    cx.spawn(async move |cx| {
+                        let status = cx
+                            .background_executor()
+                            .spawn(async move { probe_secrets.wait_status() })
+                            .await;
+                        let status_event = secret_store_status_event(&status);
+                        let _ = probe_win.update(cx, |_, window, cx| {
+                            probe_view.update(cx, |v, cx| {
+                                v.apply_core_event(status_event, window, cx);
+                            });
+                        });
+                    })
+                    .detach();
+
                     // Hydrate the newly opened window with current state & requested conversation.
                     (secondary_on_command)(AppCommand::SyncWindowState);
                     if let Some(conv_id) = target_conv {
@@ -565,42 +584,75 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     .detach();
 
                     // Per-window broadcast CoreEvent consumer.
+                    let resync_cmd = Arc::clone(&secondary_on_command);
                     cx.spawn(async move |cx| {
                         loop {
+                            let mut lagged_skipped: u64 = 0;
                             let first_event = tokio::select! {
                                 biased;
                                 () = win_stop.cancelled() => break,
                                 res = win_rx.recv() => match res {
-                                    Ok(ev) => ev,
-                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Ok(ev) => Some(ev),
+                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                        lagged_skipped = lagged_skipped.saturating_add(skipped);
+                                        None
+                                    }
                                     Err(broadcast::error::RecvError::Closed) => break,
                                 },
                             };
 
                             let mut batch = Vec::with_capacity(8);
-                            batch.push(first_event);
-                            while batch.len() < MAX_EVENTS_PER_TICK {
-                                match win_rx.try_recv() {
-                                    Ok(ev) => batch.push(ev),
-                                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                                    Err(_) => break,
+                            if let Some(ev) = first_event {
+                                batch.push(ev);
+                                while batch.len() < MAX_EVENTS_PER_TICK {
+                                    match win_rx.try_recv() {
+                                        Ok(ev) => batch.push(ev),
+                                        Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                            lagged_skipped =
+                                                lagged_skipped.saturating_add(skipped);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
                                 }
                             }
 
-                            let secret_status = win_secrets.try_status();
-                            let updated = win_handle.update(cx, |_, window, cx| {
-                                win_view.update(cx, |v, cx| {
-                                    for ev in batch {
-                                        let ev = adjust_event_for_secret_status(
-                                            ev,
-                                            secret_status.as_ref(),
-                                        );
-                                        v.apply_core_event(ev, window, cx);
-                                    }
+                            if !batch.is_empty() {
+                                let secret_status = win_secrets.try_status();
+                                let updated = win_handle.update(cx, |_, window, cx| {
+                                    win_view.update(cx, |v, cx| {
+                                        for ev in batch {
+                                            let ev = adjust_event_for_secret_status(
+                                                ev,
+                                                secret_status.as_ref(),
+                                            );
+                                            v.apply_core_event(ev, window, cx);
+                                        }
+                                    });
                                 });
-                            });
-                            if updated.is_err() {
-                                break;
+                                if updated.is_err() {
+                                    break;
+                                }
+                            }
+
+                            if lagged_skipped > 0 {
+                                tracing::warn!(
+                                    skipped = lagged_skipped,
+                                    "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
+                                );
+                                (resync_cmd)(AppCommand::SyncWindowState);
+                                let active_conv = win_handle.update(cx, |_, _, cx| {
+                                    win_view.read(cx).state().active_conversation_id()
+                                });
+                                match active_conv {
+                                    Ok(Some(conv_id)) => {
+                                        (resync_cmd)(AppCommand::SelectConversation {
+                                            conversation_id: conv_id,
+                                        });
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => break,
+                                }
                             }
                         }
                     })
@@ -612,7 +664,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             // Bridge CoreEvents, off-thread keychain probe status, and 1-second
             // live RSS updates into the primary ShaleRootView without blocking the UI thread.
             let bridge_shutdown = Arc::clone(&app_shutdown);
-            let mut event_rx = initial_event_rx;
+            let mut event_rx = primary_event_rx;
             cx.spawn(async move |cx| {
                 let (window_handle, view) = match open_task.await {
                     Ok(pair) => pair,
@@ -797,18 +849,17 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 })
                 .detach();
 
-                // Stream CoreEvents from the shared broadcast channel into the primary
-                // ShaleRootView. Closing this window stops its loop without shutting down
-                // the engine if other workspace windows are still open.
+                // Stream CoreEvents from the primary unbounded mpsc channel (created prior
+                // to startup bootstrap so no early bootstrap events are missed, and dropped
+                // cleanly if this window closes while secondary windows stay open).
                 let bridge_stop = bridge_shutdown.ui_stop_token();
                 loop {
                     let first_event = tokio::select! {
                         biased;
                         () = bridge_stop.cancelled() => break,
                         res = event_rx.recv() => match res {
-                            Ok(ev) => ev,
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
+                            Some(ev) => ev,
+                            None => break,
                         },
                     };
 
@@ -817,7 +868,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     while batch.len() < MAX_EVENTS_PER_TICK {
                         match event_rx.try_recv() {
                             Ok(ev) => batch.push(ev),
-                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                             Err(_) => break,
                         }
                     }

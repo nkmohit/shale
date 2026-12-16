@@ -26,7 +26,7 @@ use shale_core::{
 use crate::motion::render_streaming_caret;
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
-    ShalePalette, focus_ring_shadow, format_number, format_usd, kbd_chip, platform_shortcut,
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
@@ -59,13 +59,12 @@ impl ShaleRootView {
         .with_row_style(row_style)
         .with_list_style(list_style);
 
-        let high_vis_ring = self.focus_ring_high_visibility();
         v_flex()
             .id("shale-thread-pane")
             .test_support()
             .aria_label("Chat thread")
             .track_focus(&self.thread_focus)
-            .focus_visible(move |s| s.shadow(crate::theme::focus_ring_shadow_for(p, high_vis_ring)))
+            .shale_focus_ring_shadow_only(p)
             .flex_1()
             .h_full()
             .min_h_0()
@@ -583,6 +582,8 @@ fn render_message_row(
         // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
         // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
         let reduced_motion = root.is_reduced_motion(cx);
+        let prose_size_px = root.state.prose_size_px;
+        let line_height = root.state.line_height;
         let raw_body_el = if content_find_matches.is_empty() {
             crate::views::rich_blocks::render_rich_message_body(
                 msg_id,
@@ -592,6 +593,8 @@ fn render_message_row(
                 is_streaming,
                 reduced_motion,
                 Some(view.downgrade()),
+                prose_size_px,
+                line_height,
                 p,
                 cx,
             )
@@ -605,6 +608,8 @@ fn render_message_row(
                 is_assistant,
                 is_streaming,
                 reduced_motion,
+                prose_size_px,
+                line_height,
                 p,
                 cx,
             )
@@ -1094,7 +1099,7 @@ fn render_message_row(
                     .font_features(tabular_mono_features())
                     .text_color(p.muted_foreground)
                     .hover(|s| s.text_color(p.foreground))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .on_click(move |_, _, cx| {
                         view_toggle.update(cx, |this, cx| {
                             if !this.state.expanded_reasoning.remove(&msg_id) {
@@ -1185,7 +1190,7 @@ fn render_message_row(
                     p.border_subtle
                 })
                 .hover(|s| s.bg(p.sidebar_hover))
-                .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                .shale_focus_ring(p)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -1256,7 +1261,7 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.primary.opacity(0.35))
                     .hover(|s| s.bg(p.primary.opacity(0.22)))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -1861,9 +1866,7 @@ fn render_tool_call_card(
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
-                            .focus_visible(|s| {
-                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                            })
+                            .shale_focus_ring(p)
                             .on_click(move |_, _, cx| {
                                 view_output.update(cx, |this, cx| {
                                     if !this.state.expanded_tool_outputs.remove(&tc_id) {
@@ -2477,11 +2480,13 @@ fn render_highlighted_message_body(
     is_assistant: bool,
     is_streaming: bool,
     reduced_motion: bool,
+    prose_size_px: f32,
+    line_height: f32,
     p: ShalePalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let mono = cx.theme().mono_font_family.clone();
-    let md_style = build_markdown_style(p);
+    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
     let bq_style = build_blockquote_style(p);
     let blocks = split_rich_blocks(content);
 
@@ -2674,6 +2679,8 @@ fn render_highlighted_message_body(
                         is_streaming,
                         reduced_motion,
                         None,
+                        prose_size_px,
+                        line_height,
                         p,
                         cx,
                     ));
@@ -2761,6 +2768,8 @@ mod in_chat_find_highlight_tests {
             syntax_string: primary,
             syntax_number: primary,
             syntax_punct: primary,
+            high_visibility_focus_ring: false,
+            always_visible_focus_rings: false,
         }
     }
 

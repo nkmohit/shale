@@ -18,7 +18,9 @@ use crate::theme::{
     tabular_mono_features,
 };
 use crate::views::ShaleRootView;
-use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::thread::{
+    build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
@@ -394,7 +396,11 @@ impl ShaleRootView {
                                 .when(has_response, |el| {
                                     el.child(
                                         TextView::markdown("quick-ask-md", response_text)
-                                            .style(build_markdown_style(p))
+                                            .style(build_markdown_style_with_typography(
+                                                p,
+                                                self.state.prose_size_px,
+                                                self.state.line_height,
+                                            ))
                                             .blockquote_style(build_blockquote_style(p))
                                             .selectable(true)
                                             .stream_fade(is_streaming && !reduced_motion)

@@ -25,9 +25,9 @@ use crate::state::{
     format_global_shortcut_display, sanitized_export_filename,
 };
 use crate::theme::{
-    ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, focus_ring_shadow,
-    format_number, format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
-    tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
+    core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
+    provider_dot_color, tabular_mono_features,
 };
 use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
 
@@ -1822,8 +1822,7 @@ impl ShaleRootView {
                                     .label("-")
                                     .accessibility_label("Zoom out")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = this.state.ui_font_size_px() - 1.0;
-                                        this.set_ui_font_px(next, cx);
+                                        this.step_ui_font_scale(-0.05, cx);
                                     })),
                             )
                             .child(
@@ -1846,8 +1845,7 @@ impl ShaleRootView {
                                     .label("+")
                                     .accessibility_label("Zoom in")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = this.state.ui_font_size_px() + 1.0;
-                                        this.set_ui_font_px(next, cx);
+                                        this.step_ui_font_scale(0.05, cx);
                                     })),
                             )
                             .child(
@@ -1857,7 +1855,7 @@ impl ShaleRootView {
                                     .label("Reset")
                                     .accessibility_label("Reset zoom")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_ui_font_px(14.0, cx);
+                                        this.set_ui_font_scale(1.0, cx);
                                     })),
                             ),
                     ),
@@ -2183,7 +2181,7 @@ impl ShaleRootView {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |this| this.text_color(p.muted_foreground))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .flex()
                     .items_center()
                     .text_size(px(11.5))

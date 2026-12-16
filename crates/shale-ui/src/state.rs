@@ -1378,6 +1378,13 @@ pub struct ShaleUiState {
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
+    /// When true on a newly launched primary window, allows the first bootstrap
+    /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
+    /// windows keep this `false` so they never hijack clicks from another window.
+    pub accept_initial_conversation: bool,
+    /// Tracks whether this window has already hydrated persisted preferences at least once,
+    /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
+    pub preferences_hydrated: bool,
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
@@ -1517,6 +1524,8 @@ impl Default for ShaleUiState {
             compact_density: false,
             send_mode: SendMode::EnterSends,
             multi_window_scoped: false,
+            accept_initial_conversation: false,
+            preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
@@ -2281,6 +2290,9 @@ impl ShaleUiState {
                 conversations,
                 folders,
             } => {
+                if conversations.is_empty() {
+                    self.accept_initial_conversation = false;
+                }
                 self.conversations = conversations;
                 self.folders = folders;
                 self.bump_sidebar_generation();
@@ -2297,7 +2309,7 @@ impl ShaleUiState {
                     let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
                         || self.awaiting_new_conversation
                         || self.pending_send.is_some()
-                        || self.active_tree.is_none();
+                        || (self.accept_initial_conversation && self.active_tree.is_none());
                     if !active_matches && !explicitly_requested {
                         return effect;
                     }
@@ -2305,6 +2317,7 @@ impl ShaleUiState {
                 if self.pending_conversation_id == Some(loaded_id) {
                     self.pending_conversation_id = None;
                 }
+                self.accept_initial_conversation = false;
                 self.awaiting_new_conversation = false;
                 self.active_tree = Some(*tree);
                 self.rebuild_active_path_cache();
@@ -2753,8 +2766,11 @@ impl ShaleUiState {
                 self.line_height = preferences.line_height;
                 self.compact_density = preferences.compact_density;
                 self.show_perf_chip = preferences.show_perf_chip;
-                self.sidebar_collapsed = preferences.sidebar_collapsed;
-                self.inspector_collapsed = preferences.inspector_collapsed;
+                if !self.multi_window_scoped || !self.preferences_hydrated {
+                    self.sidebar_collapsed = preferences.sidebar_collapsed;
+                    self.inspector_collapsed = preferences.inspector_collapsed;
+                }
+                self.preferences_hydrated = true;
                 self.reduced_motion = preferences.reduced_motion;
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
@@ -3492,6 +3508,22 @@ impl ShaleUiState {
     /// Sets the UI font size in pixels (`12.0..=18.0`) and updates `ui_font_scale`.
     pub fn set_ui_font_px(&mut self, px_size: f32) {
         self.ui_font_scale = px_size.clamp(12.0, 18.0) / 14.0;
+    }
+
+    /// Sets the global UI zoom factor (`0.85..=1.40`, i.e. `85%`–`140%`).
+    pub fn set_ui_font_scale(&mut self, scale: f32) {
+        self.ui_font_scale = if scale.is_finite() {
+            scale.clamp(0.85, 1.40)
+        } else {
+            1.0
+        };
+    }
+
+    /// Steps the global UI zoom factor by `delta` (typically `±0.05`), snapping to the
+    /// nearest `5%` increment and clamping to `0.85..=1.40`.
+    pub fn step_ui_font_scale(&mut self, delta: f32) {
+        let stepped = ((self.ui_font_scale + delta) * 20.0).round() / 20.0;
+        self.set_ui_font_scale(stepped);
     }
 
     /// Selects a Usage & Cost reporting period and switches `cost_summary` to
@@ -8196,5 +8228,119 @@ mod tests {
             ArtifactPaneState::effective_view_mode(ArtifactViewMode::Preview, false, true),
             ArtifactViewMode::Preview
         );
+    }
+
+    #[test]
+    fn multi_window_blank_window_does_not_hijack_and_preserves_local_layout() {
+        let conv_a = Conversation::new("Window 1 Thread");
+        let conv_a_id = conv_a.id;
+        let tree_a = ConversationTree::new(conv_a);
+
+        let conv_b = Conversation::new("Window 2 Thread");
+        let conv_b_id = conv_b.id;
+        let tree_b = ConversationTree::new(conv_b);
+
+        // Blank secondary window: multi_window_scoped = true, accept_initial_conversation = false.
+        let mut blank_secondary = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+
+        // Clicking a conversation in Window 1 emits ConversationLoaded(tree_a);
+        // blank Window 2 must NOT hijack it.
+        blank_secondary.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a.clone()),
+        });
+        assert!(
+            blank_secondary.active_tree.is_none(),
+            "blank secondary window must not hijack ConversationLoaded from another window"
+        );
+
+        // Explicit request from Window 2 succeeds.
+        blank_secondary.pending_conversation_id = Some(conv_b_id);
+        blank_secondary.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert_eq!(blank_secondary.active_conversation_id(), Some(conv_b_id));
+
+        // Primary window accepts the initial bootstrap ConversationLoaded once, then ignores
+        // unrequested ConversationLoaded broadcasts from other windows.
+        let mut primary = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: true,
+            ..ShaleUiState::default()
+        };
+        primary.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        assert_eq!(primary.active_conversation_id(), Some(conv_a_id));
+        assert!(!primary.accept_initial_conversation);
+
+        // Initial PreferencesLoaded hydrates layout; subsequent broadcast from another window's
+        // SyncWindowState must preserve local sidebar/inspector collapse state.
+        let initial_prefs = AppPreferences {
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            ..Default::default()
+        };
+        primary.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: initial_prefs,
+        });
+        assert!(!primary.sidebar_collapsed);
+        assert!(!primary.inspector_collapsed);
+
+        // User collapses sidebar and inspector locally in Window 1.
+        primary.sidebar_collapsed = true;
+        primary.inspector_collapsed = true;
+
+        let broadcast_prefs = AppPreferences {
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            always_visible_focus_rings: true,
+            ..Default::default()
+        };
+        primary.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: broadcast_prefs,
+        });
+        assert!(
+            primary.sidebar_collapsed,
+            "PreferencesLoaded broadcast must not clobber local sidebar_collapsed"
+        );
+        assert!(
+            primary.inspector_collapsed,
+            "PreferencesLoaded broadcast must not clobber local inspector_collapsed"
+        );
+        assert!(
+            primary.always_visible_focus_rings,
+            "global accessibility preferences must still sync"
+        );
+    }
+
+    #[test]
+    fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
+        let mut state = ShaleUiState::default();
+        assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
+
+        // Step up in 5% increments all the way to 140%.
+        for expected_pct in [105, 110, 115, 120, 125, 130, 135, 140] {
+            state.step_ui_font_scale(0.05);
+            let actual_pct = (state.ui_font_scale * 100.0).round() as u32;
+            assert_eq!(actual_pct, expected_pct);
+        }
+        // Further zoom-in clamps cleanly at 140%.
+        state.step_ui_font_scale(0.05);
+        assert_eq!((state.ui_font_scale * 100.0).round() as u32, 140);
+
+        // Zooming out from persisted 1.40 steps cleanly to 135% (not 121%).
+        state.step_ui_font_scale(-0.05);
+        assert_eq!((state.ui_font_scale * 100.0).round() as u32, 135);
+
+        // Step down to 85% and verify lower clamp.
+        state.set_ui_font_scale(0.90);
+        state.step_ui_font_scale(-0.05);
+        assert_eq!((state.ui_font_scale * 100.0).round() as u32, 85);
+        state.step_ui_font_scale(-0.05);
+        assert_eq!((state.ui_font_scale * 100.0).round() as u32, 85);
     }
 }
