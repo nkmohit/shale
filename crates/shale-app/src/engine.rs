@@ -112,6 +112,9 @@ pub struct EngineConfig {
     pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
     /// Optional default export directory override for bare relative export filenames.
     pub export_dir_override: Option<PathBuf>,
+    /// Start in lightweight Quick Ask mode, skipping initial conversation tree
+    /// loading and persisted MCP server connections during bootstrap.
+    pub quick_ask_mode: bool,
 }
 
 impl Default for EngineConfig {
@@ -125,6 +128,7 @@ impl Default for EngineConfig {
             update_endpoint_override: None,
             local_discovery_targets: None,
             export_dir_override: None,
+            quick_ask_mode: false,
         }
     }
 }
@@ -148,6 +152,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.export_dir_override = Some(dir.into());
+        self
+    }
+
+    /// Configures whether bootstrap runs in lightweight Quick Ask mode.
+    #[must_use]
+    pub fn with_quick_ask_mode(mut self, enabled: bool) -> Self {
+        self.quick_ask_mode = enabled;
         self
     }
 }
@@ -1582,14 +1593,12 @@ async fn run_search_worker(state: Arc<EngineState>) {
 }
 
 async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>) {
-    tokio::select! {
-        biased;
-        _ = state.shutdown.cancelled() => {
-            shutdown_engine(&state).await;
-            return;
-        }
-        _ = bootstrap(&state) => {}
+    if state.shutdown.is_cancelled() {
+        shutdown_engine(&state).await;
+        return;
     }
+
+    let bootstrap_tasks = spawn_bootstrap(&state);
 
     loop {
         tokio::select! {
@@ -1604,6 +1613,10 @@ async fn run_engine_loop(state: Arc<EngineState>, mut cmd_rx: mpsc::UnboundedRec
         }
     }
 
+    state.shutdown.cancel();
+    for task in bootstrap_tasks {
+        task.abort();
+    }
     shutdown_engine(&state).await;
 }
 
@@ -1626,93 +1639,236 @@ async fn shutdown_engine(state: &Arc<EngineState>) {
     state.mcp.shutdown().await;
 }
 
-async fn bootstrap(state: &Arc<EngineState>) {
-    // 1. Recover any pending/streaming rows left from a crashed prior process.
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.recover_interrupted_messages()).await {
-        Ok(Ok(repaired)) if repaired > 0 => {
-            tracing::info!(repaired, "marked interrupted messages as cancelled");
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "failed to recover interrupted messages during bootstrap");
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "blocking task panicked while recovering interrupted messages");
-        }
+async fn wait_for_bootstrap_conversations(
+    ready_rx: &mut watch::Receiver<bool>,
+    shutdown: &CancellationToken,
+) -> bool {
+    if *ready_rx.borrow() {
+        return !shutdown.is_cancelled();
     }
-
-    // 2. Load and emit persisted user preferences (`ui.preferences.v1`).
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-    })
-    .await
-    {
-        Ok(Ok(opt_prefs)) => {
-            let mut prefs = opt_prefs.unwrap_or_default();
-            prefs.sanitize();
-            if let Ok(mut saved) = state.saved_always_allow.lock() {
-                saved.clone_from(&prefs.always_allow_tools);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return false,
+            res = ready_rx.changed() => {
+                if res.is_err() || *ready_rx.borrow() {
+                    return !shutdown.is_cancelled();
+                }
             }
-            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
-        }
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "failed to load AppPreferences during bootstrap; using defaults");
-            state.emit(CoreEvent::PreferencesLoaded {
-                preferences: AppPreferences::default(),
-            });
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "blocking task panicked while loading AppPreferences");
         }
     }
+}
 
-    // 3. Emit initial conversations (plus the first persisted tree if non-empty),
-    // presets, providers, knowledge folders, built-in model catalog, and cost summary.
-    if let Some(first_conv_id) = state.emit_conversations_loaded().await {
-        let store = Arc::clone(&state.store);
-        match tokio::task::spawn_blocking(move || store.load_tree(first_conv_id)).await {
-            Ok(Ok(tree)) => {
-                state.emit(CoreEvent::ConversationLoaded {
-                    tree: Box::new(tree),
+/// Launches all startup bootstrap work off the command loop so `run_engine_loop`
+/// can begin consuming UI commands immediately.
+///
+/// Keychain-dependent provider checks, MCP server loading/connections, initial
+/// conversation tree loading, and cost analytics run in tracked background tasks
+/// or keyed FIFO lanes, emitting `CoreEvent::ConversationsLoaded` first and
+/// streaming subsequent state updates as each step finishes.
+fn spawn_bootstrap(state: &Arc<EngineState>) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let (convs_ready_tx, convs_ready_rx) = watch::channel(false);
+    let initial_selection_seq = state.current_selection_seq();
+
+    // 1. Recover interrupted rows from any prior crash, emit ConversationsLoaded first,
+    // publish the built-in model catalog, and (outside quick-ask mode) load the first
+    // persisted conversation tree if the user has not already selected another thread.
+    {
+        let conv_state = Arc::clone(state);
+        tasks.push(tokio::spawn(async move {
+            let no_active_streams = conv_state
+                .streams
+                .lock()
+                .is_ok_and(|reg| reg.active.is_empty());
+            if no_active_streams {
+                let store = Arc::clone(&conv_state.store);
+                match tokio::task::spawn_blocking(move || store.recover_interrupted_messages())
+                    .await
+                {
+                    Ok(Ok(repaired)) if repaired > 0 => {
+                        tracing::info!(repaired, "marked interrupted messages as cancelled");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to recover interrupted messages during bootstrap"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "blocking task panicked while recovering interrupted messages"
+                        );
+                    }
+                }
+            }
+
+            if conv_state.shutdown.is_cancelled() {
+                let _ = convs_ready_tx.send(true);
+                return;
+            }
+
+            let first_conv_id = conv_state.emit_conversations_loaded().await;
+            let _ = convs_ready_tx.send(true);
+            if conv_state.shutdown.is_cancelled() {
+                return;
+            }
+
+            let initial_models: Vec<(ProviderKind, Vec<ModelInfo>)> = conv_state
+                .model_catalog
+                .lock()
+                .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
+                .unwrap_or_default();
+            for (provider, models) in initial_models {
+                conv_state.emit(CoreEvent::ModelsUpdated {
+                    provider_id: None,
+                    provider,
+                    models,
                 });
             }
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    error = %err,
-                    conversation_id = %first_conv_id,
-                    "failed to load initial conversation tree during bootstrap"
-                );
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "blocking task panicked while loading initial conversation");
-            }
-        }
-    }
-    state.emit_presets_updated().await;
-    state.emit_providers_updated().await;
-    state.emit_knowledge_folders_updated().await;
 
-    let initial_models: Vec<(ProviderKind, Vec<ModelInfo>)> = state
-        .model_catalog
-        .lock()
-        .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
-        .unwrap_or_default();
-    for (provider, models) in initial_models {
-        state.emit(CoreEvent::ModelsUpdated {
-            provider_id: None,
-            provider,
-            models,
+            if conv_state.config.quick_ask_mode {
+                return;
+            }
+
+            if let Some(first_conv_id) = first_conv_id
+                && conv_state.current_selection_seq() == initial_selection_seq
+            {
+                let tree_state = Arc::clone(&conv_state);
+                conv_state.enqueue_conversation_task(first_conv_id, async move {
+                    if tree_state.shutdown.is_cancelled()
+                        || tree_state.current_selection_seq() != initial_selection_seq
+                    {
+                        return;
+                    }
+                    handle_select_conversation(&tree_state, first_conv_id, initial_selection_seq)
+                        .await;
+                });
+            }
+        }));
+    }
+
+    // 2. Load and emit persisted user preferences (`ui.preferences.v1`) on the Preferences lane.
+    {
+        let pref_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Preferences, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &pref_state.shutdown).await {
+                return;
+            }
+            let store = Arc::clone(&pref_state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            })
+            .await
+            {
+                Ok(Ok(opt_prefs)) => {
+                    let mut prefs = opt_prefs.unwrap_or_default();
+                    prefs.sanitize();
+                    if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
+                        saved.clone_from(&prefs.always_allow_tools);
+                    }
+                    pref_state.sync_saved_always_allow_to_mcp();
+                    pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to load AppPreferences during bootstrap; using defaults"
+                    );
+                    pref_state.emit(CoreEvent::PreferencesLoaded {
+                        preferences: AppPreferences::default(),
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "blocking task panicked while loading AppPreferences"
+                    );
+                }
+            }
         });
     }
 
-    // 4. Spawn live MCP status/tool watcher, then register and connect persisted MCP servers.
+    // 3. Emit presets, providers (keychain-backed), knowledge folders, and imported themes
+    // on their respective FIFO lanes so slow keychain probes never stall the command loop.
+    {
+        let preset_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Presets, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &preset_state.shutdown).await {
+                return;
+            }
+            preset_state.emit_presets_updated().await;
+        });
+    }
+
+    {
+        let provider_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Providers, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &provider_state.shutdown).await {
+                return;
+            }
+            provider_state.emit_providers_updated().await;
+        });
+    }
+
+    {
+        let knowledge_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Knowledge, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &knowledge_state.shutdown).await {
+                return;
+            }
+            knowledge_state.emit_knowledge_folders_updated().await;
+        });
+    }
+
+    {
+        let theme_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Themes, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &theme_state.shutdown).await {
+                return;
+            }
+            let store = Arc::clone(&theme_state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
+                    IMPORTED_THEMES_SETTING_KEY,
+                )
+            })
+            .await
+            {
+                Ok(Ok(Some(themes))) if !themes.is_empty() => {
+                    theme_state.emit(CoreEvent::ThemesImported { themes });
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to load persisted Zed themes during bootstrap"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "blocking task panicked while loading persisted Zed themes"
+                    );
+                }
+            }
+        });
+    }
+
+    // 4. Spawn live MCP status/tool watcher, then (outside quick-ask mode) load, register,
+    // and connect persisted MCP servers on the MCP lane without blocking the command loop.
     {
         const MCP_SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
         let watch_state = Arc::clone(state);
         let mut mcp_rx = watch_state.mcp.subscribe_changes();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let mut last_emitted: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
@@ -1739,63 +1895,93 @@ async fn bootstrap(state: &Arc<EngineState>) {
                     }
                 }
             }
+        }));
+    }
+
+    if !state.config.quick_ask_mode {
+        let mcp_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        state.enqueue_lane(LaneKey::Mcp, async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &mcp_state.shutdown).await {
+                return;
+            }
+            let store = Arc::clone(&mcp_state.store);
+            match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
+                Ok(Ok(servers)) => {
+                    if mcp_state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    for cfg in servers {
+                        mcp_state.mcp.upsert_server(cfg).await;
+                    }
+                    if mcp_state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    mcp_state.emit_mcp_snapshot();
+
+                    let connect_state = Arc::clone(&mcp_state);
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = connect_state.shutdown.cancelled() => {}
+                            errors = connect_state.mcp.connect_all_enabled() => {
+                                if connect_state.shutdown.is_cancelled() {
+                                    return;
+                                }
+                                for (server_id, err) in errors {
+                                    tracing::warn!(
+                                        server_id = %server_id,
+                                        error = %err,
+                                        "MCP server failed to connect"
+                                    );
+                                }
+                                connect_state.sync_saved_always_allow_to_mcp();
+                                connect_state.emit_mcp_snapshot();
+                            }
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to load MCP server configs during bootstrap"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "blocking task panicked while loading MCP servers"
+                    );
+                }
+            }
         });
     }
 
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
-        Ok(Ok(servers)) => {
-            for cfg in servers {
-                state.mcp.upsert_server(cfg).await;
-            }
-            state.emit_mcp_snapshot();
-
-            let mcp_state = Arc::clone(state);
-            tokio::spawn(async move {
-                let errors = mcp_state.mcp.connect_all_enabled().await;
-                for (server_id, err) in errors {
-                    tracing::warn!(server_id = %server_id, error = %err, "MCP server failed to connect");
-                }
-                mcp_state.sync_saved_always_allow_to_mcp();
-                mcp_state.emit_mcp_snapshot();
-            });
-        }
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "failed to load MCP server configs during bootstrap");
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "blocking task panicked while loading MCP servers");
-        }
-    }
-
-    // 5. Emit persisted cost analytics.
-    state.emit_cost_summary().await;
-
-    // 6. Emit any saved imported Zed themes.
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(IMPORTED_THEMES_SETTING_KEY)
-    })
-    .await
+    // 5. Emit persisted cost analytics in a tracked background task.
     {
-        Ok(Ok(Some(themes))) if !themes.is_empty() => {
-            state.emit(CoreEvent::ThemesImported { themes });
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "failed to load persisted Zed themes during bootstrap");
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "blocking task panicked while loading persisted Zed themes");
-        }
+        let cost_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx;
+        tasks.push(tokio::spawn(async move {
+            if !wait_for_bootstrap_conversations(&mut ready_rx, &cost_state.shutdown).await {
+                return;
+            }
+            cost_state.emit_cost_summary().await;
+        }));
     }
 
-    // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
     // Note: UpdateChecker is strictly manual/opt-in and is NEVER invoked during bootstrap.
     if state.config.auto_detect_local {
         let detect_state = Arc::clone(state);
-        tokio::spawn(async move {
-            let report = detect_local_servers().await;
+        tasks.push(tokio::spawn(async move {
+            let report = tokio::select! {
+                biased;
+                _ = detect_state.shutdown.cancelled() => return,
+                report = detect_local_servers() => report,
+            };
+            if detect_state.shutdown.is_cancelled() {
+                return;
+            }
             let mut online_runtimes = Vec::new();
             for probe in report.online_servers() {
                 tracing::info!(
@@ -1830,8 +2016,10 @@ async fn bootstrap(state: &Arc<EngineState>) {
             detect_state.emit(CoreEvent::LocalRuntimesDiscovered {
                 runtimes: online_runtimes,
             });
-        });
+        }));
     }
+
+    tasks
 }
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.

@@ -267,6 +267,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
+        quick_ask_mode: config.quick_ask,
         ..EngineConfig::default()
     };
     let (engine_handle, mut event_rx) =
