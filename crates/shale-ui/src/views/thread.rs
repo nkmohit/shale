@@ -317,6 +317,7 @@ fn render_message_row(
         msg.status,
         MessageStatus::Pending | MessageStatus::Streaming
     );
+    let is_cancelled = matches!(msg.status, MessageStatus::Cancelled);
     let timestamp = msg.created_at.format("%H:%M").to_string();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
 
@@ -382,14 +383,42 @@ fn render_message_row(
             )
     });
 
+    let stopped_badge = is_cancelled.then(|| {
+        div()
+            .id(SharedString::from(format!("msg-stopped-badge-{ix}")))
+            .test_support()
+            .aria_label("Stopped")
+            .flex_shrink_0()
+            .child(
+                Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .whitespace_nowrap()
+                            .child("Stopped"),
+                    ),
+            )
+    });
+
     // Assistant telemetry strip (tabular mono >= 11px Medium)
     let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
     if is_assistant && is_streaming {
         let current_tps = sparkline_samples
             .last()
             .copied()
-            .or_else(|| msg.latency.map(|l| l.tokens_per_sec as f32))
-            .unwrap_or(64.0);
+            .filter(|&tps| tps.is_finite() && tps >= 0.5)
+            .or_else(|| {
+                msg.latency
+                    .map(|l| l.tokens_per_sec as f32)
+                    .filter(|&tps| tps.is_finite() && tps >= 0.5)
+            });
+        let streaming_label = current_tps
+            .and_then(|tps| format_tokens_per_sec(f64::from(tps)))
+            .unwrap_or_else(|| "Streaming…".into());
         telemetry = telemetry
             .child(
                 h_flex()
@@ -411,7 +440,7 @@ fn render_message_row(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.primary)
                             .whitespace_nowrap()
-                            .child(format!("{current_tps:.0} tok/s")),
+                            .child(streaming_label),
                     ),
             )
             .when(show_timestamps, |this| {
@@ -430,7 +459,9 @@ fn render_message_row(
         let mut parts: Vec<String> = Vec::new();
         if let Some(lat) = msg.latency {
             parts.push(format!("{}ms", lat.ttft_ms));
-            parts.push(format!("{:.0} tok/s", lat.tokens_per_sec));
+            if let Some(tps_label) = format_tokens_per_sec(lat.tokens_per_sec) {
+                parts.push(tps_label);
+            }
         }
         if let Some(usage) = msg.usage {
             parts.push(format!("{} tok", format_number(usage.total_tokens())));
@@ -441,15 +472,19 @@ fn render_message_row(
             }
         }
         if !parts.is_empty() {
+            let telemetry_text = parts.join(" · ");
             telemetry = telemetry.child(
                 div()
+                    .id(SharedString::from(format!("msg-telemetry-{ix}")))
+                    .test_support()
+                    .aria_label(telemetry_text.clone())
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
                     .font_features(tabular_mono_features())
                     .text_color(p.tertiary)
                     .whitespace_nowrap()
-                    .child(parts.join(" · ")),
+                    .child(telemetry_text),
             );
         }
         if show_timestamps {
@@ -554,7 +589,8 @@ fn render_message_row(
                         .truncate()
                         .child(role_name),
                 )
-                .when_some(provider_tag, |this, tag| this.child(tag)),
+                .when_some(provider_tag, |this, tag| this.child(tag))
+                .when_some(stopped_badge, |this, badge| this.child(badge)),
         )
         .child(telemetry);
 
@@ -915,8 +951,8 @@ fn render_message_row(
     }
 
     // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
-    // for older messages while remaining immediately visible on the latest assistant message.
-    let always_show_secondary = is_last && is_assistant;
+    // for older messages while remaining immediately visible on the latest or stopped assistant message.
+    let always_show_secondary = is_assistant && (is_last || is_cancelled);
 
     let branch_switcher = (sib_total > 1).then(|| {
         let view_prev = view.clone();
@@ -1080,6 +1116,34 @@ fn render_message_row(
                     });
                 }),
         );
+
+        if is_cancelled {
+            let view_continue = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(SharedString::from(format!("msg-continue-{ix}")))
+                    .ghost()
+                    .xsmall()
+                    .label("Continue")
+                    .tooltip("Continue generating from where it stopped")
+                    .on_click(move |_, _, cx| {
+                        view_continue.update(cx, |this, _cx| {
+                            let use_knowledge = this.state.knowledge_rag_enabled
+                                && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                            this.emit_command(AppCommand::SendMessage {
+                                conversation_id: conv_id,
+                                parent_id: Some(msg_id),
+                                content: "Continue".into(),
+                                attachments: Vec::new(),
+                                provider_id: this.state.active_provider_id,
+                                provider: this.state.active_provider,
+                                model_id: this.state.active_model_id.clone(),
+                                params: this.state.model_params.clone(),
+                                use_knowledge,
+                            });
+                        });
+                    }),
+            );
+        }
     }
 
     let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
@@ -2299,6 +2363,16 @@ fn render_highlighted_message_body(
         .into_any_element()
 }
 
+/// Formats a throughput rate as `"{n} tok/s"`, returning `None` when the rate
+/// is zero, non-finite, or would round to `"0 tok/s"`.
+pub(crate) fn format_tokens_per_sec(tokens_per_sec: f64) -> Option<String> {
+    if !tokens_per_sec.is_finite() || tokens_per_sec < 0.5 {
+        return None;
+    }
+    let rounded = tokens_per_sec.round().max(1.0);
+    Some(format!("{rounded:.0} tok/s"))
+}
+
 #[cfg(test)]
 mod in_chat_find_highlight_tests {
     use gpui_kit::rgb;
@@ -2409,5 +2483,17 @@ mod in_chat_find_highlight_tests {
         // Block slicing translates message-level offsets into block-local offsets
         let projected = slice_block_matches(&[(0, 5..10), (1, 15..20), (2, 30..35)], 12, 25);
         assert_eq!(projected, vec![(1, 3..8)]);
+    }
+
+    #[test]
+    fn format_tokens_per_sec_never_displays_zero_tok_per_sec() {
+        assert_eq!(format_tokens_per_sec(0.0), None);
+        assert_eq!(format_tokens_per_sec(-12.5), None);
+        assert_eq!(format_tokens_per_sec(0.49), None);
+        assert_eq!(format_tokens_per_sec(0.5), Some("1 tok/s".to_string()));
+        assert_eq!(format_tokens_per_sec(f64::NAN), None);
+        assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
+        assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
+        assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
     }
 }

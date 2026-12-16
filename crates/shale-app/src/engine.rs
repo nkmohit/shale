@@ -4154,6 +4154,44 @@ async fn persist_tool_calls(
     }
 }
 
+/// Resolves token usage for a cancelled stream turn.
+///
+/// Prefers provider-reported usage when output tokens were already reported;
+/// otherwise estimates partial output (and reasoning) tokens from the text
+/// received so far so session usage, cost summaries, and throughput remain
+/// accurate after pressing Stop mid-stream.
+fn resolve_cancelled_usage(
+    provider_usage: Option<TokenUsage>,
+    assistant_msg: &Message,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
+    let est_reasoning = assistant_msg
+        .reasoning
+        .as_deref()
+        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    let est_output = est_content.saturating_add(est_reasoning);
+
+    match provider_usage {
+        Some(mut usage) => {
+            if usage.output_tokens == 0 && est_output > 0 {
+                usage.output_tokens = est_output;
+                if usage.reasoning_tokens == 0 && est_reasoning > 0 {
+                    usage.reasoning_tokens = est_reasoning;
+                }
+            }
+            Some(usage)
+        }
+        None if est_output > 0 => Some(TokenUsage {
+            input_tokens: 0,
+            output_tokens: est_output,
+            reasoning_tokens: est_reasoning,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        }),
+        None => None,
+    }
+}
+
 async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -4169,15 +4207,21 @@ async fn finalize_cancelled(
         return;
     }
 
+    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
+    let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
     let total_ms = started.elapsed().as_millis() as u64;
-    let latency = ResponseLatency::from_metrics(
-        first_token_ms.unwrap_or(total_ms),
-        total_ms,
-        usage.map_or(0, |u| u.output_tokens),
-    );
+    let latency = if first_token_ms.is_some() || out_tokens > 0 {
+        Some(ResponseLatency::from_metrics(
+            first_token_ms.unwrap_or(total_ms),
+            total_ms,
+            out_tokens,
+        ))
+    } else {
+        None
+    };
     assistant_msg.status = MessageStatus::Cancelled;
-    assistant_msg.usage = usage;
-    assistant_msg.latency = Some(latency);
+    assistant_msg.usage = resolved_usage;
+    assistant_msg.latency = latency;
 
     {
         let _persist_guard = persist_lock.lock().await;
@@ -4212,8 +4256,8 @@ async fn finalize_cancelled(
         CoreEvent::StreamFinished {
             conversation_id,
             message_id,
-            usage,
-            latency: Some(latency),
+            usage: resolved_usage,
+            latency,
             status: MessageStatus::Cancelled,
         },
     );
@@ -6235,5 +6279,65 @@ mod tests {
             resolve_export_path("bad\0name.md", "Title", ExportFormat::Markdown, Some(&base))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage() {
+        let conv_id = ConversationId::new();
+        let mut msg = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "This is a partially streamed assistant response that was cancelled mid-stream.",
+            MessageStatus::Cancelled,
+        );
+        msg.reasoning = Some("Let me break down the problem step by step.".into());
+
+        // 1) No provider usage -> estimates output + reasoning tokens.
+        let est = resolve_cancelled_usage(None, &msg).expect("should estimate partial usage");
+        assert_eq!(est.input_tokens, 0);
+        assert!(est.output_tokens > 0);
+        assert!(est.reasoning_tokens > 0);
+        assert!(est.output_tokens >= est.reasoning_tokens);
+
+        // 2) Provider sent input tokens early with output_tokens == 0 (e.g. Anthropic message_start).
+        let partial_provider = TokenUsage {
+            input_tokens: 180,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 40,
+            cache_creation_tokens: 0,
+        };
+        let filled =
+            resolve_cancelled_usage(Some(partial_provider), &msg).expect("should fill output");
+        assert_eq!(filled.input_tokens, 180);
+        assert_eq!(filled.cached_tokens, 40);
+        assert_eq!(filled.output_tokens, est.output_tokens);
+        assert_eq!(filled.reasoning_tokens, est.reasoning_tokens);
+
+        // 3) Provider already sent non-zero output_tokens -> preserved verbatim.
+        let exact_provider = TokenUsage {
+            input_tokens: 180,
+            output_tokens: 99,
+            reasoning_tokens: 12,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        assert_eq!(
+            resolve_cancelled_usage(Some(exact_provider), &msg),
+            Some(exact_provider)
+        );
+
+        // 4) Cancelled before any text or reasoning arrived -> returns None.
+        let empty = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "",
+            MessageStatus::Cancelled,
+        );
+        assert_eq!(resolve_cancelled_usage(None, &empty), None);
     }
 }

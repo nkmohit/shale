@@ -4771,3 +4771,153 @@ fn arena_stop_works_when_no_conversation_is_open(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Stopped Message Test");
+    let conv_id = conv.id;
+    let user = Message::user(conv_id, None, "Explain Rust async cancellation.");
+    let asst = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4o",
+        "Async cancellation in Rust happens when a Future is dropped before completion.",
+        MessageStatus::Streaming,
+    );
+    let asst_id = asst.id;
+    let tree = ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree");
+    state.active_tree = Some(tree);
+    state.token_rate_samples.clear();
+
+    let (handle, view, cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // 1) Finish stream as Cancelled with partial usage & positive tok/s.
+        let partial_usage = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 224,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let partial_latency = ResponseLatency::from_metrics(136, 3_200, 224);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: asst_id,
+                    usage: Some(partial_usage),
+                    latency: Some(partial_latency),
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let badge = window
+            .try_find("msg-stopped-badge-1")
+            .expect("Stopped badge must render on Cancelled assistant message");
+        assert_eq!(badge.label(), Some("Stopped"));
+
+        let telemetry = window
+            .try_find("msg-telemetry-1")
+            .expect("telemetry strip must render on Cancelled assistant message");
+        let telemetry_label = telemetry.label().unwrap_or_default();
+        assert!(
+            telemetry_label.contains("136ms"),
+            "expected TTFT in telemetry, got: {telemetry_label}"
+        );
+        assert!(
+            telemetry_label.contains("tok/s") && !telemetry_label.contains("0 tok/s"),
+            "expected non-zero tok/s in telemetry, got: {telemetry_label}"
+        );
+        assert!(
+            telemetry_label.contains("224 tok"),
+            "expected partial token count in telemetry, got: {telemetry_label}"
+        );
+
+        // Session usage (active_path_usage) must include the cancelled turn's partial tokens.
+        let session_usage = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .expect("active tree")
+            .active_path_usage();
+        assert_eq!(session_usage.output_tokens, 224);
+
+        // Clicking Continue emits SendMessage anchored to the stopped assistant message.
+        cmds.lock().unwrap().clear();
+        assert!(window.try_find("msg-continue-1").is_some());
+        window.click("msg-continue-1", cx);
+        let emitted: Vec<AppCommand> = cmds.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            &emitted[0],
+            AppCommand::SendMessage {
+                conversation_id,
+                parent_id,
+                content,
+                ..
+            } if *conversation_id == conv_id
+                && *parent_id == Some(asst_id)
+                && content == "Continue"
+        ));
+
+        // 2) Even if a message has latency with 0 tok/s (e.g. cancelled before any output tokens),
+        //    the UI must NEVER render "0 tok/s" and must not push 0.0 into token_rate_samples.
+        let samples_before = view.read(cx).state().token_rate_samples.len();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: asst_id,
+                    usage: None,
+                    latency: Some(ResponseLatency::from_metrics(136, 136, 0)),
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            view.read(cx).state().token_rate_samples.len(),
+            samples_before,
+            "0 tok/s latency must not be pushed into token_rate_samples"
+        );
+        let zero_tps_telemetry = window
+            .try_find("msg-telemetry-1")
+            .expect("telemetry strip should still show TTFT");
+        let zero_tps_label = zero_tps_telemetry.label().unwrap_or_default();
+        assert_eq!(zero_tps_label, "136ms");
+        assert!(!zero_tps_label.contains("0 tok/s"));
+
+        // 3) Complete messages must NOT show the Stopped badge or Continue button.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: asst_id,
+                    usage: Some(partial_usage),
+                    latency: Some(partial_latency),
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("msg-stopped-badge-1").is_none());
+        assert!(window.try_find("msg-continue-1").is_none());
+    })
+    .unwrap();
+}

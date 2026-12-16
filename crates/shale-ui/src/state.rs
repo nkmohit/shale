@@ -885,7 +885,10 @@ impl ShaleUiState {
                 latency,
                 status,
             } => {
-                if let Some(lat) = latency {
+                if let Some(lat) = latency
+                    && lat.tokens_per_sec.is_finite()
+                    && lat.tokens_per_sec >= 0.5
+                {
                     self.push_token_rate_sample(lat.tokens_per_sec as f32);
                 }
                 if let Some(tree) = &mut self.active_tree
