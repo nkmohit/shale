@@ -14,19 +14,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     AssistantPreset, Attachment, Conversation, ConversationId, ConversationTree, CoreEvent,
-    CostPeriod, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary,
-    KnowledgeCitation, KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig, McpTransport,
-    Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId,
-    ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role, SecretKey, SecretStore,
-    TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
-    builtin_model_catalog, import_zed_theme_json,
+    CostPeriod, CostSummary, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
+    ImportSummary, KnowledgeCitation, KnowledgeFolderSummary, MAX_ARENA_COLUMNS, McpServerConfig,
+    McpTransport, Message, MessageId, MessageStatus, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role, SecretKey,
+    SecretStore, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
+    builtin_model_catalog, estimate_cost_for_model, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
 use shale_providers::{
@@ -537,7 +537,15 @@ struct EngineState {
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
     active_cost_period: Mutex<CostPeriod>,
+    cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
+}
+
+/// Cached cost analytics snapshots maintained incrementally in memory so
+/// completed/cancelled/deleted turns do not rescan the `messages` table.
+struct CostSummaryCache {
+    as_of: DateTime<Utc>,
+    summaries: HashMap<CostPeriod, CostSummary>,
 }
 
 struct QuickAskRun {
@@ -654,6 +662,7 @@ impl ShaleEngine {
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
+            cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 
@@ -1342,6 +1351,38 @@ impl EngineState {
         }
     }
 
+    /// Queries a single conversation's denormalized sidebar summary by primary
+    /// key and emits [`CoreEvent::ConversationSummaryUpdated`], avoiding a full
+    /// sidebar table scan and full list resend.
+    async fn emit_conversation_summary_updated(self: &Arc<Self>, conversation_id: ConversationId) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.get_conversation_summary(conversation_id))
+            .await
+        {
+            Ok(Ok(summary)) => {
+                if !self.is_conversation_deleted(conversation_id) {
+                    self.emit(CoreEvent::ConversationSummaryUpdated { summary });
+                }
+            }
+            Ok(Err(shale_store::StoreError::NotFound { .. }))
+                if self.is_conversation_deleted(conversation_id) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    conversation_id = %conversation_id,
+                    "failed to load conversation summary"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    conversation_id = %conversation_id,
+                    "blocking task panicked while loading conversation summary"
+                );
+            }
+        }
+    }
+
     async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache
@@ -1474,6 +1515,15 @@ impl EngineState {
         .await
         {
             Ok(Ok((summary, monthly_summary))) => {
+                if let Ok(mut guard) = self.cost_cache.lock() {
+                    let mut summaries = HashMap::new();
+                    summaries.insert(CostPeriod::Last30Days, monthly_summary.clone());
+                    summaries.insert(period, summary.clone());
+                    *guard = Some(CostSummaryCache {
+                        as_of: now,
+                        summaries,
+                    });
+                }
                 self.emit(CoreEvent::CostSummaryUpdated {
                     period,
                     summary,
@@ -1486,6 +1536,116 @@ impl EngineState {
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while computing cost summary");
             }
+        }
+    }
+
+    /// Incrementally applies a single newly finished request's usage to the
+    /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
+    /// without acquiring the SQLite store lock.
+    async fn record_incremental_cost(
+        self: &Arc<Self>,
+        provider_kind: ProviderKind,
+        model_id: &str,
+        usage: TokenUsage,
+        explicit_cost_usd: Option<f64>,
+    ) {
+        if model_id.is_empty() {
+            return;
+        }
+        let active_period = self
+            .active_cost_period
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+        let resolved_cost = explicit_cost_usd
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+            .or_else(|| estimate_cost_for_model(provider_kind, model_id, &usage));
+
+        let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
+            let cache = guard.as_mut()?;
+            if !cache.summaries.contains_key(&active_period)
+                || !cache.summaries.contains_key(&CostPeriod::Last30Days)
+            {
+                return None;
+            }
+            for summary in cache.summaries.values_mut() {
+                summary.add_entry(provider_kind, model_id, usage, resolved_cost);
+            }
+            let summary = cache.summaries.get(&active_period)?.clone();
+            let monthly_summary = cache.summaries.get(&CostPeriod::Last30Days)?.clone();
+            Some((summary, monthly_summary))
+        });
+
+        if let Some((summary, monthly_summary)) = cached_event {
+            self.emit(CoreEvent::CostSummaryUpdated {
+                period: active_period,
+                summary,
+                monthly_summary: Some(monthly_summary),
+            });
+        } else {
+            self.emit_cost_summary_for_period(active_period).await;
+        }
+    }
+
+    /// Incrementally records a completed/cancelled/errored assistant message's
+    /// usage if present, doing zero work when `usage` is `None`.
+    async fn record_message_cost(self: &Arc<Self>, message: &Message) {
+        if let (Some(usage), Some(provider_kind), Some(model_id)) = (
+            message.usage,
+            message.provider_id,
+            message.model_id.as_deref(),
+        ) {
+            self.record_incremental_cost(provider_kind, model_id, usage, None)
+                .await;
+        }
+    }
+
+    /// Incrementally subtracts usage entries belonging to a deleted
+    /// conversation from the in-memory [`CostSummaryCache`] without rescanning
+    /// the `messages` table. No-ops when the deleted conversation had no usage.
+    async fn remove_incremental_cost(
+        self: &Arc<Self>,
+        removed: &[(DateTime<Utc>, ProviderKind, String, TokenUsage)],
+    ) {
+        if removed.is_empty() {
+            return;
+        }
+        let active_period = self
+            .active_cost_period
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+
+        let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
+            let cache = guard.as_mut()?;
+            if !cache.summaries.contains_key(&active_period)
+                || !cache.summaries.contains_key(&CostPeriod::Last30Days)
+            {
+                return None;
+            }
+            let as_of = cache.as_of;
+            for (&period, summary) in &mut cache.summaries {
+                let cutoff = period.since(as_of);
+                for (created_at, kind, model, usage) in removed {
+                    if cutoff.is_none_or(|c| *created_at >= c) {
+                        let cost = estimate_cost_for_model(*kind, model, usage);
+                        summary.remove_entry(*kind, model, *usage, cost);
+                    }
+                }
+            }
+            let summary = cache.summaries.get(&active_period)?.clone();
+            let monthly_summary = cache.summaries.get(&CostPeriod::Last30Days)?.clone();
+            Some((summary, monthly_summary))
+        });
+
+        if let Some((summary, monthly_summary)) = cached_event {
+            self.emit(CoreEvent::CostSummaryUpdated {
+                period: active_period,
+                summary,
+                monthly_summary: Some(monthly_summary),
+            });
+        } else {
+            self.emit_cost_summary_for_period(active_period).await;
         }
     }
 
@@ -2814,6 +2974,7 @@ async fn handle_select_conversation(
 
 async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
     let store = Arc::clone(&state.store);
+    let conv_id = conv.id;
     let conv_clone = conv.clone();
     match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
         Ok(Ok(())) => {
@@ -2821,7 +2982,7 @@ async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
-            state.emit_conversations_loaded().await;
+            state.emit_conversation_summary_updated(conv_id).await;
         }
         Ok(Err(err)) => {
             state.notify(
@@ -2857,7 +3018,9 @@ async fn handle_rename_conversation(
         Ok(Ok(conversation)) => {
             state.clear_conversation_deleted(conversation_id);
             state.emit(CoreEvent::ConversationUpdated { conversation });
-            state.emit_conversations_loaded().await;
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
         }
         Ok(Err(err)) => {
             state.notify(
@@ -2876,11 +3039,14 @@ async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: C
         .await;
 
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.delete_conversation(conversation_id)).await {
-        Ok(Ok(_)) => {
+    match tokio::task::spawn_blocking(move || {
+        store.delete_conversation_returning_usage(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok((_deleted, removed_usage))) => {
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
+            state.remove_incremental_cost(&removed_usage).await;
         }
         Ok(Err(err)) => {
             state.clear_conversation_deleted(conversation_id);
@@ -2921,7 +3087,9 @@ async fn handle_pin_conversation(
         Ok(Ok(conversation)) => {
             state.clear_conversation_deleted(conversation_id);
             state.emit(CoreEvent::ConversationUpdated { conversation });
-            state.emit_conversations_loaded().await;
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
         }
         Ok(Err(err)) => {
             state.notify(
@@ -3037,10 +3205,11 @@ async fn handle_fork_conversation(
     .await
     {
         Ok(Ok(forked)) => {
+            let forked_id = forked.conversation().id;
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),
             });
-            state.emit_conversations_loaded().await;
+            state.emit_conversation_summary_updated(forked_id).await;
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Fork Failed", format!("{err}"));
@@ -3424,7 +3593,9 @@ async fn handle_send_message(
     );
 
     if conversations_changed {
-        state.emit_conversations_loaded().await;
+        state
+            .emit_conversation_summary_updated(conversation_id)
+            .await;
     }
 }
 
@@ -4089,7 +4260,7 @@ fn spawn_assistant_stream(
                 )
                 .await;
                 if emitted {
-                    state.emit_cost_summary().await;
+                    state.record_message_cost(&assistant_msg).await;
                 }
                 return;
             }
@@ -4157,8 +4328,10 @@ fn spawn_assistant_stream(
                     },
                 );
                 if emitted {
-                    state.emit_cost_summary().await;
-                    state.emit_conversations_loaded().await;
+                    state.record_message_cost(&assistant_msg).await;
+                    state
+                        .emit_conversation_summary_updated(conversation_id)
+                        .await;
                 }
                 return;
             }
@@ -4226,8 +4399,10 @@ fn spawn_assistant_stream(
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state.emit_cost_summary().await;
-                    state.emit_conversations_loaded().await;
+                    state.record_message_cost(&assistant_msg).await;
+                    state
+                        .emit_conversation_summary_updated(conversation_id)
+                        .await;
                 }
                 return;
             }
@@ -4730,7 +4905,10 @@ async fn finalize_cancelled(
         },
     );
     if emitted {
-        state.emit_cost_summary().await;
+        state.record_message_cost(assistant_msg).await;
+        state
+            .emit_conversation_summary_updated(conversation_id)
+            .await;
     }
 }
 
@@ -5154,13 +5332,19 @@ async fn finish_arena_column(
     };
     guard.finished = true;
 
-    let mut should_emit_cost = false;
+    let mut saved_ok = false;
+    let mut col_cost_meta = None;
+    let mut session_has_usage = false;
     if let Some(sess) = snapshot {
-        let session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
+        session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
+        col_cost_meta = sess
+            .columns
+            .get(column_index)
+            .map(|c| (c.provider_kind, c.model_id.clone()));
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
             Ok(Ok(())) => {
-                should_emit_cost = usage.is_some() || (is_last_column && session_has_usage);
+                saved_ok = true;
             }
             Ok(Err(err)) => {
                 state.report_persistence_error("Failed to persist Arena session", err);
@@ -5181,8 +5365,14 @@ async fn finish_arena_column(
         status,
     });
 
-    if should_emit_cost {
-        state.emit_cost_summary().await;
+    if saved_ok {
+        if let (Some(col_usage), Some((provider_kind, model_id))) = (usage, col_cost_meta) {
+            state
+                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd)
+                .await;
+        } else if is_last_column && session_has_usage {
+            state.emit_cost_summary().await;
+        }
     }
 }
 
@@ -5548,10 +5738,11 @@ async fn handle_promote_quick_ask(
 
     match res {
         Ok(Ok((tree, stream_payload))) => {
+            let promoted_id = tree.conversation().id;
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
-            state.emit_conversations_loaded().await;
+            state.emit_conversation_summary_updated(promoted_id).await;
             if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
                 spawn_assistant_stream(
                     Arc::clone(state),
@@ -6397,7 +6588,9 @@ async fn handle_move_conversation_to_folder(
     {
         Ok(Ok(conversation)) => {
             state.emit(CoreEvent::ConversationUpdated { conversation });
-            state.emit_conversations_loaded().await;
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
         }
         Ok(Err(err)) => {
             state.notify(

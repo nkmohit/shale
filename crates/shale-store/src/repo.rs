@@ -222,11 +222,46 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
+fn message_status_kind(status: &MessageStatus) -> &'static str {
+    match status {
+        MessageStatus::Pending => "pending",
+        MessageStatus::Streaming => "streaming",
+        MessageStatus::Complete => "complete",
+        MessageStatus::Cancelled => "cancelled",
+        MessageStatus::Error(_) => "error",
+    }
+}
+
+type UsageColumns = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
+    match usage {
+        Some(u) => (
+            Some(i64::try_from(u.input_tokens).unwrap_or(i64::MAX)),
+            Some(i64::try_from(u.output_tokens).unwrap_or(i64::MAX)),
+            Some(i64::try_from(u.reasoning_tokens).unwrap_or(i64::MAX)),
+            Some(i64::try_from(u.cached_tokens).unwrap_or(i64::MAX)),
+            Some(i64::try_from(u.cache_creation_tokens).unwrap_or(i64::MAX)),
+        ),
+        None => (None, None, None, None, None),
+    }
+}
+
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
+        usage_columns(m.usage.as_ref());
     conn.prepare_cached(
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
-             provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
+             created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
+             usage_cached_tokens, usage_cache_creation_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -243,6 +278,12 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         opt_to_json(&m.latency)?,
         serde_json::to_string(&m.status)?,
         to_micros(m.created_at),
+        message_status_kind(&m.status),
+        in_tok,
+        out_tok,
+        reason_tok,
+        cache_tok,
+        cache_create_tok,
     ])?;
     Ok(())
 }
@@ -673,6 +714,24 @@ impl Store {
         self.list_conversations_where(Some(folder))
     }
 
+    /// Loads a single conversation's sidebar summary by primary key without
+    /// scanning the full conversations table.
+    pub fn get_conversation_summary(&self, id: ConversationId) -> StoreResult<ConversationSummary> {
+        self.with_conn(|conn| {
+            let row = conn
+                .prepare_cached(
+                    "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id,
+                            c.created_at, c.updated_at, c.message_count, c.last_preview
+                     FROM conversations c
+                     WHERE c.id = ?1",
+                )?
+                .query_row(params![id.to_string()], read_conversation_summary_row)
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("conversation", id))?;
+            build_conversation_summary(row)
+        })
+    }
+
     fn list_conversations_where(
         &self,
         folder: Option<Option<FolderId>>,
@@ -684,48 +743,21 @@ impl Store {
                 Some(Some(_)) => "WHERE c.folder_id = ?1",
             };
             let sql = format!(
-                "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id, c.created_at, c.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
-                    (SELECT substr(m.content, 1, 160) FROM messages m
-                       WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.seq DESC LIMIT 1)
+                "SELECT c.id, c.title, c.folder_id, c.pinned, c.preset_id,
+                        c.created_at, c.updated_at, c.message_count, c.last_preview
                  FROM conversations c {filter}
                  ORDER BY c.pinned DESC, c.updated_at DESC, c.id"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let map = |r: &Row<'_>| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            };
             let rows = match folder {
                 Some(Some(f)) => stmt
-                    .query_map(params![f.to_string()], map)?
+                    .query_map(params![f.to_string()], read_conversation_summary_row)?
                     .collect::<Result<Vec<_>, _>>()?,
-                _ => stmt.query_map([], map)?.collect::<Result<Vec<_>, _>>()?,
+                _ => stmt
+                    .query_map([], read_conversation_summary_row)?
+                    .collect::<Result<Vec<_>, _>>()?,
             };
-            rows.into_iter()
-                .map(|(id, title, folder_id, pinned, preset_id, created, updated, count, preview)| {
-                    Ok(ConversationSummary {
-                        id: parse_id("conversation id", &id)?,
-                        title,
-                        folder_id: parse_opt_id("conversation folder", folder_id)?,
-                        pinned,
-                        preset_id: parse_opt_id("conversation preset", preset_id)?,
-                        created_at: from_micros("conversation created_at", created)?,
-                        updated_at: from_micros("conversation updated_at", updated)?,
-                        message_count: usize::try_from(count).unwrap_or(0),
-                        preview,
-                    })
-                })
-                .collect()
+            rows.into_iter().map(build_conversation_summary).collect()
         })
     }
 
@@ -808,6 +840,105 @@ impl Store {
             )? > 0)
         })
     }
+
+    /// Deletes a conversation atomically and returns the token-usage entries
+    /// that belonged to it so callers can update cached cost summaries
+    /// incrementally without rescanning the full `messages` table.
+    pub fn delete_conversation_returning_usage(
+        &self,
+        id: ConversationId,
+    ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
+        self.with_tx(|tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT created_at, provider_id, model_id,
+                        usage_input_tokens, usage_output_tokens,
+                        usage_reasoning_tokens, usage_cached_tokens,
+                        usage_cache_creation_tokens
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND usage_input_tokens IS NOT NULL
+                   AND provider_id IS NOT NULL
+                   AND model_id IS NOT NULL",
+            )?;
+            let mut rows = stmt.query(params![id.to_string()])?;
+            let mut removed = Vec::new();
+            while let Some(row) = rows.next()? {
+                let created_micros: i64 = row.get(0)?;
+                let provider: String = row.get(1)?;
+                let model: String = row.get(2)?;
+                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
+                else {
+                    continue;
+                };
+                let created_at = from_micros("message created_at", created_micros)?;
+                let usage = TokenUsage {
+                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
+                        .unwrap_or(0),
+                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
+                        .unwrap_or(0),
+                    cache_creation_tokens: u64::try_from(
+                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    )
+                    .unwrap_or(0),
+                };
+                removed.push((created_at, kind, model, usage));
+            }
+            drop(rows);
+            drop(stmt);
+
+            let deleted = tx.execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                params![id.to_string()],
+            )? > 0;
+            Ok((deleted, removed))
+        })
+    }
+}
+
+/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
+pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+
+type RawConversationSummaryRow = (
+    String,
+    String,
+    Option<String>,
+    bool,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+);
+
+fn read_conversation_summary_row(r: &Row<'_>) -> rusqlite::Result<RawConversationSummaryRow> {
+    Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, Option<String>>(2)?,
+        r.get::<_, bool>(3)?,
+        r.get::<_, Option<String>>(4)?,
+        r.get::<_, i64>(5)?,
+        r.get::<_, i64>(6)?,
+        r.get::<_, i64>(7)?,
+        r.get::<_, Option<String>>(8)?,
+    ))
+}
+
+fn build_conversation_summary(row: RawConversationSummaryRow) -> StoreResult<ConversationSummary> {
+    let (id, title, folder_id, pinned, preset_id, created, updated, count, preview) = row;
+    Ok(ConversationSummary {
+        id: parse_id("conversation id", &id)?,
+        title,
+        folder_id: parse_opt_id("conversation folder", folder_id)?,
+        pinned,
+        preset_id: parse_opt_id("conversation preset", preset_id)?,
+        created_at: from_micros("conversation created_at", created)?,
+        updated_at: from_micros("conversation updated_at", updated)?,
+        message_count: usize::try_from(count).unwrap_or(0),
+        preview,
+    })
 }
 
 fn load_conversation(conn: &Connection, id: ConversationId) -> StoreResult<Conversation> {
@@ -875,11 +1006,16 @@ impl Store {
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_conn(|conn| {
+            let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
+                usage_columns(m.usage.as_ref());
             let n = conn
                 .prepare_cached(
                     "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
                          attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
-                         latency_json = ?9, status_json = ?10
+                         latency_json = ?9, status_json = ?10, status = ?11,
+                         usage_input_tokens = ?12, usage_output_tokens = ?13,
+                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
+                         usage_cache_creation_tokens = ?16
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -893,6 +1029,12 @@ impl Store {
                     opt_to_json(&m.usage)?,
                     opt_to_json(&m.latency)?,
                     serde_json::to_string(&m.status)?,
+                    message_status_kind(&m.status),
+                    in_tok,
+                    out_tok,
+                    reason_tok,
+                    cache_tok,
+                    cache_create_tok,
                 ])?;
             expect_one(n, "message", m.id)
         })
@@ -966,8 +1108,12 @@ impl Store {
     pub fn update_message_status(&self, id: MessageId, status: &MessageStatus) -> StoreResult<()> {
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE messages SET status_json = ?2 WHERE id = ?1",
-                params![id.to_string(), serde_json::to_string(status)?],
+                "UPDATE messages SET status_json = ?2, status = ?3 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    serde_json::to_string(status)?,
+                    message_status_kind(status),
+                ],
             )?;
             expect_one(n, "message", id)
         })
@@ -980,11 +1126,24 @@ impl Store {
         usage: Option<&TokenUsage>,
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
+            let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
             let n = conn.execute(
-                "UPDATE messages SET usage_json = ?2 WHERE id = ?1",
+                "UPDATE messages
+                 SET usage_json = ?2,
+                     usage_input_tokens = ?3,
+                     usage_output_tokens = ?4,
+                     usage_reasoning_tokens = ?5,
+                     usage_cached_tokens = ?6,
+                     usage_cache_creation_tokens = ?7
+                 WHERE id = ?1",
                 params![
                     id.to_string(),
-                    usage.map(serde_json::to_string).transpose()?
+                    usage.map(serde_json::to_string).transpose()?,
+                    in_tok,
+                    out_tok,
+                    reason_tok,
+                    cache_tok,
+                    cache_create_tok,
                 ],
             )?;
             expect_one(n, "message", id)
@@ -1038,12 +1197,13 @@ impl Store {
     /// Marks every `pending`/`streaming` message as `cancelled`.
     ///
     /// Call once at startup: such rows can only exist if the previous process
-    /// died mid-stream. Returns the number of repaired messages.
+    /// died mid-stream. Uses the partial index `idx_messages_in_progress` on
+    /// the real `status` column. Returns the number of repaired messages.
     pub fn recover_interrupted_messages(&self) -> StoreResult<usize> {
         self.with_conn(|conn| {
             Ok(conn.execute(
-                "UPDATE messages SET status_json = ?1
-                 WHERE json_extract(status_json, '$.status') IN ('pending', 'streaming')",
+                "UPDATE messages SET status_json = ?1, status = 'cancelled'
+                 WHERE status IN ('pending', 'streaming')",
                 params![serde_json::to_string(&MessageStatus::Cancelled)?],
             )?)
         })
@@ -1060,9 +1220,9 @@ impl Store {
         }
         self.with_conn(|conn| {
             Ok(conn.execute(
-                "UPDATE messages SET status_json = ?1
+                "UPDATE messages SET status_json = ?1, status = 'cancelled'
                  WHERE seq <= ?2
-                   AND json_extract(status_json, '$.status') IN ('pending', 'streaming')",
+                   AND status IN ('pending', 'streaming')",
                 params![serde_json::to_string(&MessageStatus::Cancelled)?, max_seq],
             )?)
         })
@@ -1629,22 +1789,29 @@ impl Store {
         self.with_read_snapshot(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
-            let accumulate_message_row =
+            let accumulate_message_group =
                 |acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
                  row: &Row<'_>|
                  -> rusqlite::Result<()> {
                     let provider: String = row.get(0)?;
                     let model: String = row.get(1)?;
-                    let usage_json: String = row.get(2)?;
+                    let count = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                    if count == 0 {
+                        return Ok(());
+                    }
                     let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
                     else {
                         return Ok(());
                     };
-                    let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
-                        return Ok(());
+                    let usage = TokenUsage {
+                        input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                        output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        reasoning_tokens: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                        cached_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                        cache_creation_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                     };
                     let cost = estimate_cost_for_model(kind, &model, &usage);
-                    record_cost_entry(acc, kind, model, usage, cost);
+                    record_cost_group(acc, kind, model, count, usage, cost);
                     Ok(())
                 };
             let accumulate_arena_row =
@@ -1669,44 +1836,60 @@ impl Store {
                             .or_else(|| {
                                 estimate_cost_for_model(col.provider_kind, &col.model_id, &usage)
                             });
-                        record_cost_entry(acc, col.provider_kind, col.model_id, usage, cost);
+                        record_cost_group(acc, col.provider_kind, col.model_id, 1, usage, cost);
                     }
                     Ok(())
                 };
 
             if let Some(cutoff) = since {
                 let cutoff_micros = to_micros(cutoff);
-                let mut msg_stmt = conn.prepare(
-                    "SELECT provider_id, model_id, usage_json FROM messages
-                     WHERE usage_json IS NOT NULL
+                let mut msg_stmt = conn.prepare_cached(
+                    "SELECT provider_id, model_id, COUNT(*),
+                            COALESCE(SUM(usage_input_tokens), 0),
+                            COALESCE(SUM(usage_output_tokens), 0),
+                            COALESCE(SUM(usage_reasoning_tokens), 0),
+                            COALESCE(SUM(usage_cached_tokens), 0),
+                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                     FROM messages
+                     WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
                        AND model_id IS NOT NULL
-                       AND created_at >= ?1",
+                       AND created_at >= ?1
+                     GROUP BY provider_id, model_id",
                 )?;
                 let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
                 while let Some(row) = msg_rows.next()? {
-                    accumulate_message_row(&mut acc, row)?;
+                    accumulate_message_group(&mut acc, row)?;
                 }
 
-                let mut arena_stmt =
-                    conn.prepare("SELECT columns_json FROM arena_sessions WHERE created_at >= ?1")?;
+                let mut arena_stmt = conn.prepare_cached(
+                    "SELECT columns_json FROM arena_sessions WHERE created_at >= ?1",
+                )?;
                 let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
                 while let Some(row) = arena_rows.next()? {
                     accumulate_arena_row(&mut acc, row)?;
                 }
             } else {
-                let mut msg_stmt = conn.prepare(
-                    "SELECT provider_id, model_id, usage_json FROM messages
-                     WHERE usage_json IS NOT NULL
+                let mut msg_stmt = conn.prepare_cached(
+                    "SELECT provider_id, model_id, COUNT(*),
+                            COALESCE(SUM(usage_input_tokens), 0),
+                            COALESCE(SUM(usage_output_tokens), 0),
+                            COALESCE(SUM(usage_reasoning_tokens), 0),
+                            COALESCE(SUM(usage_cached_tokens), 0),
+                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                     FROM messages
+                     WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
-                       AND model_id IS NOT NULL",
+                       AND model_id IS NOT NULL
+                     GROUP BY provider_id, model_id",
                 )?;
                 let mut msg_rows = msg_stmt.query([])?;
                 while let Some(row) = msg_rows.next()? {
-                    accumulate_message_row(&mut acc, row)?;
+                    accumulate_message_group(&mut acc, row)?;
                 }
 
-                let mut arena_stmt = conn.prepare("SELECT columns_json FROM arena_sessions")?;
+                let mut arena_stmt =
+                    conn.prepare_cached("SELECT columns_json FROM arena_sessions")?;
                 let mut arena_rows = arena_stmt.query([])?;
                 while let Some(row) = arena_rows.next()? {
                     accumulate_arena_row(&mut acc, row)?;
@@ -1735,18 +1918,19 @@ impl Store {
     }
 }
 
-fn record_cost_entry(
+fn record_cost_group(
     acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
     kind: ProviderKind,
     model: String,
+    request_count: u64,
     usage: TokenUsage,
     cost: Option<f64>,
 ) {
     let entry = acc.entry((kind, model)).or_default();
-    entry.0 += 1;
+    entry.0 = entry.0.saturating_add(request_count);
     match cost {
         Some(usd) => entry.3 += usd,
-        None => entry.1 += 1,
+        None => entry.1 = entry.1.saturating_add(request_count),
     }
     entry.2 += usage;
 }

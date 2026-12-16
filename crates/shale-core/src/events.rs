@@ -487,6 +487,12 @@ pub enum CoreEvent {
     ConversationLoaded { tree: Box<ConversationTree> },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
+    /// Incremental sidebar upsert for a single conversation summary.
+    ///
+    /// Emitted instead of resending the entire conversation list via
+    /// [`CoreEvent::ConversationsLoaded`] after single-conversation mutations
+    /// or completed turns.
+    ConversationSummaryUpdated { summary: ConversationSummary },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
     /// A new message node was inserted into the active or background conversation.

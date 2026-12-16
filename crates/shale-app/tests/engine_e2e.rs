@@ -1259,11 +1259,12 @@ async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists
 
     let mut saw_in_sidebar = false;
     let msg_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ConversationsLoaded { conversations, .. } => {
-            if conversations.iter().any(|c| c.id == phantom_id) {
-                saw_in_sidebar = true;
-            }
+        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == phantom_id => {
+            saw_in_sidebar = true;
             None
+        }
+        CoreEvent::ConversationsLoaded { .. } => {
+            panic!("send_message must emit incremental ConversationSummaryUpdated, not full ConversationsLoaded");
         }
         CoreEvent::Notification {
             level: NotificationLevel::Error,
@@ -1286,7 +1287,7 @@ async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists
 
     assert!(
         saw_in_sidebar,
-        "auto-created conversation should appear in ConversationsLoaded"
+        "auto-created conversation should appear in ConversationSummaryUpdated"
     );
     let persisted_tree = store
         .load_tree(phantom_id)

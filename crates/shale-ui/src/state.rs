@@ -1337,17 +1337,31 @@ impl ShaleUiState {
                     self.rebuild_active_path_cache();
                     effect.reset_scroller = Some(self.active_message_count());
                 }
+                let mut needs_sort = false;
                 if let Some(summary) = self
                     .conversations
                     .iter_mut()
                     .find(|c| c.id == conversation.id)
                 {
+                    needs_sort = summary.pinned != conversation.pinned
+                        || summary.updated_at != conversation.updated_at;
                     summary.title = conversation.title;
                     summary.folder_id = conversation.folder_id;
                     summary.pinned = conversation.pinned;
                     summary.preset_id = conversation.preset_id;
                     summary.updated_at = conversation.updated_at;
                 }
+                if needs_sort {
+                    sort_conversation_summaries(&mut self.conversations);
+                }
+            }
+            CoreEvent::ConversationSummaryUpdated { summary } => {
+                if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
+                    *existing = summary;
+                } else {
+                    self.conversations.push(summary);
+                }
+                sort_conversation_summaries(&mut self.conversations);
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.conversations.retain(|c| c.id != conversation_id);
@@ -4547,6 +4561,15 @@ flowchart LR
     state
 }
 
+fn sort_conversation_summaries(conversations: &mut [ConversationSummary]) {
+    conversations.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6033,5 +6056,89 @@ mod tests {
         assert_eq!(del_eff.reset_scroller, Some(0));
         assert_eq!(state.active_message_count(), 0);
         assert_eq!(state.first_branched_row(), None);
+    }
+
+    #[test]
+    fn conversation_summary_updated_upserts_and_preserves_sidebar_sort_order() {
+        let mut state = ShaleUiState::default();
+        let now = Utc::now();
+
+        let id_old = ConversationId::new();
+        let id_mid = ConversationId::new();
+        let id_new = ConversationId::new();
+
+        // Insert out of order via incremental ConversationSummaryUpdated events.
+        state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: ConversationSummary {
+                id: id_old,
+                title: "Older".into(),
+                folder_id: None,
+                pinned: false,
+                preset_id: None,
+                created_at: now - Duration::minutes(30),
+                updated_at: now - Duration::minutes(30),
+                message_count: 1,
+                preview: Some("old preview".into()),
+            },
+        });
+        state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: ConversationSummary {
+                id: id_new,
+                title: "Newest".into(),
+                folder_id: None,
+                pinned: false,
+                preset_id: None,
+                created_at: now - Duration::minutes(5),
+                updated_at: now - Duration::minutes(5),
+                message_count: 2,
+                preview: Some("new preview".into()),
+            },
+        });
+        state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: ConversationSummary {
+                id: id_mid,
+                title: "Middle".into(),
+                folder_id: None,
+                pinned: false,
+                preset_id: None,
+                created_at: now - Duration::minutes(15),
+                updated_at: now - Duration::minutes(15),
+                message_count: 3,
+                preview: Some("mid preview".into()),
+            },
+        });
+
+        let ids: Vec<ConversationId> = state.conversations.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![id_new, id_mid, id_old]);
+
+        // Pinning the oldest conversation moves it to index 0 and updates preview/count.
+        state.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: ConversationSummary {
+                id: id_old,
+                title: "Older (Pinned)".into(),
+                folder_id: None,
+                pinned: true,
+                preset_id: None,
+                created_at: now - Duration::minutes(30),
+                updated_at: now - Duration::minutes(30),
+                message_count: 4,
+                preview: Some("updated pinned preview".into()),
+            },
+        });
+        assert_eq!(state.conversations.len(), 3);
+        assert_eq!(state.conversations[0].id, id_old);
+        assert_eq!(state.conversations[0].title, "Older (Pinned)");
+        assert_eq!(state.conversations[0].message_count, 4);
+        assert_eq!(
+            state.conversations[0].preview.as_deref(),
+            Some("updated pinned preview")
+        );
+
+        // ConversationDeleted removes it cleanly without needing ConversationsLoaded.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: id_mid,
+        });
+        let remaining: Vec<ConversationId> = state.conversations.iter().map(|c| c.id).collect();
+        assert_eq!(remaining, vec![id_old, id_new]);
     }
 }
