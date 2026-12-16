@@ -35,9 +35,11 @@ use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
     MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, NotificationLevel, PresetId, ProviderConfig, ProviderId,
-    ProviderKind, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId,
-    decode_base64_utf8, encode_base64, parse_mention_trigger, strip_mention_trigger,
+    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
+    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
@@ -48,12 +50,13 @@ use crate::actions::{
     SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6,
     SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode,
     ToggleArtifactPane, ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet,
-    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, filtered_slash_commands,
+    ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -115,6 +118,14 @@ pub(crate) struct SidebarListSyncKey {
 }
 
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
+/// Active inline template variable fill session inside the Composer card.
+pub(crate) struct ActivePromptVarFill {
+    pub(crate) template: PromptTemplate,
+    pub(crate) variables: Vec<PromptVariable>,
+    pub(crate) inputs: Vec<Entity<InputState>>,
+}
+
+/// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
@@ -136,6 +147,7 @@ pub struct ShaleRootView {
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
+    pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -144,6 +156,7 @@ pub struct ShaleRootView {
     pub(crate) in_chat_find_input: Entity<InputState>,
     pub(crate) zed_theme_input: Entity<TextareaState>,
     pub(crate) max_tokens_input: Entity<InputState>,
+    pub(crate) inspector_system_prompt_input: Entity<TextareaState>,
     pub(crate) temp_slider: Entity<SliderState>,
     pub(crate) top_p_slider: Entity<SliderState>,
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
@@ -155,9 +168,27 @@ pub struct ShaleRootView {
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
     pub(crate) monthly_budget_input: Entity<InputState>,
+    pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
     pub(crate) new_preset_desc_input: Entity<InputState>,
+    pub(crate) new_preset_icon_input: Entity<InputState>,
+    pub(crate) new_preset_model_input: Entity<InputState>,
+    pub(crate) new_preset_temp_input: Entity<InputState>,
+    pub(crate) new_preset_top_p_input: Entity<InputState>,
+    pub(crate) new_preset_max_tokens_input: Entity<InputState>,
     pub(crate) new_preset_prompt_input: Entity<TextareaState>,
+    pub(crate) preset_editor_hotkey_slot: Option<u8>,
+    pub(crate) preset_editor_provider: Option<ProviderKind>,
+    pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) preset_editor_mcp_servers: Vec<String>,
+    pub(crate) editing_prompt_id: Option<String>,
+    pub(crate) prompt_cmd_input: Entity<InputState>,
+    pub(crate) prompt_title_input: Entity<InputState>,
+    pub(crate) prompt_desc_input: Entity<InputState>,
+    pub(crate) prompt_body_input: Entity<TextareaState>,
+    pub(crate) prompt_editor_category: PromptCategory,
+    pub(crate) prompt_editor_is_global: bool,
+    pub(crate) prompt_json_io_input: Entity<TextareaState>,
     pub(crate) new_mcp_name_input: Entity<InputState>,
     pub(crate) new_mcp_cmd_input: Entity<InputState>,
     pub(crate) new_mcp_args_input: Entity<InputState>,
@@ -393,14 +424,59 @@ impl ShaleRootView {
                 .placeholder("25.00")
                 .default_value(budget_str)
         });
+        let initial_sys_prompt = state
+            .model_params
+            .system_prompt
+            .clone()
+            .or_else(|| state.active_preset().map(|p| p.system_prompt.clone()))
+            .unwrap_or_default();
+        let inspector_system_prompt_input = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .placeholder("System prompt instructions for this thread...")
+                .auto_grow(3, 8)
+                .soft_wrap(true);
+            if !initial_sys_prompt.is_empty() {
+                s = s.default_value(initial_sys_prompt);
+            }
+            s
+        });
         let new_preset_name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)"));
         let new_preset_desc_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Short description of this persona"));
+        let new_preset_icon_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Icon (e.g. bot, terminal)"));
+        let new_preset_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Default model ID (blank = current)")
+        });
+        let new_preset_temp_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Temp (0.0–2.0)"));
+        let new_preset_top_p_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Top-p (0.0–1.0)"));
+        let new_preset_max_tokens_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Max tokens"));
         let new_preset_prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("System prompt instructions...")
                 .auto_grow(2, 5)
+                .soft_wrap(true)
+        });
+        let prompt_cmd_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/slug (e.g. /pr-summary)"));
+        let prompt_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Title (e.g. PR Summary)"));
+        let prompt_desc_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Short description"));
+        let prompt_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Prompt template body. Use {{variable}} or {{variable|default=...}} (built-ins: {{date}}, {{model}}, {{clipboard}}).")
+                .auto_grow(3, 7)
+                .soft_wrap(true)
+        });
+        let prompt_json_io_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Paste PromptLibraryExport JSON or click Export JSON...")
+                .auto_grow(3, 6)
                 .soft_wrap(true)
         });
         let new_mcp_name_input =
@@ -456,7 +532,7 @@ impl ShaleRootView {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
                     };
-                    let matches = filtered_slash_commands(&val);
+                    let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
                     if this.state.slash_menu_selected >= matches.len() {
                         this.state.slash_menu_selected = 0;
@@ -493,6 +569,23 @@ impl ShaleRootView {
                     }
                 }
                 _ => {}
+            },
+        ));
+
+        // Inline Inspector System Prompt live sync to active model_params.system_prompt
+        subscriptions.push(cx.subscribe_in(
+            &inspector_system_prompt_input,
+            window,
+            |this, input_state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = input_state.read(cx).value().to_string();
+                    this.state.model_params.system_prompt = if raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(raw)
+                    };
+                    cx.notify();
+                }
             },
         ));
 
@@ -734,19 +827,35 @@ impl ShaleRootView {
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let ks = &event.keystroke;
-            let plain = !ks.modifiers.control
-                && !ks.modifiers.platform
-                && !ks.modifiers.alt
-                && !ks.modifiers.shift;
-            if !plain {
+            let no_mods = !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt;
+            if !no_mods {
                 return;
             }
             let key = ks.key.as_str();
             if !matches!(key, "down" | "up" | "tab" | "enter" | "escape") {
                 return;
             }
+            let shift = ks.modifiers.shift;
             let _ = weak_self.update(cx, |this, cx| {
-                if this.state.slash_menu_open {
+                if this.active_prompt_vars.is_some() {
+                    match key {
+                        "tab" => {
+                            this.cycle_prompt_var_focus(shift, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "enter" if !shift => {
+                            this.commit_prompt_var_fill(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            this.cancel_prompt_var_fill(window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if !shift && this.state.slash_menu_open {
                     match key {
                         "down" => {
                             this.move_slash_selection(1, cx);
@@ -768,6 +877,9 @@ impl ShaleRootView {
                         }
                         _ => {}
                     }
+                    return;
+                }
+                if shift {
                     return;
                 }
                 if this.state.mention_menu_open {
@@ -828,6 +940,7 @@ impl ShaleRootView {
             new_folder_input,
             rename_input,
             composer_input,
+            active_prompt_vars: None,
             arena_composer_input,
             quick_ask_input,
             palette_input,
@@ -836,6 +949,7 @@ impl ShaleRootView {
             in_chat_find_input,
             zed_theme_input,
             max_tokens_input,
+            inspector_system_prompt_input,
             temp_slider,
             top_p_slider,
             provider_key_inputs,
@@ -847,9 +961,27 @@ impl ShaleRootView {
             external_config_path_input,
             export_path_input,
             monthly_budget_input,
+            editing_preset_id: None,
             new_preset_name_input,
             new_preset_desc_input,
+            new_preset_icon_input,
+            new_preset_model_input,
+            new_preset_temp_input,
+            new_preset_top_p_input,
+            new_preset_max_tokens_input,
             new_preset_prompt_input,
+            preset_editor_hotkey_slot: None,
+            preset_editor_provider: None,
+            preset_editor_reasoning_effort: None,
+            preset_editor_mcp_servers: Vec::new(),
+            editing_prompt_id: None,
+            prompt_cmd_input,
+            prompt_title_input,
+            prompt_desc_input,
+            prompt_body_input,
+            prompt_editor_category: PromptCategory::Custom,
+            prompt_editor_is_global: true,
+            prompt_json_io_input,
             new_mcp_name_input,
             new_mcp_cmd_input,
             new_mcp_args_input,
@@ -1614,6 +1746,17 @@ impl ShaleRootView {
             .update(cx, |slider, cx| slider.set_value(top_p, window, cx));
         self.max_tokens_input
             .update(cx, |input, cx| input.set_value(max_tok, window, cx));
+        let sys_prompt = self
+            .state
+            .model_params
+            .system_prompt
+            .clone()
+            .or_else(|| self.state.active_preset().map(|p| p.system_prompt.clone()))
+            .unwrap_or_default();
+        if self.inspector_system_prompt_input.read(cx).value() != sys_prompt {
+            self.inspector_system_prompt_input
+                .update(cx, |input, cx| input.set_value(sys_prompt, window, cx));
+        }
     }
 
     /// Synchronizes `provider_key_inputs` and `provider_url_inputs` by [`ProviderId`] so multiple
@@ -1882,7 +2025,141 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Saves a new custom [`AssistantPreset`] via [`AppCommand::SavePreset`].
+    /// Resets the Settings -> Presets editor form to "create new preset" mode.
+    pub(crate) fn reset_preset_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_preset_id = None;
+        self.preset_editor_hotkey_slot = None;
+        self.preset_editor_provider = None;
+        self.preset_editor_reasoning_effort = None;
+        self.preset_editor_mcp_servers.clear();
+        self.new_preset_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_desc_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_icon_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_model_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_temp_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_top_p_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_max_tokens_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_preset_prompt_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Populates the Settings -> Presets editor form for editing an existing preset.
+    pub(crate) fn start_edit_preset(
+        &mut self,
+        preset: &AssistantPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_preset_id = Some(preset.id);
+        self.preset_editor_hotkey_slot = preset.hotkey_slot;
+        self.preset_editor_provider = preset.default_provider;
+        self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
+        self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
+        self.new_preset_name_input
+            .update(cx, |s, cx| s.set_value(preset.name.clone(), window, cx));
+        self.new_preset_desc_input.update(cx, |s, cx| {
+            s.set_value(preset.description.clone(), window, cx)
+        });
+        self.new_preset_icon_input
+            .update(cx, |s, cx| s.set_value(preset.icon.clone(), window, cx));
+        self.new_preset_model_input.update(cx, |s, cx| {
+            s.set_value(preset.default_model.clone().unwrap_or_default(), window, cx)
+        });
+        self.new_preset_temp_input.update(cx, |s, cx| {
+            s.set_value(
+                preset
+                    .default_params
+                    .temperature
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.new_preset_top_p_input.update(cx, |s, cx| {
+            s.set_value(
+                preset
+                    .default_params
+                    .top_p
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.new_preset_max_tokens_input.update(cx, |s, cx| {
+            s.set_value(
+                preset
+                    .default_params
+                    .max_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.new_preset_prompt_input.update(cx, |s, cx| {
+            s.set_value(preset.system_prompt.clone(), window, cx)
+        });
+        self.new_preset_name_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Duplicates an existing preset into a new custom preset and opens it for editing.
+    pub(crate) fn duplicate_preset(
+        &mut self,
+        preset: &AssistantPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut copy = preset.clone();
+        copy.id = PresetId::new();
+        copy.name = format!("{} (Copy)", preset.name);
+        copy.hotkey_slot = None;
+        self.state.presets.push(copy.clone());
+        self.emit_command(AppCommand::SavePreset {
+            preset: copy.clone(),
+        });
+        self.start_edit_preset(&copy, window, cx);
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Preset duplicated",
+            format!("Created copy \"{}\".", copy.name),
+        );
+        cx.notify();
+    }
+
+    /// Restores built-in presets to their shipped defaults without removing custom presets.
+    pub(crate) fn reset_builtin_presets(&mut self, cx: &mut Context<Self>) {
+        let builtins = builtin_presets();
+        for builtin in &builtins {
+            if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == builtin.id) {
+                *existing = builtin.clone();
+            } else {
+                self.state.presets.push(builtin.clone());
+            }
+            self.emit_command(AppCommand::SavePreset {
+                preset: builtin.clone(),
+            });
+        }
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Built-in presets restored",
+            format!("Restored {} default presets.", builtins.len()),
+        );
+        cx.notify();
+    }
+
+    /// Saves a new or edited custom [`AssistantPreset`] via [`AppCommand::SavePreset`].
     pub(crate) fn submit_save_custom_preset(
         &mut self,
         window: &mut Window,
@@ -1909,21 +2186,177 @@ impl ShaleRootView {
             .value()
             .trim()
             .to_owned();
+        let icon = self
+            .new_preset_icon_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let model_raw = self
+            .new_preset_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let temp = self
+            .new_preset_temp_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=2.0).contains(v));
+        let top_p = self
+            .new_preset_top_p_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        let max_tokens = self
+            .new_preset_max_tokens_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 0);
         let prompt = self
             .new_preset_prompt_input
             .read(cx)
             .value()
             .trim()
             .to_owned();
+
+        let is_editing = self.editing_preset_id.is_some();
+        let preset_id = self.editing_preset_id.unwrap_or_default();
+        let default_params = ModelParams {
+            temperature: temp.or(self.state.model_params.temperature),
+            top_p: top_p.or(self.state.model_params.top_p),
+            max_tokens: max_tokens.or(self.state.model_params.max_tokens),
+            reasoning_effort: self.preset_editor_reasoning_effort,
+            system_prompt: None,
+        };
         let preset = AssistantPreset {
-            id: PresetId::new(),
+            id: preset_id,
             name: name.clone(),
             description: if desc.is_empty() {
                 "Custom assistant persona".into()
             } else {
                 desc
             },
-            icon: "bot".into(),
+            icon: if icon.is_empty() { "bot".into() } else { icon },
+            system_prompt: prompt,
+            default_provider: self
+                .preset_editor_provider
+                .or(Some(self.state.active_provider)),
+            default_model: if model_raw.is_empty() {
+                Some(self.state.active_model_id.clone())
+            } else {
+                Some(model_raw)
+            },
+            default_params,
+            enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
+            hotkey_slot: self.preset_editor_hotkey_slot,
+        };
+
+        if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
+            *existing = preset.clone();
+        } else {
+            self.state.presets.push(preset.clone());
+        }
+        self.emit_command(AppCommand::SavePreset { preset });
+        self.reset_preset_editor(window, cx);
+        self.state.push_notification(
+            NotificationLevel::Success,
+            if is_editing {
+                "Preset updated"
+            } else {
+                "Preset saved"
+            },
+            format!("Saved preset \"{name}\"."),
+        );
+        cx.notify();
+    }
+
+    /// Toggles the inline Inspector System Prompt editor (expanding Inspector if collapsed).
+    pub(crate) fn toggle_system_prompt_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.mode != AppMode::Chat {
+            self.state.mode = AppMode::Chat;
+        }
+        let will_open =
+            !self.state.inspector_system_prompt_open || self.effective_inspector_collapsed(window);
+        if will_open {
+            self.state.inspector_collapsed = false;
+            self.state.inspector_user_pinned_open = true;
+            self.state.inspector_system_prompt_open = true;
+            self.sync_model_param_widgets(window, cx);
+            self.inspector_system_prompt_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.state.inspector_system_prompt_open = false;
+        }
+        cx.notify();
+    }
+
+    /// Resets the active thread's system prompt back to the active preset's default.
+    pub(crate) fn reset_system_prompt_to_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preset_prompt = self
+            .state
+            .active_preset()
+            .map(|p| p.system_prompt.clone())
+            .filter(|s| !s.trim().is_empty());
+        self.state.model_params.system_prompt = preset_prompt;
+        self.sync_model_param_widgets(window, cx);
+        self.persist_preferences();
+        self.state.push_notification(
+            NotificationLevel::Info,
+            "System prompt reset",
+            "Restored active preset system prompt.",
+        );
+        cx.notify();
+    }
+
+    /// Saves the active inline system prompt as a new custom [`AssistantPreset`].
+    pub(crate) fn save_system_prompt_as_new_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = self
+            .inspector_system_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if prompt.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "System prompt empty",
+                "Enter system prompt instructions before saving as a preset.",
+            );
+            cx.notify();
+            return;
+        }
+        let base_name = self
+            .state
+            .active_preset()
+            .map(|p| format!("{} (Custom)", p.name))
+            .unwrap_or_else(|| "Custom System Preset".into());
+        let preset = AssistantPreset {
+            id: PresetId::new(),
+            name: base_name.clone(),
+            description: "Created from inline Inspector system prompt".into(),
+            icon: "sparkles".into(),
             system_prompt: prompt,
             default_provider: Some(self.state.active_provider),
             default_model: Some(self.state.active_model_id.clone()),
@@ -1931,19 +2364,181 @@ impl ShaleRootView {
             enabled_mcp_servers: Vec::new(),
             hotkey_slot: None,
         };
-        self.new_preset_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_preset_desc_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_preset_prompt_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let pid = preset.id;
         self.state.presets.push(preset.clone());
+        self.state.active_preset_id = Some(pid);
         self.emit_command(AppCommand::SavePreset { preset });
+        self.emit_command(AppCommand::SelectPreset { preset_id: pid });
+        self.sync_model_param_widgets(window, cx);
         self.state.push_notification(
             NotificationLevel::Success,
-            "Preset saved",
-            format!("Saved preset \"{name}\"."),
+            "Saved as new preset",
+            format!("Created and activated \"{base_name}\"."),
         );
+        cx.notify();
+    }
+
+    /// Resets the Settings -> Prompts editor form to "create new prompt template" mode.
+    pub(crate) fn reset_prompt_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_prompt_id = None;
+        self.prompt_editor_category = PromptCategory::Custom;
+        self.prompt_editor_is_global = true;
+        self.prompt_cmd_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.prompt_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.prompt_desc_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.prompt_body_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Loads an existing [`PromptTemplate`] into the Settings -> Prompts editor form.
+    pub(crate) fn start_edit_prompt(
+        &mut self,
+        tpl: &PromptTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_prompt_id = Some(tpl.id.clone());
+        self.prompt_editor_category = tpl.category;
+        self.prompt_editor_is_global = tpl.is_global;
+        self.prompt_cmd_input
+            .update(cx, |s, cx| s.set_value(tpl.command.clone(), window, cx));
+        self.prompt_title_input
+            .update(cx, |s, cx| s.set_value(tpl.title.clone(), window, cx));
+        self.prompt_desc_input
+            .update(cx, |s, cx| s.set_value(tpl.description.clone(), window, cx));
+        self.prompt_body_input
+            .update(cx, |s, cx| s.set_value(tpl.body.clone(), window, cx));
+        self.prompt_title_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Validates and saves the current Settings -> Prompts editor form via [`AppCommand::SavePromptTemplate`].
+    pub(crate) fn submit_save_prompt_template(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cmd = self.prompt_cmd_input.read(cx).value().trim().to_owned();
+        let title = self.prompt_title_input.read(cx).value().trim().to_owned();
+        let desc = self.prompt_desc_input.read(cx).value().trim().to_owned();
+        let body = self.prompt_body_input.read(cx).value().trim().to_owned();
+
+        let mut tpl = PromptTemplate::new(cmd, title, body);
+        if let Some(ref existing_id) = self.editing_prompt_id {
+            tpl.id = existing_id.clone();
+            if let Some(prev) = self
+                .state
+                .prompt_library
+                .all()
+                .iter()
+                .find(|t| &t.id == existing_id)
+            {
+                tpl.use_count = prev.use_count;
+                tpl.is_builtin = prev.is_builtin;
+                tpl.tags = prev.tags.clone();
+            }
+        }
+        tpl.description = desc;
+        tpl.category = self.prompt_editor_category;
+        tpl.is_global = self.prompt_editor_is_global;
+
+        if let Err(err) = tpl.validate() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Invalid prompt template",
+                err.to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let saved_cmd = tpl.command.clone();
+        if let Err(err) = self.state.prompt_library.upsert(tpl.clone()) {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Invalid prompt template",
+                err.to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.emit_command(AppCommand::SavePromptTemplate { template: tpl });
+        self.reset_prompt_editor(window, cx);
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Prompt template saved",
+            format!("Saved {saved_cmd} to prompt library."),
+        );
+        cx.notify();
+    }
+
+    /// Exports the current prompt library to JSON in the Settings -> Prompts IO textarea and clipboard.
+    pub(crate) fn export_prompts_to_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.prompt_library.export_json() {
+            Ok(json) => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json.clone()));
+                self.prompt_json_io_input
+                    .update(cx, |s, cx| s.set_value(json, window, cx));
+                self.state.push_notification(
+                    NotificationLevel::Success,
+                    "Prompt library exported",
+                    "Versioned JSON copied to clipboard and shown below.",
+                );
+            }
+            Err(err) => {
+                self.state.push_notification(
+                    NotificationLevel::Error,
+                    "Export failed",
+                    err.to_string(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Imports prompt templates from the Settings -> Prompts IO textarea via [`AppCommand::ImportPromptTemplates`].
+    pub(crate) fn import_prompts_from_json(
+        &mut self,
+        mode: PromptImportMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.prompt_json_io_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Import JSON required",
+                "Paste a PromptLibraryExport JSON payload before importing.",
+            );
+            cx.notify();
+            return;
+        }
+        match self.state.prompt_library.import_json(&raw, mode) {
+            Ok(report) => {
+                self.emit_command(AppCommand::ImportPromptTemplates { json: raw, mode });
+                self.prompt_json_io_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.state.push_notification(
+                    NotificationLevel::Success,
+                    "Prompts imported",
+                    format!(
+                        "Added {}, updated {}, skipped {} templates.",
+                        report.added, report.updated, report.skipped
+                    ),
+                );
+            }
+            Err(err) => {
+                self.state.push_notification(
+                    NotificationLevel::Error,
+                    "Invalid prompt JSON",
+                    err.to_string(),
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -2405,10 +3000,27 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Builds runtime built-in context (`date`, `model`, `clipboard`) for template expansion.
+    pub(crate) fn build_prompt_builtin_context(&self, cx: &gpui_kit::App) -> PromptBuiltinContext {
+        let clipboard = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let model = (!self.state.active_model_id.trim().is_empty())
+            .then(|| self.state.active_model_id.clone());
+        PromptBuiltinContext {
+            clipboard,
+            date: Some(date),
+            model,
+            selection: None,
+        }
+    }
+
     /// Moves selection inside the inline Composer `/` slash command menu.
     pub(crate) fn move_slash_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let val = self.composer_input.read(cx).value();
-        let len = filtered_slash_commands(&val).len();
+        let len = self.state.filtered_slash_menu_items(&val).len();
         if len == 0 {
             self.state.slash_menu_open = false;
             self.state.slash_menu_selected = 0;
@@ -2419,37 +3031,186 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Applies the currently highlighted inline `/` slash command from the Composer menu.
+    /// Opens the inline template variable fill strip inside the Composer card.
+    pub(crate) fn open_prompt_var_fill(
+        &mut self,
+        template: PromptTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let variables = template.user_variables();
+        if variables.is_empty() {
+            let builtins = self.build_prompt_builtin_context(cx);
+            let rendered = template.render_with_context(&BTreeMap::new(), &builtins);
+            self.composer_input.update(cx, |s, cx| {
+                s.set_value(rendered.text, window, cx);
+                s.focus(window, cx);
+            });
+            self.active_prompt_vars = None;
+            cx.notify();
+            return;
+        }
+
+        let mut inputs = Vec::with_capacity(variables.len());
+        for var in &variables {
+            let placeholder = match &var.default_value {
+                Some(def) if !def.is_empty() => format!("{} (default: {def})", var.name),
+                _ => var.name.clone(),
+            };
+            let default_val = var.default_value.clone().unwrap_or_default();
+            let input = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder(placeholder);
+                if !default_val.is_empty() {
+                    s = s.default_value(default_val);
+                }
+                s
+            });
+            inputs.push(input);
+        }
+
+        if let Some(first) = inputs.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+
+        self.composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.active_prompt_vars = Some(ActivePromptVarFill {
+            template,
+            variables,
+            inputs,
+        });
+        cx.notify();
+    }
+
+    /// Moves focus between inline template variable inputs (`Tab` / `Shift+Tab`).
+    pub(crate) fn cycle_prompt_var_focus(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref active) = self.active_prompt_vars else {
+            return;
+        };
+        let len = active.inputs.len();
+        if len == 0 {
+            return;
+        }
+        let current = active
+            .inputs
+            .iter()
+            .position(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let next = match current {
+            Some(idx) if reverse => (idx + len - 1) % len,
+            Some(idx) => (idx + 1) % len,
+            None => 0,
+        };
+        if let Some(target) = active.inputs.get(next) {
+            target.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Expands the active template with filled variable values + built-ins into `composer_input`.
+    pub(crate) fn commit_prompt_var_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.active_prompt_vars.take() else {
+            return;
+        };
+        let mut values = BTreeMap::new();
+        for (var, input) in active.variables.iter().zip(active.inputs.iter()) {
+            let val = input.read(cx).value().to_string();
+            if !val.is_empty() {
+                values.insert(var.name.clone(), val);
+            }
+        }
+        let builtins = self.build_prompt_builtin_context(cx);
+        let rendered = active.template.render_with_context(&values, &builtins);
+        self.composer_input.update(cx, |s, cx| {
+            s.set_value(rendered.text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Cancels the inline template variable fill strip and refocuses `composer_input`.
+    pub(crate) fn cancel_prompt_var_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_prompt_vars = None;
+        self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Applies the currently highlighted inline `/` slash command or prompt template.
     pub(crate) fn apply_selected_slash_command(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let val = self.composer_input.read(cx).value();
-        let cmds = filtered_slash_commands(&val);
-        if cmds.is_empty() {
+        let items = self.state.filtered_slash_menu_items(&val);
+        if items.is_empty() {
             self.state.slash_menu_open = false;
             return;
         }
-        let idx = self.state.slash_menu_selected.min(cmds.len() - 1);
-        let cmd = cmds[idx];
+        let idx = self.state.slash_menu_selected.min(items.len() - 1);
+        let item = items[idx].clone();
         self.state.slash_menu_open = false;
         self.state.slash_menu_selected = 0;
 
-        if cmd.is_action {
-            self.composer_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            match cmd.name {
-                "/arena" => self.set_mode(AppMode::Arena, window, cx),
-                "/theme" => self.cycle_builtin_theme(cx),
-                "/clear" => self.create_new_chat(window, cx),
-                _ => {}
+        match item {
+            SlashMenuItem::Action(cmd) => {
+                self.composer_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                match cmd.name {
+                    "/fork" => {
+                        if let Some(tree) = self.state.active_tree.as_ref() {
+                            let conv = tree.conversation();
+                            if let Some(leaf_id) = conv.active_leaf {
+                                self.emit_command(AppCommand::ForkConversation {
+                                    conversation_id: conv.id,
+                                    pivot_message_id: leaf_id,
+                                    new_title: None,
+                                });
+                            } else {
+                                self.state.push_notification(
+                                    NotificationLevel::Warning,
+                                    "Nothing to fork",
+                                    "Send at least one message before forking.",
+                                );
+                            }
+                        } else {
+                            self.state.push_notification(
+                                NotificationLevel::Warning,
+                                "No active conversation",
+                                "Open or start a conversation before running /fork.",
+                            );
+                        }
+                    }
+                    "/arena" => self.set_mode(AppMode::Arena, window, cx),
+                    "/system" => self.toggle_system_prompt_editor(window, cx),
+                    "/export" => {
+                        self.state.settings_tab = SettingsTab::Data;
+                        self.set_mode(AppMode::Settings, window, cx);
+                    }
+                    "/theme" => self.cycle_builtin_theme(cx),
+                    "/clear" => self.create_new_chat(window, cx),
+                    _ => {}
+                }
             }
-        } else {
-            self.composer_input.update(cx, |s, cx| {
-                s.set_value(cmd.template, window, cx);
-                s.focus(window, cx);
-            });
+            SlashMenuItem::Prompt(tpl) => {
+                let cmd_name = tpl.command.clone();
+                self.state.prompt_library.record_use(&cmd_name);
+                self.emit_command(AppCommand::RecordPromptTemplateUse { command: cmd_name });
+                if tpl.user_variables().is_empty() {
+                    let builtins = self.build_prompt_builtin_context(cx);
+                    let rendered = tpl.render_with_context(&BTreeMap::new(), &builtins);
+                    self.composer_input.update(cx, |s, cx| {
+                        s.set_value(rendered.text, window, cx);
+                        s.focus(window, cx);
+                    });
+                } else {
+                    self.open_prompt_var_fill(tpl, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -3549,10 +4310,21 @@ impl ShaleRootView {
                 }
             }
         }
+        if self.state.inspector_system_prompt_open {
+            let live_sys = self.inspector_system_prompt_input.read(cx).value();
+            let desired = if live_sys.trim().is_empty() {
+                None
+            } else {
+                Some(live_sys.to_string())
+            };
+            if self.state.model_params.system_prompt != desired {
+                self.state.model_params.system_prompt = desired;
+            }
+        }
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
         if self.state.mode == AppMode::Chat && !self.state.quick_ask_open {
             let draft = self.composer_input.read(cx).value();
-            let slash_matches = filtered_slash_commands(&draft);
+            let slash_matches = self.state.filtered_slash_menu_items(&draft);
             if slash_matches.is_empty() && self.state.slash_menu_open {
                 self.state.slash_menu_open = false;
                 self.state.slash_menu_selected = 0;
@@ -4063,6 +4835,45 @@ impl ShaleRootView {
     #[must_use]
     pub fn max_tokens_input(&self) -> &Entity<InputState> {
         &self.max_tokens_input
+    }
+
+    /// Returns the Inspector inline system prompt [`TextareaState`] entity.
+    #[must_use]
+    pub fn inspector_system_prompt_input(&self) -> &Entity<TextareaState> {
+        &self.inspector_system_prompt_input
+    }
+
+    /// Returns the Settings -> Prompts command slug [`InputState`] entity.
+    #[must_use]
+    pub fn prompt_cmd_input(&self) -> &Entity<InputState> {
+        &self.prompt_cmd_input
+    }
+
+    /// Returns the Settings -> Prompts title [`InputState`] entity.
+    #[must_use]
+    pub fn prompt_title_input(&self) -> &Entity<InputState> {
+        &self.prompt_title_input
+    }
+
+    /// Returns the Settings -> Prompts template body [`TextareaState`] entity.
+    #[must_use]
+    pub fn prompt_body_input(&self) -> &Entity<TextareaState> {
+        &self.prompt_body_input
+    }
+
+    /// Returns the Settings -> Prompts JSON import/export [`TextareaState`] entity.
+    #[must_use]
+    pub fn prompt_json_io_input(&self) -> &Entity<TextareaState> {
+        &self.prompt_json_io_input
+    }
+
+    /// Returns the active Composer inline template variable [`InputState`] entities, if open.
+    #[must_use]
+    pub fn active_prompt_var_inputs(&self) -> Vec<Entity<InputState>> {
+        self.active_prompt_vars
+            .as_ref()
+            .map(|active| active.inputs.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the Arena composer [`TextareaState`] entity.
@@ -4823,6 +5634,11 @@ impl Render for ShaleRootView {
                     this.copy_active_artifact(cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &ToggleSystemPromptEditor, window, cx| {
+                    this.toggle_system_prompt_editor(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 let next = !this.state.is_dark;
                 this.set_theme_dark(next, cx);

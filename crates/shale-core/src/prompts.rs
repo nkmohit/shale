@@ -60,6 +60,50 @@ pub enum PromptCategory {
     Custom,
 }
 
+impl PromptCategory {
+    /// All prompt categories in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Coding,
+        Self::Review,
+        Self::Debugging,
+        Self::Testing,
+        Self::Writing,
+        Self::Data,
+        Self::Git,
+        Self::Custom,
+    ];
+
+    /// Parses a stored category string case-insensitively, defaulting to [`Self::Custom`].
+    #[must_use]
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coding" => Self::Coding,
+            "review" => Self::Review,
+            "debugging" => Self::Debugging,
+            "testing" => Self::Testing,
+            "writing" => Self::Writing,
+            "data" => Self::Data,
+            "git" => Self::Git,
+            _ => Self::Custom,
+        }
+    }
+
+    /// Human-readable title-cased label for UI chips and selectors.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Coding => "Coding",
+            Self::Review => "Review",
+            Self::Debugging => "Debugging",
+            Self::Testing => "Testing",
+            Self::Writing => "Writing",
+            Self::Data => "Data",
+            Self::Git => "Git",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 impl fmt::Display for PromptCategory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self {
@@ -167,6 +211,9 @@ pub struct PromptTemplate {
     /// Monotonic invocation counter used to boost frequently used prompts in search.
     #[serde(default)]
     pub use_count: u64,
+    /// Last modification timestamp in Unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 const fn default_true() -> bool {
@@ -194,6 +241,7 @@ impl PromptTemplate {
             is_global: true,
             is_builtin: false,
             use_count: 0,
+            updated_at: 0,
         }
     }
 
@@ -283,7 +331,8 @@ pub struct PromptSearchMatch<'a> {
 }
 
 /// Conflict resolution strategy for [`PromptLibrary::import_json`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptImportMode {
     /// Insert new commands and overwrite existing entries with the same normalized command.
     #[default]
@@ -329,6 +378,12 @@ impl PromptLibrary {
         Self {
             templates: Vec::new(),
         }
+    }
+
+    /// Creates a prompt library from an explicit list of templates.
+    #[must_use]
+    pub fn from_templates(templates: Vec<PromptTemplate>) -> Self {
+        Self { templates }
     }
 
     /// Creates a prompt library pre-populated with curated developer defaults
@@ -543,6 +598,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:refactor".into(),
@@ -555,6 +611,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:review".into(),
@@ -567,6 +624,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:test".into(),
@@ -579,6 +637,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:summarize".into(),
@@ -591,6 +650,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:fix".into(),
@@ -603,6 +663,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:sql".into(),
@@ -615,6 +676,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
         PromptTemplate {
             id: "builtin:commit".into(),
@@ -627,6 +689,7 @@ pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
             is_global: true,
             is_builtin: true,
             use_count: 0,
+            updated_at: 0,
         },
     ]
 }

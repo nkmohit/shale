@@ -1473,14 +1473,22 @@ fn inline_slash_command_picker_filters_navigates_and_applies_prompt_or_action(
         assert!(window.try_find("shale-slash-menu").is_some());
         assert!(window.try_find("slash-cmd-0").is_some());
 
-        // Pressing Tab applies `/review` prompt template and closes menu
+        // Pressing Tab applies `/review` prompt template, opening the inline variable fill bar;
+        // pressing Enter inserts the expanded prompt body into the composer.
         window.press("tab", cx);
         assert!(!view.read(cx).state().slash_menu_open);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("shale-prompt-var-bar").is_some(),
+            "expected inline template variable fill bar for /review"
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
         assert!(
             composer
                 .read(cx)
                 .value()
-                .contains("Review this code for bugs"),
+                .contains("Perform a rigorous code review"),
             "expected /review template in composer"
         );
 
@@ -10194,4 +10202,308 @@ fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppCon
         ));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_47_slash_prompt_library_filters_expands_variables_and_records_use(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    // Add a zero-user-variable template that uses built-in {{date}} and {{model}}.
+    let status_tpl = shale_core::PromptTemplate::new(
+        "/status",
+        "Quick Status",
+        "Status update for {{model}} on {{date}}.",
+    );
+    state.prompt_library.upsert(status_tpl).unwrap();
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+
+        // 1. Template with NO user variables expands immediately on Enter, resolving built-ins.
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("/stat", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("shale-slash-menu").is_some());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_none());
+        let expanded_status = composer.read(cx).value().to_string();
+        assert!(
+            expanded_status.starts_with("Status update for "),
+            "expected immediate built-in expansion, got: {expanded_status}"
+        );
+        assert!(
+            !expanded_status.contains("{{model}}") && !expanded_status.contains("{{date}}"),
+            "built-in variables must be substituted: {expanded_status}"
+        );
+
+        // 2. Typing `/rev` filters to `/review`; Enter opens inline variable fill bar;
+        //    filling `code` and pressing Enter expands the prompt body into composer.
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("/rev", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+
+        let var_inputs = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(
+            var_inputs.len(),
+            2,
+            "expected focus and code variable inputs"
+        );
+        var_inputs[1].update(cx, |s, cx| s.set_value("fn main() {}", window, cx));
+        window.render_frame(cx);
+
+        window.click("prompt-var-insert-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_none());
+        let expanded_review = composer.read(cx).value().to_string();
+        assert!(expanded_review.contains("Perform a rigorous code review"));
+        assert!(expanded_review.contains("fn main() {}"));
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::RecordPromptTemplateUse { command } if command == "/review"
+        )),
+        "expected RecordPromptTemplateUse for /review"
+    );
+}
+
+#[gpui_kit::test]
+fn issue_47_settings_presets_crud_hotkey_collision_and_activation(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Selecting slot 1 collides with built-in General Assistant -> warning banner appears.
+        window.click("settings-preset-slot-1", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-preset-slot-collision").is_some(),
+            "expected hotkey slot collision warning for slot 1"
+        );
+
+        // Switching to unused slot 8 clears collision warning.
+        window.click("settings-preset-slot-8", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-preset-slot-collision").is_none());
+
+        // Fill custom preset details and save.
+        let name_in = view.read(cx).new_preset_name_input().clone();
+        let prompt_in = view.read(cx).new_preset_prompt_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("Security Auditor", window, cx));
+        prompt_in.update(cx, |s, cx| {
+            s.set_value("Audit code for OWASP Top 10 vulnerabilities.", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.render_frame(cx);
+
+        // Verify the saved preset is in state with hotkey_slot = Some(8) and activate it.
+        let saved = view
+            .read(cx)
+            .state()
+            .presets
+            .iter()
+            .find(|p| p.name == "Security Auditor")
+            .cloned()
+            .expect("Security Auditor preset should appear in list");
+        assert_eq!(saved.hotkey_slot, Some(8));
+
+        // Duplicate preset 0 and verify it emits SavePreset.
+        window.click("settings-duplicate-preset-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset }
+                if preset.name == "Security Auditor" && preset.hotkey_slot == Some(8)
+        )),
+        "expected SavePreset for Security Auditor on hotkey slot 8"
+    );
+}
+
+#[gpui_kit::test]
+fn issue_47_settings_prompts_crud_and_json_import_export(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Prompts;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-prompt-editor-card").is_some());
+
+        // Create a custom prompt template.
+        let cmd_in = view.read(cx).prompt_cmd_input().clone();
+        let title_in = view.read(cx).prompt_title_input().clone();
+        let body_in = view.read(cx).prompt_body_input().clone();
+        cmd_in.update(cx, |s, cx| s.set_value("/standup", window, cx));
+        title_in.update(cx, |s, cx| s.set_value("Daily Standup", window, cx));
+        body_in.update(cx, |s, cx| {
+            s.set_value(
+                "Write a {{tone|default=concise}} update for {{project}}.",
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        window.click("settings-save-prompt-btn", cx);
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx)
+                .state()
+                .prompt_library
+                .get("/standup")
+                .is_some(),
+            "expected /standup in prompt_library"
+        );
+
+        // Export JSON populates the IO textarea, and Import (Merge) emits ImportPromptTemplates.
+        window.click("settings-prompt-export-json-btn", cx);
+        window.render_frame(cx);
+        let exported = view
+            .read(cx)
+            .prompt_json_io_input()
+            .read(cx)
+            .value()
+            .to_string();
+        assert!(exported.contains("\"/standup\""));
+
+        window.click("settings-prompt-import-merge-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SavePromptTemplate { template } if template.command == "/standup"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ImportPromptTemplates {
+            mode: shale_core::PromptImportMode::Merge,
+            ..
+        }
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_47_inspector_inline_system_prompt_editor_updates_params_and_persists_on_send(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    if let Some(tree) = state.active_tree.as_mut() {
+        let streaming_ids: Vec<_> = tree
+            .all_messages()
+            .filter(|m| {
+                matches!(
+                    m.status,
+                    shale_core::MessageStatus::Streaming | shale_core::MessageStatus::Pending
+                )
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in streaming_ids {
+            if let Some(msg) = tree.get_mut(id) {
+                msg.status = shale_core::MessageStatus::Complete;
+            }
+        }
+    }
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-system-prompt-toggle").is_some());
+        assert!(window.try_find("inspector-system-prompt-editor").is_none());
+
+        // Clicking `System:` expands the inline multi-line editor.
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-system-prompt-editor").is_some());
+
+        // Editing the inline textarea updates `state.model_params.system_prompt`.
+        let sys_input = view.read(cx).inspector_system_prompt_input().clone();
+        sys_input.update(cx, |s, cx| {
+            s.replace_all("Always respond in haiku.", window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().model_params.system_prompt.as_deref(),
+            Some("Always respond in haiku.")
+        );
+        assert_eq!(
+            view.read(cx).state().system_prompt_scope_label(),
+            ("Custom override".to_owned(), true)
+        );
+
+        // Sending a message carries the updated `system_prompt` in `AppCommand::SendMessage`.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("Explain Rust lifetimes.", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+
+        // Clicking "Save as New Preset" emits SavePreset with the edited system prompt.
+        window.click("inspector-system-prompt-save-preset", cx);
+        window.render_frame(cx);
+
+        // Clicking "Reset to Preset" restores active preset's system prompt.
+        window.click("inspector-system-prompt-reset", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendMessage { params, .. }
+                if params.system_prompt.as_deref() == Some("Always respond in haiku.")
+        )),
+        "expected SendMessage to include inline edited system_prompt"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset }
+                if preset.system_prompt == "Always respond in haiku."
+        )),
+        "expected Save as New Preset to emit SavePreset with edited system_prompt"
+    );
 }
