@@ -368,6 +368,8 @@ pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
     let mut current: Option<DiffHunk> = None;
     let mut old_cursor = 1usize;
     let mut new_cursor = 1usize;
+    let mut old_remaining = 0usize;
+    let mut new_remaining = 0usize;
 
     for raw_line in patch.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -377,6 +379,8 @@ pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
             }
             old_cursor = old_start.max(1);
             new_cursor = new_start.max(1);
+            old_remaining = old_count;
+            new_remaining = new_count;
             current = Some(DiffHunk {
                 old_start,
                 old_count,
@@ -394,9 +398,13 @@ pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
         if line.starts_with("\\ No newline at end of file") {
             continue;
         }
+        let hunk_complete = old_remaining == 0 && new_remaining == 0;
         // Stop current hunk if a new file header starts in a multi-file patch.
+        // Only treat `--- ` / `+++ ` as file headers once the hunk's expected old
+        // and new line counts are satisfied so genuine deleted `-- ...` or added
+        // `++ ...` lines inside a hunk are preserved.
         if line.starts_with("diff --git ")
-            || (line.starts_with("--- ") && hunk.lines.len() >= hunk.old_count + hunk.new_count)
+            || (hunk_complete && (line.starts_with("--- ") || line.starts_with("+++ ")))
         {
             if let Some(prev) = current.take() {
                 hunks.push(prev);
@@ -412,23 +420,25 @@ pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
             });
             old_cursor = old_cursor.saturating_add(1);
             new_cursor = new_cursor.saturating_add(1);
+            old_remaining = old_remaining.saturating_sub(1);
+            new_remaining = new_remaining.saturating_sub(1);
         } else if let Some(rest) = line.strip_prefix('+') {
             hunk.lines.push(DiffLine::Added {
                 new_line: new_cursor,
                 content: rest.to_owned(),
             });
             new_cursor = new_cursor.saturating_add(1);
+            new_remaining = new_remaining.saturating_sub(1);
         } else if let Some(rest) = line.strip_prefix('-') {
             hunk.lines.push(DiffLine::Removed {
                 old_line: old_cursor,
                 content: rest.to_owned(),
             });
             old_cursor = old_cursor.saturating_add(1);
+            old_remaining = old_remaining.saturating_sub(1);
         } else if line.is_empty() {
             // Some editors strip the leading space on blank context lines.
-            let expected_old = hunk.old_start.saturating_add(hunk.old_count);
-            let expected_new = hunk.new_start.saturating_add(hunk.new_count);
-            if old_cursor < expected_old && new_cursor < expected_new {
+            if old_remaining > 0 && new_remaining > 0 {
                 hunk.lines.push(DiffLine::Equal {
                     old_line: old_cursor,
                     new_line: new_cursor,
@@ -436,6 +446,8 @@ pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
                 });
                 old_cursor = old_cursor.saturating_add(1);
                 new_cursor = new_cursor.saturating_add(1);
+                old_remaining = old_remaining.saturating_sub(1);
+                new_remaining = new_remaining.saturating_sub(1);
             }
         }
     }
