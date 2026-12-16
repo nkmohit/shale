@@ -560,6 +560,215 @@ fn diff_unified_format_and_parser_roundtrip_with_unicode_and_malformed_input() {
 }
 
 #[test]
+fn diff_parse_unified_multifile_without_diff_git_splits_headers_cleanly() {
+    // Regression test for #135: plain `diff -u` / LLM multi-file patches without
+    // `diff --git` headers must not swallow the next file's `---`/`+++` headers.
+    let patch = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,3 +1,3 @@
+ a
+-b
++B
+ c
+--- a/two.txt
++++ b/two.txt
+@@ -1,2 +1,2 @@
+-x
++X
+ y
+";
+    let hunks = parse_unified_diff(patch);
+    assert_eq!(hunks.len(), 2);
+
+    assert_eq!(hunks[0].old_start, 1);
+    assert_eq!(hunks[0].old_count, 3);
+    assert_eq!(hunks[0].new_start, 1);
+    assert_eq!(hunks[0].new_count, 3);
+    assert_eq!(
+        hunks[0].lines,
+        vec![
+            DiffLine::Equal {
+                old_line: 1,
+                new_line: 1,
+                content: "a".to_owned(),
+            },
+            DiffLine::Removed {
+                old_line: 2,
+                content: "b".to_owned(),
+            },
+            DiffLine::Added {
+                new_line: 2,
+                content: "B".to_owned(),
+            },
+            DiffLine::Equal {
+                old_line: 3,
+                new_line: 3,
+                content: "c".to_owned(),
+            },
+        ]
+    );
+
+    assert_eq!(hunks[1].old_start, 1);
+    assert_eq!(hunks[1].old_count, 2);
+    assert_eq!(hunks[1].new_start, 1);
+    assert_eq!(hunks[1].new_count, 2);
+    assert_eq!(
+        hunks[1].lines,
+        vec![
+            DiffLine::Removed {
+                old_line: 1,
+                content: "x".to_owned(),
+            },
+            DiffLine::Added {
+                new_line: 1,
+                content: "X".to_owned(),
+            },
+            DiffLine::Equal {
+                old_line: 2,
+                new_line: 2,
+                content: "y".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn diff_parse_unified_preserves_in_hunk_triple_minus_and_plus_across_multifile_boundaries() {
+    // Genuine removed `-- ...` (`--- ...`) and added `++ ...` (`+++ ...`) lines inside
+    // a hunk must be kept, while file-boundary `--- `/`+++ ` headers after a completed
+    // hunk must split cleanly.
+    let patch = "\
+--- a/one.sql
++++ b/one.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old sql comment
++++ new sql comment
+ SELECT 2;
+--- a/two.sql
++++ b/two.sql
+@@ -1,2 +1,1 @@
+ SELECT 3;
+--- trailing removed comment
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1,2 @@
++++ first added line
++second added line
+--- a/four.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-deleted one
+-deleted two
+";
+    let hunks = parse_unified_diff(patch);
+    assert_eq!(hunks.len(), 4);
+
+    assert_eq!(
+        hunks[0].lines,
+        vec![
+            DiffLine::Equal {
+                old_line: 1,
+                new_line: 1,
+                content: "SELECT 1;".to_owned(),
+            },
+            DiffLine::Removed {
+                old_line: 2,
+                content: "-- old sql comment".to_owned(),
+            },
+            DiffLine::Added {
+                new_line: 2,
+                content: "++ new sql comment".to_owned(),
+            },
+            DiffLine::Equal {
+                old_line: 3,
+                new_line: 3,
+                content: "SELECT 2;".to_owned(),
+            },
+        ]
+    );
+
+    assert_eq!(
+        hunks[1].lines,
+        vec![
+            DiffLine::Equal {
+                old_line: 1,
+                new_line: 1,
+                content: "SELECT 3;".to_owned(),
+            },
+            DiffLine::Removed {
+                old_line: 2,
+                content: "-- trailing removed comment".to_owned(),
+            },
+        ]
+    );
+
+    assert_eq!(
+        hunks[2].lines,
+        vec![
+            DiffLine::Added {
+                new_line: 1,
+                content: "++ first added line".to_owned(),
+            },
+            DiffLine::Added {
+                new_line: 2,
+                content: "second added line".to_owned(),
+            },
+        ]
+    );
+
+    assert_eq!(
+        hunks[3].lines,
+        vec![
+            DiffLine::Removed {
+                old_line: 1,
+                content: "deleted one".to_owned(),
+            },
+            DiffLine::Removed {
+                old_line: 2,
+                content: "deleted two".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn diff_parse_unified_multifile_with_diff_git_blank_context_and_crlf() {
+    let patch = concat!(
+        "diff --git a/alpha.rs b/alpha.rs\r\n",
+        "index 1111111..2222222 100644\r\n",
+        "--- a/alpha.rs\r\n",
+        "+++ b/alpha.rs\r\n",
+        "@@ -1,3 +1,3 @@\r\n",
+        "\r\n",
+        "-let x = 1;\r\n",
+        "+let x = 2;\r\n",
+        " fn end() {}\r\n",
+        "\\ No newline at end of file\r\n",
+        "--- a/beta.rs\r\n",
+        "+++ b/beta.rs\r\n",
+        "@@ -5,2 +5,2 @@\r\n",
+        " fn keep() {}\r\n",
+        "-old();\r\n",
+        "+new();\r\n",
+    );
+    let hunks = parse_unified_diff(patch);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].lines.len(), 4);
+    assert_eq!(
+        hunks[0].lines[0],
+        DiffLine::Equal {
+            old_line: 1,
+            new_line: 1,
+            content: String::new(),
+        }
+    );
+    assert_eq!(hunks[1].old_start, 5);
+    assert_eq!(hunks[1].lines.len(), 3);
+}
+
+#[test]
 fn diff_handles_crlf_and_5000_line_inputs_fast() {
     let mut old_lines = Vec::with_capacity(5_000);
     let mut new_lines = Vec::with_capacity(5_000);
