@@ -466,6 +466,33 @@ pub fn integrity_check_notification(
     }
 }
 
+/// Environment variable read by `shale` to emit a first-frame readiness sentinel
+/// file for `shale-bench compare`.
+pub const BENCH_READY_FILE_ENV: &str = "SHALE_BENCH_READY_FILE";
+
+/// Returns the benchmark readiness sentinel path configured in
+/// [`BENCH_READY_FILE_ENV`], or `None` when unset or empty.
+#[must_use]
+pub fn bench_ready_file_from_env() -> Option<PathBuf> {
+    std::env::var_os(BENCH_READY_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Writes the benchmark first-frame readiness sentinel file, creating missing
+/// parent directories if needed.
+pub fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = append_path_suffix(path, &format!(".tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, b"ready\n").is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, b"ready\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +546,14 @@ mod tests {
     #[test]
     fn default_db_path_matches_store_crate() {
         assert_eq!(default_db_path(), shale_store::db::default_db_path());
+    }
+
+    #[test]
+    fn write_bench_ready_file_creates_parent_and_writes_sentinel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("nested").join("ready_run_1.flag");
+        write_bench_ready_file(&ready).expect("write ready sentinel");
+        let content = std::fs::read_to_string(&ready).expect("read ready sentinel");
+        assert_eq!(content, "ready\n");
     }
 }

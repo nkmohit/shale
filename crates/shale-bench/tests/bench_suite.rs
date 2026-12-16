@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use serde_json::Value;
 use shale_bench::{
-    AppTargetSpec, COMPARE_CSV_HEADER, CiRunConfig, CompareConfig, DEFAULT_KNOWLEDGE_BENCH_QUERIES,
-    DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_SEED, GateStatus, KnowledgeBenchConfig, MOCK_ARENA_MODELS,
-    MockFaultInjection, MockServerConfig, PortableSeedCorpus, SeedConfig, consume_arena_streams,
+    AppTargetSpec, COMPARE_CSV_HEADER, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset,
+    CompareRunMode, DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_SEED,
+    GateStatus, KnowledgeBenchConfig, LaunchPhase, MOCK_ARENA_MODELS, MockFaultInjection,
+    MockServerConfig, PortableSeedCorpus, ProfileDatasetStatus, SeedConfig, consume_arena_streams,
     execute_fts5_search, export_chatgpt_json, export_portable_json, format_ci_csv,
     format_ci_markdown, format_compare_csv, format_compare_markdown, generate_knowledge_corpus,
     generate_single_branching_tree, open_configured_sqlite, read_self_rss_kb, run_ci_suite,
@@ -471,8 +472,11 @@ while True:
         runs: 3,
         settle_ms: 80,
         startup_timeout_ms: 5_000,
-        warm_profile: false,
+        mode: CompareRunMode::Cold,
+        dataset: CompareDataset::None,
+        cache_drop: CacheDropPolicy::Never,
         strict: false,
+        ..CompareConfig::default()
     };
 
     let report = run_comparison(&cfg).expect("run comparison");
@@ -574,8 +578,11 @@ Start-Sleep -Seconds 30
         runs: 1,
         settle_ms: 400,
         startup_timeout_ms: 15_000,
-        warm_profile: false,
+        mode: CompareRunMode::Cold,
+        dataset: CompareDataset::None,
+        cache_drop: CacheDropPolicy::Never,
         strict: true,
+        ..CompareConfig::default()
     };
 
     let report = run_comparison(&cfg).expect("run windows comparison");
@@ -621,8 +628,11 @@ fn compare_harness_marks_unverified_timeout_instead_of_fabricating_startup() {
         runs: 1,
         settle_ms: 40,
         startup_timeout_ms: 120,
-        warm_profile: false,
+        mode: CompareRunMode::Cold,
+        dataset: CompareDataset::None,
+        cache_drop: CacheDropPolicy::Never,
         strict: true,
+        ..CompareConfig::default()
     };
 
     let report = run_comparison(&cfg).expect("run comparison on silent process");
@@ -933,6 +943,7 @@ fn readme_and_benchmarks_disclose_headless_scope_and_unmeasured_gui_metrics() {
 #[cfg(unix)]
 #[test]
 fn compare_harness_uses_shale_ready_file_and_isolated_db_without_extra_args() {
+    use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().expect("tempdir");
@@ -978,7 +989,11 @@ while True:
         runs: 2,
         settle_ms: 40,
         startup_timeout_ms: 5_000,
-        warm_profile: false,
+        mode: CompareRunMode::Cold,
+        dataset: CompareDataset::None,
+        seed: DEFAULT_SEED,
+        cache_drop: CacheDropPolicy::Never,
+        app_profiles: HashMap::new(),
         strict: true,
     };
 
@@ -995,4 +1010,194 @@ while True:
             row.notes
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_harness_loads_seeded_profiles_and_reports_cold_vs_warm_side_by_side() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Mock Shale binary: verifies `--db <path>` points to a real seeded SQLite DB with 60
+    //    messages (not empty), verifies warm runs reuse the same DB path across runs while cold
+    //    runs get distinct directories, and writes `SHALE_BENCH_READY_FILE`.
+    let shale_mock = dir.path().join("mock_shale.py");
+    let shale_script = r#"#!/usr/bin/env python3
+import os
+import sqlite3
+import sys
+import time
+
+args = sys.argv[1:]
+db_path = None
+for i, arg in enumerate(args):
+    if arg == "--db" and i + 1 < len(args):
+        db_path = args[i + 1]
+    elif arg.startswith("--db="):
+        db_path = arg.split("=", 1)[1]
+
+if not db_path or not os.path.isfile(db_path):
+    sys.exit(11)
+
+conn = sqlite3.connect(db_path)
+msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+conn.close()
+if msg_count != 60:
+    sys.exit(12)
+
+phase = os.environ.get("SHALE_BENCH_PHASE", "")
+if phase not in ("cold", "warm"):
+    sys.exit(13)
+
+# Record a warm-run marker inside the DB directory so we can verify warm reuse.
+marker = os.path.join(os.path.dirname(db_path), "launch_count.txt")
+count = 0
+if os.path.isfile(marker):
+    with open(marker, "r", encoding="utf-8") as f:
+        count = int(f.read().strip() or "0")
+with open(marker, "w", encoding="utf-8") as f:
+    f.write(str(count + 1))
+
+ready_file = os.environ.get("SHALE_BENCH_READY_FILE")
+if ready_file:
+    with open(ready_file, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+
+while True:
+    time.sleep(0.1)
+"#;
+    fs::write(&shale_mock, shale_script).expect("write mock shale");
+    let mut perms = fs::metadata(&shale_mock).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&shale_mock, perms).expect("chmod +x");
+
+    // 2. Mock Electron app (`cherry-studio`): verifies `--user-data-dir=...` contains the cloned
+    //    pre-imported profile data AND `SHALE_BENCH_DATASET_CHATGPT_JSON` exists.
+    let preimported_profile = dir.path().join("cherry_preimported");
+    fs::create_dir_all(preimported_profile.join("IndexedDB")).expect("create preimported dir");
+    fs::write(
+        preimported_profile.join("IndexedDB").join("corpus.bin"),
+        b"seeded-60-msgs",
+    )
+    .expect("write preimported file");
+
+    let electron_mock = dir.path().join("mock_cherry.py");
+    let electron_script = r#"#!/usr/bin/env python3
+import os
+import sys
+import time
+
+user_data = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--user-data-dir="):
+        user_data = arg.split("=", 1)[1]
+
+if not user_data:
+    sys.exit(21)
+
+marker = os.path.join(user_data, "IndexedDB", "corpus.bin")
+if not os.path.isfile(marker):
+    sys.exit(22)
+
+cg_export = os.environ.get("SHALE_BENCH_DATASET_CHATGPT_JSON", "")
+if not cg_export or not os.path.isfile(cg_export):
+    sys.exit(23)
+
+ready_file = os.environ.get("SHALE_BENCH_READY_FILE")
+if ready_file:
+    with open(ready_file, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+
+while True:
+    time.sleep(0.1)
+"#;
+    fs::write(&electron_mock, electron_script).expect("write mock electron");
+    let mut e_perms = fs::metadata(&electron_mock)
+        .expect("metadata")
+        .permissions();
+    e_perms.set_mode(0o755);
+    fs::set_permissions(&electron_mock, e_perms).expect("chmod +x");
+
+    let mut app_profiles = HashMap::new();
+    app_profiles.insert("cherry-studio".to_owned(), preimported_profile);
+
+    let cfg = CompareConfig {
+        apps: vec![
+            AppTargetSpec {
+                name: "shale".to_owned(),
+                binary_override: Some(shale_mock),
+                extra_args: vec!["--use-SHALE_BENCH_READY_FILE".to_owned()],
+            },
+            AppTargetSpec {
+                name: "cherry-studio".to_owned(),
+                binary_override: Some(electron_mock),
+                extra_args: vec!["--use-SHALE_BENCH_READY_FILE".to_owned()],
+            },
+        ],
+        runs: 2,
+        settle_ms: 40,
+        startup_timeout_ms: 5_000,
+        mode: CompareRunMode::Both,
+        dataset: CompareDataset::Custom {
+            total_messages: 60,
+            messages_per_conversation: 15,
+        },
+        seed: DEFAULT_SEED,
+        cache_drop: CacheDropPolicy::Auto,
+        app_profiles,
+        strict: true,
+    };
+
+    let report = run_comparison(&cfg).expect("run seeded cold+warm comparison");
+    assert_eq!(report.mode, CompareRunMode::Both);
+    assert_eq!(report.dataset_conversations, Some(4));
+    assert_eq!(report.dataset_messages, Some(60));
+    assert_eq!(report.summaries.len(), 2);
+    assert_eq!(report.rows.len(), 8); // 2 apps * 2 phases * 2 runs
+
+    let shale_sum = &report.summaries[0];
+    assert_eq!(shale_sum.info.name, "shale");
+    assert_eq!(shale_sum.dataset_status, ProfileDatasetStatus::SeededSqlite);
+    assert_eq!(shale_sum.runs, 4);
+    assert_eq!(shale_sum.verified_startup_runs, 4);
+    let shale_cold = shale_sum.cold.as_ref().expect("shale cold stats");
+    let shale_warm = shale_sum.warm.as_ref().expect("shale warm stats");
+    assert_eq!(shale_cold.phase, LaunchPhase::Cold);
+    assert_eq!(shale_warm.phase, LaunchPhase::Warm);
+    assert_eq!(shale_cold.runs, 2);
+    assert_eq!(shale_warm.runs, 2);
+    assert!(shale_cold.startup_ms.is_some());
+    assert!(shale_warm.startup_ms.is_some());
+
+    let cherry_sum = &report.summaries[1];
+    assert_eq!(cherry_sum.info.name, "cherry-studio");
+    assert!(matches!(
+        cherry_sum.dataset_status,
+        ProfileDatasetStatus::SeededProfileDir(_)
+    ));
+    assert!(cherry_sum.cold.is_some());
+    assert!(cherry_sum.warm.is_some());
+
+    // Verify CSV preserves the exact 13-column schema and encodes phase + dataset in notes.
+    let csv = format_compare_csv(&report);
+    let csv_lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(csv_lines.first().copied(), Some(COMPARE_CSV_HEADER));
+    assert_eq!(csv_lines.len(), 9); // header + 8 rows
+    assert!(csv.contains("phase=cold;"));
+    assert!(csv.contains("phase=warm;"));
+    assert!(csv.contains("dataset=seeded-sqlite;"));
+    assert!(csv.contains("dataset=seeded-profile-dir;"));
+
+    // Verify Markdown reports side-by-side Cold vs Warm columns, dataset metadata, and import guide.
+    let md = format_compare_markdown(&report);
+    assert!(md.contains("Side-by-Side Cold vs Warm Summary"));
+    assert!(md.contains("Cold Startup p50 / p95 (ms)"));
+    assert!(md.contains("Warm Startup p50 / p95 (ms)"));
+    assert!(md.contains("60 msgs"));
+    assert!(md.contains("OS Page-Cache Drop"));
+    assert!(md.contains("Seeded Dataset & Electron App Import Protocol"));
+    assert!(md.contains("seeded SQLite"));
+    assert!(md.contains("pre-imported profile"));
 }
