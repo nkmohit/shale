@@ -2,6 +2,8 @@
 
 extern crate gpui_kit as gpui;
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,6 +41,36 @@ const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum wait for Tokio blocking threads during final runtime shutdown.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Environment variable set by `shale-bench compare` to capture exact first-frame
+/// startup readiness without polling window managers or fabricating timers.
+const SHALE_BENCH_READY_FILE_ENV: &str = "SHALE_BENCH_READY_FILE";
+
+/// Parses `SHALE_BENCH_READY_FILE`, returning `None` when unset or blank so
+/// normal launches incur zero overhead.
+fn bench_ready_file_path(value: Option<OsString>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Writes the benchmark readiness sentinel file immediately after the first
+/// GPUI window frame is ready.
+fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, b"ready\n")
+}
 
 struct ShutdownResources {
     engine_handle: EngineHandle,
@@ -281,6 +313,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
+    let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
     let integrity_store = Arc::downgrade(&store);
     let integrity_db_path = db_path;
     let shutdown = ShutdownCoordinator::new(engine_handle, runtime, store);
@@ -351,13 +384,25 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             };
 
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
+                let view = cx.new(|cx| {
                     if quick_ask {
                         ShaleRootView::quick_ask_window(initial_state, on_command, window, cx)
                     } else {
                         ShaleRootView::with_state(initial_state, on_command, window, cx)
                     }
-                })
+                });
+                if let Some(ready_path) = bench_ready_file {
+                    window.on_next_frame(move |_window, _cx| {
+                        if let Err(err) = write_bench_ready_file(&ready_path) {
+                            tracing::warn!(
+                                path = %ready_path.display(),
+                                error = %err,
+                                "failed to write SHALE_BENCH_READY_FILE sentinel"
+                            );
+                        }
+                    });
+                }
+                view
             });
 
             // Bridge CoreEvents, off-thread keychain probe status, and 1-second
@@ -608,6 +653,30 @@ mod tests {
         // Reopen database and confirm conversation survived clean WAL checkpoint.
         let reopened_store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
         assert!(reopened_store.conversation_exists(conv.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bench_ready_file_path_ignores_unset_and_blank_values() {
+        assert_eq!(bench_ready_file_path(None), None);
+        assert_eq!(bench_ready_file_path(Some(OsString::new())), None);
+        assert_eq!(bench_ready_file_path(Some(OsString::from("   \t\n"))), None);
+        assert_eq!(
+            bench_ready_file_path(Some(OsString::from("/tmp/shale_ready.flag"))),
+            Some(PathBuf::from("/tmp/shale_ready.flag"))
+        );
+    }
+
+    #[test]
+    fn write_bench_ready_file_creates_parent_dirs_and_sentinel() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sentinel = dir.path().join("nested").join("bench").join("ready.flag");
+        assert!(!sentinel.exists());
+
+        write_bench_ready_file(&sentinel)?;
+
+        let contents = std::fs::read_to_string(&sentinel)?;
+        assert_eq!(contents, "ready\n");
         Ok(())
     }
 }
