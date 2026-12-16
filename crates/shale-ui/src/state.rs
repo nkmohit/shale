@@ -923,6 +923,35 @@ impl ShaleUiState {
             .map(|m| m.id)
     }
 
+    /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
+    /// tool approval along the active branch, matching the primary approval card in
+    /// the chat thread.
+    #[must_use]
+    pub fn first_pending_tool_call(&self) -> Option<(ConversationId, MessageId, ToolCallId)> {
+        let tree = self.active_tree.as_ref()?;
+        let conv_id = tree.conversation().id;
+        tree.current_active_path().into_iter().find_map(|msg| {
+            msg.tool_calls
+                .iter()
+                .find(|tc| tc.approval == shale_core::ToolApprovalState::Pending)
+                .map(|tc| (conv_id, msg.id, tc.id))
+        })
+    }
+
+    /// Returns `true` when an interactive pending tool-approval card is active in Chat
+    /// mode and not obscured by a modal overlay.
+    #[must_use]
+    pub fn has_active_pending_approval(&self) -> bool {
+        !self.standalone_quick_ask
+            && !self.quick_ask_open
+            && self.mode == AppMode::Chat
+            && !self.command_palette_open
+            && !self.global_search_open
+            && !self.keyboard_cheatsheet_open
+            && self.model_picker_target.is_none()
+            && self.first_pending_tool_call().is_some()
+    }
+
     /// Looks up the active [`ModelInfo`] from the loaded catalog.
     #[must_use]
     pub fn active_model_info(&self) -> Option<&ModelInfo> {
@@ -5537,5 +5566,99 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].model_id, "gpt-4.1");
         assert_eq!(remaining[1].model_id, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn first_pending_tool_call_and_active_gate_respect_branch_mode_and_overlays() {
+        let mut state = ShaleUiState::default();
+        assert_eq!(state.first_pending_tool_call(), None);
+        assert!(!state.has_active_pending_approval());
+
+        let conv = Conversation::new("Approval test");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let root_user = Message::user(conv_id, None, "Run tools");
+        let root_id = root_user.id;
+        tree.insert_message(root_user).expect("insert root");
+
+        let mut approved_tc = ToolCallRecord::pending("shell", "ls", json!({}));
+        approved_tc.approval = shale_core::ToolApprovalState::Approved;
+        let pending_tc1 = ToolCallRecord::pending("shell", "cat", json!({"path": "a.txt"}));
+        let pending_tc1_id = pending_tc1.id;
+        let pending_tc2 = ToolCallRecord::pending("shell", "cat", json!({"path": "b.txt"}));
+        let mut branch_a = Message::assistant(
+            conv_id,
+            Some(root_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Branch A",
+            MessageStatus::Complete,
+        );
+        let branch_a_id = branch_a.id;
+        branch_a.tool_calls = vec![approved_tc, pending_tc1, pending_tc2];
+        tree.insert_message(branch_a).expect("insert branch A");
+
+        // Second sibling branch with NO pending tool calls becomes active upon insert.
+        let branch_b = Message::assistant(
+            conv_id,
+            Some(root_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Branch B",
+            MessageStatus::Complete,
+        );
+        tree.insert_message(branch_b).expect("insert branch B");
+        state.active_tree = Some(tree);
+
+        // Inactive branch's pending calls must NOT be reported.
+        assert_eq!(state.first_pending_tool_call(), None);
+        assert!(!state.has_active_pending_approval());
+
+        // Switch back to Branch A: first pending call (skipping approved) is reported.
+        state
+            .active_tree
+            .as_mut()
+            .expect("tree")
+            .switch_to_branch(branch_a_id)
+            .expect("switch to branch A");
+        assert_eq!(
+            state.first_pending_tool_call(),
+            Some((conv_id, branch_a_id, pending_tc1_id))
+        );
+        assert!(state.has_active_pending_approval());
+
+        // Non-Chat modes disable the active pending approval shortcut context.
+        for mode in [AppMode::Arena, AppMode::Settings] {
+            state.mode = mode;
+            assert!(!state.has_active_pending_approval());
+        }
+        state.mode = AppMode::Chat;
+        assert!(state.has_active_pending_approval());
+
+        // Modal overlays and standalone/overlay Quick Ask also disable it.
+        state.quick_ask_open = true;
+        assert!(!state.has_active_pending_approval());
+        state.quick_ask_open = false;
+
+        state.model_picker_target = Some(ModelPickerTarget::ActiveChat);
+        assert!(!state.has_active_pending_approval());
+        state.model_picker_target = None;
+
+        state.command_palette_open = true;
+        assert!(!state.has_active_pending_approval());
+        state.command_palette_open = false;
+
+        state.global_search_open = true;
+        assert!(!state.has_active_pending_approval());
+        state.global_search_open = false;
+
+        state.keyboard_cheatsheet_open = true;
+        assert!(!state.has_active_pending_approval());
+        state.keyboard_cheatsheet_open = false;
+
+        state.standalone_quick_ask = true;
+        assert!(!state.has_active_pending_approval());
+        state.standalone_quick_ask = false;
+        assert!(state.has_active_pending_approval());
     }
 }

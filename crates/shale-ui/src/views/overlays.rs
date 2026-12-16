@@ -1670,6 +1670,10 @@ impl ShaleRootView {
             ("Performance Chip", platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
             ("Dismiss Overlay / Cancel Edit", "Esc"),
         ];
+        let tool_approval_rows = [
+            ("Approve Tool Call", platform_shortcut("⌘↵", "Ctrl+↵")),
+            ("Deny Tool Call", platform_shortcut("⌘⌫", "Ctrl+Bksp")),
+        ];
 
         div()
             .id("shale-keyboard-cheatsheet")
@@ -1751,7 +1755,8 @@ impl ShaleRootView {
                                     .min_w_0()
                                     .gap(px(16.))
                                     .child(render_group("BRANCHING & ARENA", &arena_rows, cx))
-                                    .child(render_group("APPEARANCE & ZOOM", &view_rows, cx)),
+                                    .child(render_group("APPEARANCE & ZOOM", &view_rows, cx))
+                                    .child(render_group("TOOL APPROVAL", &tool_approval_rows, cx)),
                             ),
                     )
                     .child(

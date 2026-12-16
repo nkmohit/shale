@@ -1627,7 +1627,9 @@ fn render_tool_call_card(
                                         });
                                     }),
                             )
-                            .child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                            .when(is_primary_pending, |this| {
+                                this.child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                            })
                             .child(
                                 Button::new(approve_id)
                                     .primary()
@@ -1640,7 +1642,9 @@ fn render_tool_call_card(
                                         });
                                     }),
                             )
-                            .child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx)),
+                            .when(is_primary_pending, |this| {
+                                this.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                            }),
                     ),
             )
         })
