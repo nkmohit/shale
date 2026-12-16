@@ -60,7 +60,9 @@ jobs:
             libx11-xcb-dev \
             libzstd-dev \
             libvulkan1 \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers \
+            appstream \
+            desktop-file-utils
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -72,6 +74,25 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Validate Linux desktop and AppStream metadata
+        run: |
+          set -euo pipefail
+          desktop-file-validate packaging/linux/dev.shale.app.desktop
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+          mkdir -p \
+            "${STAGE}/usr/share/applications" \
+            "${STAGE}/usr/share/icons/hicolor/scalable/apps" \
+            "${STAGE}/usr/share/metainfo"
+          cp packaging/linux/dev.shale.app.desktop "${STAGE}/usr/share/applications/dev.shale.app.desktop"
+          cp packaging/assets/shale.svg "${STAGE}/usr/share/icons/hicolor/scalable/apps/shale.svg"
+          sed \
+            -e "s|@VERSION@|0.1.0|g" \
+            -e "s|@DATE@|$(date -u +%Y-%m-%d)|g" \
+            packaging/linux/dev.shale.app.metainfo.xml > "${STAGE}/usr/share/metainfo/dev.shale.app.metainfo.xml"
+          appstreamcli validate --no-net "${STAGE}/usr/share/metainfo/dev.shale.app.metainfo.xml"
+          appstreamcli validate-tree --no-net "${STAGE}"
 
   test:
     name: Test (${{ matrix.os }})

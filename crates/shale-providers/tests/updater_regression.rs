@@ -895,3 +895,212 @@ async fn updater_matches_macos_intel_linux_arm64_windows_arm64_and_never_spoofs_
         assert_eq!(info.expected_sha256, None);
     }
 }
+
+#[tokio::test]
+async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars() {
+    let appimage_hex = "a".repeat(64);
+    let tarball_hex = "b".repeat(64);
+    let zsync_hex = "c".repeat(64);
+    let arm_tarball_hex = "d".repeat(64);
+
+    let appimage_name = format!("shale-0.4.0-{TARGET_LINUX_X86_64}.AppImage");
+    let zsync_name = format!("{appimage_name}.zsync");
+    let tarball_name = format!("shale-0.4.0-{TARGET_LINUX_X86_64}.tar.gz");
+    let arm_tarball_name = format!("shale-0.4.0-{TARGET_LINUX_ARM64}.tar.gz");
+
+    let sums_body = format!(
+        "{zsync_hex}  {zsync_name}\n\
+         {tarball_hex}  {tarball_name}\n\
+         {appimage_hex}  {appimage_name}\n\
+         {arm_tarball_hex}  {arm_tarball_name}\n"
+    );
+
+    let base_holder = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let base_for_rel = Arc::clone(&base_holder);
+    let appimage_name_for_rel = appimage_name.clone();
+    let zsync_name_for_rel = zsync_name.clone();
+    let tarball_name_for_rel = tarball_name.clone();
+    let arm_tarball_name_for_rel = arm_tarball_name.clone();
+
+    let app = Router::new()
+        .route(
+            "/releases/latest",
+            get(move || {
+                let base_holder = Arc::clone(&base_for_rel);
+                let zsync_name = zsync_name_for_rel.clone();
+                let tarball_name = tarball_name_for_rel.clone();
+                let appimage_name = appimage_name_for_rel.clone();
+                let arm_tarball_name = arm_tarball_name_for_rel.clone();
+                async move {
+                    let base = base_holder.lock().await.clone();
+                    // Put .zsync and .tar.gz BEFORE .AppImage to ensure order does not cause
+                    // the updater to pick a sidecar or fall back to the tarball.
+                    axum::Json(json!({
+                        "tag_name": "v0.4.0",
+                        "html_url": format!("{base}/releases/tag/v0.4.0"),
+                        "body": "Linux AppImage release",
+                        "assets": [
+                            {
+                                "name": zsync_name,
+                                "browser_download_url": format!("{base}/dl/{zsync_name}")
+                            },
+                            {
+                                "name": tarball_name,
+                                "browser_download_url": format!("{base}/dl/{tarball_name}")
+                            },
+                            {
+                                "name": appimage_name,
+                                "browser_download_url": format!("{base}/dl/{appimage_name}")
+                            },
+                            {
+                                "name": arm_tarball_name,
+                                "browser_download_url": format!("{base}/dl/{arm_tarball_name}")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt",
+            get(move || {
+                let body = sums_body.clone();
+                async move { body }
+            }),
+        );
+
+    let base = spawn_mock(app).await;
+    *base_holder.lock().await = base.clone();
+
+    let status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
+        .expect("checker")
+        .with_target(TARGET_LINUX_X86_64)
+        .check_latest_release("0.1.0")
+        .await
+        .expect("linux x86_64 check");
+    let UpdateStatus::UpdateAvailable(info) = status else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(info.asset_name.as_deref(), Some(appimage_name.as_str()));
+    assert_eq!(info.expected_sha256.as_deref(), Some(appimage_hex.as_str()));
+
+    // Linux ARM64 must not select the x86_64 AppImage; it should fall back to its ARM64 tarball.
+    let arm_status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
+        .expect("checker")
+        .with_target(TARGET_LINUX_ARM64)
+        .check_latest_release("0.1.0")
+        .await
+        .expect("linux arm64 check");
+    let UpdateStatus::UpdateAvailable(arm_info) = arm_status else {
+        panic!("expected UpdateAvailable for arm64");
+    };
+    assert_eq!(
+        arm_info.asset_name.as_deref(),
+        Some(arm_tarball_name.as_str())
+    );
+    assert_eq!(
+        arm_info.expected_sha256.as_deref(),
+        Some(arm_tarball_hex.as_str())
+    );
+}
+
+#[tokio::test]
+async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only() {
+    let appimage_hex = "e".repeat(64);
+    let sums_body = format!("{appimage_hex}  shale-0.4.0-x86_64.AppImage\n");
+
+    let base_holder = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let base_for_short = Arc::clone(&base_holder);
+    let base_for_zsync_only = Arc::clone(&base_holder);
+
+    let app = Router::new()
+        .route(
+            "/releases/short-arch",
+            get(move || {
+                let base_holder = Arc::clone(&base_for_short);
+                async move {
+                    let base = base_holder.lock().await.clone();
+                    axum::Json(json!({
+                        "tag_name": "v0.4.0",
+                        "html_url": format!("{base}/releases/tag/v0.4.0"),
+                        "assets": [
+                            {
+                                "name": "shale-0.4.0-x86_64.AppImage.zsync",
+                                "browser_download_url": format!("{base}/dl/shale-0.4.0-x86_64.AppImage.zsync")
+                            },
+                            {
+                                "name": "shale-0.4.0-x86_64.AppImage",
+                                "browser_download_url": format!("{base}/dl/shale-0.4.0-x86_64.AppImage")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/releases/zsync-only",
+            get(move || {
+                let base_holder = Arc::clone(&base_for_zsync_only);
+                async move {
+                    let base = base_holder.lock().await.clone();
+                    axum::Json(json!({
+                        "tag_name": "v0.4.0",
+                        "html_url": format!("{base}/releases/tag/v0.4.0"),
+                        "assets": [
+                            {
+                                "name": format!("shale-0.4.0-{TARGET_LINUX_X86_64}.AppImage.zsync"),
+                                "browser_download_url": format!("{base}/dl/shale.AppImage.zsync")
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt",
+            get(move || {
+                let body = sums_body.clone();
+                async move { body }
+            }),
+        );
+
+    let base = spawn_mock(app).await;
+    *base_holder.lock().await = base.clone();
+
+    let status = UpdateChecker::with_endpoint(format!("{base}/releases/short-arch"))
+        .expect("checker")
+        .with_target(TARGET_LINUX_X86_64)
+        .check_latest_release("0.1.0")
+        .await
+        .expect("short-arch check");
+    let UpdateStatus::UpdateAvailable(info) = status else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(
+        info.asset_name.as_deref(),
+        Some("shale-0.4.0-x86_64.AppImage")
+    );
+    assert_eq!(info.expected_sha256.as_deref(), Some(appimage_hex.as_str()));
+
+    let zsync_only = UpdateChecker::with_endpoint(format!("{base}/releases/zsync-only"))
+        .expect("checker")
+        .with_target(TARGET_LINUX_X86_64)
+        .check_latest_release("0.1.0")
+        .await
+        .expect("zsync-only check");
+    let UpdateStatus::UpdateAvailable(zsync_info) = zsync_only else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(
+        zsync_info.asset_name, None,
+        ".zsync sidecar must never be selected as a downloadable release asset"
+    );
+}

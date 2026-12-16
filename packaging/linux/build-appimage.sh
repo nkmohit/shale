@@ -13,6 +13,8 @@ set -euo pipefail
 #   APPIMAGETOOL_URL     Optional override download URL (requires explicit APPIMAGETOOL_SHA256).
 #   APPIMAGETOOL_SHA256  SHA-256 digest to verify the downloaded appimagetool binary
 #                        (defaults to the verified 1.9.1 release digest).
+#   APPIMAGE_UPDATE_INFO Override AppImageUpdate update information string
+#                        (default: gh-releases-zsync|nkmohit|shale|latest|shale-*-x86_64-unknown-linux-gnu.AppImage.zsync).
 #   THIRD_PARTY_LICENSES Path to the cargo-about notice file. Defaults to
 #                        THIRD_PARTY_LICENSES at the repository root.
 
@@ -22,11 +24,14 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 DEFAULT_APPIMAGETOOL_VERSION="1.9.1"
 DEFAULT_APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${DEFAULT_APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
 DEFAULT_APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+DEFAULT_UPDATE_INFO="gh-releases-zsync|nkmohit|shale|latest|shale-*-${TARGET_TRIPLE}.AppImage.zsync"
 
 BINARY_PATH="${1:-${REPO_ROOT}/target/release/shale}"
 VERSION="${3:-0.1.0}"
-OUTPUT_PATH="${2:-${REPO_ROOT}/dist/shale-${VERSION}-x86_64.AppImage}"
-DESKTOP_FILE="${SCRIPT_DIR}/shale.desktop"
+OUTPUT_PATH="${2:-${REPO_ROOT}/dist/shale-${VERSION}-${TARGET_TRIPLE}.AppImage}"
+UPDATE_INFO="${APPIMAGE_UPDATE_INFO:-${DEFAULT_UPDATE_INFO}}"
+DESKTOP_FILE="${SCRIPT_DIR}/dev.shale.app.desktop"
 METAINFO_TEMPLATE="${SCRIPT_DIR}/dev.shale.app.metainfo.xml"
 ICON_SOURCE="${REPO_ROOT}/packaging/assets/shale.svg"
 
@@ -113,26 +118,33 @@ copy_bundled_library_notice() {
 }
 
 install -m 0755 "${BINARY_PATH}" "${APPDIR}/usr/bin/shale"
-install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/shale.desktop"
-install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/shale.desktop"
+install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/dev.shale.app.desktop"
+install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/dev.shale.app.desktop"
 
-if command -v desktop-file-validate >/dev/null 2>&1; then
-  desktop-file-validate "${APPDIR}/shale.desktop"
+if ! command -v desktop-file-validate >/dev/null 2>&1; then
+  echo "error: desktop-file-validate not found on PATH (install desktop-file-utils)" >&2
+  exit 1
+fi
+desktop-file-validate "${APPDIR}/dev.shale.app.desktop"
+
+if [ ! -f "${METAINFO_TEMPLATE}" ]; then
+  echo "error: AppStream metainfo template not found at '${METAINFO_TEMPLATE}'" >&2
+  exit 1
+fi
+if ! command -v appstreamcli >/dev/null 2>&1; then
+  echo "error: appstreamcli not found on PATH (install appstream)" >&2
+  exit 1
 fi
 
 # Populate AppStream metainfo with the current version and UTC release date.
-if [ -f "${METAINFO_TEMPLATE}" ]; then
-  RELEASE_DATE="$(date -u +%Y-%m-%d)"
-  METAINFO_DEST="${APPDIR}/usr/share/metainfo/dev.shale.app.metainfo.xml"
-  sed \
-    -e "s|@VERSION@|${VERSION}|g" \
-    -e "s|@DATE@|${RELEASE_DATE}|g" \
-    "${METAINFO_TEMPLATE}" > "${METAINFO_DEST}"
-  chmod 0644 "${METAINFO_DEST}"
-  if command -v appstreamcli >/dev/null 2>&1; then
-    appstreamcli validate --no-net "${METAINFO_DEST}"
-  fi
-fi
+RELEASE_DATE="$(date -u +%Y-%m-%d)"
+METAINFO_DEST="${APPDIR}/usr/share/metainfo/dev.shale.app.metainfo.xml"
+sed \
+  -e "s|@VERSION@|${VERSION}|g" \
+  -e "s|@DATE@|${RELEASE_DATE}|g" \
+  "${METAINFO_TEMPLATE}" > "${METAINFO_DEST}"
+chmod 0644 "${METAINFO_DEST}"
+appstreamcli validate --no-net "${METAINFO_DEST}"
 
 # Bundle non-core XKB/XCB/BSD shared libraries dynamically linked by Shale that
 # are not guaranteed to be present on every target Linux distribution.
@@ -181,6 +193,9 @@ install -m 0644 "${ICON_SOURCE}" "${ICON_PATH}"
 cp "${ICON_PATH}" "${APPDIR}/shale.svg"
 ln -sf "shale.svg" "${APPDIR}/.DirIcon"
 
+# Validate the assembled AppDir tree so metainfo/desktop/icon mismatches fail early.
+appstreamcli validate-tree --no-net "${APPDIR}"
+
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -225,6 +240,26 @@ if [ -z "${TOOL}" ]; then
 fi
 
 mkdir -p "$(dirname "${OUTPUT_PATH}")"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" --no-appstream "${APPDIR}" "${OUTPUT_PATH}"
-chmod 0755 "${OUTPUT_PATH}"
+OUTPUT_ABS_DIR="$(cd "$(dirname "${OUTPUT_PATH}")" && pwd)"
+OUTPUT_ABS="${OUTPUT_ABS_DIR}/$(basename "${OUTPUT_PATH}")"
+ZSYNC_PATH="${OUTPUT_ABS}.zsync"
+rm -f "${ZSYNC_PATH}"
+
+# Run from OUTPUT_ABS_DIR so appimagetool's zsyncmake invocation writes
+# ${OUTPUT_ABS}.zsync alongside the AppImage.
+(
+  cd "${OUTPUT_ABS_DIR}"
+  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" \
+    -u "${UPDATE_INFO}" \
+    "${APPDIR}" \
+    "${OUTPUT_ABS}"
+)
+chmod 0755 "${OUTPUT_ABS}"
+
+if [ ! -s "${ZSYNC_PATH}" ]; then
+  echo "error: expected AppImage update zsync file at '${ZSYNC_PATH}'" >&2
+  exit 1
+fi
+
 echo "Built AppImage: ${OUTPUT_PATH}"
+echo "Built AppImage zsync: ${OUTPUT_PATH}.zsync"
