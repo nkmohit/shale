@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use shale_app::cli::{
-    adjust_event_for_secret_status, open_store_with_recovery, validate_db_path_arg,
+    adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
+    validate_db_path_arg,
 };
 use shale_app::rss::{
     format_rss_mb, parse_proc_statm_rss, parse_proc_status_vm_rss, query_os_page_size,
@@ -24,8 +25,9 @@ use shale_core::{
     AppCommand, Conversation, CoreEvent, Message, NotificationLevel, SecretKey, SecretStore,
 };
 use shale_store::secrets::{
-    DeferredSecretStore, SecretBackendStatus, checkpoint_store_wal, is_corrupt_store_error,
-    quick_check_store,
+    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
+    LAST_INTEGRITY_CHECK_SETTING_KEY, SecretBackendStatus, checkpoint_store_wal,
+    is_corrupt_store_error, quick_check_store, run_throttled_integrity_check,
 };
 use shale_store::{MemorySecretStore, Store, StoreError};
 use tempfile::tempdir;
@@ -448,11 +450,27 @@ fn open_store_with_recovery_rejects_directory_without_mutating_it() {
 
 #[test]
 fn is_corrupt_store_error_classifies_corrupt_vs_io_errors() {
-    let corrupt = StoreError::Corrupt {
+    let dir = tempdir().expect("create tempdir");
+    let not_a_db_path = dir.path().join("not_a_db.sqlite");
+    fs::write(&not_a_db_path, b"not a sqlite file").expect("write garbage file");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let sqlite_err = Store::open(&not_a_db_path, secrets)
+        .expect_err("opening garbage file must fail with SQLITE_NOTADB");
+    assert!(is_corrupt_store_error(&sqlite_err));
+
+    // Domain decoding / quick_check complaints, schema-too-new, and I/O errors
+    // must never trigger destructive database quarantine.
+    let domain_corrupt = StoreError::Corrupt {
         context: "test",
-        reason: "bad page".to_owned(),
+        reason: "bad row".to_owned(),
     };
-    assert!(is_corrupt_store_error(&corrupt));
+    assert!(!is_corrupt_store_error(&domain_corrupt));
+
+    let schema_too_new = StoreError::SchemaTooNew {
+        found: 99,
+        supported: 4,
+    };
+    assert!(!is_corrupt_store_error(&schema_too_new));
 
     let io_err = StoreError::Io(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
@@ -582,4 +600,125 @@ fn unreadable_database_returns_error_without_quarantining() {
             "expected clear recovery guidance, got: {err}"
         );
     }
+}
+
+#[test]
+fn startup_open_skips_full_db_quick_check_and_background_check_does_not_quarantine() {
+    let dir = tempdir().expect("create tempdir");
+    let db_path = dir.path().join("deferred_check.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+    {
+        let store = Store::open(&db_path, Arc::clone(&secrets)).expect("create store");
+        let conv = Conversation::new("Seeded History");
+        store.create_conversation(&conv).expect("create conv");
+        let payload = "y".repeat(2048);
+        for i in 0..40 {
+            let msg = Message::user(conv.id, None, format!("row {i} {payload}"));
+            store.insert_message(&msg).expect("insert msg");
+        }
+        checkpoint_store_wal(&store).expect("checkpoint wal");
+    }
+
+    // Corrupt only the final 4 KiB page (message payload, untouched by Store::open)
+    // while keeping the SQLite header, schema, and settings pages valid.
+    let mut raw = fs::read(&db_path).expect("read db");
+    let len = raw.len();
+    assert!(len >= 32 * 1024, "expected multi-page db, got {len} bytes");
+    for byte in &mut raw[len - 4096..len] {
+        *byte = 0xFF;
+    }
+    fs::write(&db_path, &raw).expect("write corrupted tail page");
+
+    // Startup must rely on header + Store::open only (no synchronous quick_check
+    // and no silent quarantine of the database).
+    let opened = open_store_with_recovery(&db_path, secrets)
+        .expect("startup open should not run quick_check");
+    assert!(
+        opened.recovery_notice.is_none(),
+        "startup must not quarantine DB when Store::open succeeds"
+    );
+    assert!(
+        opened
+            .store
+            .get_setting(LAST_INTEGRITY_CHECK_SETTING_KEY)
+            .expect("read setting")
+            .is_none(),
+        "startup must not execute the background quick_check"
+    );
+    let quarantined_files: Vec<_> = fs::read_dir(dir.path())
+        .expect("read tempdir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+        .collect();
+    assert!(
+        quarantined_files.is_empty(),
+        "no quarantine backup should be created"
+    );
+
+    // Background throttled check detects the tail corruption, attempts REINDEX /
+    // FTS rebuild, and surfaces a warning without moving or deleting the DB.
+    let outcome = run_throttled_integrity_check(
+        &opened.store,
+        1_700_000_000,
+        DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+    )
+    .expect("background integrity check");
+    assert!(
+        matches!(outcome, IntegrityCheckOutcome::NeedsUserAttention { .. }),
+        "expected NeedsUserAttention, got {outcome:?}"
+    );
+    assert!(db_path.exists());
+
+    let notification = integrity_check_notification(&db_path, &outcome)
+        .expect("NeedsUserAttention must produce a user-facing notification");
+    match notification {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } => {
+            assert_eq!(level, NotificationLevel::Warning);
+            assert_eq!(title, "Database Integrity Warning");
+            assert!(message.contains("not been moved"));
+        }
+        other => panic!("expected Notification event, got {other:?}"),
+    }
+}
+
+#[test]
+fn integrity_check_notification_maps_all_outcomes() {
+    let db_path = PathBuf::from("/tmp/example-shale.db");
+    assert!(integrity_check_notification(&db_path, &IntegrityCheckOutcome::Skipped).is_none());
+    assert!(integrity_check_notification(&db_path, &IntegrityCheckOutcome::Healthy).is_none());
+
+    let repaired = integrity_check_notification(
+        &db_path,
+        &IntegrityCheckOutcome::Repaired {
+            initial_finding: "index mismatch".to_owned(),
+        },
+    )
+    .expect("repaired emits info notification");
+    assert!(matches!(
+        repaired,
+        CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            ..
+        }
+    ));
+
+    let attention = integrity_check_notification(
+        &db_path,
+        &IntegrityCheckOutcome::NeedsUserAttention {
+            detail: "corrupt page".to_owned(),
+        },
+    )
+    .expect("unresolved finding emits warning notification");
+    assert!(matches!(
+        attention,
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            ..
+        }
+    ));
 }

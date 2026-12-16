@@ -8,7 +8,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use shale_core::{CoreEvent, NotificationLevel, SecretStore};
 use shale_store::secrets::{
-    SecretBackendStatus, is_corrupt_store_error, is_locked_store_error, quick_check_store,
+    IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{Store, StoreError};
 
@@ -272,15 +272,19 @@ pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
     Ok(candidate)
 }
 
-/// Opens the SQLite [`Store`] at `db_path` with startup validation and safe
-/// recovery:
+/// Opens the SQLite [`Store`] at `db_path` with fast O(1) startup validation and
+/// safe recovery:
 /// - Rejects invalid/directory paths cleanly with an actionable error.
-/// - Runs `PRAGMA quick_check(1)` on file-backed databases.
-/// - Quarantines corrupt/non-SQLite files (`SQLITE_CORRUPT`, `SQLITE_NOTADB`)
-///   along with `-wal`/`-shm` sidecars to a timestamped backup and opens a fresh
-///   database, returning a [`DbRecoveryNotice`] for UI notification.
-/// - Surfaces clear recovery instructions for locked, newer-schema, or
-///   permission-denied databases without destroying user data or panicking.
+/// - Checks the 16-byte SQLite file header on regular files before opening.
+/// - Does NOT run a synchronous full-DB `PRAGMA quick_check` on startup (that
+///   runs throttled in the background after the first frame).
+/// - Quarantines corrupt/non-SQLite files only on an invalid SQLite header or
+///   genuine SQLite on-disk corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) from
+///   `Store::open`, moving `-wal`/`-shm` sidecars to a timestamped backup and
+///   opening a fresh database with a [`DbRecoveryNotice`].
+/// - Surfaces clear recovery instructions for locked, newer-schema,
+///   permission-denied, or non-corruption errors without destroying user data or
+///   panicking.
 pub fn open_store_with_recovery(
     db_path: &Path,
     secrets: Arc<dyn SecretStore>,
@@ -338,13 +342,7 @@ pub fn open_store_with_recovery(
         }
     }
 
-    let initial_attempt = (|| -> Result<Store, StoreError> {
-        let store = Store::open(db_path, Arc::clone(&secrets))?;
-        if !is_memory {
-            quick_check_store(&store)?;
-        }
-        Ok(store)
-    })();
+    let initial_attempt = Store::open(db_path, Arc::clone(&secrets));
 
     match initial_attempt {
         Ok(store) => Ok(OpenedStore {
@@ -433,6 +431,38 @@ pub fn secret_store_status_event(status: &SecretBackendStatus) -> CoreEvent {
     CoreEvent::SecretStoreStatusChanged {
         volatile: status.is_volatile(),
         reason: status.fallback_reason().map(str::to_owned),
+    }
+}
+
+/// Builds an optional [`CoreEvent::Notification`] for the outcome of a
+/// background SQLite integrity check.
+///
+/// Healthy and throttled-skip checks produce `None`. Automatically repaired
+/// index inconsistencies emit an informational notice, and unresolved findings
+/// emit a warning advising the user without moving or deleting their database.
+#[must_use]
+pub fn integrity_check_notification(
+    db_path: &Path,
+    outcome: &IntegrityCheckOutcome,
+) -> Option<CoreEvent> {
+    match outcome {
+        IntegrityCheckOutcome::Skipped | IntegrityCheckOutcome::Healthy => None,
+        IntegrityCheckOutcome::Repaired { .. } => Some(CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            title: "Database Index Repaired".to_owned(),
+            message: format!(
+                "A minor SQLite index inconsistency in {} was automatically repaired via REINDEX without losing any data.",
+                db_path.display()
+            ),
+        }),
+        IntegrityCheckOutcome::NeedsUserAttention { detail } => Some(CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title: "Database Integrity Warning".to_owned(),
+            message: format!(
+                "Background integrity check found an issue in {} ({detail}) that could not be repaired automatically. Your database has not been moved or modified. Back up this file before resetting, or launch with `--db <other-path>`.",
+                db_path.display()
+            ),
+        }),
     }
 }
 
