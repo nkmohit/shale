@@ -898,7 +898,8 @@ impl Store {
         })
     }
 
-    /// Replaces a message's text (and reasoning), re-syncing the FTS index.
+    /// Replaces a message's text (and reasoning), re-syncing the FTS index when
+    /// the message is in a finalized status.
     pub fn update_message_content(
         &self,
         id: MessageId,
@@ -909,6 +910,54 @@ impl Store {
             let n = conn
                 .prepare_cached("UPDATE messages SET content = ?2, reasoning = ?3 WHERE id = ?1")?
                 .execute(params![id.to_string(), content, reasoning])?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Appends streamed text and/or reasoning deltas to an existing message
+    /// without transmitting the full accumulated content over the SQLite
+    /// boundary.
+    ///
+    /// While the message's status is `pending` or `streaming`, the FTS5 update
+    /// trigger is bypassed so periodic checkpoints do not churn the search
+    /// index; the full text is indexed once when the message transitions to a
+    /// finalized status (`complete`, `cancelled`, or `error`).
+    pub fn append_message_content(
+        &self,
+        id: MessageId,
+        content_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) -> StoreResult<()> {
+        let reasoning_delta = reasoning_delta.filter(|s| !s.is_empty());
+        if content_delta.is_empty() && reasoning_delta.is_none() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let n = match (content_delta.is_empty(), reasoning_delta) {
+                (false, Some(r_delta)) => conn
+                    .prepare_cached(
+                        "UPDATE messages
+                         SET content = content || ?2,
+                             reasoning = COALESCE(reasoning, '') || ?3
+                         WHERE id = ?1",
+                    )?
+                    .execute(params![id.to_string(), content_delta, r_delta])?,
+                (false, None) => conn
+                    .prepare_cached(
+                        "UPDATE messages
+                         SET content = content || ?2
+                         WHERE id = ?1",
+                    )?
+                    .execute(params![id.to_string(), content_delta])?,
+                (true, Some(r_delta)) => conn
+                    .prepare_cached(
+                        "UPDATE messages
+                         SET reasoning = COALESCE(reasoning, '') || ?2
+                         WHERE id = ?1",
+                    )?
+                    .execute(params![id.to_string(), r_delta])?,
+                (true, None) => return Ok(()),
+            };
             expect_one(n, "message", id)
         })
     }
