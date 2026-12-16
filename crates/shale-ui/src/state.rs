@@ -944,7 +944,7 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
-    /// Activates a preset by 1-based hotkey slot (`1..=5`), returning its [`PresetId`].
+    /// Activates a preset by 1-based hotkey slot (`1..=9`), returning its [`PresetId`].
     pub fn select_preset_slot(&mut self, slot: u8) -> Option<PresetId> {
         let preset = self
             .presets
@@ -4411,5 +4411,36 @@ mod tests {
             format!("{} Model Refresh Failed", provider_cfg.display_name)
         );
         assert_eq!(state.notifications[0].key, None);
+    }
+
+    #[test]
+    fn select_preset_slot_supports_slots_6_through_9() {
+        let mut state = ShaleUiState::default();
+        let mut ids = Vec::new();
+        for slot in 6..=9u8 {
+            let id = PresetId::new();
+            state.presets.push(AssistantPreset {
+                id,
+                name: format!("Custom Preset {slot}"),
+                description: format!("Slot {slot} persona"),
+                icon: "bot".into(),
+                system_prompt: format!("System prompt for slot {slot}"),
+                default_provider: Some(ProviderKind::OpenAi),
+                default_model: Some(format!("gpt-slot-{slot}")),
+                default_params: ModelParams::default(),
+                enabled_mcp_servers: Vec::new(),
+                hotkey_slot: Some(slot),
+            });
+            ids.push((slot, id));
+        }
+
+        for (slot, expected_id) in ids {
+            let selected = state.select_preset_slot(slot);
+            assert_eq!(selected, Some(expected_id));
+            assert_eq!(state.active_preset_id, Some(expected_id));
+            assert_eq!(state.active_model_id, format!("gpt-slot-{slot}"));
+        }
+
+        assert_eq!(state.select_preset_slot(10), None);
     }
 }

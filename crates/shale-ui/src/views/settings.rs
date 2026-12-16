@@ -24,11 +24,11 @@ use crate::state::{
     sanitized_export_filename,
 };
 use crate::theme::{
-    ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, format_number,
-    format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
+    ShalePalette, apply_zed_theme_json, builtin_all_themes, core_rgba_to_hsla, focus_ring_shadow,
+    format_number, format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
     tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView};
+use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -1728,39 +1728,53 @@ impl ShaleRootView {
         let period = self.state.cost_period;
         let period_heading = period.heading();
 
-        let period_btn = |target_period: CostPeriod, cx: &mut Context<Self>| {
-            let label = target_period.chip_label();
-            let active = period == target_period;
-            div()
-                .id(SharedString::from(format!("cost-period-{label}")))
-                .test_support()
-                .aria_label(format!("Cost period {label}"))
-                .cursor_pointer()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(5.))
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .when(active, |this| {
-                    this.bg(p.background)
-                        .border_1()
-                        .border_color(p.input_border)
-                        .text_color(p.foreground)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!active, |this| this.text_color(p.muted_foreground))
-                .flex()
-                .items_center()
-                .text_size(px(11.5))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.select_cost_period(target_period);
-                    this.emit_command(AppCommand::RequestCostSummary {
-                        period: target_period,
-                    });
-                    cx.notify();
-                }))
-                .child(label)
-        };
+        let period_btn =
+            |target_period: CostPeriod, window: &mut Window, cx: &mut Context<Self>| {
+                let label = target_period.chip_label();
+                let active = period == target_period;
+                let chip_focus = keyed_focus_handle(
+                    SharedString::from(format!("focus-cost-period-{label}")),
+                    window,
+                    cx,
+                );
+                div()
+                    .id(SharedString::from(format!("cost-period-{label}")))
+                    .test_support()
+                    .aria_label(format!("Cost period {label}"))
+                    .track_focus(&chip_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active {
+                        p.input_border
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .when(active, |this| {
+                        this.bg(p.background)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |this| this.text_color(p.muted_foreground))
+                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.select_cost_period(target_period);
+                        this.emit_command(AppCommand::RequestCostSummary {
+                            period: target_period,
+                        });
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
 
         let stat_tile = |id: &'static str, label: &'static str, value: String, sub: String| {
             v_flex()
@@ -2092,9 +2106,9 @@ impl ShaleRootView {
                             .rounded(px(6.))
                             .bg(p.elevated)
                             .flex_shrink_0()
-                            .child(period_btn(CostPeriod::Last7Days, cx))
-                            .child(period_btn(CostPeriod::Last30Days, cx))
-                            .child(period_btn(CostPeriod::AllTime, cx)),
+                            .child(period_btn(CostPeriod::Last7Days, window, cx))
+                            .child(period_btn(CostPeriod::Last30Days, window, cx))
+                            .child(period_btn(CostPeriod::AllTime, window, cx)),
                     ),
             )
             .child(
@@ -2377,13 +2391,14 @@ impl ShaleRootView {
             ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
             ("Toggle Sidebar", platform_shortcut("⌘B", "Ctrl+B")),
             ("Toggle Inspector", platform_shortcut("⌘I", "Ctrl+I")),
+            ("Toggle Theme", platform_shortcut("⌘⇧T", "Ctrl+Shift+T")),
             ("Keyboard Cheat-Sheet", platform_shortcut("⌘/", "Ctrl+/")),
-            ("Select Preset 1–5", platform_shortcut("⌘1–5", "Ctrl+1–5")),
+            ("Select Preset 1–9", platform_shortcut("⌘1–9", "Ctrl+1–9")),
             (
                 "Zoom In / Out / Reset",
                 platform_shortcut("⌘+ / ⌘- / ⌘0", "Ctrl++ / Ctrl+- / Ctrl+0"),
             ),
-            ("Dismiss Overlay", "Esc"),
+            ("Dismiss Overlay / Cancel Edit", "Esc"),
         ];
 
         let mut card = v_flex()

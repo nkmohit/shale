@@ -17,12 +17,12 @@ use shale_core::{AppCommand, ConversationSummary, FolderId};
 use crate::actions::NewChat;
 use crate::state::{AppMode, SettingsTab, relative_time_short};
 use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn render_sidebar(
         &self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
@@ -169,6 +169,7 @@ impl ShaleRootView {
         let render_row = |conv: &ConversationSummary,
                           row_idx: usize,
                           is_today: bool,
+                          window: &mut Window,
                           cx: &mut Context<Self>| {
             let conv_id = conv.id;
             let is_active = active_id == Some(conv_id);
@@ -226,11 +227,17 @@ impl ShaleRootView {
                     )
                     .into_any_element()
             } else {
+                let row_focus = keyed_focus_handle(("focus-sidebar-thread", row_idx), window, cx);
+                let menu_focus =
+                    keyed_focus_handle(("focus-sidebar-thread-menu", row_idx), window, cx);
                 div()
                     .id(SharedString::from(format!("sidebar-thread-{row_idx}")))
                     .group(row_group.clone())
                     .test_support()
                     .aria_label(title.clone())
+                    .track_focus(&row_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
                     .relative()
                     .cursor_pointer()
                     .h(row_h)
@@ -244,6 +251,7 @@ impl ShaleRootView {
                         gpui_kit::transparent_black()
                     })
                     .when(is_kbd_focused, |this| this.shadow(focus_ring_shadow(p)))
+                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -264,9 +272,10 @@ impl ShaleRootView {
                         })
                         .hover(|s| s.bg(p.sidebar_hover).text_color(p.foreground))
                     })
-                    .on_click(cx.listener(move |this, _, _window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.state.mode = AppMode::Chat;
                         this.state.sidebar_focused_index = Some(row_idx);
+                        this.sidebar_list_focus.focus(window, cx);
                         this.emit_command(AppCommand::SelectConversation {
                             conversation_id: conv_id,
                         });
@@ -309,6 +318,9 @@ impl ShaleRootView {
                                     )))
                                     .test_support()
                                     .aria_label(format!("Thread actions {row_idx}"))
+                                    .track_focus(&menu_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
                                     .cursor_pointer()
                                     .w(px(18.))
                                     .h(px(18.))
@@ -319,6 +331,9 @@ impl ShaleRootView {
                                     .opacity(if is_menu_open { 1.0 } else { 0.0 })
                                     .group_hover(row_group, |s| s.opacity(1.0))
                                     .hover(|s| s.bg(p.elevated))
+                                    .focus_visible(|s| {
+                                        s.opacity(1.0).border_1().border_color(p.primary)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.state.active_thread_menu_id =
@@ -608,7 +623,7 @@ impl ShaleRootView {
         if !pinned.is_empty() {
             list_content = list_content.child(render_section_label("PINNED"));
             for conv in pinned {
-                list_content = list_content.child(render_row(conv, flat_idx, true, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, true, window, cx));
                 flat_idx += 1;
             }
         }
@@ -691,26 +706,41 @@ impl ShaleRootView {
                             ),
                     );
                 } else {
+                    let folder_focus =
+                        keyed_focus_handle(("focus-sidebar-folder", f_idx), window, cx);
+                    let rename_focus =
+                        keyed_focus_handle(("focus-sidebar-folder-rename", f_idx), window, cx);
+                    let delete_focus =
+                        keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
                     list_content = list_content.child(
                         div()
                             .id(SharedString::from(format!("sidebar-folder-{f_idx}")))
                             .group(folder_group.clone())
                             .test_support()
                             .aria_label(folder_name.clone())
+                            .track_focus(&folder_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
                             .cursor_pointer()
                             .h(folder_h)
                             .mx(px(6.))
                             .px(px(6.))
                             .rounded(px(6.))
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
                             .hover(|s| s.bg(p.sidebar_hover))
+                            .focus_visible(|s| {
+                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(4.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.state.collapsed_folders.remove(&folder_id) {
                                     this.state.collapsed_folders.insert(folder_id);
                                 }
+                                this.sidebar_list_focus.focus(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -749,6 +779,9 @@ impl ShaleRootView {
                                             )))
                                             .test_support()
                                             .aria_label(format!("Rename folder {f_idx}"))
+                                            .track_focus(&rename_focus)
+                                            .tab_index(0)
+                                            .tab_stop(true)
                                             .cursor_pointer()
                                             .w(px(16.))
                                             .h(px(16.))
@@ -759,6 +792,9 @@ impl ShaleRootView {
                                             .opacity(0.0)
                                             .group_hover(folder_group.clone(), |s| s.opacity(1.0))
                                             .hover(|s| s.bg(p.elevated))
+                                            .focus_visible(|s| {
+                                                s.opacity(1.0).border_1().border_color(p.primary)
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.state.renaming_conversation_id = None;
@@ -786,6 +822,9 @@ impl ShaleRootView {
                                             )))
                                             .test_support()
                                             .aria_label(format!("Delete folder {f_idx}"))
+                                            .track_focus(&delete_focus)
+                                            .tab_index(0)
+                                            .tab_stop(true)
                                             .cursor_pointer()
                                             .w(px(16.))
                                             .h(px(16.))
@@ -796,6 +835,9 @@ impl ShaleRootView {
                                             .opacity(0.0)
                                             .group_hover(folder_group, |s| s.opacity(1.0))
                                             .hover(|s| s.bg(p.danger.opacity(0.16)))
+                                            .focus_visible(|s| {
+                                                s.opacity(1.0).border_1().border_color(p.primary)
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.state.folders.retain(|f| f.id != folder_id);
@@ -834,7 +876,7 @@ impl ShaleRootView {
                         list_content = list_content.child(
                             div()
                                 .pl(px(10.))
-                                .child(render_row(conv, flat_idx, true, cx)),
+                                .child(render_row(conv, flat_idx, true, window, cx)),
                         );
                         flat_idx += 1;
                     }
@@ -845,7 +887,7 @@ impl ShaleRootView {
         if !today.is_empty() {
             list_content = list_content.child(render_section_label("TODAY"));
             for conv in today {
-                list_content = list_content.child(render_row(conv, flat_idx, true, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, true, window, cx));
                 flat_idx += 1;
             }
         }
@@ -853,7 +895,7 @@ impl ShaleRootView {
         if !yesterday.is_empty() {
             list_content = list_content.child(render_section_label("YESTERDAY"));
             for conv in yesterday {
-                list_content = list_content.child(render_row(conv, flat_idx, false, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, false, window, cx));
                 flat_idx += 1;
             }
         }
@@ -861,7 +903,7 @@ impl ShaleRootView {
         if !earlier.is_empty() {
             list_content = list_content.child(render_section_label("EARLIER"));
             for conv in earlier {
-                list_content = list_content.child(render_row(conv, flat_idx, false, cx));
+                list_content = list_content.child(render_row(conv, flat_idx, false, window, cx));
                 flat_idx += 1;
             }
         }
@@ -958,6 +1000,7 @@ impl ShaleRootView {
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     v_flex()
                         .id("sidebar-thread-scroll")
+                        .track_focus(&self.sidebar_list_focus)
                         .size_full()
                         .overflow_y_scrollbar()
                         .child(list_content),
@@ -976,12 +1019,24 @@ impl ShaleRootView {
                     .justify_between()
                     .gap(px(10.))
                     .flex_shrink_0()
-                    .child(
+                    .child({
+                        let cost_focus = keyed_focus_handle("focus-sidebar-cost-meter", window, cx);
                         v_flex()
                             .id("sidebar-cost-meter")
+                            .test_support()
+                            .aria_label("Monthly spend")
+                            .track_focus(&cost_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
                             .cursor_pointer()
                             .flex_1()
                             .min_w_0()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .focus_visible(|s| {
+                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                            })
                             .gap(px(4.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.settings_tab = SettingsTab::UsageCost;
@@ -1018,8 +1073,8 @@ impl ShaleRootView {
                                     .bg(p.border_subtle)
                                     .overflow_hidden()
                                     .child(div().h_full().w(relative(ratio)).bg(p.primary)),
-                            ),
-                    )
+                            )
+                    })
                     .child(
                         Button::new("sidebar-settings")
                             .ghost()

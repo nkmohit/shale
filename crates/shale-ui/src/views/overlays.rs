@@ -1304,14 +1304,15 @@ impl ShaleRootView {
                 "Quick Ask Spotlight",
                 platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space"),
             ),
-            ("Switch Preset 1–5", platform_shortcut("⌘1–5", "Ctrl+1–5")),
+            ("Switch Preset 1–9", platform_shortcut("⌘1–9", "Ctrl+1–9")),
         ];
         let view_rows = [
+            ("Toggle Theme", platform_shortcut("⌘⇧T", "Ctrl+Shift+T")),
             ("Zoom In", platform_shortcut("⌘+", "Ctrl++")),
             ("Zoom Out", platform_shortcut("⌘-", "Ctrl+-")),
             ("Reset Font Size", platform_shortcut("⌘0", "Ctrl+0")),
             ("Performance Chip", platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
-            ("Dismiss Overlay", "Esc"),
+            ("Dismiss Overlay / Cancel Edit", "Esc"),
         ];
 
         div()
