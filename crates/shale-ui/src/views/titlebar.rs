@@ -186,12 +186,7 @@ impl ShaleRootView {
                         crate::theme::platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let next = if this.state.mode == AppMode::QuickAsk {
-                            AppMode::Chat
-                        } else {
-                            AppMode::QuickAsk
-                        };
-                        this.set_mode(next, window, cx);
+                        this.toggle_quick_ask(window, cx);
                     })),
             )
             .when(!ultra_compact, |this| {

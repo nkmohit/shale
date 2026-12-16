@@ -1435,9 +1435,10 @@ impl ShaleRootView {
         match action {
             PaletteAction::NewChat => self.create_new_chat(window, cx),
             PaletteAction::OpenArena => self.set_mode(AppMode::Arena, window, cx),
-            PaletteAction::OpenQuickAsk => self.set_mode(AppMode::QuickAsk, window, cx),
+            PaletteAction::OpenQuickAsk => self.open_quick_ask(window, cx),
             PaletteAction::OpenGlobalSearch => self.open_global_search(window, cx),
             PaletteAction::OpenKeyboardCheatSheet => {
+                self.close_quick_ask_state(cx);
                 self.state.keyboard_cheatsheet_open = true;
             }
             PaletteAction::OpenSettings(tab) => {
@@ -1454,11 +1455,12 @@ impl ShaleRootView {
             }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
+                self.close_quick_ask_state(cx);
                 self.state.mode = AppMode::Chat;
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {
-                if self.state.mode == AppMode::QuickAsk {
+                if self.state.quick_ask_open {
                     self.state.quick_ask.custom_model_selected = false;
                 }
                 self.state.select_model(provider, model_id);
@@ -1477,7 +1479,7 @@ impl ShaleRootView {
                 }
             }
         }
-        if !self.state.global_search_open && self.state.mode != AppMode::QuickAsk {
+        if !self.state.global_search_open && !self.state.quick_ask_open {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();

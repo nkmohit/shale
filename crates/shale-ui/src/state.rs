@@ -218,7 +218,6 @@ pub struct PendingSend {
 pub enum AppMode {
     Chat,
     Arena,
-    QuickAsk,
     Settings,
 }
 
@@ -229,7 +228,6 @@ impl AppMode {
         match self {
             Self::Chat => "Chat",
             Self::Arena => "Arena",
-            Self::QuickAsk => "Quick Ask",
             Self::Settings => "Settings",
         }
     }
@@ -618,6 +616,7 @@ pub struct ShaleUiState {
     pub global_search_has_code_only: bool,
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
+    pub quick_ask_open: bool,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     pub in_chat_find_open: bool,
@@ -726,6 +725,7 @@ impl Default for ShaleUiState {
             global_search_has_code_only: false,
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
+            quick_ask_open: false,
             slash_menu_open: false,
             slash_menu_selected: 0,
             in_chat_find_open: false,
@@ -3994,5 +3994,23 @@ mod tests {
         tracker.reset();
         assert_eq!(tracker.sample_count(), 0);
         assert_eq!(tracker.snapshot(), (None, None, None));
+    }
+
+    #[test]
+    fn quick_ask_open_is_orthogonal_to_workspace_mode_and_inspector() {
+        let mut state = ShaleUiState::default();
+        assert!(!state.quick_ask_open);
+        assert_eq!(state.mode, AppMode::Chat);
+        assert!(!state.inspector_collapsed);
+
+        for mode in [AppMode::Chat, AppMode::Arena, AppMode::Settings] {
+            state.mode = mode;
+            state.quick_ask_open = true;
+            assert_eq!(state.mode, mode);
+            assert!(state.quick_ask_open);
+            assert!(!state.inspector_collapsed);
+            state.quick_ask_open = false;
+            assert_eq!(state.mode, mode);
+        }
     }
 }
