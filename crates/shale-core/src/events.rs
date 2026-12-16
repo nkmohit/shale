@@ -51,6 +51,49 @@ pub enum SendMode {
     ModEnterSends,
 }
 
+/// Default portable accelerator for toggling the system-wide Quick Ask overlay.
+pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+
+/// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalHotkeyState {
+    #[default]
+    Inactive,
+    Active,
+    Degraded,
+    PermissionDenied,
+    Error,
+}
+
+/// Diagnostic snapshot of the global hotkey backend and active Quick Ask binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalHotkeyStatus {
+    pub state: GlobalHotkeyState,
+    pub backend: String,
+    pub shortcut: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_trigger_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_instructions: Option<String>,
+}
+
+impl Default for GlobalHotkeyStatus {
+    fn default() -> Self {
+        Self {
+            state: GlobalHotkeyState::Inactive,
+            backend: "Not initialized".into(),
+            shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            portal_trigger_description: None,
+            diagnostic: None,
+            fallback_instructions: None,
+        }
+    }
+}
+
 /// Versioned, forward-compatible user preferences persisted across restarts
 /// under `ui.preferences.v1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +110,11 @@ pub struct AppPreferences {
     pub reduced_motion: bool,
     pub monthly_budget_usd: f64,
     pub knowledge_rag_enabled: bool,
+    /// Canonical portable accelerator string for the global Quick Ask shortcut
+    /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
+    pub global_quick_ask_shortcut: String,
+    /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
+    pub keep_in_tray: bool,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
@@ -91,6 +139,8 @@ impl Default for AppPreferences {
             reduced_motion: false,
             monthly_budget_usd: 25.0,
             knowledge_rag_enabled: true,
+            global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            keep_in_tray: false,
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
@@ -120,6 +170,13 @@ impl AppPreferences {
             } else {
                 "Shale Light".into()
             };
+        }
+
+        let trimmed_shortcut = self.global_quick_ask_shortcut.trim();
+        if trimmed_shortcut.is_empty() {
+            self.global_quick_ask_shortcut = DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into();
+        } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
+            self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
@@ -475,6 +532,10 @@ pub enum AppCommand {
     ImportZedTheme { json: String },
     /// Requests a refreshed workspace cost analytics summary for the given period.
     RequestCostSummary { period: CostPeriod },
+    /// Requests rebinding the system-wide Quick Ask global shortcut.
+    RebindGlobalShortcut { shortcut: String },
+    /// Requests re-probing the native global hotkey backend / XDG portal.
+    RefreshGlobalHotkeyStatus,
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -629,6 +690,8 @@ pub enum CoreEvent {
     },
     /// Manual opt-in release update check completed.
     UpdateCheckCompleted { status: UpdateCheckStatus },
+    /// Updated global hotkey daemon status, active backend, and diagnostics.
+    GlobalHotkeyStatusUpdated { status: GlobalHotkeyStatus },
     /// Local loopback inference runtimes discovered.
     LocalRuntimesDiscovered {
         runtimes: Vec<DiscoveredRuntimeSummary>,

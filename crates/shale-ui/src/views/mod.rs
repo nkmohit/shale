@@ -48,8 +48,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, ShaleUiState,
-    filtered_slash_commands,
+    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
+    ShaleUiState, filtered_slash_commands,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
@@ -1040,6 +1040,41 @@ impl ShaleRootView {
         });
     }
 
+    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
+    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.state.recording_global_shortcut = false;
+        match crate::state::validate_global_shortcut_input(raw) {
+            Ok(canonical) => {
+                self.state.global_shortcut_conflict = None;
+                self.state.global_quick_ask_shortcut = canonical.clone();
+                self.state.global_hotkey_status.shortcut =
+                    crate::state::format_global_shortcut_display(&canonical);
+                self.persist_preferences();
+                self.emit_command(AppCommand::RebindGlobalShortcut {
+                    shortcut: canonical,
+                });
+            }
+            Err(conflict) => {
+                self.state.global_shortcut_conflict = Some(conflict);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles system tray / menu bar residency and persists preferences.
+    pub(crate) fn set_keep_in_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.keep_in_tray = enabled;
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Requests a fresh probe of the native global hotkey backend / Wayland portal.
+    pub(crate) fn refresh_global_hotkey_status(&mut self, cx: &mut Context<Self>) {
+        self.emit_command(AppCommand::RefreshGlobalHotkeyStatus);
+        cx.notify();
+    }
+
     /// Returns whether reduced motion is active via user preference or OS accessibility settings.
     #[must_use]
     pub(crate) fn is_reduced_motion(&self, cx: &gpui_kit::App) -> bool {
@@ -1089,6 +1124,7 @@ impl ShaleRootView {
         let was_arena = self.state.mode == AppMode::Arena;
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
+        self.state.recording_global_shortcut = false;
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
@@ -1119,6 +1155,7 @@ impl ShaleRootView {
         }
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
+        self.state.recording_global_shortcut = false;
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.quick_ask_open = true;
@@ -2806,6 +2843,46 @@ impl ShaleRootView {
             && !ks.modifiers.platform
             && !ks.modifiers.alt
             && !ks.modifiers.shift;
+        if self.state.recording_global_shortcut {
+            if self.state.mode != AppMode::Settings
+                || self.state.settings_tab != SettingsTab::Keybindings
+            {
+                self.state.recording_global_shortcut = false;
+            } else {
+                let key = ks.key.as_str();
+                if plain && key == "escape" {
+                    self.state.recording_global_shortcut = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if matches!(
+                    key,
+                    "control" | "alt" | "shift" | "platform" | "super" | "meta"
+                ) {
+                    cx.stop_propagation();
+                    return;
+                }
+                let mut parts: Vec<String> = Vec::with_capacity(5);
+                if ks.modifiers.control {
+                    parts.push("Ctrl".to_owned());
+                }
+                if ks.modifiers.alt {
+                    parts.push("Alt".to_owned());
+                }
+                if ks.modifiers.shift {
+                    parts.push("Shift".to_owned());
+                }
+                if ks.modifiers.platform {
+                    parts.push("Super".to_owned());
+                }
+                parts.push(key.to_owned());
+                let raw = parts.join("+");
+                self.apply_global_shortcut_rebind(&raw, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !plain {
             return;
         }
@@ -3609,7 +3686,12 @@ impl Render for ShaleRootView {
 
         let show_inspector = self.state.mode == AppMode::Chat;
 
-        let key_ctx = if self.state.has_active_pending_approval() {
+        let recording_global_shortcut = self.state.recording_global_shortcut
+            && self.state.mode == AppMode::Settings
+            && self.state.settings_tab == SettingsTab::Keybindings;
+        let key_ctx = if recording_global_shortcut {
+            "ShaleRecordingShortcut"
+        } else if self.state.has_active_pending_approval() {
             "Shale PendingApproval"
         } else {
             "Shale"

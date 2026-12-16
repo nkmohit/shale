@@ -1039,7 +1039,7 @@ pub fn parse_shortcut(input: &str) -> Result<GlobalShortcut, ShortcutParseError>
     }
 
     let parsed_key = key.ok_or(ShortcutParseError::MissingKey)?;
-    if modifiers.is_empty() {
+    if modifiers.is_empty() && !parsed_key.is_function_key() {
         return Err(ShortcutParseError::MissingModifier);
     }
 
@@ -1084,7 +1084,7 @@ pub fn parse_xdg_trigger(input: &str) -> Result<GlobalShortcut, ShortcutParseErr
     let Some(parsed_key) = KeyCode::parse_token(key_part) else {
         return Err(ShortcutParseError::UnknownToken(key_part.to_owned()));
     };
-    if modifiers.is_empty() {
+    if modifiers.is_empty() && !parsed_key.is_function_key() {
         return Err(ShortcutParseError::MissingModifier);
     }
 
@@ -1668,6 +1668,180 @@ impl HotkeyDaemon {
     #[must_use]
     pub fn get_binding(&self, id: &str) -> Option<&RegisteredShortcut> {
         self.bindings.get(id)
+    }
+
+    /// Snapshots the daemon's current lifecycle state, backend, and active binding
+    /// for `shortcut_id` into a serializable [`shale_core::GlobalHotkeyStatus`]
+    /// suitable for Settings UI diagnostics.
+    #[must_use]
+    pub fn status_snapshot(
+        &self,
+        shortcut_id: &str,
+        fallback_shortcut: &str,
+    ) -> shale_core::GlobalHotkeyStatus {
+        let binding = self.bindings.get(shortcut_id);
+        let shortcut = binding
+            .map(|b| b.effective.format_for_platform(self.backend.platform()))
+            .unwrap_or_else(|| {
+                parse_shortcut(fallback_shortcut)
+                    .map(|s| s.format_for_platform(self.backend.platform()))
+                    .unwrap_or_else(|_| fallback_shortcut.to_owned())
+            });
+        let portal_trigger_description = binding.and_then(|b| b.portal_trigger_description.clone());
+
+        match &self.state {
+            DaemonState::Idle | DaemonState::Stopped => shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Inactive,
+                backend: self.backend.kind().to_string(),
+                shortcut,
+                portal_trigger_description,
+                diagnostic: Some("Global hotkey daemon is not running.".to_owned()),
+                fallback_instructions: None,
+            },
+            DaemonState::Running { backend } => {
+                if binding.is_some() {
+                    shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Active,
+                        backend: backend.to_string(),
+                        shortcut,
+                        portal_trigger_description,
+                        diagnostic: None,
+                        fallback_instructions: None,
+                    }
+                } else {
+                    shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Inactive,
+                        backend: backend.to_string(),
+                        shortcut,
+                        portal_trigger_description: None,
+                        diagnostic: Some(format!(
+                            "Global shortcut '{shortcut_id}' is not currently bound."
+                        )),
+                        fallback_instructions: None,
+                    }
+                }
+            }
+            DaemonState::Degraded {
+                backend,
+                reason,
+                fallback_instructions,
+            } => {
+                let state = if reason.to_ascii_lowercase().contains("permission")
+                    || reason.to_ascii_lowercase().contains("accessibility")
+                {
+                    shale_core::GlobalHotkeyState::PermissionDenied
+                } else {
+                    shale_core::GlobalHotkeyState::Degraded
+                };
+                shale_core::GlobalHotkeyStatus {
+                    state,
+                    backend: backend.to_string(),
+                    shortcut,
+                    portal_trigger_description,
+                    diagnostic: Some(reason.clone()),
+                    fallback_instructions: Some(fallback_instructions.clone()),
+                }
+            }
+        }
+    }
+
+    /// Parses, validates, and registers or rebinds the Quick Ask global shortcut
+    /// on this live [`HotkeyDaemon`], returning an honest status snapshot reflecting
+    /// the actual registration outcome.
+    pub fn apply_quick_ask_shortcut(
+        &mut self,
+        shortcut_str: &str,
+    ) -> shale_core::GlobalHotkeyStatus {
+        let platform = self.backend.platform();
+        let backend_name = self.backend.kind().to_string();
+
+        let parsed = match parse_shortcut(shortcut_str) {
+            Ok(shortcut) => shortcut,
+            Err(parse_err) => {
+                return shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: backend_name,
+                    shortcut: shortcut_str.to_owned(),
+                    portal_trigger_description: None,
+                    diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
+                    fallback_instructions: Some(
+                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space) or a function key (F1-F12)."
+                            .to_owned(),
+                    ),
+                };
+            }
+        };
+
+        let formatted_shortcut = parsed.format_for_platform(platform);
+        if let Err(validation_err) = parsed.validate_for_global_registration(platform) {
+            return shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Error,
+                backend: backend_name,
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(validation_err.to_string()),
+                fallback_instructions: Some(conflict_fallback_instructions(platform, parsed)),
+            };
+        }
+
+        let outcome = if self.bindings.contains_key(QUICK_ASK_SHORTCUT_ID) {
+            self.rebind(QUICK_ASK_SHORTCUT_ID, parsed)
+        } else {
+            self.register(ShortcutBinding::new(
+                QUICK_ASK_SHORTCUT_ID,
+                HotkeyAction::ToggleQuickAsk,
+                parsed,
+                HotkeyAction::ToggleQuickAsk.default_description(),
+            ))
+        };
+
+        match outcome {
+            Ok(_) => self.status_snapshot(QUICK_ASK_SHORTCUT_ID, shortcut_str),
+            Err(HotkeyError::PermissionDenied {
+                backend,
+                detail,
+                fallback_instructions,
+            }) => shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::PermissionDenied,
+                backend: backend.to_string(),
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(detail),
+                fallback_instructions: Some(fallback_instructions),
+            },
+            Err(HotkeyError::PortalUnavailable {
+                backend,
+                reason,
+                fallback_instructions,
+            }) => {
+                let state = if reason.to_ascii_lowercase().contains("permission")
+                    || reason.to_ascii_lowercase().contains("accessibility")
+                {
+                    shale_core::GlobalHotkeyState::PermissionDenied
+                } else {
+                    shale_core::GlobalHotkeyState::Degraded
+                };
+                shale_core::GlobalHotkeyStatus {
+                    state,
+                    backend: backend.to_string(),
+                    shortcut: formatted_shortcut,
+                    portal_trigger_description: None,
+                    diagnostic: Some(reason),
+                    fallback_instructions: Some(fallback_instructions),
+                }
+            }
+            Err(err) => {
+                let (_, fallback) = failure_details_from_error(&err, platform, parsed);
+                shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: backend_name,
+                    shortcut: formatted_shortcut,
+                    portal_trigger_description: None,
+                    diagnostic: Some(err.to_string()),
+                    fallback_instructions: Some(fallback),
+                }
+            }
+        }
     }
 
     /// Starts the hotkey daemon.
@@ -2715,11 +2889,36 @@ fn sanitize_dbus_token(raw: &str) -> String {
     }
 }
 
+/// Incoming signal delivered asynchronously from a live `org.freedesktop.portal.GlobalShortcuts` transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalSignal {
+    Activated {
+        session_handle: String,
+        shortcut_id: String,
+        timestamp_ms: u64,
+    },
+    Deactivated {
+        session_handle: String,
+        shortcut_id: String,
+    },
+    ShortcutsChanged {
+        session_handle: String,
+        shortcuts: Vec<BoundPortalShortcut>,
+    },
+}
+
+/// Thread-safe callback invoked by a live [`PortalTransport`] when D-Bus portal signals arrive.
+pub type PortalSignalCallback = Arc<dyn Fn(PortalSignal) + Send + Sync>;
+
 /// Transport hook used by [`WaylandPortalBackend`] to exchange requests with
 /// `org.freedesktop.portal.GlobalShortcuts`.
 pub trait PortalTransport: Send + Sync {
     /// Checks whether the XDG Desktop Portal GlobalShortcuts interface is reachable.
     fn probe(&self, env: &SessionEnv) -> BackendAvailability;
+
+    /// Optionally attaches a callback to receive asynchronous portal signals
+    /// (`Activated`, `Deactivated`, `ShortcutsChanged`).
+    fn attach_signal_callback(&mut self, _callback: PortalSignalCallback) {}
 
     /// Executes a `CreateSession` call and returns `(response_code, session_handle)`.
     fn create_session(&mut self, request: &PortalRequest) -> Result<(u32, Option<String>), String>;
@@ -2734,77 +2933,13 @@ pub trait PortalTransport: Send + Sync {
     fn close_session(&mut self, request: &PortalRequest) -> Result<(), String>;
 }
 
-/// Native Linux D-Bus socket probe transport for [`WaylandPortalBackend`].
-///
-/// Verifies Wayland session + D-Bus session bus socket availability without
-/// requiring elevated privileges or external crates. When the portal service
-/// cannot be negotiated directly, reports clean [`BackendAvailability::Unavailable`]
-/// with compositor-specific fallback guidance.
+pub use crate::portal_dbus::LinuxDbusPortalTransport;
+
 #[derive(Debug, Default)]
-pub struct LinuxDbusPortalTransport;
-
-impl PortalTransport for LinuxDbusPortalTransport {
-    fn probe(&self, env: &SessionEnv) -> BackendAvailability {
-        if env.detect_linux_session() != LinuxSessionKind::Wayland {
-            return BackendAvailability::Unavailable {
-                reason: "not running inside a Wayland graphical session".to_owned(),
-                fallback_instructions: env.wayland_fallback_instructions(),
-            };
-        }
-
-        let Some(socket_path) = env.dbus_unix_socket_path() else {
-            return BackendAvailability::Unavailable {
-                reason: "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset".to_owned(),
-                fallback_instructions: env.wayland_fallback_instructions(),
-            };
-        };
-
-        if !probe_unix_socket_exists(&socket_path) {
-            return BackendAvailability::Unavailable {
-                reason: format!("D-Bus session bus socket not found at {socket_path}"),
-                fallback_instructions: env.wayland_fallback_instructions(),
-            };
-        }
-
-        BackendAvailability::Unavailable {
-            reason: format!(
-                "{XDG_GLOBAL_SHORTCUTS_INTERFACE} live D-Bus client transport is not connected in this build"
-            ),
-            fallback_instructions: env.wayland_fallback_instructions(),
-        }
-    }
-
-    fn create_session(
-        &mut self,
-        _request: &PortalRequest,
-    ) -> Result<(u32, Option<String>), String> {
-        Err(format!(
-            "{XDG_GLOBAL_SHORTCUTS_INTERFACE} D-Bus transport unavailable"
-        ))
-    }
-
-    fn bind_shortcuts(
-        &mut self,
-        _request: &PortalRequest,
-    ) -> Result<(u32, Vec<BoundPortalShortcut>), String> {
-        Err(format!(
-            "{XDG_GLOBAL_SHORTCUTS_INTERFACE} D-Bus transport unavailable"
-        ))
-    }
-
-    fn close_session(&mut self, _request: &PortalRequest) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn probe_unix_socket_exists(path: &str) -> bool {
-    std::path::Path::new(path).exists()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_unix_socket_exists(_path: &str) -> bool {
-    false
+struct WaylandSignalDispatchState {
+    session_handle: Option<String>,
+    sink: Option<HotkeyEventSink>,
+    actions: BTreeMap<String, (HotkeyAction, GlobalShortcut)>,
 }
 
 /// Wayland [`HotkeyBackend`] driven by [`XdgPortalSession`] and a [`PortalTransport`].
@@ -2815,13 +2950,15 @@ pub struct WaylandPortalBackend {
     sink: Option<HotkeyEventSink>,
     bindings: BTreeMap<String, ShortcutBinding>,
     active: BTreeMap<String, RegisteredShortcut>,
+    signal_state: Arc<Mutex<WaylandSignalDispatchState>>,
 }
 
 impl WaylandPortalBackend {
-    /// Creates a Wayland portal backend using the default Linux D-Bus probe transport.
+    /// Creates a Wayland portal backend using the native Linux D-Bus portal transport.
     #[must_use]
     pub fn new(env: SessionEnv) -> Self {
-        Self::with_transport(env, Box::new(LinuxDbusPortalTransport))
+        let transport = LinuxDbusPortalTransport::new(env.clone());
+        Self::with_transport(env, Box::new(transport))
     }
 
     /// Creates a Wayland portal backend with a custom [`PortalTransport`] (e.g. in tests).
@@ -2834,6 +2971,7 @@ impl WaylandPortalBackend {
             sink: None,
             bindings: BTreeMap::new(),
             active: BTreeMap::new(),
+            signal_state: Arc::new(Mutex::new(WaylandSignalDispatchState::default())),
         }
     }
 
@@ -2859,7 +2997,30 @@ impl WaylandPortalBackend {
         self.sink.as_ref().is_some_and(|sink| sink.emit(event))
     }
 
+    fn sync_signal_state(&self) {
+        if let Ok(mut guard) = self.signal_state.lock() {
+            guard.session_handle = self.session.session_handle().map(str::to_owned);
+            guard.sink = self.sink.clone();
+            guard.actions.clear();
+            for (id, binding) in &self.bindings {
+                guard.actions.insert(
+                    id.clone(),
+                    (
+                        binding.action.clone(),
+                        binding.shortcut.normalize_for_platform(Platform::Linux),
+                    ),
+                );
+            }
+            for (id, reg) in &self.active {
+                guard
+                    .actions
+                    .insert(id.clone(), (reg.action.clone(), reg.effective));
+            }
+        }
+    }
+
     fn sync_portal_bindings(&mut self) -> Result<(), HotkeyError> {
+        self.sync_signal_state();
         let all_bindings: Vec<ShortcutBinding> = self.bindings.values().cloned().collect();
         let req = self.session.begin_bind_shortcuts("", &all_bindings)?;
         let (code, granted) = self.transport.bind_shortcuts(&req).map_err(|detail| {
@@ -2891,6 +3052,7 @@ impl WaylandPortalBackend {
                 );
             }
         }
+        self.sync_signal_state();
         Ok(())
     }
 }
@@ -2909,6 +3071,47 @@ impl HotkeyBackend for WaylandPortalBackend {
     }
 
     fn start(&mut self, sink: HotkeyEventSink) -> Result<(), HotkeyError> {
+        let signal_state = Arc::clone(&self.signal_state);
+        self.transport
+            .attach_signal_callback(Arc::new(move |signal| match signal {
+                PortalSignal::Activated {
+                    session_handle,
+                    shortcut_id,
+                    timestamp_ms,
+                } => {
+                    if let Ok(guard) = signal_state.lock()
+                        && guard.session_handle.as_deref() == Some(session_handle.as_str())
+                        && let Some((action, shortcut)) = guard.actions.get(&shortcut_id)
+                        && let Some(event_sink) = &guard.sink
+                    {
+                        event_sink.emit(HotkeyEvent::Triggered {
+                            id: shortcut_id,
+                            action: action.clone(),
+                            shortcut: *shortcut,
+                            backend: BackendKind::WaylandXdgPortal,
+                            timestamp_ms: Some(timestamp_ms),
+                        });
+                    }
+                }
+                PortalSignal::Deactivated { .. } => {}
+                PortalSignal::ShortcutsChanged {
+                    session_handle,
+                    shortcuts,
+                } => {
+                    if let Ok(mut guard) = signal_state.lock()
+                        && guard.session_handle.as_deref() == Some(session_handle.as_str())
+                    {
+                        for item in shortcuts {
+                            if let (Some(effective), Some((_action, existing_shortcut))) =
+                                (item.effective_shortcut, guard.actions.get_mut(&item.id))
+                            {
+                                *existing_shortcut = effective;
+                            }
+                        }
+                    }
+                }
+            }));
+
         let req = self.session.begin_create_session()?;
         let (code, handle) = self.transport.create_session(&req).map_err(|detail| {
             HotkeyError::PortalUnavailable {
@@ -2919,30 +3122,45 @@ impl HotkeyBackend for WaylandPortalBackend {
         })?;
         self.session.on_create_session_response(code, handle)?;
         self.sink = Some(sink);
+        self.sync_signal_state();
         Ok(())
     }
 
     fn register(&mut self, binding: &ShortcutBinding) -> Result<RegisteredShortcut, HotkeyError> {
-        self.bindings.insert(binding.id.clone(), binding.clone());
+        let previous = self.bindings.insert(binding.id.clone(), binding.clone());
         if let Err(err) = self.sync_portal_bindings() {
-            self.bindings.remove(&binding.id);
+            if let Some(prev) = previous {
+                self.bindings.insert(binding.id.clone(), prev);
+            } else {
+                self.bindings.remove(&binding.id);
+            }
+            self.sync_signal_state();
             return Err(err);
         }
-        self.active
-            .get(&binding.id)
-            .cloned()
-            .ok_or_else(|| HotkeyError::BackendFailure {
-                backend: BackendKind::WaylandXdgPortal,
-                detail: format!(
-                    "portal BindShortcuts response omitted shortcut '{}'",
-                    binding.id
-                ),
-            })
+        match self.active.get(&binding.id).cloned() {
+            Some(registered) => Ok(registered),
+            None => {
+                if let Some(prev) = previous {
+                    self.bindings.insert(binding.id.clone(), prev);
+                } else {
+                    self.bindings.remove(&binding.id);
+                }
+                self.sync_signal_state();
+                Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::WaylandXdgPortal,
+                    detail: format!(
+                        "portal BindShortcuts response omitted shortcut '{}'",
+                        binding.id
+                    ),
+                })
+            }
+        }
     }
 
     fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
         self.bindings.remove(id);
         self.active.remove(id);
+        self.sync_signal_state();
         if self.session.session_handle().is_some() && !self.bindings.is_empty() {
             self.sync_portal_bindings()?;
         }
@@ -2960,6 +3178,7 @@ impl HotkeyBackend for WaylandPortalBackend {
         if let Some(close_req) = self.session.close() {
             let _ = self.transport.close_session(&close_req);
         }
+        self.sync_signal_state();
         Ok(())
     }
 }
@@ -5173,6 +5392,82 @@ pub fn select_default_backend() -> Box<dyn HotkeyBackend> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Box::new(HeadlessBackend::for_platform(Platform::current()))
+    }
+}
+
+/// Probes the host's default global hotkey backend and validates `configured_shortcut`,
+/// returning a diagnostic [`shale_core::GlobalHotkeyStatus`] without registering OS grabs.
+#[must_use]
+pub fn probe_default_hotkey_status(configured_shortcut: &str) -> shale_core::GlobalHotkeyStatus {
+    let backend = select_default_backend();
+    let platform = backend.platform();
+    let backend_name = backend.kind().to_string();
+
+    let parsed = parse_shortcut(configured_shortcut);
+    let formatted_shortcut = parsed
+        .as_ref()
+        .map(|s| s.format_for_platform(platform))
+        .unwrap_or_else(|_| configured_shortcut.to_owned());
+
+    let shortcut = match parsed {
+        Ok(shortcut) => shortcut,
+        Err(parse_err) => {
+            return shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Error,
+                backend: backend_name,
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
+                fallback_instructions: Some(
+                    "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space)."
+                        .to_owned(),
+                ),
+            };
+        }
+    };
+
+    if let Err(validation_err) = shortcut.validate_for_global_registration(platform) {
+        return shale_core::GlobalHotkeyStatus {
+            state: shale_core::GlobalHotkeyState::Error,
+            backend: backend_name,
+            shortcut: formatted_shortcut,
+            portal_trigger_description: None,
+            diagnostic: Some(validation_err.to_string()),
+            fallback_instructions: Some(conflict_fallback_instructions(platform, shortcut)),
+        };
+    }
+
+    match backend.availability() {
+        BackendAvailability::Available => shale_core::GlobalHotkeyStatus {
+            state: shale_core::GlobalHotkeyState::Inactive,
+            backend: backend_name,
+            shortcut: formatted_shortcut,
+            portal_trigger_description: Some(shortcut.format_xdg_trigger()),
+            diagnostic: Some(
+                "Backend is available, but the global shortcut has not been bound yet.".to_owned(),
+            ),
+            fallback_instructions: None,
+        },
+        BackendAvailability::Unavailable {
+            reason,
+            fallback_instructions,
+        } => {
+            let state = if reason.to_ascii_lowercase().contains("permission")
+                || reason.to_ascii_lowercase().contains("accessibility")
+            {
+                shale_core::GlobalHotkeyState::PermissionDenied
+            } else {
+                shale_core::GlobalHotkeyState::Degraded
+            };
+            shale_core::GlobalHotkeyStatus {
+                state,
+                backend: backend_name,
+                shortcut: formatted_shortcut,
+                portal_trigger_description: None,
+                diagnostic: Some(reason),
+                fallback_instructions: Some(fallback_instructions),
+            }
+        }
     }
 }
 

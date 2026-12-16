@@ -881,6 +881,7 @@ struct EngineState {
     saved_always_allow: Mutex<Vec<String>>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
+    hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -986,6 +987,7 @@ impl ShaleEngine {
             }
         };
 
+        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -1010,6 +1012,7 @@ impl ShaleEngine {
             saved_always_allow: Mutex::new(Vec::new()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
+            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 
@@ -2748,6 +2751,9 @@ async fn shutdown_engine(state: &Arc<EngineState>) {
     }
     state.cancel_and_drain_background_tasks().await;
     state.mcp.cancel_all_pending("application shutting down");
+    if let Ok(mut daemon) = state.hotkey_daemon.lock() {
+        let _ = daemon.shutdown();
+    }
     state.mcp.shutdown().await;
 }
 
@@ -3661,6 +3667,79 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::RequestCostSummary { period } => {
             state.dispatch_cost_summary(period);
+        }
+        AppCommand::RebindGlobalShortcut { shortcut } => {
+            let s = Arc::clone(state);
+            let daemon = Arc::clone(&state.hotkey_daemon);
+            tokio::spawn(async move {
+                let fallback_shortcut = shortcut.clone();
+                let status = tokio::task::spawn_blocking(move || match daemon.lock() {
+                    Ok(mut guard) => guard.apply_quick_ask_shortcut(&shortcut),
+                    Err(_) => shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Error,
+                        backend: "Global Hotkey".into(),
+                        shortcut,
+                        portal_trigger_description: None,
+                        diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
+                        fallback_instructions: None,
+                    },
+                })
+                .await
+                .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: "Global Hotkey".into(),
+                    shortcut: fallback_shortcut,
+                    portal_trigger_description: None,
+                    diagnostic: Some("Hotkey rebind task failed.".into()),
+                    fallback_instructions: None,
+                });
+                s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+            });
+        }
+        AppCommand::RefreshGlobalHotkeyStatus => {
+            let s = Arc::clone(state);
+            let daemon = Arc::clone(&state.hotkey_daemon);
+            tokio::spawn(async move {
+                let store = Arc::clone(&s.store);
+                let status = tokio::task::spawn_blocking(move || {
+                    let configured = store
+                        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.global_quick_ask_shortcut)
+                        .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
+                    match daemon.lock() {
+                        Ok(mut guard) => {
+                            if matches!(guard.state(), crate::hotkey::DaemonState::Idle) {
+                                guard.apply_quick_ask_shortcut(&configured)
+                            } else {
+                                guard.status_snapshot(
+                                    crate::hotkey::QUICK_ASK_SHORTCUT_ID,
+                                    &configured,
+                                )
+                            }
+                        }
+                        Err(_) => shale_core::GlobalHotkeyStatus {
+                            state: shale_core::GlobalHotkeyState::Error,
+                            backend: "Global Hotkey".into(),
+                            shortcut: configured,
+                            portal_trigger_description: None,
+                            diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
+                            fallback_instructions: None,
+                        },
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
+                    state: shale_core::GlobalHotkeyState::Error,
+                    backend: "Global Hotkey".into(),
+                    shortcut: shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+                    portal_trigger_description: None,
+                    diagnostic: Some("Hotkey status task failed.".into()),
+                    fallback_instructions: None,
+                });
+                s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+            });
         }
     }
 }
@@ -8032,6 +8111,9 @@ mod tests {
         let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
         let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
+            crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
+        ));
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -8056,6 +8138,7 @@ mod tests {
             saved_always_allow: Mutex::new(Vec::new()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
+            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::new(AtomicU64::new(0)),
         });
         (state, event_rx)
