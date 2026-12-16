@@ -11,10 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::MessageId;
 use crate::tokens::{
-    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MESSAGE_OVERHEAD_TOKENS, estimate_message_tokens,
-    estimate_tokens,
+    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_message_tokens, estimate_tokens,
 };
-use crate::tree::{Attachment, AttachmentKind, Message, Role};
+use crate::tree::{Attachment, Message, Role};
 
 /// Default percentage threshold at which context utilization transitions to [`BudgetStatus::Warning`].
 pub const DEFAULT_WARNING_THRESHOLD_PCT: f64 = 75.0;
@@ -673,17 +672,6 @@ pub fn evaluate_session_and_monthly_spend(
         monthly,
         effective_status,
         should_block: effective_status == SpendStatus::HardLimitReached,
-    }
-}
-
-fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
-    match attachment.kind {
-        AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
-        AttachmentKind::File | AttachmentKind::TextSnippet => {
-            let name_tokens = estimate_tokens(&attachment.name);
-            let content_tokens = usize::try_from(attachment.size_bytes / 4).unwrap_or(usize::MAX);
-            name_tokens.saturating_add(content_tokens)
-        }
     }
 }
 
