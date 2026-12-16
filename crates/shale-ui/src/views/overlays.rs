@@ -521,12 +521,12 @@ impl ShaleRootView {
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
-        if let Some(tree) = &self.state.active_tree
-            && tree.conversation().id == conv_id
-            && let Some(row_ix) = tree
-                .current_active_path()
-                .iter()
-                .position(|m| m.id == msg_id)
+        if self
+            .state
+            .active_tree
+            .as_ref()
+            .is_some_and(|tree| tree.conversation().id == conv_id)
+            && let Some(row_ix) = self.state.active_row_index(msg_id)
         {
             self.state.pending_scroll_message_id = None;
             self.scroller.update(cx, |s, cx| {

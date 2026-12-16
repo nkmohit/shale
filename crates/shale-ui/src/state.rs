@@ -3,6 +3,7 @@
 //! `shale-ui` never performs disk or network I/O; all state mutations either stay
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -652,6 +653,113 @@ impl InChatFindMatch {
     }
 }
 
+/// Precomputed per-row metadata for a single node on the active conversation path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivePathNode {
+    /// Stable message identifier for this row.
+    pub message_id: MessageId,
+    /// Zero-based index of this message among its siblings under the same parent.
+    pub sibling_index: usize,
+    /// Total number of siblings under the same parent (`>= 1` when present in the tree).
+    pub sibling_count: usize,
+    /// Preceding sibling ID when `sibling_index > 0`.
+    pub prev_sibling_id: Option<MessageId>,
+    /// Following sibling ID when `sibling_index + 1 < sibling_count`.
+    pub next_sibling_id: Option<MessageId>,
+}
+
+/// Cached root-to-active-leaf path and derived per-thread render metadata.
+///
+/// Recomputed once per tree update, branch switch, or tool-call approval change
+/// so frame rendering performs `O(1)` lookups with zero per-row path walks or
+/// sibling `Vec` allocations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ActivePathCache {
+    valid: bool,
+    conversation_id: Option<ConversationId>,
+    active_leaf: Option<MessageId>,
+    tree_len: usize,
+    nodes: Vec<ActivePathNode>,
+    row_index_by_id: HashMap<MessageId, usize>,
+    first_branched_row: Option<usize>,
+    first_pending_tool_call: Option<(MessageId, ToolCallId)>,
+    rebuild_count: u64,
+}
+
+impl ActivePathCache {
+    fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        match tree {
+            None => {
+                self.conversation_id.is_none() && self.active_leaf.is_none() && self.tree_len == 0
+            }
+            Some(t) => {
+                self.conversation_id == Some(t.conversation().id)
+                    && self.active_leaf == t.conversation().active_leaf
+                    && self.tree_len == t.len()
+            }
+        }
+    }
+
+    fn rebuild_from(&mut self, tree: Option<&ConversationTree>) {
+        self.nodes.clear();
+        self.row_index_by_id.clear();
+        self.first_branched_row = None;
+        self.first_pending_tool_call = None;
+
+        match tree {
+            None => {
+                self.conversation_id = None;
+                self.active_leaf = None;
+                self.tree_len = 0;
+            }
+            Some(t) => {
+                self.conversation_id = Some(t.conversation().id);
+                self.active_leaf = t.conversation().active_leaf;
+                self.tree_len = t.len();
+
+                let path = t.current_active_path();
+                self.nodes.reserve(path.len());
+                self.row_index_by_id.reserve(path.len());
+
+                for (ix, msg) in path.into_iter().enumerate() {
+                    let (sibling_index, sibling_count, siblings) = t.sibling_slice(msg.id);
+                    let prev_sibling_id = sibling_index
+                        .checked_sub(1)
+                        .and_then(|prev_ix| siblings.get(prev_ix).copied());
+                    let next_sibling_id = siblings.get(sibling_index + 1).copied();
+
+                    if self.first_branched_row.is_none() && sibling_count > 1 {
+                        self.first_branched_row = Some(ix);
+                    }
+                    if self.first_pending_tool_call.is_none()
+                        && let Some(tc) = msg
+                            .tool_calls
+                            .iter()
+                            .find(|tc| tc.approval == shale_core::ToolApprovalState::Pending)
+                    {
+                        self.first_pending_tool_call = Some((msg.id, tc.id));
+                    }
+
+                    self.nodes.push(ActivePathNode {
+                        message_id: msg.id,
+                        sibling_index,
+                        sibling_count,
+                        prev_sibling_id,
+                        next_sibling_id,
+                    });
+                    self.row_index_by_id.insert(msg.id, ix);
+                }
+            }
+        }
+
+        self.valid = true;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+    }
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -762,6 +870,7 @@ pub struct ShaleUiState {
     pub secret_store_volatile: bool,
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
+    active_path_cache: RefCell<ActivePathCache>,
 }
 
 impl Default for ShaleUiState {
@@ -872,6 +981,7 @@ impl Default for ShaleUiState {
             secret_store_volatile: false,
             pending_send: None,
             next_toast_id: 1,
+            active_path_cache: RefCell::new(ActivePathCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -879,19 +989,94 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
+    /// Marks the cached active path and sibling metadata dirty so the next read recomputes it.
+    pub fn invalidate_active_path_cache(&mut self) {
+        self.active_path_cache.get_mut().valid = false;
+    }
+
+    /// Recomputes the cached active path, per-node sibling metadata, first branched row,
+    /// and first pending tool call from the current [`Self::active_tree`].
+    pub fn rebuild_active_path_cache(&mut self) {
+        self.active_path_cache
+            .get_mut()
+            .rebuild_from(self.active_tree.as_ref());
+    }
+
+    fn ensure_active_path_cache(&self) {
+        let is_fresh = self
+            .active_path_cache
+            .borrow()
+            .is_fresh_for(self.active_tree.as_ref());
+        if !is_fresh {
+            self.active_path_cache
+                .borrow_mut()
+                .rebuild_from(self.active_tree.as_ref());
+        }
+    }
+
+    /// Returns the cached [`ActivePathNode`] at `row_ix` along the active branch in `O(1)` time.
+    #[must_use]
+    pub fn active_path_node(&self, row_ix: usize) -> Option<ActivePathNode> {
+        self.ensure_active_path_cache();
+        self.active_path_cache.borrow().nodes.get(row_ix).copied()
+    }
+
+    /// Returns the `O(1)` cached row index of `message_id` on the active branch, if present.
+    #[must_use]
+    pub fn active_row_index(&self, message_id: MessageId) -> Option<usize> {
+        self.ensure_active_path_cache();
+        self.active_path_cache
+            .borrow()
+            .row_index_by_id
+            .get(&message_id)
+            .copied()
+    }
+
+    /// Returns the cached row index of the first message on the active path with multiple siblings.
+    #[must_use]
+    pub fn first_branched_row(&self) -> Option<usize> {
+        self.ensure_active_path_cache();
+        self.active_path_cache.borrow().first_branched_row
+    }
+
+    /// Returns the cached first pending [`ToolCallId`] along the active path, if any.
+    #[must_use]
+    pub fn first_pending_tool_call_id(&self) -> Option<ToolCallId> {
+        self.ensure_active_path_cache();
+        self.active_path_cache
+            .borrow()
+            .first_pending_tool_call
+            .map(|(_, tc_id)| tc_id)
+    }
+
+    /// Returns how many times the active-path cache has been rebuilt.
+    #[must_use]
+    pub fn active_path_cache_rebuilds(&self) -> u64 {
+        self.active_path_cache.borrow().rebuild_count
+    }
+
     /// Returns the ordered messages along the active branch of the selected conversation.
     #[must_use]
     pub fn active_messages(&self) -> Vec<&Message> {
-        self.active_tree
-            .as_ref()
-            .map(ConversationTree::current_active_path)
-            .unwrap_or_default()
+        let Some(tree) = self.active_tree.as_ref() else {
+            return Vec::new();
+        };
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let mut out = Vec::with_capacity(cache.nodes.len());
+        for node in &cache.nodes {
+            if let Some(msg) = tree.get(node.message_id) {
+                out.push(msg);
+            }
+        }
+        out
     }
 
-    /// Returns the number of rows currently rendered in the active chat thread.
+    /// Returns the number of rows currently rendered in the active chat thread in `O(1)` time.
     #[must_use]
     pub fn active_message_count(&self) -> usize {
-        self.active_messages().len()
+        self.ensure_active_path_cache();
+        self.active_path_cache.borrow().nodes.len()
     }
 
     /// Returns the active conversation title, or `"New chat"` when empty.
@@ -905,22 +1090,40 @@ impl ShaleUiState {
     /// Returns `true` if any message on the active path is currently pending or streaming.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        self.active_messages().iter().any(|msg| {
-            matches!(
-                msg.status,
-                MessageStatus::Pending | MessageStatus::Streaming
-            )
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        cache.nodes.iter().rev().any(|node| {
+            tree.get(node.message_id).is_some_and(|msg| {
+                matches!(
+                    msg.status,
+                    MessageStatus::Pending | MessageStatus::Streaming
+                )
+            })
         })
     }
 
     /// Returns the currently streaming message ID, if any.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
-        self.active_messages()
-            .into_iter()
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        cache
+            .nodes
+            .iter()
             .rev()
-            .find(|m| matches!(m.status, MessageStatus::Pending | MessageStatus::Streaming))
-            .map(|m| m.id)
+            .find(|node| {
+                tree.get(node.message_id).is_some_and(|msg| {
+                    matches!(
+                        msg.status,
+                        MessageStatus::Pending | MessageStatus::Streaming
+                    )
+                })
+            })
+            .map(|node| node.message_id)
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -928,14 +1131,12 @@ impl ShaleUiState {
     /// the chat thread.
     #[must_use]
     pub fn first_pending_tool_call(&self) -> Option<(ConversationId, MessageId, ToolCallId)> {
-        let tree = self.active_tree.as_ref()?;
-        let conv_id = tree.conversation().id;
-        tree.current_active_path().into_iter().find_map(|msg| {
-            msg.tool_calls
-                .iter()
-                .find(|tc| tc.approval == shale_core::ToolApprovalState::Pending)
-                .map(|tc| (conv_id, msg.id, tc.id))
-        })
+        let conv_id = self.active_tree.as_ref()?.conversation().id;
+        self.ensure_active_path_cache();
+        self.active_path_cache
+            .borrow()
+            .first_pending_tool_call
+            .map(|(msg_id, tc_id)| (conv_id, msg_id, tc_id))
     }
 
     /// Returns `true` when an interactive pending tool-approval card is active in Chat
@@ -1101,14 +1302,12 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
-                let path = tree.current_active_path();
-                let count = path.len();
-                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
-                    path.iter()
-                        .position(|m| m.id == target_id)
-                        .map(|ix| (target_id, ix))
-                });
                 self.active_tree = Some(*tree);
+                self.rebuild_active_path_cache();
+                let count = self.active_message_count();
+                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
+                    self.active_row_index(target_id).map(|ix| (target_id, ix))
+                });
                 self.editing_message_id = None;
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
@@ -1127,14 +1326,16 @@ impl ShaleUiState {
                 effect.reset_scroller = Some(count);
             }
             CoreEvent::ConversationUpdated { conversation } => {
+                let mut leaf_changed = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation.id
                 {
-                    let leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
+                    leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
                     *tree.conversation_mut() = conversation.clone();
-                    if leaf_changed {
-                        effect.reset_scroller = Some(tree.current_active_path().len());
-                    }
+                }
+                if leaf_changed {
+                    self.rebuild_active_path_cache();
+                    effect.reset_scroller = Some(self.active_message_count());
                 }
                 if let Some(summary) = self
                     .conversations
@@ -1156,6 +1357,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    self.invalidate_active_path_cache();
                     effect.reset_scroller = Some(0);
                 }
             }
@@ -1163,11 +1365,16 @@ impl ShaleUiState {
                 conversation_id,
                 message,
             } => {
+                let mut added_to_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     let _ = tree.insert_message(*message);
-                    effect.reset_scroller = Some(tree.current_active_path().len());
+                    added_to_active = true;
+                }
+                if added_to_active {
+                    self.rebuild_active_path_cache();
+                    effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
                 }
                 if let Some(summary) = self
@@ -1189,6 +1396,7 @@ impl ShaleUiState {
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
 
+                let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
@@ -1201,13 +1409,10 @@ impl ShaleUiState {
                         }
                         msg.status = MessageStatus::Streaming;
                     }
-                    if let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
-                    {
-                        effect.remeasure_row = Some(ix);
-                    }
+                    matched_active = true;
+                }
+                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    effect.remeasure_row = Some(ix);
                 }
             }
             CoreEvent::StreamFinished {
@@ -1223,6 +1428,7 @@ impl ShaleUiState {
                 {
                     self.push_token_rate_sample(lat.tokens_per_sec as f32);
                 }
+                let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
@@ -1231,13 +1437,10 @@ impl ShaleUiState {
                         msg.latency = latency;
                         msg.status = status;
                     }
-                    if let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
-                    {
-                        effect.remeasure_row = Some(ix);
-                    }
+                    matched_active = true;
+                }
+                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    effect.remeasure_row = Some(ix);
                 }
             }
             CoreEvent::StreamError {
@@ -1245,19 +1448,17 @@ impl ShaleUiState {
                 message_id,
                 error,
             } => {
+                let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
                         msg.status = MessageStatus::Error(error.clone());
                     }
-                    if let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
-                    {
-                        effect.remeasure_row = Some(ix);
-                    }
+                    matched_active = true;
+                }
+                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    effect.remeasure_row = Some(ix);
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
@@ -1387,17 +1588,18 @@ impl ShaleUiState {
                     effect.auto_approve_tool_call =
                         Some((conversation_id, message_id, tool_call.id));
                 }
+                let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
                         upsert_tool_call(&mut msg.tool_calls, tool_call);
                     }
-                    if let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
-                    {
+                    matched_active = true;
+                }
+                if matched_active {
+                    self.invalidate_active_path_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -1407,17 +1609,18 @@ impl ShaleUiState {
                 message_id,
                 tool_call,
             } => {
+                let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
                     if let Some(msg) = tree.get_mut(message_id) {
                         upsert_tool_call(&mut msg.tool_calls, tool_call);
                     }
-                    if let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
-                    {
+                    matched_active = true;
+                }
+                if matched_active {
+                    self.invalidate_active_path_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -1564,12 +1767,11 @@ impl ShaleUiState {
                     })
                     .collect();
                 self.message_citations.insert(message_id, mapped);
-                if let Some(tree) = &self.active_tree
-                    && tree.conversation().id == conversation_id
-                    && let Some(ix) = tree
-                        .current_active_path()
-                        .iter()
-                        .position(|m| m.id == message_id)
+                if self
+                    .active_tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.conversation().id == conversation_id)
+                    && let Some(ix) = self.active_row_index(message_id)
                 {
                     effect.remeasure_row = Some(ix);
                 }
@@ -5660,5 +5862,176 @@ mod tests {
         assert!(!state.has_active_pending_approval());
         state.standalone_quick_ask = false;
         assert!(state.has_active_pending_approval());
+    }
+
+    #[test]
+    fn active_path_cache_precomputes_siblings_and_invalidates_on_updates() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Branching cache test");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+
+        let u1_id = tree
+            .insert_message(Message::user(conv_id, None, "Prompt 1"))
+            .expect("insert u1");
+        let a1_id = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Answer v1",
+                MessageStatus::Complete,
+            ))
+            .expect("insert a1");
+        let a2_id = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Answer v2",
+                MessageStatus::Complete,
+            ))
+            .expect("insert a2");
+        let a3_id = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(u1_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Answer v3",
+                MessageStatus::Complete,
+            ))
+            .expect("insert a3");
+        tree.switch_to_branch(a2_id).expect("select middle sibling");
+
+        let effect = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(effect.reset_scroller, Some(2));
+        let rebuilds_after_load = state.active_path_cache_rebuilds();
+        assert_eq!(rebuilds_after_load, 1);
+
+        // Repeated reads must hit the cache with zero additional rebuilds.
+        assert_eq!(state.active_message_count(), 2);
+        assert_eq!(state.first_branched_row(), Some(1));
+        assert_eq!(state.active_row_index(u1_id), Some(0));
+        assert_eq!(state.active_row_index(a2_id), Some(1));
+        assert_eq!(state.active_row_index(a1_id), None);
+        assert_eq!(
+            state.active_path_node(0),
+            Some(ActivePathNode {
+                message_id: u1_id,
+                sibling_index: 0,
+                sibling_count: 1,
+                prev_sibling_id: None,
+                next_sibling_id: None,
+            })
+        );
+        assert_eq!(
+            state.active_path_node(1),
+            Some(ActivePathNode {
+                message_id: a2_id,
+                sibling_index: 1,
+                sibling_count: 3,
+                prev_sibling_id: Some(a1_id),
+                next_sibling_id: Some(a3_id),
+            })
+        );
+        assert_eq!(state.first_pending_tool_call(), None);
+        assert!(!state.is_streaming());
+        assert_eq!(state.streaming_message_id(), None);
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds_after_load);
+
+        // StreamDelta / StreamFinished update message content in place without rebuilding the path cache.
+        let delta_eff = state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: a2_id,
+            text_delta: " + more".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(delta_eff.remeasure_row, Some(1));
+        assert!(state.is_streaming());
+        assert_eq!(state.streaming_message_id(), Some(a2_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds_after_load);
+
+        let fin_eff = state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: a2_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(fin_eff.remeasure_row, Some(1));
+        assert!(!state.is_streaming());
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds_after_load);
+
+        // ToolApprovalRequested invalidates the cache so first_pending_tool_call updates accurately.
+        let tc = ToolCallRecord::pending("fs", "read_file", json!({"path": "README.md"}));
+        let tc_id = tc.id;
+        let approval_eff = state.apply_core_event(CoreEvent::ToolApprovalRequested {
+            conversation_id: conv_id,
+            message_id: a2_id,
+            tool_call: tc.clone(),
+        });
+        assert_eq!(approval_eff.remeasure_row, Some(1));
+        assert_eq!(
+            state.first_pending_tool_call(),
+            Some((conv_id, a2_id, tc_id))
+        );
+        assert_eq!(state.first_pending_tool_call_id(), Some(tc_id));
+
+        let mut approved_tc = tc;
+        approved_tc.approval = shale_core::ToolApprovalState::Approved;
+        state.apply_core_event(CoreEvent::ToolCallUpdated {
+            conversation_id: conv_id,
+            message_id: a2_id,
+            tool_call: approved_tc,
+        });
+        assert_eq!(state.first_pending_tool_call(), None);
+
+        // MessageAdded rebuilds the cache with the new active leaf.
+        let u2 = Message::user(conv_id, Some(a2_id), "Follow-up");
+        let u2_id = u2.id;
+        let add_eff = state.apply_core_event(CoreEvent::MessageAdded {
+            conversation_id: conv_id,
+            message: Box::new(u2),
+        });
+        assert_eq!(add_eff.reset_scroller, Some(3));
+        assert_eq!(state.active_message_count(), 3);
+        assert_eq!(state.active_row_index(u2_id), Some(2));
+
+        // Direct tree branch switch is detected automatically on next read.
+        let rebuilds_before_switch = state.active_path_cache_rebuilds();
+        state
+            .active_tree
+            .as_mut()
+            .expect("active_tree")
+            .switch_to_branch(a1_id)
+            .expect("switch to a1");
+        assert_eq!(state.active_message_count(), 2);
+        assert_eq!(
+            state.active_path_node(1),
+            Some(ActivePathNode {
+                message_id: a1_id,
+                sibling_index: 0,
+                sibling_count: 3,
+                prev_sibling_id: None,
+                next_sibling_id: Some(a2_id),
+            })
+        );
+        assert_eq!(
+            state.active_path_cache_rebuilds(),
+            rebuilds_before_switch + 1
+        );
+
+        // ConversationDeleted clears the tree and invalidates the cache.
+        let del_eff = state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_id,
+        });
+        assert_eq!(del_eff.reset_scroller, Some(0));
+        assert_eq!(state.active_message_count(), 0);
+        assert_eq!(state.first_branched_row(), None);
     }
 }

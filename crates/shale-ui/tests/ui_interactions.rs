@@ -7521,3 +7521,147 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn active_path_cache_branch_navigation_and_invalidation(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let (handle, view, cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let initial_rebuilds = view.read(cx).state().active_path_cache_rebuilds();
+        assert!(initial_rebuilds >= 1);
+
+        // Rendering additional frames without tree mutations must not rebuild the cache.
+        for _ in 0..5 {
+            window.render_frame(cx);
+        }
+        assert_eq!(
+            view.read(cx).state().active_path_cache_rebuilds(),
+            initial_rebuilds,
+            "steady-state frames must reuse the cached active path"
+        );
+
+        // Demo showcase has a branched message with 3 siblings starting at 2/3 (index 1 of 3).
+        let branched_row = view
+            .read(cx)
+            .state()
+            .first_branched_row()
+            .expect("demo showcase has a branched row");
+        let node_before = view
+            .read(cx)
+            .state()
+            .active_path_node(branched_row)
+            .expect("branched node");
+        assert_eq!(node_before.sibling_count, 3);
+        assert_eq!(node_before.sibling_index, 1);
+        assert!(node_before.prev_sibling_id.is_some());
+        assert!(node_before.next_sibling_id.is_some());
+        assert_eq!(window.find("branch-counter").label(), Some("2/3"));
+
+        // Switch to previous branch via UI click: cache must rebuild once and update sibling metadata.
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        let rebuilds_after_prev = view.read(cx).state().active_path_cache_rebuilds();
+        assert_eq!(rebuilds_after_prev, initial_rebuilds + 1);
+        let node_prev = view
+            .read(cx)
+            .state()
+            .active_path_node(branched_row)
+            .expect("prev sibling node");
+        assert_eq!(node_prev.sibling_index, 0);
+        assert_eq!(node_prev.sibling_count, 3);
+        assert_eq!(node_prev.prev_sibling_id, None);
+        assert_eq!(node_prev.next_sibling_id, Some(node_before.message_id));
+        assert_eq!(window.find("branch-counter").label(), Some("1/3"));
+
+        // Switch back to next branch via UI click: cache must rebuild once and restore 2/3.
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+        let rebuilds_after_next = view.read(cx).state().active_path_cache_rebuilds();
+        assert_eq!(rebuilds_after_next, rebuilds_after_prev + 1);
+        let node_next = view
+            .read(cx)
+            .state()
+            .active_path_node(branched_row)
+            .expect("next sibling node");
+        assert_eq!(node_next.message_id, node_before.message_id);
+        assert_eq!(node_next.sibling_index, 1);
+        assert_eq!(node_next.sibling_count, 3);
+        assert_eq!(node_next.prev_sibling_id, Some(node_prev.message_id));
+        assert_eq!(node_next.next_sibling_id, node_before.next_sibling_id);
+        assert_eq!(window.find("branch-counter").label(), Some("2/3"));
+
+        // Approving the primary pending tool call must invalidate the cached first pending call.
+        assert!(view.read(cx).state().first_pending_tool_call().is_some());
+        window.click("mcp-approve-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().first_pending_tool_call(), None);
+        assert!(
+            cmds.lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
+        );
+
+        // Subsequent steady-state frames must again perform zero cache rebuilds.
+        let rebuilds_after_approve = view.read(cx).state().active_path_cache_rebuilds();
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        assert_eq!(
+            view.read(cx).state().active_path_cache_rebuilds(),
+            rebuilds_after_approve
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ten_thousand_message_multi_frame_render_budget_and_zero_cache_rebuilds(cx: &mut TestAppContext) {
+    let state_10k = benchmark_10k_state();
+    assert_eq!(state_10k.active_message_count(), 10_000);
+
+    let (handle, view, _) = mount_window(cx, state_10k);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let scroller = view.read(cx).scroller().clone();
+        assert_eq!(scroller.read(cx).item_count(), 10_000);
+
+        let rebuilds_after_warmup = view.read(cx).state().active_path_cache_rebuilds();
+        let frame_targets = [
+            0usize, 500, 1_500, 3_000, 4_500, 6_000, 7_500, 9_000, 9_990, 5_000, 2_000, 100,
+        ];
+        let mut frame_ms = Vec::with_capacity(frame_targets.len());
+
+        for &target in &frame_targets {
+            scroller.update(cx, |s, cx| {
+                assert!(s.scroll_to_item(target, cx));
+            });
+            let start = Instant::now();
+            window.render_frame(cx);
+            frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        assert_eq!(
+            view.read(cx).state().active_path_cache_rebuilds(),
+            rebuilds_after_warmup,
+            "rendering {} frames on a 10k thread must not rebuild the active-path cache",
+            frame_targets.len()
+        );
+
+        frame_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50_ms = frame_ms[frame_ms.len() / 2];
+        #[cfg(debug_assertions)]
+        let max_p50_ms = 2_500.0;
+        #[cfg(not(debug_assertions))]
+        let max_p50_ms = 50.0;
+        assert!(
+            p50_ms < max_p50_ms,
+            "10k thread multi-frame render p50 exceeded budget: {p50_ms:.2} ms (budget {max_p50_ms:.1} ms, samples: {frame_ms:?})"
+        );
+    })
+    .unwrap();
+}

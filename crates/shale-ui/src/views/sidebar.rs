@@ -479,6 +479,7 @@ impl ShaleRootView {
                                 .is_some_and(|t| t.conversation().id == conv_id)
                             {
                                 this.state.active_tree = None;
+                                this.state.invalidate_active_path_cache();
                                 this.scroller.update(cx, |s, cx| s.reset(0, cx));
                             }
                             this.state.active_thread_menu_id = None;
