@@ -24,6 +24,22 @@ flowchart LR
 
 ---
 
+## Using Local Knowledge Base in the UI
+
+Shale wires the Local Folder Knowledge Base end-to-end across Settings, the right Inspector, the Chat Composer, and inline message citations:
+
+1. **Add & Manage Folders (`Settings → Data`)**:
+   - Open Settings (`⌘,` / `Ctrl+,`) and select **Data**.
+   - In the **Local Knowledge Base (RAG)** card, paste a local directory path and click **Add folder** (or press `Enter`) to register and incrementally index it (`AppCommand::AddKnowledgeFolder`).
+   - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls.
+2. **Per-Session Controls (Inspector & Composer)**:
+   - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts along with per-folder **Reindex**, **Remove**, and enable/disable toggles.
+   - **Chat Composer**: Clickable folder pills toggle individual folders on or off, and the **Knowledge RAG** toggle button switches RAG retrieval for outgoing messages.
+3. **Inline `[1]` Citations in Chat**:
+   - When RAG is enabled and at least one folder is enabled, sending a prompt automatically queries SQLite via `Store::query_knowledge`, injects `format_cited_context`, and attaches expandable `[1]` Sources drawers to the assistant message (`CoreEvent::KnowledgeCitationsLoaded`).
+
+---
+
 ## Managing Knowledge Folders (`shale_store::Store`)
 
 All folder management, incremental indexing, and hybrid queries run synchronously on `shale_store::Store` (invoked off the UI thread on blocking workers):
@@ -42,14 +58,16 @@ All folder management, incremental indexing, and hybrid queries run synchronousl
 
 ## File Discovery, Supported Formats & Incremental Indexing
 
-### Skipped Directories & Symlink Safety
+### Skipped Directories, Ignore Rules & Symlink Safety
 
 During `index_knowledge_folder`, Shale walks the canonical folder root in deterministic sorted order with strict safety boundaries:
 
 - **No symlink traversal**: Both directory and file symlinks (`file_type.is_symlink()`) are unconditionally skipped, preventing symlink cycles and preventing reads outside the registered root directory.
-- **Hidden files and directories**: Any file or directory whose name starts with `.` (such as `.env`, `.ssh`, `.git`, `.vscode`) is skipped automatically.
+- **`.gitignore` & `.shaleignore` support**: Respects ignore patterns from `.gitignore` and `.shaleignore` files encountered while walking the directory tree.
+- **Hidden files, directories & sensitive-file denylist**: Dotfiles/dotdirs (such as `.env`, `.ssh`, `.git`, `.vscode`) and sensitive secret/key/vault filenames (such as `*.secret.*`, `*.secrets.*`, `.env*`, private keys) are skipped automatically.
 - **Always-skipped build/dependency directories** (`SKIPPED_DIRS`):
   `.git`, `.hg`, `.svn`, `.venv`, `target`, `node_modules`, `dist`, `build`, `vendor`, `__pycache__`.
+- **Pre-indexing secret redaction (`redact_secrets`)**: Before chunking, embedding, or persisting to SQLite, Shale scrubs PEM private key blocks and high-confidence inline API keys, GitHub tokens, and bearer credentials.
 
 ### Supported Extensions & File Size Cap
 
