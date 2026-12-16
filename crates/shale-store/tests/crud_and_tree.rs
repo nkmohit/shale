@@ -356,6 +356,68 @@ fn conversation_listing_pinning_folders_and_message_updates() {
 }
 
 #[test]
+fn recover_interrupted_messages_up_to_respects_seq_cutoff() {
+    let store = mem_store();
+    assert_eq!(store.max_message_seq().unwrap(), 0);
+    assert_eq!(store.recover_interrupted_messages_up_to(0).unwrap(), 0);
+
+    let conv_a = Conversation::new("Orphaned Thread");
+    let conv_b = Conversation::new("Live Thread");
+    store.create_conversation(&conv_a).unwrap();
+    store.create_conversation(&conv_b).unwrap();
+
+    let orphaned_streaming = Message::assistant(
+        conv_a.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial before crash",
+        MessageStatus::Streaming,
+    );
+    let orphaned_pending = Message::assistant(
+        conv_a.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "",
+        MessageStatus::Pending,
+    );
+    store.insert_message(&orphaned_streaming).unwrap();
+    store.insert_message(&orphaned_pending).unwrap();
+
+    // Capture startup cutoff before any post-startup live turn is inserted.
+    let cutoff = store.max_message_seq().unwrap();
+    assert!(cutoff >= 2);
+
+    // Simulate an early live turn inserted after startup.
+    let live_streaming = Message::assistant(
+        conv_b.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "live chunk",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&live_streaming).unwrap();
+    assert!(store.max_message_seq().unwrap() > cutoff);
+
+    // Recovery bounded to `cutoff` repairs both pre-startup rows without touching the live turn.
+    assert_eq!(store.recover_interrupted_messages_up_to(cutoff).unwrap(), 2);
+    assert_eq!(
+        store.get_message(orphaned_streaming.id).unwrap().status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_message(orphaned_pending.id).unwrap().status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_message(live_streaming.id).unwrap().status,
+        MessageStatus::Streaming
+    );
+}
+
+#[test]
 fn presets_providers_arena_and_settings_crud() {
     let store = mem_store();
 
