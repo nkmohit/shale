@@ -63,6 +63,9 @@ const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum number of recently finished stream snapshots retained for load-tree overlay.
 const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
+/// Maximum number of conversation trees retained in the in-memory LRU cache.
+const MAX_CACHED_TREES: usize = 8;
+
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 
@@ -679,6 +682,165 @@ impl BackgroundTaskRegistry {
     }
 }
 
+struct CachedTreeEntry {
+    tree: ConversationTree,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of open/recent [`ConversationTree`] instances owned by [`EngineState`].
+///
+/// Mutations on a conversation apply incrementally to both the cached tree and SQLite,
+/// avoiding O(N) full-tree SQLite reads and JSON deserialization on send, branch switch,
+/// edit-and-branch, regenerate, fork, export, and re-selection.
+///
+/// `global_epoch` is incremented on cross-lane global mutations (folder/preset deletion,
+/// bulk imports) so an in-flight conversation task cannot re-insert a stale snapshot.
+struct TreeCache {
+    entries: HashMap<ConversationId, CachedTreeEntry>,
+    next_seq: u64,
+    global_epoch: u64,
+    capacity: usize,
+}
+
+impl TreeCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+            next_seq: 0,
+            global_epoch: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn epoch(&self) -> u64 {
+        self.global_epoch
+    }
+
+    fn get_cloned(&mut self, id: ConversationId) -> Option<ConversationTree> {
+        let seq = self.bump_seq();
+        let entry = self.entries.get_mut(&id)?;
+        entry.last_used = seq;
+        Some(entry.tree.clone())
+    }
+
+    fn take(&mut self, id: ConversationId) -> (Option<ConversationTree>, u64) {
+        let epoch = self.global_epoch;
+        let tree = self.entries.remove(&id).map(|e| e.tree);
+        (tree, epoch)
+    }
+
+    fn insert(&mut self, tree: ConversationTree) {
+        let id = tree.conversation().id;
+        let seq = self.bump_seq();
+        self.entries.insert(
+            id,
+            CachedTreeEntry {
+                tree,
+                last_used: seq,
+            },
+        );
+        while self.entries.len() > self.capacity {
+            let Some(oldest_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&cid, _)| cid)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_id);
+        }
+    }
+
+    fn insert_if_fresh(&mut self, tree: ConversationTree, expected_epoch: u64) {
+        if self.global_epoch == expected_epoch {
+            self.insert(tree);
+        }
+    }
+
+    fn remove(&mut self, id: ConversationId) {
+        self.entries.remove(&id);
+    }
+
+    fn clear(&mut self) {
+        self.global_epoch = self.global_epoch.saturating_add(1);
+        self.entries.clear();
+    }
+
+    fn update_conversation(&mut self, conv: &Conversation) {
+        if let Some(entry) = self.entries.get_mut(&conv.id) {
+            *entry.tree.conversation_mut() = conv.clone();
+        }
+    }
+
+    fn update_message(&mut self, conversation_id: ConversationId, msg: &Message) {
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(msg.id)
+        {
+            *slot = msg.clone();
+        }
+    }
+
+    fn append_message_content(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(message_id)
+        {
+            if !content_delta.is_empty() {
+                slot.content.push_str(content_delta);
+            }
+            if let Some(delta) = reasoning_delta
+                && !delta.is_empty()
+            {
+                slot.reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(delta);
+            }
+        }
+    }
+
+    fn update_message_tool_calls(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_calls: &[ToolCallRecord],
+    ) {
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && let Some(slot) = entry.tree.get_mut(message_id)
+        {
+            slot.tool_calls = tool_calls.to_vec();
+        }
+    }
+
+    fn clear_folder(&mut self, folder_id: FolderId) {
+        self.global_epoch = self.global_epoch.saturating_add(1);
+        for entry in self.entries.values_mut() {
+            if entry.tree.conversation().folder_id == Some(folder_id) {
+                entry.tree.conversation_mut().folder_id = None;
+            }
+        }
+    }
+
+    fn clear_preset(&mut self, preset_id: PresetId) {
+        self.global_epoch = self.global_epoch.saturating_add(1);
+        for entry in self.entries.values_mut() {
+            if entry.tree.conversation().preset_id == Some(preset_id) {
+                entry.tree.conversation_mut().preset_id = None;
+            }
+        }
+    }
+}
+
 /// RAII cleanup guard ensuring a tracked background task removes its registry
 /// slot on normal completion, cancellation, or panic.
 struct BackgroundTaskGuard {
@@ -692,7 +854,6 @@ impl Drop for BackgroundTaskGuard {
         self.state.finish_background_task(self.key, self.generation);
     }
 }
-
 /// Shared internal state owned by the background Tokio engine loop.
 struct EngineState {
     store: Arc<Store>,
@@ -702,6 +863,7 @@ struct EngineState {
     config: EngineConfig,
     shutdown: CancellationToken,
     streams: Mutex<StreamRegistry>,
+    tree_cache: Mutex<TreeCache>,
     lanes: Arc<KeyedLaneMap>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
@@ -830,6 +992,7 @@ impl ShaleEngine {
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
             lanes: Arc::new(KeyedLaneMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
@@ -1517,12 +1680,19 @@ impl EngineState {
 
             let store = Arc::clone(&self.store);
             match tokio::task::spawn_blocking(move || {
-                store.append_message_content(mid, &content_delta, reasoning_delta.as_deref())
+                store.append_message_content(mid, &content_delta, reasoning_delta.as_deref())?;
+                Ok::<_, shale_store::StoreError>((content_delta, reasoning_delta))
             })
             .await
             {
-                Ok(Ok(())) => {
+                Ok(Ok((content_delta, reasoning_delta))) => {
                     self.mark_stream_persisted(cid, mid, content_len, reasoning_len);
+                    self.append_cached_message_content(
+                        cid,
+                        mid,
+                        &content_delta,
+                        reasoning_delta.as_deref(),
+                    );
                 }
                 Ok(Err(shale_store::StoreError::NotFound { .. }))
                     if self.is_conversation_deleted(cid) => {}
@@ -1616,21 +1786,128 @@ impl EngineState {
         terminal_snapshot: &Message,
         event: CoreEvent,
     ) -> bool {
-        let Ok(mut reg) = self.streams.lock() else {
-            return false;
+        let emitted = {
+            let Ok(mut reg) = self.streams.lock() else {
+                return false;
+            };
+            let is_suppressed = suppress_events.load(Ordering::SeqCst)
+                || reg.deleted_conversations.contains(&conversation_id);
+            if matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
+            {
+                reg.active.remove(&conversation_id);
+            }
+            if is_suppressed {
+                return false;
+            }
+            reg.record_terminal(conversation_id, terminal_snapshot.clone());
+            self.emit(event);
+            true
         };
-        let is_suppressed = suppress_events.load(Ordering::SeqCst)
-            || reg.deleted_conversations.contains(&conversation_id);
-        if matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
-        {
-            reg.active.remove(&conversation_id);
+        if emitted {
+            self.update_cached_message(conversation_id, terminal_snapshot);
         }
-        if is_suppressed {
-            return false;
+        emitted
+    }
+
+    fn tree_cache_epoch(&self) -> u64 {
+        self.tree_cache.lock().map_or(0, |cache| cache.epoch())
+    }
+
+    fn cached_tree_clone(&self, conversation_id: ConversationId) -> Option<ConversationTree> {
+        self.tree_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get_cloned(conversation_id))
+    }
+
+    fn take_cached_tree(&self, conversation_id: ConversationId) -> (Option<ConversationTree>, u64) {
+        self.tree_cache
+            .lock()
+            .map_or((None, 0), |mut cache| cache.take(conversation_id))
+    }
+
+    fn cache_tree(&self, tree: ConversationTree) {
+        let cid = tree.conversation().id;
+        if self.is_conversation_deleted(cid) {
+            return;
         }
-        reg.record_terminal(conversation_id, terminal_snapshot.clone());
-        self.emit(event);
-        true
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.insert(tree);
+        }
+    }
+
+    fn cache_tree_if_fresh(&self, tree: ConversationTree, expected_epoch: u64) {
+        let cid = tree.conversation().id;
+        if self.is_conversation_deleted(cid) {
+            return;
+        }
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.insert_if_fresh(tree, expected_epoch);
+        }
+    }
+
+    fn invalidate_cached_tree(&self, conversation_id: ConversationId) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.remove(conversation_id);
+        }
+    }
+
+    fn clear_tree_cache(&self) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn update_cached_conversation(&self, conversation: &Conversation) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_conversation(conversation);
+        }
+    }
+
+    fn update_cached_message(&self, conversation_id: ConversationId, message: &Message) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_message(conversation_id, message);
+        }
+    }
+
+    fn append_cached_message_content(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.append_message_content(
+                conversation_id,
+                message_id,
+                content_delta,
+                reasoning_delta,
+            );
+        }
+    }
+
+    fn update_cached_message_tool_calls(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        tool_calls: &[ToolCallRecord],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_message_tool_calls(conversation_id, message_id, tool_calls);
+        }
+    }
+
+    fn clear_cached_folder(&self, folder_id: FolderId) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.clear_folder(folder_id);
+        }
+    }
+
+    fn clear_cached_preset(&self, preset_id: PresetId) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.clear_preset(preset_id);
+        }
     }
 
     fn cached_pricing(
@@ -3401,9 +3678,21 @@ async fn handle_select_conversation(
     }
 
     let pre_load_terminal_seq = state.current_terminal_seq();
+    if let Some(tree) = state.cached_tree_clone(conversation_id) {
+        state.overlay_and_emit_selected_conversation(
+            tree,
+            conversation_id,
+            selection_seq,
+            pre_load_terminal_seq,
+        );
+        return;
+    }
+
+    let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.load_tree(conversation_id)).await {
         Ok(Ok(tree)) => {
+            state.cache_tree_if_fresh(tree.clone(), epoch);
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
@@ -3433,6 +3722,7 @@ async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation
     match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
+            state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
@@ -3471,6 +3761,7 @@ async fn handle_rename_conversation(
     {
         Ok(Ok(conversation)) => {
             state.clear_conversation_deleted(conversation_id);
+            state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
             state
                 .emit_conversation_summary_updated(conversation_id)
@@ -3491,6 +3782,7 @@ async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: C
     state
         .cancel_and_drain_conversation_stream(conversation_id, None, true, "conversation deleted")
         .await;
+    state.invalidate_cached_tree(conversation_id);
 
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
@@ -3499,6 +3791,7 @@ async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: C
     .await
     {
         Ok(Ok((_deleted, removed_usage))) => {
+            state.invalidate_cached_tree(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.remove_incremental_cost(&removed_usage).await;
         }
@@ -3540,6 +3833,7 @@ async fn handle_pin_conversation(
     {
         Ok(Ok(conversation)) => {
             state.clear_conversation_deleted(conversation_id);
+            state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
             state
                 .emit_conversation_summary_updated(conversation_id)
@@ -3566,9 +3860,13 @@ async fn handle_switch_branch(
         .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
         .await;
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
         let leaf = tree.switch_sibling(message_id, delta)?;
         store.set_active_leaf(conversation_id, Some(leaf))?;
         Ok::<_, shale_store::StoreError>(tree)
@@ -3576,6 +3874,7 @@ async fn handle_switch_branch(
     .await
     {
         Ok(Ok(tree)) => {
+            state.cache_tree_if_fresh(tree.clone(), epoch);
             let conv = tree.conversation().clone();
             state.emit(CoreEvent::ConversationUpdated { conversation: conv });
             state.emit(CoreEvent::ConversationLoaded {
@@ -3602,9 +3901,13 @@ async fn handle_select_branch_node(
         .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
         .await;
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
         let leaf = tree.switch_to_branch(message_id)?;
         store.set_active_leaf(conversation_id, Some(leaf))?;
         Ok::<_, shale_store::StoreError>(tree)
@@ -3612,6 +3915,7 @@ async fn handle_select_branch_node(
     .await
     {
         Ok(Ok(tree)) => {
+            state.cache_tree_if_fresh(tree.clone(), epoch);
             let conv = tree.conversation().clone();
             state.emit(CoreEvent::ConversationUpdated { conversation: conv });
             state.emit(CoreEvent::ConversationLoaded {
@@ -3636,10 +3940,16 @@ async fn handle_fork_conversation(
     new_title: Option<String>,
 ) {
     state.flush_dirty_active_streams().await;
+    let cached = state.cached_tree_clone(conversation_id);
+    let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
+        let (mut tree, loaded_from_store) = match cached {
+            Some(tree) => (tree, false),
+            None => (store.load_tree(conversation_id)?, true),
+        };
+        let source_for_cache = loaded_from_store.then(|| tree.clone());
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let title = new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
         let mut forked = tree.fork_from(pivot_message_id, title)?;
@@ -3654,12 +3964,16 @@ async fn handle_fork_conversation(
             }
         }
         store.save_tree(&forked)?;
-        Ok::<_, shale_store::StoreError>(forked)
+        Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await
     {
-        Ok(Ok(forked)) => {
+        Ok(Ok((source_for_cache, forked))) => {
             let forked_id = forked.conversation().id;
+            if let Some(source) = source_for_cache {
+                state.cache_tree_if_fresh(source, epoch);
+            }
+            state.cache_tree(forked.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),
             });
@@ -3879,26 +4193,41 @@ async fn reconcile_orphaned_streaming_messages(
         return;
     }
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let mut updated = Vec::new();
-        let tree = match store.load_tree(conversation_id) {
-            Ok(tree) => tree,
-            Err(shale_store::StoreError::NotFound { .. }) => return Ok(updated),
-            Err(err) => return Err(err),
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => match store.load_tree(conversation_id) {
+                Ok(tree) => tree,
+                Err(shale_store::StoreError::NotFound { .. }) => return Ok((None, updated)),
+                Err(err) => return Err(err),
+            },
         };
-        for msg in tree.all_messages() {
-            let matches_target = message_id.is_none_or(|target| target == msg.id);
-            if matches_target && msg.status.is_in_progress() {
-                store.update_message_status(msg.id, &MessageStatus::Cancelled)?;
+        let matching_ids: Vec<MessageId> = tree
+            .all_messages()
+            .filter(|msg| {
+                let matches_target = message_id.is_none_or(|target| target == msg.id);
+                matches_target && msg.status.is_in_progress()
+            })
+            .map(|msg| msg.id)
+            .collect();
+        for mid in matching_ids {
+            store.update_message_status(mid, &MessageStatus::Cancelled)?;
+            if let Some(msg) = tree.get_mut(mid) {
+                msg.status = MessageStatus::Cancelled;
                 updated.push((msg.id, msg.usage, msg.latency));
             }
         }
-        Ok::<_, shale_store::StoreError>(updated)
+        Ok::<_, shale_store::StoreError>((Some(tree), updated))
     })
     .await
     {
-        Ok(Ok(reconciled)) => {
+        Ok(Ok((maybe_tree, reconciled))) => {
+            if let Some(tree) = maybe_tree {
+                state.cache_tree_if_fresh(tree, epoch);
+            }
             for (mid, usage, latency) in reconciled {
                 state.emit(CoreEvent::StreamFinished {
                     conversation_id,
@@ -3940,22 +4269,26 @@ async fn handle_send_message(
         )
         .await;
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
-        let (mut tree, created_conversation) = match store.load_tree(conversation_id) {
-            Ok(tree) => (tree, false),
-            Err(shale_store::StoreError::NotFound { .. }) => {
-                let title =
-                    derive_conversation_title(&content_clone).unwrap_or_else(|| "New Chat".into());
-                let mut conv = Conversation::new(title);
-                conv.id = conversation_id;
-                store.create_conversation(&conv)?;
-                (ConversationTree::new(conv), true)
-            }
-            Err(err) => return Err(err),
+        let (mut tree, created_conversation) = match cached {
+            Some(tree) => (tree, false),
+            None => match store.load_tree(conversation_id) {
+                Ok(tree) => (tree, false),
+                Err(shale_store::StoreError::NotFound { .. }) => {
+                    let title = derive_conversation_title(&content_clone)
+                        .unwrap_or_else(|| "New Chat".into());
+                    let mut conv = Conversation::new(title);
+                    conv.id = conversation_id;
+                    store.create_conversation(&conv)?;
+                    (ConversationTree::new(conv), true)
+                }
+                Err(err) => return Err(err),
+            },
         };
         if !created_conversation {
             reconcile_tree_in_progress_messages(&store, &mut tree)?;
@@ -3998,7 +4331,7 @@ async fn handle_send_message(
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
 
         Ok::<_, shale_store::StoreError>((
-            tree.conversation().clone(),
+            tree,
             user_msg,
             assistant_msg,
             history,
@@ -4007,7 +4340,7 @@ async fn handle_send_message(
     })
     .await;
 
-    let (conv, user_msg, assistant_msg, history, conversations_changed) = match prep {
+    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -4024,6 +4357,8 @@ async fn handle_send_message(
     };
 
     state.clear_conversation_deleted(conversation_id);
+    let conv = tree.conversation().clone();
+    state.cache_tree_if_fresh(tree, epoch);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -4075,11 +4410,15 @@ async fn handle_edit_and_branch(
         )
         .await;
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
         reconcile_tree_in_progress_messages(&store, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
@@ -4121,6 +4460,7 @@ async fn handle_edit_and_branch(
         }
     };
 
+    state.cache_tree_if_fresh(tree.clone(), epoch);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -4161,11 +4501,15 @@ async fn handle_regenerate(
         )
         .await;
 
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
-        let mut tree = store.load_tree(conversation_id)?;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
         reconcile_tree_in_progress_messages(&store, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
@@ -4211,6 +4555,7 @@ async fn handle_regenerate(
         }
     };
 
+    state.cache_tree_if_fresh(tree.clone(), epoch);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -4565,16 +4910,26 @@ fn spawn_assistant_stream(
                                             mid,
                                             &content_delta,
                                             reasoning_delta.as_deref(),
-                                        )
+                                        )?;
+                                        Ok::<_, shale_store::StoreError>((
+                                            content_delta,
+                                            reasoning_delta,
+                                        ))
                                     })
                                     .await
                                     {
-                                        Ok(Ok(())) => {
+                                        Ok(Ok((content_delta, reasoning_delta))) => {
                                             state.mark_stream_persisted(
                                                 conversation_id,
                                                 message_id,
                                                 content_len,
                                                 reasoning_len,
+                                            );
+                                            state.append_cached_message_content(
+                                                conversation_id,
+                                                message_id,
+                                                &content_delta,
+                                                reasoning_delta.as_deref(),
                                             );
                                         }
                                         Ok(Err(shale_store::StoreError::NotFound { .. }))
@@ -5256,6 +5611,7 @@ async fn persist_tool_calls(
         .await
     {
         Ok(Ok(())) => {
+            state.update_cached_message_tool_calls(conversation_id, message_id, tool_calls);
             if tool_persist_pause_armed(conversation_id) {
                 // Tests Stop during this await, after the row is visible and
                 // before the caller enters `select!`.
@@ -6216,6 +6572,7 @@ async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
+            state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
@@ -6320,6 +6677,7 @@ async fn handle_export_conversation(
     if cancel.is_cancelled() {
         return;
     }
+    let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
@@ -6332,7 +6690,10 @@ async fn handle_export_conversation(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut tree = store.load_tree(conversation_id)?;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -6518,6 +6879,7 @@ async fn handle_import_chatgpt(
             }
         }
         Ok(Ok(report)) => {
+            state.clear_tree_cache();
             if !state.shutdown.is_cancelled() && !cancel.is_cancelled() {
                 state.emit_conversations_loaded().await;
                 state.emit_cost_summary().await;
@@ -6586,6 +6948,7 @@ async fn handle_import_auto(
     }
     match res {
         Ok(Ok(Some(report))) => {
+            state.clear_tree_cache();
             let summary_text = report.summary();
             let summary = ImportSummary {
                 format: report.format.display_name().to_owned(),
@@ -7190,6 +7553,7 @@ async fn handle_delete_folder(state: &Arc<EngineState>, folder_id: FolderId) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.delete_folder(folder_id)).await {
         Ok(Ok(_)) => {
+            state.clear_cached_folder(folder_id);
             state.emit_conversations_loaded().await;
         }
         Ok(Err(err)) => {
@@ -7216,6 +7580,7 @@ async fn handle_move_conversation_to_folder(
     .await
     {
         Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
             state
                 .emit_conversation_summary_updated(conversation_id)
@@ -7261,7 +7626,10 @@ async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     })
     .await
     {
-        Ok(Ok(_)) => state.emit_presets_updated().await,
+        Ok(Ok(_)) => {
+            state.clear_cached_preset(preset_id);
+            state.emit_presets_updated().await;
+        }
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,

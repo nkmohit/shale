@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
@@ -476,6 +476,7 @@ pub struct Store {
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
     path: Option<PathBuf>,
+    load_tree_calls: AtomicU64,
 }
 
 impl std::fmt::Debug for Store {
@@ -556,6 +557,7 @@ impl Store {
             read_pool,
             secrets,
             path,
+            load_tree_calls: AtomicU64::new(0),
         };
         store.seed_defaults()?;
         Ok(store)
@@ -578,6 +580,16 @@ impl Store {
     #[must_use]
     pub fn secrets(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
+    }
+
+    /// Total number of full [`Store::load_tree`] reads executed on this handle.
+    #[must_use]
+    pub fn load_tree_call_count(&self) -> u64 {
+        self.load_tree_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_load_tree_call(&self) {
+        self.load_tree_calls.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Current schema version.
