@@ -715,10 +715,13 @@ impl ShaleRootView {
             }
         }
 
+        use crate::theme::ShaleFocusRingExt as _;
         let panel = v_flex()
             .id("shale-inspector")
             .test_support()
             .aria_label("Inspector panel")
+            .track_focus(&self.inspector_focus)
+            .shale_focus_ring_shadow_only(p)
             .w(px(INSPECTOR_EXPANDED_WIDTH))
             .h_full()
             .flex_shrink_0()

@@ -18,8 +18,8 @@ use shale_core::{
 
 use crate::state::{MentionEntry, SendMode, filtered_slash_commands, short_preset_label};
 use crate::theme::{
-    ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot, tabular_mono_features, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip,
+    platform_shortcut, popover_shadow, provider_dot, tabular_mono_features, text_tooltip,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -994,9 +994,7 @@ impl ShaleRootView {
                                     )
                                     .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| {
-                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                    })
+                                    .shale_focus_ring(p)
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -1046,9 +1044,7 @@ impl ShaleRootView {
                                     .border_color(p.border)
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| {
-                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                    })
+                                    .shale_focus_ring(p)
                                     .tooltip(text_tooltip(preset_tip))
                                     .flex()
                                     .items_center()
@@ -1091,9 +1087,7 @@ impl ShaleRootView {
                                     .when(mcp_enabled, |this| this.bg(p.primary.opacity(0.10)))
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| {
-                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                    })
+                                    .shale_focus_ring(p)
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
@@ -1181,9 +1175,7 @@ impl ShaleRootView {
                                         .when(active_rag, |el| el.bg(p.primary.opacity(0.10)))
                                         .hover(|s| s.bg(p.sidebar_hover))
                                         .active(|s| s.bg(p.elevated))
-                                        .focus_visible(|s| {
-                                            s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                        })
+                                        .shale_focus_ring(p)
                                         .flex()
                                         .items_center()
                                         .gap(px(5.))
@@ -1283,7 +1275,7 @@ impl ShaleRootView {
                                     .bg(p.foreground)
                                     .hover(|s| s.opacity(0.88))
                                     .active(|s| s.opacity(0.72))
-                                    .focus_visible(|s| s.shadow(focus_ring_shadow(p)))
+                                    .shale_focus_ring_shadow_only(p)
                                     .tooltip(text_tooltip(format!(
                                         "Stop generation ({})",
                                         platform_shortcut("⌘.", "Ctrl+.")
@@ -1324,7 +1316,7 @@ impl ShaleRootView {
                                         this.hover(|s| s.bg(p.sidebar_hover))
                                             .active(|s| s.bg(p.border))
                                     })
-                                    .focus_visible(|s| s.shadow(focus_ring_shadow(p)))
+                                    .shale_focus_ring_shadow_only(p)
                                     .tooltip(text_tooltip(send_hint))
                                     .flex()
                                     .items_center()

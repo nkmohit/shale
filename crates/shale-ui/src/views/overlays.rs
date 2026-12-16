@@ -44,6 +44,10 @@ pub(crate) enum PaletteAction {
     OpenSettings(SettingsTab),
     ToggleSidebar,
     TogglePerfChip,
+    ToggleReducedMotion,
+    ToggleSendMode,
+    NewWindow,
+    OpenInNewWindow(shale_core::ConversationId),
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -251,6 +255,30 @@ impl ShaleRootView {
             ),
             (
                 "ACTIONS",
+                IconName::Plus,
+                "New Workspace Window",
+                Some("Open an independent Shale window sharing the same engine"),
+                Some(platform_shortcut("⌘⇧N", "Ctrl+Shift+N")),
+                PaletteAction::NewWindow,
+            ),
+            (
+                "ACTIONS",
+                IconName::Eye,
+                "Toggle Reduced Motion",
+                Some("Disable streaming fade, sparkline animation, and panel springs"),
+                None,
+                PaletteAction::ToggleReducedMotion,
+            ),
+            (
+                "ACTIONS",
+                IconName::SquareTerminal,
+                "Toggle Send-Key Mode",
+                Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
+                None,
+                PaletteAction::ToggleSendMode,
+            ),
+            (
+                "ACTIONS",
                 IconName::Settings,
                 "Usage & Cost Analytics",
                 Some("Per-model token breakdown & spend"),
@@ -270,6 +298,30 @@ impl ShaleRootView {
                         subtitle: subtitle.map(str::to_owned),
                         shortcut,
                         action,
+                    },
+                ));
+            }
+        }
+
+        if let Some(active_id) = self.state.active_conversation_id() {
+            let label = "Open in New Window";
+            let subtitle = "Open the current conversation in a separate workspace window";
+            if let Some(score) = palette_match_score(
+                "ACTIONS",
+                label,
+                Some(subtitle),
+                &["window", "popout"],
+                &query,
+            ) {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "ACTIONS",
+                        icon: IconName::ExternalLink,
+                        label: label.into(),
+                        subtitle: Some(subtitle.into()),
+                        shortcut: None,
+                        action: PaletteAction::OpenInNewWindow(active_id),
                     },
                 ));
             }
@@ -394,6 +446,8 @@ impl ShaleRootView {
                 let subtitle = match theme.name.as_str() {
                     "Shale Dark" => "Cool slate + Shale Indigo",
                     "Shale Light" => "Unified warm paper stone",
+                    "Shale High-Contrast Dark" => "WCAG AAA high-contrast dark",
+                    "Shale High-Contrast Light" => "WCAG AAA high-contrast light",
                     "Catppuccin Mocha" => "Cozy dark violet-slate",
                     "Gruvbox Dark" => "Warm retro espresso",
                     "Tokyo Night" => "Midnight neon slate",
@@ -518,6 +572,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
+        self.state.pending_conversation_id = Some(conv_id);
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
@@ -1667,6 +1722,11 @@ impl ShaleRootView {
             ("Zoom In", platform_shortcut("⌘+", "Ctrl++")),
             ("Zoom Out", platform_shortcut("⌘-", "Ctrl+-")),
             ("Reset Font Size", platform_shortcut("⌘0", "Ctrl+0")),
+            (
+                "New Workspace Window",
+                platform_shortcut("⌘⇧N", "Ctrl+Shift+N"),
+            ),
+            ("Cycle Workspace Regions", "F6 / ⇧F6"),
             ("Performance Chip", platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
             ("Dismiss Overlay / Cancel Edit", "Esc"),
         ];
@@ -1815,10 +1875,45 @@ impl ShaleRootView {
                 let next = !self.state.show_perf_chip;
                 self.set_show_perf_chip(next, window, cx);
             }
+            PaletteAction::ToggleReducedMotion => {
+                let next = !self.state.reduced_motion;
+                self.set_reduced_motion(next, cx);
+                self.state.push_notification(
+                    shale_core::NotificationLevel::Info,
+                    "Reduced Motion",
+                    if next {
+                        "Reduced Motion enabled"
+                    } else {
+                        "Reduced Motion disabled"
+                    },
+                );
+            }
+            PaletteAction::ToggleSendMode => {
+                let next = match self.state.send_mode {
+                    SendMode::EnterSends => SendMode::ModEnterSends,
+                    SendMode::ModEnterSends => SendMode::EnterSends,
+                };
+                self.set_send_mode(next, cx);
+                self.state.push_notification(
+                    shale_core::NotificationLevel::Info,
+                    "Send Shortcut",
+                    match next {
+                        SendMode::EnterSends => "Enter sends · Shift+Enter newline",
+                        SendMode::ModEnterSends => "Cmd/Ctrl+Enter sends · Enter newline",
+                    },
+                );
+            }
+            PaletteAction::NewWindow => {
+                self.open_new_window(None, cx);
+            }
+            PaletteAction::OpenInNewWindow(conversation_id) => {
+                self.open_new_window(Some(conversation_id), cx);
+            }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
                 self.state.mode = AppMode::Chat;
+                self.state.pending_conversation_id = Some(conversation_id);
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {

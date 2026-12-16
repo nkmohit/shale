@@ -17,7 +17,9 @@ use shale_core::{AppCommand, FolderId};
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
-use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features};
+use crate::theme::{
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+};
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -308,9 +310,7 @@ impl ShaleRootView {
                             .rounded(px(4.))
                             .border_1()
                             .border_color(gpui_kit::transparent_black())
-                            .focus_visible(|s| {
-                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                            })
+                            .shale_focus_ring(p)
                             .gap(px(4.))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.settings_tab = SettingsTab::UsageCost;
@@ -565,7 +565,7 @@ fn render_sidebar_row(
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .hover(|s| s.bg(p.sidebar_hover))
-                .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                .shale_focus_ring(p)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -833,7 +833,7 @@ fn render_sidebar_row(
                         gpui_kit::transparent_black()
                     })
                     .when(is_kbd_focused, |this| this.shadow(focus_ring_shadow(p)))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -859,6 +859,7 @@ fn render_sidebar_row(
                             this.state.mode = AppMode::Chat;
                             this.state.sidebar_focused_index = Some(row_idx);
                             this.sidebar_list_focus.focus(window, cx);
+                            this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
                             });
@@ -1063,6 +1064,23 @@ fn render_sidebar_row(
                             }),
                     );
                 }
+
+                let view_new_window = view.clone();
+                primary_row = primary_row.child(
+                    Button::new("thread-action-new-window")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label("Open in New Window")
+                        .accessibility_label("Open in New Window")
+                        .on_click(move |_, _, cx| {
+                            view_new_window.update(cx, |this, cx| {
+                                this.state.active_thread_menu_id = None;
+                                this.open_new_window(Some(conv_id), cx);
+                                cx.notify();
+                            });
+                        }),
+                );
 
                 primary_row = primary_row.child(
                     Button::new("thread-action-delete")

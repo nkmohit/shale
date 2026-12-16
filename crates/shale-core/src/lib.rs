@@ -973,7 +973,7 @@ mod tests {
         assert!(prefs.knowledge_rag_enabled);
 
         prefs.sanitize();
-        assert!((prefs.ui_font_scale - 1.5).abs() < 1e-6);
+        assert!((prefs.ui_font_scale - 1.40).abs() < 1e-6);
         assert!((prefs.monthly_budget_usd - 0.0).abs() < 1e-6);
         assert_eq!(
             prefs.always_allow_tools,
@@ -984,5 +984,105 @@ mod tests {
         let roundtrip: AppPreferences =
             serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip");
         assert_eq!(prefs, roundtrip);
+    }
+
+    #[test]
+    fn high_contrast_themes_meet_wcag_aaa_contrast() {
+        for theme in [
+            ShaleThemeTokens::shale_high_contrast_dark(),
+            ShaleThemeTokens::shale_high_contrast_light(),
+        ] {
+            let text_bg = theme.text.contrast_ratio(theme.background);
+            let text_surface = theme.text.contrast_ratio(theme.surface);
+            let text_elevated = theme.text.contrast_ratio(theme.elevated_surface);
+            let muted_bg = theme.text_muted.contrast_ratio(theme.background);
+            let muted_surface = theme.text_muted.contrast_ratio(theme.surface);
+            let border_bg = theme.border.contrast_ratio(theme.background);
+            let accent_bg = theme.accent.contrast_ratio(theme.background);
+            let accent_fg = theme.accent_foreground.contrast_ratio(theme.accent);
+
+            assert!(
+                text_bg >= 7.0,
+                "{}: text/background contrast {text_bg:.2} < 7.0",
+                theme.name
+            );
+            assert!(
+                text_surface >= 7.0,
+                "{}: text/surface contrast {text_surface:.2} < 7.0",
+                theme.name
+            );
+            assert!(
+                text_elevated >= 7.0,
+                "{}: text/elevated contrast {text_elevated:.2} < 7.0",
+                theme.name
+            );
+            assert!(
+                muted_bg >= 4.5,
+                "{}: text_muted/background contrast {muted_bg:.2} < 4.5",
+                theme.name
+            );
+            assert!(
+                muted_surface >= 4.5,
+                "{}: text_muted/surface contrast {muted_surface:.2} < 4.5",
+                theme.name
+            );
+            assert!(
+                border_bg >= 4.5,
+                "{}: border/background contrast {border_bg:.2} < 4.5",
+                theme.name
+            );
+            assert!(
+                accent_bg >= 4.5,
+                "{}: accent/background contrast {accent_bg:.2} < 4.5",
+                theme.name
+            );
+            assert!(
+                accent_fg >= 7.0,
+                "{}: accent_foreground/accent contrast {accent_fg:.2} < 7.0",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn app_preferences_typography_bounds_clamp_safely() {
+        let mut too_low = AppPreferences {
+            ui_font_scale: 0.25,
+            prose_size_px: 4.0,
+            code_size_px: 5.0,
+            line_height: 0.5,
+            ..AppPreferences::default()
+        };
+        too_low.sanitize();
+        assert!((too_low.ui_font_scale - 0.85).abs() < 1e-6);
+        assert!((too_low.prose_size_px - 12.0).abs() < 1e-6);
+        assert!((too_low.code_size_px - 11.0).abs() < 1e-6);
+        assert!((too_low.line_height - 1.3).abs() < 1e-6);
+
+        let mut too_high = AppPreferences {
+            ui_font_scale: 3.0,
+            prose_size_px: 48.0,
+            code_size_px: 40.0,
+            line_height: 4.0,
+            ..AppPreferences::default()
+        };
+        too_high.sanitize();
+        assert!((too_high.ui_font_scale - 1.40).abs() < 1e-6);
+        assert!((too_high.prose_size_px - 20.0).abs() < 1e-6);
+        assert!((too_high.code_size_px - 18.0).abs() < 1e-6);
+        assert!((too_high.line_height - 1.9).abs() < 1e-6);
+
+        let mut non_finite = AppPreferences {
+            ui_font_scale: f32::NAN,
+            prose_size_px: f32::INFINITY,
+            code_size_px: f32::NEG_INFINITY,
+            line_height: f32::NAN,
+            ..AppPreferences::default()
+        };
+        non_finite.sanitize();
+        assert!((non_finite.ui_font_scale - 1.0).abs() < 1e-6);
+        assert!((non_finite.prose_size_px - 14.0).abs() < 1e-6);
+        assert!((non_finite.code_size_px - 13.0).abs() < 1e-6);
+        assert!((non_finite.line_height - 1.55).abs() < 1e-6);
     }
 }

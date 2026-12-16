@@ -29,7 +29,9 @@ use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
-use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::thread::{
+    build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+};
 
 fn apply_arena_column_stagger<E>(
     el: E,
@@ -317,7 +319,11 @@ impl ShaleRootView {
             } else {
                 String::new()
             };
-            let md_style = build_markdown_style(p);
+            let md_style = build_markdown_style_with_typography(
+                p,
+                self.state.prose_size_px,
+                self.state.line_height,
+            );
             let bq_style = build_blockquote_style(p);
 
             for (idx, col) in sess.columns.iter().enumerate() {

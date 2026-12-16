@@ -27,7 +27,7 @@ use shale_core::mermaid::{
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::thread::{
-    build_blockquote_style, build_markdown_style, code_block_actions_with_pane,
+    build_blockquote_style, build_markdown_style_with_typography, code_block_actions_with_pane,
     code_block_copy_actions,
 };
 
@@ -46,10 +46,12 @@ pub(crate) fn render_rich_message_body(
     is_streaming: bool,
     reduced_motion: bool,
     workspace: Option<WeakEntity<ShaleRootView>>,
+    prose_size_px: f32,
+    line_height: f32,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
-    let md_style = build_markdown_style(p);
+    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
     let bq_style = build_blockquote_style(p);
     let blocks = split_rich_blocks(content);
     let enable_stream_fade = is_assistant && is_streaming && !reduced_motion;

@@ -26,7 +26,7 @@ use shale_core::{
 use crate::motion::render_streaming_caret;
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
-    ShalePalette, focus_ring_shadow, format_number, format_usd, kbd_chip, platform_shortcut,
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
@@ -63,6 +63,8 @@ impl ShaleRootView {
             .id("shale-thread-pane")
             .test_support()
             .aria_label("Chat thread")
+            .track_focus(&self.thread_focus)
+            .shale_focus_ring_shadow_only(p)
             .flex_1()
             .h_full()
             .min_h_0()
@@ -367,6 +369,7 @@ fn render_message_row(
         // Assistant telemetry strip (tabular mono >= 11px Medium)
         let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
         if is_assistant && is_streaming {
+            let reduced_motion = root.is_reduced_motion(cx);
             let sparkline_samples = root.state.token_rate_samples.clone();
             let current_tps = sparkline_samples
                 .last()
@@ -383,6 +386,13 @@ fn render_message_row(
             telemetry = telemetry
                 .child(
                     h_flex()
+                        .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
+                        .test_support()
+                        .aria_label(if reduced_motion {
+                            format!("Streaming rate {streaming_label} (reduced motion)")
+                        } else {
+                            format!("Streaming rate {streaming_label}")
+                        })
                         .h(px(20.))
                         .px(px(6.))
                         .gap(px(6.))
@@ -392,7 +402,9 @@ fn render_message_row(
                         .border_color(p.primary.opacity(0.28))
                         .items_center()
                         .flex_shrink_0()
-                        .child(render_sparkline(sparkline_samples, p.primary))
+                        .when(!reduced_motion, |this| {
+                            this.child(render_sparkline(sparkline_samples, p.primary))
+                        })
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -570,6 +582,8 @@ fn render_message_row(
         // Body content: Markdown + native LaTeX Math display cards + native Mermaid vector diagrams,
         // or highlighted StyledText runs when In-Chat Find matches occurrences inside this message.
         let reduced_motion = root.is_reduced_motion(cx);
+        let prose_size_px = root.state.prose_size_px;
+        let line_height = root.state.line_height;
         let raw_body_el = if content_find_matches.is_empty() {
             crate::views::rich_blocks::render_rich_message_body(
                 msg_id,
@@ -579,6 +593,8 @@ fn render_message_row(
                 is_streaming,
                 reduced_motion,
                 Some(view.downgrade()),
+                prose_size_px,
+                line_height,
                 p,
                 cx,
             )
@@ -592,6 +608,8 @@ fn render_message_row(
                 is_assistant,
                 is_streaming,
                 reduced_motion,
+                prose_size_px,
+                line_height,
                 p,
                 cx,
             )
@@ -670,11 +688,13 @@ fn render_message_row(
             }
             pills
         });
+        let body_line_height = root.state.line_height.clamp(1.3, 1.9);
         let body_el = if (is_assistant && is_streaming) || artifact_pills_el.is_some() {
             v_flex()
                 .w_full()
                 .min_w_0()
                 .gap(px(4.))
+                .line_height(gpui_kit::relative(body_line_height))
                 .child(raw_body_el)
                 .when(is_assistant && is_streaming, |this| {
                     this.child(render_streaming_caret(
@@ -686,7 +706,12 @@ fn render_message_row(
                 .when_some(artifact_pills_el, |this, pills| this.child(pills))
                 .into_any_element()
         } else {
-            raw_body_el
+            div()
+                .w_full()
+                .min_w_0()
+                .line_height(gpui_kit::relative(body_line_height))
+                .child(raw_body_el)
+                .into_any_element()
         };
 
         // Error banner if message failed
@@ -1074,7 +1099,7 @@ fn render_message_row(
                     .font_features(tabular_mono_features())
                     .text_color(p.muted_foreground)
                     .hover(|s| s.text_color(p.foreground))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .on_click(move |_, _, cx| {
                         view_toggle.update(cx, |this, cx| {
                             if !this.state.expanded_reasoning.remove(&msg_id) {
@@ -1165,7 +1190,7 @@ fn render_message_row(
                     p.border_subtle
                 })
                 .hover(|s| s.bg(p.sidebar_hover))
-                .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                .shale_focus_ring(p)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -1236,7 +1261,7 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.primary.opacity(0.35))
                     .hover(|s| s.bg(p.primary.opacity(0.22)))
-                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .shale_focus_ring(p)
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -1841,9 +1866,7 @@ fn render_tool_call_card(
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
-                            .focus_visible(|s| {
-                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                            })
+                            .shale_focus_ring(p)
                             .on_click(move |_, _, cx| {
                                 view_output.update(cx, |this, cx| {
                                     if !this.state.expanded_tool_outputs.remove(&tc_id) {
@@ -2193,6 +2216,21 @@ fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoE
 /// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
 #[must_use]
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
+    build_markdown_style_with_typography(p, 14.0, 1.55)
+}
+
+/// Builds Shale's [`TextViewStyle`] scaled to the active `prose_size_px` (`12.0..=20.0`)
+/// and `line_height` (`1.3..=1.9`).
+#[must_use]
+pub fn build_markdown_style_with_typography(
+    p: ShalePalette,
+    prose_size_px: f32,
+    line_height: f32,
+) -> TextViewStyle {
+    let prose = prose_size_px.clamp(12.0, 20.0);
+    let lh = line_height.clamp(1.3, 1.9);
+    let gap_rem = (0.45 * (lh / 1.55)).clamp(0.32, 0.70);
+
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
         .pt(px(22.))
@@ -2215,13 +2253,13 @@ pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
     let table_head = StyleRefinement::default().bg(p.muted);
 
     TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.45))
-        .heading_font_size(|level, _base| match level {
-            1 => px(16.),
-            2 => px(15.),
-            3 => px(14.),
-            4 => px(13.),
-            _ => px(13.),
+        .paragraph_gap(gpui_kit::rems(gap_rem))
+        .heading_font_size(move |level, _base| match level {
+            1 => px((prose + 2.0).clamp(14.0, 24.0)),
+            2 => px((prose + 1.0).clamp(13.0, 22.0)),
+            3 => px(prose),
+            4 => px((prose - 1.0).clamp(11.0, 19.0)),
+            _ => px((prose - 1.0).clamp(11.0, 19.0)),
         })
         .code_block(code_block)
         .table(table)
@@ -2442,11 +2480,13 @@ fn render_highlighted_message_body(
     is_assistant: bool,
     is_streaming: bool,
     reduced_motion: bool,
+    prose_size_px: f32,
+    line_height: f32,
     p: ShalePalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let mono = cx.theme().mono_font_family.clone();
-    let md_style = build_markdown_style(p);
+    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
     let bq_style = build_blockquote_style(p);
     let blocks = split_rich_blocks(content);
 
@@ -2639,6 +2679,8 @@ fn render_highlighted_message_body(
                         is_streaming,
                         reduced_motion,
                         None,
+                        prose_size_px,
+                        line_height,
                         p,
                         cx,
                     ));
@@ -2726,6 +2768,8 @@ mod in_chat_find_highlight_tests {
             syntax_string: primary,
             syntax_number: primary,
             syntax_punct: primary,
+            high_visibility_focus_ring: false,
+            always_visible_focus_rings: false,
         }
     }
 

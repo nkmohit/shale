@@ -470,6 +470,80 @@ impl ShaleThemeTokens {
             layout: LayoutTokens::default(),
         }
     }
+
+    /// Built-in WCAG AAA high-contrast dark theme (`>= 7.0:1` primary text, `>= 4.5:1` muted text & borders).
+    #[must_use]
+    pub fn shale_high_contrast_dark() -> Self {
+        Self {
+            name: "Shale High-Contrast Dark".into(),
+            appearance: ThemeAppearance::Dark,
+            background: RgbaColor::rgb(0x00, 0x00, 0x00),
+            surface: RgbaColor::rgb(0x0A, 0x0B, 0x0E),
+            elevated_surface: RgbaColor::rgb(0x14, 0x16, 0x1C),
+            border: RgbaColor::rgb(0x9E, 0xA4, 0xB8),
+            border_subtle: RgbaColor::rgb(0x78, 0x7F, 0x96),
+            text: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            text_muted: RgbaColor::rgb(0xC8, 0xCD, 0xD9),
+            text_accent: RgbaColor::rgb(0x9B, 0xB2, 0xFF),
+            accent: RgbaColor::rgb(0x8F, 0xA8, 0xFF),
+            accent_foreground: RgbaColor::rgb(0x00, 0x00, 0x00),
+            selection: RgbaColor::rgba(0x8F, 0xA8, 0xFF, 0x4D),
+            success: RgbaColor::rgb(0x5F, 0xF2, 0xA0),
+            warning: RgbaColor::rgb(0xFF, 0xD1, 0x66),
+            error: RgbaColor::rgb(0xFF, 0x7A, 0x7A),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0xD2, 0xBC, 0xFF),
+                string: RgbaColor::rgb(0x8C, 0xF5, 0xB2),
+                comment: RgbaColor::rgb(0xB0, 0xB6, 0xC6),
+                function: RgbaColor::rgb(0x9B, 0xC4, 0xFF),
+                type_name: RgbaColor::rgb(0x76, 0xEC, 0xE0),
+                number: RgbaColor::rgb(0xFF, 0xBD, 0x80),
+                operator: RgbaColor::rgb(0xE0, 0xE4, 0xEE),
+                constant: RgbaColor::rgb(0xFF, 0xD7, 0x8A),
+                variable: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+                punctuation: RgbaColor::rgb(0xC8, 0xCD, 0xD9),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
+
+    /// Built-in WCAG AAA high-contrast light theme (`>= 7.0:1` primary text, `>= 4.5:1` muted text & borders).
+    #[must_use]
+    pub fn shale_high_contrast_light() -> Self {
+        Self {
+            name: "Shale High-Contrast Light".into(),
+            appearance: ThemeAppearance::Light,
+            background: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            surface: RgbaColor::rgb(0xF5, 0xF6, 0xF8),
+            elevated_surface: RgbaColor::rgb(0xE8, 0xEB, 0xF0),
+            border: RgbaColor::rgb(0x4A, 0x4F, 0x5C),
+            border_subtle: RgbaColor::rgb(0x62, 0x68, 0x78),
+            text: RgbaColor::rgb(0x00, 0x00, 0x00),
+            text_muted: RgbaColor::rgb(0x3A, 0x3E, 0x4A),
+            text_accent: RgbaColor::rgb(0x1A, 0x27, 0x9E),
+            accent: RgbaColor::rgb(0x1D, 0x2C, 0xB0),
+            accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            selection: RgbaColor::rgba(0x1D, 0x2C, 0xB0, 0x2E),
+            success: RgbaColor::rgb(0x0E, 0x6B, 0x3A),
+            warning: RgbaColor::rgb(0x8A, 0x53, 0x00),
+            error: RgbaColor::rgb(0xB0, 0x19, 0x19),
+            syntax: SyntaxColors {
+                keyword: RgbaColor::rgb(0x4B, 0x1D, 0xA8),
+                string: RgbaColor::rgb(0x0E, 0x63, 0x34),
+                comment: RgbaColor::rgb(0x4A, 0x4F, 0x5C),
+                function: RgbaColor::rgb(0x16, 0x29, 0x9E),
+                type_name: RgbaColor::rgb(0x06, 0x5B, 0x54),
+                number: RgbaColor::rgb(0x8C, 0x3A, 0x00),
+                operator: RgbaColor::rgb(0x1F, 0x23, 0x2B),
+                constant: RgbaColor::rgb(0x7D, 0x43, 0x00),
+                variable: RgbaColor::rgb(0x00, 0x00, 0x00),
+                punctuation: RgbaColor::rgb(0x3A, 0x3E, 0x4A),
+            },
+            typography: TypographyTokens::default(),
+            layout: LayoutTokens::default(),
+        }
+    }
 }
 
 /// Returns curated built-in community palettes (`Catppuccin Mocha`, `Gruvbox Dark`,

@@ -1808,6 +1808,8 @@ mod tests {
             syntax_string: c,
             syntax_number: c,
             syntax_punct: c,
+            high_visibility_focus_ring: false,
+            always_visible_focus_rings: false,
         }
     }
 

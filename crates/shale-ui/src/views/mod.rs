@@ -41,13 +41,14 @@ use shale_core::{
 };
 
 use crate::actions::{
-    ApprovePendingTool, AttachFile, CopyActiveArtifact, CycleArtifactViewMode, DenyPendingTool,
-    DismissOverlay, EditAndBranch, FocusSearch, NewChat, NextArtifactVersion, NextDiffHunk,
-    OpenCommandPalette, OpenGlobalSearch, OpenSettings, PasteRaw, PrevArtifactVersion,
-    PrevDiffHunk, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5,
-    SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration,
-    ToggleArenaMode, ToggleArtifactPane, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip,
-    ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    ApprovePendingTool, AttachFile, CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext,
+    CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch, NewChat, NewWindow,
+    NextArtifactVersion, NextDiffHunk, OpenCommandPalette, OpenGlobalSearch, OpenSettings,
+    PasteRaw, PrevArtifactVersion, PrevDiffHunk, SelectPreset1, SelectPreset2, SelectPreset3,
+    SelectPreset4, SelectPreset5, SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9,
+    SendPrompt, StopGeneration, ToggleArenaMode, ToggleArtifactPane, ToggleInspector,
+    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
@@ -55,9 +56,13 @@ use crate::state::{
     ShaleUiState, filtered_slash_commands,
 };
 use crate::theme::{
-    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
-    apply_ui_font_scale, builtin_all_themes,
+    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
+    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
 };
+
+/// Callback invoked when the user requests opening a new independent workspace window
+/// (optionally focused on a specific conversation).
+pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -113,9 +118,13 @@ pub(crate) struct SidebarListSyncKey {
 pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
+    on_new_window: Option<NewWindowCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
     pub(crate) sidebar_list_focus: FocusHandle,
+    pub(crate) thread_focus: FocusHandle,
+    pub(crate) inspector_focus: FocusHandle,
+    pane_cycle_index: usize,
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
@@ -201,17 +210,36 @@ impl ShaleRootView {
             .into_iter()
             .find(|t| t.name == state.active_theme_name)
         {
-            apply_shale_theme_with_scale(&matched, state.ui_font_scale, cx);
+            apply_shale_theme_with_typography(
+                &matched,
+                state.ui_font_scale,
+                state.prose_size_px,
+                state.code_size_px,
+                cx,
+            );
         } else if state.is_dark {
             apply_shale_dark(cx);
-            apply_ui_font_scale(state.ui_font_scale, cx);
+            apply_typography_settings(
+                state.prose_size_px,
+                state.code_size_px,
+                state.ui_font_scale,
+                cx,
+            );
         } else {
             apply_shale_light(cx);
-            apply_ui_font_scale(state.ui_font_scale, cx);
+            apply_typography_settings(
+                state.prose_size_px,
+                state.code_size_px,
+                state.ui_font_scale,
+                cx,
+            );
         }
+        crate::theme::set_always_visible_focus_rings_global(state.always_visible_focus_rings, cx);
 
         let focus_handle = cx.focus_handle();
         let sidebar_list_focus = cx.focus_handle();
+        let thread_focus = cx.focus_handle();
+        let inspector_focus = cx.focus_handle();
         let initial_rows = state.active_message_count();
         let scroller = cx.new(|cx| {
             MessageScrollerState::new(initial_rows, cx).with_uniform_item_height(px(88.))
@@ -782,9 +810,13 @@ impl ShaleRootView {
         let mut view = Self {
             state,
             on_command,
+            on_new_window: None,
             focus_handle,
             quick_ask_previous_focus: None,
             sidebar_list_focus,
+            thread_focus,
+            inspector_focus,
+            pane_cycle_index: 0,
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
@@ -894,7 +926,13 @@ impl ShaleRootView {
             });
         }
         if let Some(theme) = effect.imported_theme {
-            apply_shale_theme_with_scale(&theme, self.state.ui_font_scale, cx);
+            apply_shale_theme_with_typography(
+                &theme,
+                self.state.ui_font_scale,
+                self.state.prose_size_px,
+                self.state.code_size_px,
+                cx,
+            );
         }
         if let Some((theme_name, is_dark, scale)) = effect.apply_preferences_theme {
             if let Some(matched) = builtin_all_themes()
@@ -902,14 +940,34 @@ impl ShaleRootView {
                 .chain(self.state.custom_themes.iter().cloned())
                 .find(|t| t.name == theme_name)
             {
-                apply_shale_theme_with_scale(&matched, scale, cx);
+                apply_shale_theme_with_typography(
+                    &matched,
+                    scale,
+                    self.state.prose_size_px,
+                    self.state.code_size_px,
+                    cx,
+                );
             } else if is_dark {
                 apply_shale_dark(cx);
-                apply_ui_font_scale(scale, cx);
+                apply_typography_settings(
+                    self.state.prose_size_px,
+                    self.state.code_size_px,
+                    scale,
+                    cx,
+                );
             } else {
                 apply_shale_light(cx);
-                apply_ui_font_scale(scale, cx);
+                apply_typography_settings(
+                    self.state.prose_size_px,
+                    self.state.code_size_px,
+                    scale,
+                    cx,
+                );
             }
+            crate::theme::set_always_visible_focus_rings_global(
+                self.state.always_visible_focus_rings,
+                cx,
+            );
         }
         if let Some(mode) = effect.sync_send_mode {
             let submit_on_enter = mode == SendMode::EnterSends;
@@ -1273,16 +1331,59 @@ impl ShaleRootView {
         self.apply_named_theme(tokens, cx);
     }
 
-    /// Live-applies any built-in or community/imported [`ShaleThemeTokens`] with active font scale.
+    /// Live-applies any built-in or community/imported [`ShaleThemeTokens`] with active typography.
     pub fn apply_named_theme(&mut self, tokens: ShaleThemeTokens, cx: &mut Context<Self>) {
         self.state.is_dark = tokens.appearance == ThemeAppearance::Dark;
         self.state.active_theme_name = tokens.name.clone();
-        apply_shale_theme_with_scale(&tokens, self.state.ui_font_scale, cx);
+        apply_shale_theme_with_typography(
+            &tokens,
+            self.state.ui_font_scale,
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            cx,
+        );
         self.persist_preferences();
         cx.notify();
     }
 
-    /// Cycles through the 6 built-in themes live.
+    /// Attaches a multi-window host callback invoked on `Cmd/Ctrl+Shift+N` or "Open in New Window".
+    #[must_use]
+    pub fn with_new_window_callback(mut self, callback: NewWindowCallback) -> Self {
+        self.on_new_window = Some(callback);
+        self
+    }
+
+    /// Replaces the multi-window host callback after construction.
+    pub fn set_new_window_callback(&mut self, callback: NewWindowCallback) {
+        self.on_new_window = Some(callback);
+    }
+
+    /// Requests opening a new independent workspace window (optionally focused on `conversation_id`).
+    pub fn open_new_window(
+        &mut self,
+        conversation_id: Option<ConversationId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cb) = &self.on_new_window {
+            cb(conversation_id);
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Multi-window unavailable",
+                "No window manager callback attached to this view.",
+            );
+            cx.notify();
+        }
+    }
+
+    /// Returns `true` when high-visibility 2px focus rings should be rendered.
+    #[must_use]
+    pub fn focus_ring_high_visibility(&self) -> bool {
+        self.state.always_visible_focus_rings
+            || is_high_contrast_theme_name(&self.state.active_theme_name)
+    }
+
+    /// Cycles through the built-in themes live.
     pub fn cycle_builtin_theme(&mut self, cx: &mut Context<Self>) {
         let themes = builtin_all_themes();
         if themes.is_empty() {
@@ -1306,8 +1407,162 @@ impl ShaleRootView {
     /// Updates UI font size (`12px`–`18px`) and live-applies it to GPUI's global `Theme`.
     pub fn set_ui_font_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
         self.state.set_ui_font_px(px_size);
-        apply_ui_font_scale(self.state.ui_font_scale, cx);
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
         self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Updates global UI zoom factor (`0.85..=1.40`, i.e. `85%`–`140%`), live-applies
+    /// typography scaling, and persists preferences.
+    pub fn set_ui_font_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.state.set_ui_font_scale(scale);
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Steps global UI zoom factor by `delta` (`±0.05`), rounding to the nearest `5%`
+    /// increment and clamping to `0.85..=1.40`.
+    pub fn step_ui_font_scale(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.state.step_ui_font_scale(delta);
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Updates base prose font size (`12.0..=20.0 px`) live and persists preferences.
+    pub fn set_prose_size_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
+        self.state.prose_size_px = if px_size.is_finite() {
+            px_size.clamp(12.0, 20.0)
+        } else {
+            14.0
+        };
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Updates base code/monospace font size (`11.0..=18.0 px`) live and persists preferences.
+    pub fn set_code_size_px(&mut self, px_size: f32, cx: &mut Context<Self>) {
+        self.state.code_size_px = if px_size.is_finite() {
+            px_size.clamp(11.0, 18.0)
+        } else {
+            13.0
+        };
+        apply_typography_settings(
+            self.state.prose_size_px,
+            self.state.code_size_px,
+            self.state.ui_font_scale,
+            cx,
+        );
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Updates reading line height (`1.30..=1.90`) live and persists preferences.
+    pub fn set_line_height(&mut self, line_height: f32, cx: &mut Context<Self>) {
+        self.state.line_height = if line_height.is_finite() {
+            (line_height.clamp(1.3, 1.9) * 100.0).round() / 100.0
+        } else {
+            1.55
+        };
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Toggles Reduced Motion mode live and persists preferences.
+    pub fn set_reduced_motion(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.reduced_motion = enabled;
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Toggles Always-Visible Focus Rings live and persists preferences.
+    pub fn set_always_visible_focus_rings(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.always_visible_focus_rings = enabled;
+        crate::theme::set_always_visible_focus_rings_global(enabled, cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Cycles keyboard focus across major workspace regions (`F6` / `Shift+F6`):
+    /// Sidebar → Thread → Composer → Inspector.
+    pub fn cycle_pane_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PaneRegion {
+            Sidebar,
+            Thread,
+            Composer,
+            Inspector,
+        }
+
+        let mut regions = Vec::with_capacity(4);
+        if !self.state.sidebar_collapsed {
+            regions.push(PaneRegion::Sidebar);
+        }
+        regions.push(PaneRegion::Thread);
+        regions.push(PaneRegion::Composer);
+        if !self.state.inspector_collapsed {
+            regions.push(PaneRegion::Inspector);
+        }
+        if regions.is_empty() {
+            return;
+        }
+
+        let current_idx = if self.sidebar_list_focus.is_focused(window) {
+            regions.iter().position(|r| *r == PaneRegion::Sidebar)
+        } else if self.thread_focus.is_focused(window) {
+            regions.iter().position(|r| *r == PaneRegion::Thread)
+        } else if self.inspector_focus.is_focused(window) {
+            regions.iter().position(|r| *r == PaneRegion::Inspector)
+        } else if self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            regions.iter().position(|r| *r == PaneRegion::Composer)
+        } else {
+            None
+        };
+
+        let len = regions.len();
+        let next_idx = match current_idx {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => self.pane_cycle_index % len,
+            None => (len - 1).saturating_sub(self.pane_cycle_index % len),
+        };
+        self.pane_cycle_index = (next_idx + 1) % len;
+
+        match regions[next_idx] {
+            PaneRegion::Sidebar => self.sidebar_list_focus.focus(window, cx),
+            PaneRegion::Thread => self.thread_focus.focus(window, cx),
+            PaneRegion::Composer => {
+                self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            PaneRegion::Inspector => self.inspector_focus.focus(window, cx),
+        }
         cx.notify();
     }
 
@@ -3875,6 +4130,7 @@ impl ShaleRootView {
         self.state.editing_message_id = None;
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
+        self.state.awaiting_new_conversation = true;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
             title: None,
@@ -4352,15 +4608,39 @@ impl Render for ShaleRootView {
                 }),
             )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                let next = this.state.ui_font_size_px() + 1.0;
-                this.set_ui_font_px(next, cx);
+                this.step_ui_font_scale(0.05, cx);
+                let pct = (this.state.ui_font_scale * 100.0).round() as u32;
+                this.state.push_notification(
+                    NotificationLevel::Info,
+                    "Zoom",
+                    format!("Zoom {pct}%"),
+                );
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                let next = this.state.ui_font_size_px() - 1.0;
-                this.set_ui_font_px(next, cx);
+                this.step_ui_font_scale(-0.05, cx);
+                let pct = (this.state.ui_font_scale * 100.0).round() as u32;
+                this.state.push_notification(
+                    NotificationLevel::Info,
+                    "Zoom",
+                    format!("Zoom {pct}%"),
+                );
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
-                this.set_ui_font_px(14.0, cx);
+                this.set_ui_font_scale(1.0, cx);
+                this.state
+                    .push_notification(NotificationLevel::Info, "Zoom", "Zoom 100%");
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewWindow, _, cx| {
+                this.open_new_window(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CyclePaneNext, window, cx| {
+                this.cycle_pane_focus(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CyclePanePrev, window, cx| {
+                this.cycle_pane_focus(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &EditAndBranch, window, cx| {
                 if let Some(last_user) = this
