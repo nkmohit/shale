@@ -41,8 +41,9 @@ use shale_core::{
 use crate::actions::{
     DismissOverlay, EditAndBranch, FocusSearch, NewChat, OpenCommandPalette, OpenGlobalSearch,
     OpenSettings, SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5,
-    SendPrompt, StopGeneration, ToggleArenaMode, ToggleInspector, ToggleKeyboardCheatSheet,
-    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
+    SelectPreset6, SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration,
+    ToggleArenaMode, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk,
+    ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, PendingSend,
@@ -52,6 +53,19 @@ use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
     apply_ui_font_scale, builtin_all_themes,
 };
+
+/// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
+/// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
+pub(crate) fn keyed_focus_handle(
+    id: impl Into<gpui_kit::ElementId>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> FocusHandle {
+    window
+        .use_keyed_state(id.into(), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone()
+}
 
 /// Viewport width threshold below which the Inspector auto-collapses to keep the chat pane roomy.
 const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
@@ -87,6 +101,7 @@ pub struct ShaleRootView {
     on_command: CommandCallback,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
+    pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
@@ -173,6 +188,7 @@ impl ShaleRootView {
         }
 
         let focus_handle = cx.focus_handle();
+        let sidebar_list_focus = cx.focus_handle();
         let initial_rows = state.active_message_count();
         let scroller = cx.new(|cx| {
             MessageScrollerState::new(initial_rows, cx).with_uniform_item_height(px(88.))
@@ -666,6 +682,7 @@ impl ShaleRootView {
             on_command,
             focus_handle,
             quick_ask_previous_focus: None,
+            sidebar_list_focus,
             scroller,
             arena_scroll_handles,
             arena_last_offsets,
@@ -2687,25 +2704,45 @@ impl ShaleRootView {
             return;
         }
 
+        if self.state.mode == AppMode::Chat
+            && self.state.editing_message_id.is_some()
+            && !self.state.slash_menu_open
+            && key == "escape"
+        {
+            self.cancel_edit_and_branch(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.state.mode == AppMode::Chat && !self.state.sidebar_collapsed {
-            let root_or_sidebar_focused = self.focus_handle.is_focused(window)
+            let sidebar_list_active = self.focus_handle.is_focused(window)
+                || self.sidebar_list_focus.is_focused(window)
                 || self
                     .sidebar_search_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-            if root_or_sidebar_focused {
+            let sidebar_any_focused =
+                sidebar_list_active || self.sidebar_list_focus.contains_focused(window, cx);
+            if sidebar_any_focused {
                 match key {
                     "down" => {
+                        if !sidebar_list_active {
+                            self.sidebar_list_focus.focus(window, cx);
+                        }
                         self.move_sidebar_focus(1, cx);
                         cx.stop_propagation();
                     }
                     "up" => {
+                        if !sidebar_list_active {
+                            self.sidebar_list_focus.focus(window, cx);
+                        }
                         self.move_sidebar_focus(-1, cx);
                         cx.stop_propagation();
                     }
                     "enter"
-                        if self.state.sidebar_focused_index.is_some()
+                        if sidebar_list_active
+                            && self.state.sidebar_focused_index.is_some()
                             && self.open_focused_sidebar_thread(cx) =>
                     {
                         cx.stop_propagation();
@@ -2714,6 +2751,13 @@ impl ShaleRootView {
                 }
             }
         }
+    }
+
+    pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.editing_message_id = None;
+        self.composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
     }
 
     /// Returns a handle to the chat transcript's [`MessageScrollerState`].
@@ -3343,8 +3387,29 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &SelectPreset5, window, cx| {
                 this.select_preset_hotkey(5, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectPreset6, window, cx| {
+                this.select_preset_hotkey(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPreset7, window, cx| {
+                this.select_preset_hotkey(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPreset8, window, cx| {
+                this.select_preset_hotkey(8, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPreset9, window, cx| {
+                this.select_preset_hotkey(9, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if this.state.mode == AppMode::Chat && this.state.active_message_count() > 0 {
+                let sidebar_focused = this.sidebar_list_focus.contains_focused(window, cx)
+                    || this
+                        .sidebar_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                if this.state.mode == AppMode::Chat
+                    && this.state.active_message_count() > 0
+                    && !sidebar_focused
+                {
                     this.open_in_chat_find(window, cx);
                 } else {
                     this.state.sidebar_collapsed = false;
@@ -3419,6 +3484,9 @@ impl Render for ShaleRootView {
                 this.state.active_thread_menu_id = None;
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
+                }
+                if this.state.editing_message_id.is_some() {
+                    this.cancel_edit_and_branch(window, cx);
                 }
                 if this.state.quick_ask_open {
                     if this.state.quick_ask.model_picker_open {

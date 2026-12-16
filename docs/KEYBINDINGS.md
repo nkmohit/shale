@@ -17,11 +17,12 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace (Providers, MCP, Appearance, Presets, Keybindings, Usage & Cost, Data) |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the left conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the right Inspector (parameters, usage, MCP, branch map) |
-| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`) |
+| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel |
+| Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
-| Dismiss overlay | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, or Quick Ask |
+| Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
 
-> **Exporting conversations & toggling themes:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). `shale::ToggleTheme` is also registered as an unbound GPUI action and can be invoked from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
+> **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
 
 ---
 
@@ -42,14 +43,14 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 
 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
 | --- | --- | --- | --- | --- |
-| Find in conversation / focus filter | `⌘F` | `Ctrl+F` | `FocusSearch` | Opens the in-chat find bar when messages are loaded (`Enter` / `Shift+Enter` step through matches, `Esc` closes); otherwise focuses the sidebar filter |
-| Global full-text search | — | — | `OpenGlobalSearch` | No shortcut. Open it from the sidebar search button or the Command Palette (“Search conversations”). Runs SQLite FTS5 search across all conversations and jumps to the matching message |
+| Find in conversation / focus filter | `⌘F` | `Ctrl+F` | `FocusSearch` | Opens the in-chat find bar when messages are loaded (`Enter` / `Shift+Enter` step through matches, `Esc` closes); focuses the sidebar filter when the sidebar has focus or the chat is empty |
+| Global full-text search | — | — | `OpenGlobalSearch` | No shortcut. Open it from the Command Palette (“Search conversations”). Runs SQLite FTS5 search across all conversations and jumps to the matching message |
 
 ---
 
 ## Assistant Presets
 
-Built-in presets map directly to `hotkey_slot` slots `1`–`5` (`SelectPreset1`–`SelectPreset5`; custom presets can declare `hotkey_slot` `1`–`9` in `AssistantPreset`):
+Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bind slots `1`–`9` (`SelectPreset1`–`SelectPreset9`):
 
 | Preset | macOS | Windows / Linux | Default Profile |
 | --- | --- | --- | --- |
@@ -58,6 +59,7 @@ Built-in presets map directly to `hotkey_slot` slots `1`–`5` (`SelectPreset1`�
 | Code Reviewer | `⌘3` | `Ctrl+3` | OpenAI `gpt-4.1`, temperature `0.1` |
 | Concise Technical Writer | `⌘4` | `Ctrl+4` | Active model, temperature `0.4` |
 | Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen2.5-coder:14b`, temperature `0.5` (100% offline) |
+| Custom Presets | `⌘6`–`⌘9` | `Ctrl+6`–`Ctrl+9` | User-defined presets with `hotkey_slot` `6`–`9` |
 
 ---
 
@@ -68,7 +70,7 @@ Built-in presets map directly to `hotkey_slot` slots `1`–`5` (`SelectPreset1`�
 | Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
-| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, or Quick Ask |
+| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 
 **Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`) to jump between branches in `O(depth)` time.
 
@@ -91,8 +93,8 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 
 Keybindings are registered on GPUI's action dispatch layer in `crates/shale-ui/src/actions.rs` using `gpui_kit::actions!` and `KeyBinding::new` scoped to the `"Shale"` root context, complemented by input and overlay key handlers in `crates/shale-ui/src/views/mod.rs`:
 
-- **`"Shale"`** — Root workspace context handling navigation, mode switching, Settings (`cmd-,` / `ctrl-,`), Edit & Branch (`cmd-e` / `ctrl-e`), presets (`1`–`5`), search, `SendPrompt`, and generation cancellation (`cmd-.` / `ctrl-.`).
+- **`"Shale"`** — Root workspace context handling navigation, mode switching, Settings (`cmd-,` / `ctrl-,`), Edit & Branch (`cmd-e` / `ctrl-e`), theme toggle (`cmd-shift-t` / `ctrl-shift-t`), presets (`1`–`9`), search, `SendPrompt`, and generation cancellation (`cmd-.` / `ctrl-.`).
 - **Input subscriptions (`InputEvent::PressEnter`)** — Composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
-- **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, and Sidebar thread list.
+- **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
 
 Because `register_keybindings` binds `cmd-` on macOS (`#[cfg(target_os = "macos")]`) and `ctrl-` on Windows and Linux (`#[cfg(not(target_os = "macos"))]`), shortcuts follow native OS conventions out of the box.

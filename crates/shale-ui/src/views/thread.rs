@@ -25,11 +25,10 @@ use shale_core::{
 
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
-    ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow,
-    provider_dot_color, provider_short_badge, tabular_mono_features,
+    ShalePalette, focus_ring_shadow, format_number, format_usd, kbd_chip, platform_shortcut,
+    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
-use crate::views::ShaleRootView;
-use crate::views::approval_args;
+use crate::views::{ShaleRootView, approval_args, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -195,7 +194,7 @@ impl ShaleRootView {
 fn render_message_row(
     view: &Entity<ShaleRootView>,
     ix: usize,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let p = ShalePalette::from_app(cx);
@@ -603,13 +602,22 @@ fn render_message_row(
             .map(|t| format!("Thought · {t} tok"))
             .unwrap_or_else(|| "Thought process".into());
 
+        let reasoning_focus = keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx);
         v_flex()
             .w_full()
             .gap(px(6.))
             .child(
                 div()
                     .id(("reasoning-toggle", ix))
+                    .test_support()
+                    .aria_label(tok_hint.clone())
+                    .track_focus(&reasoning_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
                     .cursor_pointer()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -619,6 +627,7 @@ fn render_message_row(
                     .font_features(tabular_mono_features())
                     .text_color(p.muted_foreground)
                     .hover(|s| s.text_color(p.foreground))
+                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
                     .on_click(move |_, _, cx| {
                         view_toggle.update(cx, |this, cx| {
                             if !this.state.expanded_reasoning.remove(&msg_id) {
@@ -705,6 +714,7 @@ fn render_message_row(
     let sources_block = (!citations.is_empty()).then(|| {
         let count = citations.len();
         let view_toggle = view.clone();
+        let sources_focus = keyed_focus_handle(("focus-sources-toggle", ix), window, cx);
         let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
         pill_row = pill_row.child(
             div()
@@ -715,6 +725,9 @@ fn render_message_row(
                 })
                 .test_support()
                 .aria_label(format!("Sources ({count})"))
+                .track_focus(&sources_focus)
+                .tab_index(0)
+                .tab_stop(true)
                 .cursor_pointer()
                 .h(px(22.))
                 .px(px(8.))
@@ -731,6 +744,7 @@ fn render_message_row(
                     p.border_subtle
                 })
                 .hover(|s| s.bg(p.sidebar_hover))
+                .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -779,6 +793,8 @@ fn render_message_row(
         for cite in &citations {
             let cite_idx = cite.index;
             let view_pill = view.clone();
+            let cite_focus =
+                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
@@ -788,6 +804,9 @@ fn render_message_row(
                     })
                     .test_support()
                     .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .track_focus(&cite_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
                     .cursor_pointer()
                     .h(px(20.))
                     .px(px(6.))
@@ -796,6 +815,7 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.primary.opacity(0.35))
                     .hover(|s| s.bg(p.primary.opacity(0.22)))
+                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -944,6 +964,7 @@ fn render_message_row(
             is_primary_pending,
             output_open,
             allowed,
+            window,
             cx,
         ));
     }
@@ -1254,7 +1275,8 @@ fn render_tool_call_card(
     is_primary_pending: bool,
     output_open: bool,
     always_allow: bool,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
@@ -1629,6 +1651,8 @@ fn render_tool_call_card(
                 .unwrap_or_else(|| "Output".into());
             let out_text = output.content.clone();
             let is_err = output.is_error;
+            let out_toggle_focus =
+                keyed_focus_handle(("focus-mcp-out-toggle", row_ix * 16 + tc_idx), window, cx);
             this.child(
                 v_flex()
                     .px(px(12.))
@@ -1637,7 +1661,15 @@ fn render_tool_call_card(
                     .child(
                         div()
                             .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
+                            .test_support()
+                            .aria_label(duration_label.clone())
+                            .track_focus(&out_toggle_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
                             .cursor_pointer()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
                             .flex()
                             .items_center()
                             .gap(px(5.))
@@ -1646,6 +1678,9 @@ fn render_tool_call_card(
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
+                            .focus_visible(|s| {
+                                s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                            })
                             .on_click(move |_, _, cx| {
                                 view_output.update(cx, |this, cx| {
                                     if !this.state.expanded_tool_outputs.remove(&tc_id) {

@@ -19,7 +19,7 @@ use crate::theme::{
     ShalePalette, focus_ring_shadow, format_bytes, format_number, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot, tabular_mono_features, text_tooltip,
 };
-use crate::views::ShaleRootView;
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 640.0;
@@ -316,11 +316,9 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .label("Cancel")
+                            .tooltip("Cancel editing (Esc)")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.state.editing_message_id = None;
-                                this.composer_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                cx.notify();
+                                this.cancel_edit_and_branch(window, cx);
                             })),
                     ),
             );
@@ -333,12 +331,16 @@ impl ShaleRootView {
                 let enabled = folder.enabled && rag_enabled;
                 let folder_id = folder.id.clone();
                 let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
+                let chip_focus = keyed_focus_handle(("focus-composer-knowledge", idx), window, cx);
                 chip_row =
                     chip_row.child(
                         h_flex()
                             .id(SharedString::from(format!("composer-knowledge-{idx}")))
                             .test_support()
                             .aria_label(pill_text.clone())
+                            .track_focus(&chip_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
                             .cursor_pointer()
                             .h(px(24.))
                             .px(px(8.))
@@ -355,6 +357,7 @@ impl ShaleRootView {
                             } else {
                                 p.border_subtle
                             })
+                            .focus_visible(|s| s.border_color(p.primary))
                             .items_center()
                             .whitespace_nowrap()
                             .flex_shrink_0()
@@ -397,6 +400,7 @@ impl ShaleRootView {
                 let size_str = format_bytes(att.size_bytes);
                 let name = att.name;
                 let remove_label = format!("Remove {name}");
+                let remove_focus = keyed_focus_handle(("focus-remove-att", idx), window, cx);
                 chip_row = chip_row.child(
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
@@ -439,9 +443,16 @@ impl ShaleRootView {
                                 .id(SharedString::from(format!("remove-att-{idx}")))
                                 .test_support()
                                 .aria_label(remove_label)
+                                .track_focus(&remove_focus)
+                                .tab_index(0)
+                                .tab_stop(true)
                                 .cursor_pointer()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(gpui_kit::transparent_black())
                                 .text_color(p.muted_foreground)
                                 .hover(|s| s.text_color(p.foreground))
+                                .focus_visible(|s| s.border_color(p.primary))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.composer_attachments.retain(|a| a.id != att_id);
                                     cx.notify();
@@ -452,6 +463,12 @@ impl ShaleRootView {
             }
             card = card.child(chip_row);
         }
+
+        let model_picker_focus = keyed_focus_handle("focus-composer-model-picker", window, cx);
+        let preset_pill_focus = keyed_focus_handle("focus-composer-preset-pill", window, cx);
+        let mcp_toggle_focus = keyed_focus_handle("focus-composer-mcp-toggle", window, cx);
+        let rag_toggle_focus = keyed_focus_handle("focus-composer-rag-toggle", window, cx);
+        let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
 
         card = card
             .child(
@@ -493,6 +510,8 @@ impl ShaleRootView {
                                     .tooltip(text_tooltip(format!(
                                         "Model: {model_label} (click to cycle)"
                                     )))
+                                    .track_focus(&model_picker_focus)
+                                    .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
@@ -504,7 +523,9 @@ impl ShaleRootView {
                                     .border_color(p.border_subtle)
                                     .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| s.border_color(p.primary))
+                                    .focus_visible(|s| {
+                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -539,6 +560,8 @@ impl ShaleRootView {
                                     .id("composer-preset-pill")
                                     .test_support()
                                     .aria_label(format!("Preset: {preset_name}"))
+                                    .track_focus(&preset_pill_focus)
+                                    .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
@@ -550,7 +573,9 @@ impl ShaleRootView {
                                     .border_color(p.border)
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| s.border_color(p.primary))
+                                    .focus_visible(|s| {
+                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                    })
                                     .tooltip(text_tooltip(preset_tip))
                                     .flex()
                                     .items_center()
@@ -577,6 +602,8 @@ impl ShaleRootView {
                                     } else {
                                         "MCP tools disabled".into()
                                     })
+                                    .track_focus(&mcp_toggle_focus)
+                                    .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .h(px(24.))
@@ -591,7 +618,9 @@ impl ShaleRootView {
                                     .when(mcp_enabled, |this| this.bg(p.primary.opacity(0.10)))
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| s.border_color(p.primary))
+                                    .focus_visible(|s| {
+                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
@@ -663,6 +692,8 @@ impl ShaleRootView {
                                         } else {
                                             "Knowledge RAG disabled".into()
                                         })
+                                        .track_focus(&rag_toggle_focus)
+                                        .tab_index(0)
                                         .cursor_pointer()
                                         .tab_stop(true)
                                         .h(px(24.))
@@ -677,7 +708,9 @@ impl ShaleRootView {
                                         .when(active_rag, |el| el.bg(p.primary.opacity(0.10)))
                                         .hover(|s| s.bg(p.sidebar_hover))
                                         .active(|s| s.bg(p.elevated))
-                                        .focus_visible(|s| s.border_color(p.primary))
+                                        .focus_visible(|s| {
+                                            s.border_color(p.primary).shadow(focus_ring_shadow(p))
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap(px(5.))
@@ -768,6 +801,8 @@ impl ShaleRootView {
                                     .id("composer-stop-btn")
                                     .test_support()
                                     .aria_label("Stop generation")
+                                    .track_focus(&send_stop_focus)
+                                    .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .size(px(28.))
@@ -798,6 +833,8 @@ impl ShaleRootView {
                                     .id("composer-send-btn")
                                     .test_support()
                                     .aria_label("Send message")
+                                    .track_focus(&send_stop_focus)
+                                    .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
                                     .size(px(28.))

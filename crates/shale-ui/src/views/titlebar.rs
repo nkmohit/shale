@@ -9,8 +9,10 @@ use gpui_kit::{
 };
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, shale_strata_mark, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{
+    ShalePalette, focus_ring_shadow, platform_shortcut, shale_strata_mark, tabular_mono_features,
+};
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Viewport width below which the title bar switches to compact button widths.
 const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
@@ -37,39 +39,53 @@ impl ShaleRootView {
         let perf = self.state.perf;
         let is_dark = self.state.is_dark;
 
-        let mode_btn = |mode: AppMode, id: &'static str, cx: &mut Context<Self>| {
-            let selected = active_mode == mode;
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(mode.label())
-                .cursor_pointer()
-                .h(px(22.))
-                .min_w(px(if compact_bar { 56. } else { 72. }))
-                .px(px(if compact_bar { 8. } else { 10. }))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .when(selected, |this| {
-                    this.bg(p.background)
-                        .border_1()
-                        .border_color(p.input_border)
-                        .text_color(p.foreground)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!selected, |this| {
-                    this.text_color(p.muted_foreground)
-                        .hover(|s| s.text_color(p.foreground))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_mode(mode, window, cx);
-                }))
-                .child(mode.label())
-        };
+        let mode_btn =
+            |mode: AppMode, id: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                let selected = active_mode == mode;
+                let btn_focus = keyed_focus_handle(
+                    gpui_kit::SharedString::from(format!("focus-titlebar-{id}")),
+                    window,
+                    cx,
+                );
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_label(mode.label())
+                    .track_focus(&btn_focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .h(px(22.))
+                    .min_w(px(if compact_bar { 56. } else { 72. }))
+                    .px(px(if compact_bar { 8. } else { 10. }))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if selected {
+                        p.input_border
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .when(selected, |this| {
+                        this.bg(p.background)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |this| {
+                        this.text_color(p.muted_foreground)
+                            .hover(|s| s.text_color(p.foreground))
+                    })
+                    .focus_visible(|s| s.border_color(p.primary).shadow(focus_ring_shadow(p)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_mode(mode, window, cx);
+                    }))
+                    .child(mode.label())
+            };
 
         let left_cluster = h_flex()
             .flex_1()
@@ -138,8 +154,8 @@ impl ShaleRootView {
             .border_color(p.border_subtle)
             .items_center()
             .flex_shrink_0()
-            .child(mode_btn(AppMode::Chat, "mode-chat", cx))
-            .child(mode_btn(AppMode::Arena, "mode-arena", cx));
+            .child(mode_btn(AppMode::Chat, "mode-chat", window, cx))
+            .child(mode_btn(AppMode::Arena, "mode-arena", window, cx));
 
         let right_cluster = h_flex()
             .flex_1()
@@ -183,7 +199,7 @@ impl ShaleRootView {
                     .accessibility_label("Open Quick Ask")
                     .tooltip(format!(
                         "Quick Ask ({})",
-                        crate::theme::platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
+                        platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_quick_ask(window, cx);
@@ -212,7 +228,10 @@ impl ShaleRootView {
                         IconName::Moon
                     })
                     .accessibility_label("Toggle color theme")
-                    .tooltip("Toggle Dark / Light theme")
+                    .tooltip(format!(
+                        "Toggle Dark / Light theme ({})",
+                        platform_shortcut("⌘⇧T", "Ctrl+Shift+T")
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next_dark = !this.state.is_dark;
                         this.set_theme_dark(next_dark, cx);

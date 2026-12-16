@@ -6468,3 +6468,169 @@ fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn keyboard_presets_6_through_9_and_theme_toggle_shortcuts(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let mut slot_ids = Vec::new();
+    for slot in 6..=9u8 {
+        let id = shale_core::PresetId::new();
+        state.presets.push(shale_core::AssistantPreset {
+            id,
+            name: format!("Custom Slot {slot}"),
+            description: format!("Custom persona for slot {slot}"),
+            icon: "bot".into(),
+            system_prompt: format!("Respond concisely for slot {slot}"),
+            default_provider: Some(ProviderKind::OpenAi),
+            default_model: Some(format!("gpt-custom-{slot}")),
+            default_params: ModelParams::default(),
+            enabled_mcp_servers: Vec::new(),
+            hotkey_slot: Some(slot),
+        });
+        slot_ids.push((slot, id));
+    }
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        for (slot, expected_id) in slot_ids {
+            window.press(&mod_shortcut(&slot.to_string()), cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state().active_preset_id, Some(expected_id));
+            assert_eq!(
+                view.read(cx).state().active_model_id,
+                format!("gpt-custom-{slot}")
+            );
+            let emitted = commands.lock().unwrap();
+            assert!(emitted.iter().any(|c| matches!(
+                c,
+                AppCommand::SelectPreset { preset_id } if *preset_id == expected_id
+            )));
+        }
+
+        let initially_dark = view.read(cx).state().is_dark;
+        window.press(&mod_shortcut("shift-t"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().is_dark, !initially_dark);
+
+        window.press(&mod_shortcut("shift-t"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().is_dark, initially_dark);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_cancels_edit_and_branch_mode_from_composer(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+
+        // Cmd/Ctrl+E enters edit-and-branch mode and focuses the composer with the last user prompt.
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().editing_message_id.is_some());
+        assert!(!view.read(cx).composer_input().read(cx).value().is_empty());
+
+        // Pressing Esc cancels edit-and-branch mode and clears the composer draft.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert!(view.read(cx).composer_input().read(cx).value().is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Clicking a sidebar row selects it AND moves focus to the sidebar list.
+        window.click("sidebar-thread-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(0));
+
+        // Arrow navigation works immediately after the row click.
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().sidebar_focused_index, Some(1));
+
+        commands.lock().unwrap().clear();
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let visible = view.read(cx).state().visible_sidebar_conversation_ids();
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::SelectConversation { conversation_id } if *conversation_id == visible[1]
+        )));
+
+        // While the sidebar has focus, Cmd/Ctrl+F focuses the sidebar filter instead of opening
+        // in-chat find.
+        window.press(&mod_shortcut("f"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().in_chat_find_open);
+
+        // Esc returns focus to the root view, where Cmd/Ctrl+F opens in-chat find as usual.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("f"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().in_chat_find_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn custom_controls_expose_focus_handles_for_keyboard_accessibility(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Titlebar mode switcher, model pill, composer controls, sidebar rows/folders, and thread
+        // toggles must all register focus handles (focused() returns Some(bool) rather than None).
+        for id in [
+            "mode-chat",
+            "mode-arena",
+            "composer-model-picker",
+            "composer-preset-pill",
+            "composer-mcp-toggle",
+            "sidebar-thread-0",
+            "sidebar-folder-0",
+            "sidebar-cost-meter",
+            "sources-drawer-toggle",
+        ] {
+            let node = window
+                .try_find(id)
+                .unwrap_or_else(|| panic!("expected custom control `{id}` to be painted"));
+            assert!(
+                node.focused().is_some(),
+                "expected custom control `{id}` to track a focus handle"
+            );
+        }
+
+        // Settings cost-period chips must also track focus handles.
+        view.update(cx, |v, cx| {
+            v.state.settings_tab = SettingsTab::UsageCost;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+        for id in ["cost-period-7d", "cost-period-30d", "cost-period-All"] {
+            let node = window
+                .try_find(id)
+                .unwrap_or_else(|| panic!("expected cost-period chip `{id}` to be painted"));
+            assert!(
+                node.focused().is_some(),
+                "expected cost-period chip `{id}` to track a focus handle"
+            );
+        }
+    })
+    .unwrap();
+}
