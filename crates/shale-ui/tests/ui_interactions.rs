@@ -5256,3 +5256,90 @@ fn quick_ask_clears_stale_missing_key_error_after_adding_key_via_open_settings(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn perf_chip_is_off_by_default_and_measures_real_fps_when_toggled(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.perf.rss_mb = 42.0;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // 1. Perf chip is OFF by default.
+        assert!(!view.read(cx).state().show_perf_chip);
+        assert!(window.try_find("titlebar-perf-chip").is_none());
+
+        // 2. Toggle ON via Cmd/Ctrl+Shift+P shortcut -> chip renders with honest "--" before frame samples.
+        window.press(&mod_shortcut("shift-p"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().show_perf_chip);
+        let chip = window.find("titlebar-perf-chip");
+        let initial_label = chip.label().unwrap_or_default().to_owned();
+        assert!(
+            initial_label.contains("42 MB · --"),
+            "expected honest '--' before frame intervals are measured, got: {initial_label}"
+        );
+        assert!(
+            !initial_label.contains("120 fps"),
+            "must never display hardcoded 120 fps before measurement: {initial_label}"
+        );
+
+        // 3. Feed measured 60 fps frame timestamps (16.667ms intervals) -> chip updates to real readout.
+        let t0 = Instant::now();
+        view.update(cx, |v, cx| {
+            v.record_frame_timestamp(t0, cx);
+            v.record_frame_timestamp(t0 + std::time::Duration::from_micros(16_667), cx);
+        });
+        window.render_frame(cx);
+        let measured_label = window
+            .find("titlebar-perf-chip")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            measured_label.contains("60 fps"),
+            "expected measured ~60 fps readout, got: {measured_label}"
+        );
+        assert!(
+            measured_label.contains("avg 16.7 ms"),
+            "expected avg frame time in accessibility label, got: {measured_label}"
+        );
+
+        // 4. Toggle OFF via Command Palette -> chip hides and stale FPS clears.
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |input, cx| {
+            input.set_value("Toggle Performance Chip", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().show_perf_chip);
+        assert_eq!(view.read(cx).state().perf.fps, None);
+        assert!(window.try_find("titlebar-perf-chip").is_none());
+
+        // 5. Toggle back ON via Settings -> General switch.
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::General;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("general-perf-chip", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().show_perf_chip);
+        assert!(window.try_find("titlebar-perf-chip").is_some());
+    })
+    .unwrap();
+
+    let saved_flags: Vec<bool> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            AppCommand::SavePreferences { preferences } => Some(preferences.show_perf_chip),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved_flags, vec![true, false, true]);
+}

@@ -2676,10 +2676,8 @@ impl ShaleRootView {
                                 Switch::new("general-perf-chip")
                                     .small()
                                     .checked(show_perf)
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.state.show_perf_chip = *checked;
-                                        this.persist_preferences();
-                                        cx.notify();
+                                    .on_change(cx.listener(|this, checked, window, cx| {
+                                        this.set_show_perf_chip(*checked, window, cx);
                                     })),
                             ),
                     )

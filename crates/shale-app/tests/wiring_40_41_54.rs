@@ -787,6 +787,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
         );
         let initial_prefs = wait_bootstrap(&mut rx).await;
         assert_eq!(initial_prefs.send_mode, SendMode::EnterSends);
+        assert!(!initial_prefs.show_perf_chip);
 
         let custom_prefs = AppPreferences {
             send_mode: SendMode::ModEnterSends,
@@ -794,7 +795,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
             is_dark: true,
             ui_font_scale: 1.25,
             compact_density: true,
-            show_perf_chip: false,
+            show_perf_chip: true,
             sidebar_collapsed: true,
             inspector_collapsed: true,
             monthly_budget_usd: 42.5,
@@ -980,7 +981,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
         assert_eq!(restored.active_theme_name, "Tokyo Night");
         assert!((restored.ui_font_scale - 1.25).abs() < 1e-6);
         assert!(restored.compact_density);
-        assert!(!restored.show_perf_chip);
+        assert!(restored.show_perf_chip);
         assert!(restored.sidebar_collapsed);
         assert!(restored.inspector_collapsed);
         assert!((restored.monthly_budget_usd - 42.5).abs() < 1e-6);

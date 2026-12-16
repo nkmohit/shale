@@ -84,7 +84,7 @@ impl Default for AppPreferences {
             is_dark: true,
             ui_font_scale: 1.0,
             compact_density: false,
-            show_perf_chip: true,
+            show_perf_chip: false,
             sidebar_collapsed: false,
             inspector_collapsed: false,
             monthly_budget_usd: 25.0,
