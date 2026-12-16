@@ -366,3 +366,302 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
     handle.shutdown();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turns() {
+    let captured_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_requests);
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&req_counter);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai");
+    let addr = listener.local_addr().expect("mock openai addr");
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured_clone);
+            let counter = Arc::clone(&counter_clone);
+            tokio::spawn(async move {
+                let req_json = read_http_json_body(&mut socket).await;
+                let idx = counter.fetch_add(1, Ordering::SeqCst);
+                captured.lock().await.push(req_json);
+
+                let sse = match idx {
+                    0 => concat!(
+                        // Turn 1, Round 0: 2 large calls that saturate the total budget (1100 B).
+                        "data: {\"id\":\"t1r0\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"t1_r0_c0\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"turn1_r0_a.txt\\\"}\"}},",
+                        "{\"index\":1,\"id\":\"t1_r0_c1\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"turn1_r0_b.txt\\\"}\"}}",
+                        "]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1r0\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    1 => concat!(
+                        // Turn 1, Round 1: 2 fresh large calls in the next round.
+                        "data: {\"id\":\"t1r1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"t1_r1_c0\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"turn1_r1_a.txt\\\"}\"}},",
+                        "{\"index\":1,\"id\":\"t1_r1_c1\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"turn1_r1_b.txt\\\"}\"}}",
+                        "]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1r1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    2 => concat!(
+                        // Turn 1, Round 2: final response for Turn 1.
+                        "data: {\"id\":\"t1r2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Turn 1 done.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1r2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    3 => concat!(
+                        // Turn 2, Round 0: fresh tool call after Turn 1 already exceeded total_bytes.
+                        "data: {\"id\":\"t2r0\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"t2_r0_c0\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"turn2_r0_a.txt\\\"}\"}}",
+                        "]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t2r0\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    _ => concat!(
+                        // Turn 2, Round 1: final response for Turn 2.
+                        "data: {\"id\":\"t2r1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Turn 2 done.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t2r1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("in-memory store"));
+    let budget = ToolOutputBudget::new(600, 1_100);
+    let engine_cfg = EngineConfig {
+        auto_detect_local: false,
+        stream_persist_interval: Duration::from_millis(50),
+        max_tool_rounds: 6,
+        coalesce_window: Duration::from_millis(5),
+        rss_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    }
+    .with_tool_output_budget(budget);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        engine_cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    cfg.base_url = format!("http://{addr}");
+    cfg.enabled = true;
+    let provider_id = cfg.id;
+    let account = cfg.keychain_account.clone();
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .expect("save provider");
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::OpenAi,
+            account,
+            api_key: SecretKey::new("sk-test-budget-multi"),
+        })
+        .expect("set api key");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.kind == ProviderKind::OpenAi) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: large_output_mcp_config("bulk"),
+        })
+        .expect("save mcp");
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(c, st)| {
+                c.id == "bulk" && matches!(st, McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Turn 1: triggers Round 0 (2 calls) + Round 1 (2 calls) + Round 2 (final text).
+    let conv_id = ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".to_owned(),
+            content: "First turn".to_owned(),
+            attachments: vec![],
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send turn 1");
+
+    let turn1_msg_id = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id,
+            message_id,
+            tool_call,
+        } => {
+            let _ = handle.send(AppCommand::ApproveToolCall {
+                conversation_id,
+                message_id,
+                tool_call_id: tool_call.id,
+            });
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => panic!("turn 1 stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Turn 2: follow-up user message in the same conversation whose history already has Turn 1's 4 large outputs.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: Some(turn1_msg_id),
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".to_owned(),
+            content: "Second turn".to_owned(),
+            attachments: vec![],
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send turn 2");
+
+    let turn2_msg_id = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id,
+            message_id,
+            tool_call,
+        } => {
+            let _ = handle.send(AppCommand::ApproveToolCall {
+                conversation_id,
+                message_id,
+                tool_call_id: tool_call.id,
+            });
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => panic!("turn 2 stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Both persisted assistant messages retain full untruncated outputs in SQLite.
+    let stored_t1 = store.get_message(turn1_msg_id).expect("load turn 1 msg");
+    assert_eq!(stored_t1.tool_calls.len(), 4);
+    for tc in &stored_t1.tool_calls {
+        assert!(tc.output.as_ref().expect("output").content.len() > 4_096);
+    }
+    let stored_t2 = store.get_message(turn2_msg_id).expect("load turn 2 msg");
+    assert_eq!(stored_t2.tool_calls.len(), 1);
+    assert!(
+        stored_t2.tool_calls[0]
+            .output
+            .as_ref()
+            .expect("output")
+            .content
+            .len()
+            > 4_096
+    );
+
+    let reqs = captured_requests.lock().await;
+    assert_eq!(
+        reqs.len(),
+        5,
+        "expected 3 rounds in turn 1 + 2 rounds in turn 2"
+    );
+
+    // Request 2 (Turn 1, Round 2): Round 1's fresh tool outputs must be preserved (truncated, not omitted),
+    // while Round 0's older outputs are omitted.
+    let r2_tools: Vec<&str> = reqs[2]["messages"]
+        .as_array()
+        .expect("req 2 messages")
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().expect("tool content"))
+        .collect();
+    assert_eq!(r2_tools.len(), 4);
+    assert!(r2_tools[0].starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+    assert!(r2_tools[1].starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+    assert!(r2_tools[2].starts_with("turn1_r1_a.txt:"));
+    assert!(r2_tools[2].len() <= budget.per_call_bytes);
+    assert!(r2_tools[3].starts_with("turn1_r1_b.txt:"));
+    assert!(r2_tools[3].len() <= budget.per_call_bytes);
+    assert!(r2_tools[2].len() + r2_tools[3].len() <= budget.total_bytes);
+
+    // Request 4 (Turn 2, Round 1): Turn 2's fresh tool output must be preserved (never starved by Turn 1).
+    let r4_tools: Vec<&str> = reqs[4]["messages"]
+        .as_array()
+        .expect("req 4 messages")
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().expect("tool content"))
+        .collect();
+    assert_eq!(r4_tools.len(), 5);
+    let newest_t2_tool = r4_tools[4];
+    assert!(
+        newest_t2_tool.starts_with("turn2_r0_a.txt:"),
+        "expected fresh Turn 2 output to be preserved, got: {newest_t2_tool}"
+    );
+    assert!(newest_t2_tool.len() <= budget.per_call_bytes);
+    // Earlier Turn 1 outputs must yield budget and be omitted once total_bytes is exhausted.
+    let omitted_count = r4_tools[..4]
+        .iter()
+        .filter(|c| c.starts_with(TOOL_OUTPUT_OMITTED_PREFIX))
+        .count();
+    assert!(
+        omitted_count >= 3,
+        "expected at least 3 older Turn 1 outputs omitted, got {omitted_count}"
+    );
+    let kept_bytes: usize = r4_tools
+        .iter()
+        .filter(|c| !c.starts_with(TOOL_OUTPUT_OMITTED_PREFIX))
+        .map(|c| c.len())
+        .sum();
+    assert!(
+        kept_bytes <= budget.total_bytes,
+        "kept bytes {kept_bytes} exceeded total budget {}",
+        budget.total_bytes
+    );
+
+    handle.shutdown();
+    server_task.abort();
+}

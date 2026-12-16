@@ -4399,7 +4399,8 @@ fn spawn_assistant_stream(
                 return;
             }
 
-            let budget_report = apply_tool_output_budget(&mut history, tool_output_budget);
+            let mut req_history = history.clone();
+            let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
                 tracing::debug!(
                     round,
@@ -4415,7 +4416,7 @@ fn spawn_assistant_stream(
             }
 
             let tools = state.mcp.tools();
-            let chat_req = ChatRequest::new(model_id.clone(), history.clone(), params.clone())
+            let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(

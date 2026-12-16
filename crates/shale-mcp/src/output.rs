@@ -181,15 +181,18 @@ fn format_omitted_notice(total_bytes: usize, original_bytes: usize) -> String {
 /// Enforces `budget` in place across all tool outputs in `messages` before
 /// sending them to a model provider.
 ///
-/// Walks messages and their tool calls in order, capping each output to
-/// `budget.per_call_bytes` and the cumulative kept bytes to
-/// `budget.total_bytes`. Outputs that exceed the per-call or remaining total
+/// Walks messages from newest to oldest (preserving forward call order within
+/// each message), capping each output to `budget.per_call_bytes` and the
+/// cumulative kept bytes to `budget.total_bytes`. Prioritizing newer messages
+/// ensures fresh tool rounds and subsequent user turns retain budget while
+/// older turns yield space. Outputs that exceed the per-call or remaining total
 /// budget are truncated on a UTF-8 character boundary with a clear annotation;
-/// later outputs after the total budget is exhausted are replaced with an
-/// omission notice.
+/// older or later outputs after the total budget is exhausted are replaced with
+/// an omission notice.
 ///
-/// This function is idempotent when invoked repeatedly across multi-round tool
-/// loops and never panics on any UTF-8 input or budget size.
+/// Intended to be called on a request-local clone of conversation history so
+/// stored/in-memory history remains unmodified. Never panics on any UTF-8 input
+/// or budget size.
 pub fn apply_tool_output_budget(
     messages: &mut [Message],
     budget: ToolOutputBudget,
@@ -198,7 +201,7 @@ pub fn apply_tool_output_budget(
     let mut remaining = budget.total_bytes;
     let mut report = ToolOutputBudgetReport::default();
 
-    for msg in messages.iter_mut() {
+    for msg in messages.iter_mut().rev() {
         for tc in msg.tool_calls.iter_mut() {
             let Some(out) = tc.output.as_mut() else {
                 continue;
@@ -206,12 +209,6 @@ pub fn apply_tool_output_budget(
             report.outputs_seen += 1;
             let orig_len = out.content.len();
             report.original_bytes = report.original_bytes.saturating_add(orig_len);
-
-            if out.content.starts_with(TOOL_OUTPUT_OMITTED_PREFIX) {
-                remaining = 0;
-                report.outputs_omitted += 1;
-                continue;
-            }
 
             if remaining == 0 {
                 out.content = format_omitted_notice(budget.total_bytes, orig_len);
@@ -467,34 +464,139 @@ mod tests {
     }
 
     #[test]
-    fn budget_truncation_is_utf8_safe_and_idempotent() {
+    fn budget_truncation_is_utf8_safe_and_prioritizes_newest_messages() {
         let emoji_payload = "🚀日本語€".repeat(200);
         let mut msgs = vec![
-            assistant_msg_with_outputs(vec![emoji_payload.clone()]),
-            assistant_msg_with_outputs(vec![emoji_payload.clone(), emoji_payload]),
+            assistant_msg_with_outputs(vec![format!("old:{emoji_payload}")]),
+            assistant_msg_with_outputs(vec![
+                format!("new-0:{emoji_payload}"),
+                format!("new-1:{emoji_payload}"),
+            ]),
         ];
         let budget = ToolOutputBudget::new(300, 450);
-        let first = apply_tool_output_budget(&mut msgs, budget);
-        assert!(first.kept_bytes <= budget.total_bytes);
-        assert_eq!(first.outputs_truncated, 2);
-        assert_eq!(first.outputs_omitted, 1);
+        let report = apply_tool_output_budget(&mut msgs, budget);
+        assert!(report.kept_bytes <= budget.total_bytes);
+        assert_eq!(report.outputs_truncated, 2);
+        assert_eq!(report.outputs_omitted, 1);
 
-        let snapshot: Vec<String> = msgs
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .map(|tc| tc.output.as_ref().expect("output").content.clone())
-            .collect();
+        // Newest message keeps both of its tool calls (truncated to fit budget).
+        let new_0 = &msgs[1].tool_calls[0]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        let new_1 = &msgs[1].tool_calls[1]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        assert!(new_0.starts_with("new-0:"));
+        assert!(new_0.len() <= budget.per_call_bytes);
+        assert!(new_0.contains("[truncated:"));
+        assert!(new_1.starts_with("new-1:"));
+        assert!(new_1.len() <= budget.per_call_bytes);
+        assert!(new_1.contains("[truncated:"));
 
-        // Second pass must be a strict no-op (no double notices).
-        let second = apply_tool_output_budget(&mut msgs, budget);
-        assert_eq!(second.outputs_truncated, 0);
-        assert_eq!(second.outputs_omitted, 1);
-        let after: Vec<String> = msgs
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .map(|tc| tc.output.as_ref().expect("output").content.clone())
-            .collect();
-        assert_eq!(snapshot, after);
+        // Older message yields budget and is omitted once total budget is exhausted.
+        let old = &msgs[0].tool_calls[0]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        assert!(old.starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+    }
+
+    #[test]
+    fn budget_prioritizes_newer_rounds_over_older_turns_preserving_call_order() {
+        // Turn 1 alone exceeds total_bytes (1024 B), followed by Turn 2 with 3 parallel calls.
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec![
+                format!("turn1-call0:{}", "a".repeat(2048)),
+                format!("turn1-call1:{}", "b".repeat(2048)),
+            ]),
+            assistant_msg_with_outputs(vec![
+                format!("turn2-call0:{}", "c".repeat(2048)),
+                format!("turn2-call1:{}", "d".repeat(2048)),
+                format!("turn2-call2:{}", "e".repeat(2048)),
+            ]),
+        ];
+        let budget = ToolOutputBudget::new(512, 1024);
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!(report.outputs_seen, 5);
+        assert_eq!(report.outputs_truncated, 2);
+        assert_eq!(report.outputs_omitted, 3);
+        assert!(report.kept_bytes <= budget.total_bytes);
+
+        // Within the newest message, forward call order is preserved: call 0 and call 1 are kept,
+        // call 2 is omitted once total_bytes is exhausted.
+        let t2_c0 = &msgs[1].tool_calls[0]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        let t2_c1 = &msgs[1].tool_calls[1]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        let t2_c2 = &msgs[1].tool_calls[2]
+            .output
+            .as_ref()
+            .expect("output")
+            .content;
+        assert!(t2_c0.starts_with("turn2-call0:"));
+        assert!(t2_c0.len() <= budget.per_call_bytes);
+        assert!(t2_c1.starts_with("turn2-call1:"));
+        assert!(t2_c1.len() <= budget.per_call_bytes);
+        assert!(t2_c2.starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+
+        // All tool outputs from Turn 1 are omitted so Turn 2 is never starved.
+        for tc in &msgs[0].tool_calls {
+            let out = tc.output.as_ref().expect("output");
+            assert!(out.content.starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
+            assert!(out.structured_content.is_none());
+        }
+    }
+
+    #[test]
+    fn budget_does_not_poison_when_real_output_starts_with_omitted_prefix() {
+        let sentinel_like = format!("{TOOL_OUTPUT_OMITTED_PREFIX}literal line from output.rs]");
+        let follow_up = "real subsequent tool output that must be preserved".to_owned();
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec![follow_up.clone()]),
+            assistant_msg_with_outputs(vec![sentinel_like.clone(), follow_up.clone()]),
+        ];
+        let budget = ToolOutputBudget::new(512, 2048);
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!(report.outputs_seen, 3);
+        assert_eq!(report.outputs_truncated, 0);
+        assert_eq!(report.outputs_omitted, 0);
+        assert_eq!(
+            msgs[1].tool_calls[0]
+                .output
+                .as_ref()
+                .expect("output")
+                .content,
+            sentinel_like
+        );
+        assert_eq!(
+            msgs[1].tool_calls[1]
+                .output
+                .as_ref()
+                .expect("output")
+                .content,
+            follow_up
+        );
+        assert_eq!(
+            msgs[0].tool_calls[0]
+                .output
+                .as_ref()
+                .expect("output")
+                .content,
+            follow_up
+        );
     }
 
     #[test]
