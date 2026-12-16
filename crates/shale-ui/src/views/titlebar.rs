@@ -12,6 +12,11 @@ use crate::state::AppMode;
 use crate::theme::{ShalePalette, shale_strata_mark, tabular_mono_features};
 use crate::views::ShaleRootView;
 
+/// Viewport width below which the title bar switches to compact button widths.
+const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
+/// Viewport width below which secondary title bar items (perf chip, shortcuts icon) hide.
+const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
+
 impl ShaleRootView {
     pub(crate) fn render_titlebar(
         &self,
@@ -21,8 +26,8 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let vw: f32 = window.viewport_size().width.into();
-        let compact_bar = vw < 1100.0;
-        let ultra_compact = vw < 980.0;
+        let compact_bar = vw < COMPACT_TITLEBAR_WIDTH;
+        let ultra_compact = vw < ULTRA_COMPACT_TITLEBAR_WIDTH;
 
         let active_mode = self.state.mode;
         let title = self.state.active_conversation_title().to_owned();
@@ -139,6 +144,7 @@ impl ShaleRootView {
         let right_cluster = h_flex()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .justify_end()
             .gap(px(6.))
             .items_center()

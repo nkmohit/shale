@@ -5480,3 +5480,200 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.models = vec![
+        shale_core::ModelInfo {
+            id: "o3".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "o3".into(),
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            pricing: None,
+            supports_tools: true,
+            supports_vision: true,
+            supports_reasoning: true,
+        },
+        shale_core::ModelInfo {
+            id: "claude-sonnet-4".into(),
+            provider_kind: ProviderKind::Anthropic,
+            display_name: "Claude Sonnet 4".into(),
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            pricing: None,
+            supports_tools: true,
+            supports_vision: true,
+            supports_reasoning: true,
+        },
+        shale_core::ModelInfo {
+            id: "shale-mock-delta-long".into(),
+            provider_kind: ProviderKind::Ollama,
+            display_name: "Shale Mock Delta (SQLite + Rust Long Display Name)".into(),
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            pricing: None,
+            supports_tools: true,
+            supports_vision: false,
+            supports_reasoning: true,
+        },
+    ];
+    state.active_provider = ProviderKind::OpenAi;
+    state.active_model_id = "o3".into();
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let ids = [
+            "mode-switcher",
+            "mode-chat",
+            "mode-arena",
+            "composer-model-picker",
+            "composer-preset-pill",
+            "composer-mcp-toggle",
+            "composer-knowledge-toggle",
+        ];
+
+        let snapshot_bounds = |window: &gpui_kit::Window| -> Vec<(&'static str, f32, f32)> {
+            ids.iter()
+                .map(|id| {
+                    let b = window.find(*id).bounds();
+                    (*id, f32::from(b.origin.x), f32::from(b.size.width))
+                })
+                .collect()
+        };
+
+        let baseline = snapshot_bounds(window);
+        assert_eq!(
+            window.find("composer-model-picker").label(),
+            Some("Active model: o3")
+        );
+
+        // Cycle from short ("o3") -> medium ("Claude Sonnet 4") via composer pill.
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-model-picker").label(),
+            Some("Active model: Claude Sonnet 4")
+        );
+        let after_medium = snapshot_bounds(window);
+        for ((id, x0, w0), (_, x1, w1)) in baseline.iter().zip(after_medium.iter()) {
+            assert!(
+                (x0 - x1).abs() < 0.5 && (w0 - w1).abs() < 0.5,
+                "{id} shifted after switching to medium model: baseline=({x0}, {w0}) vs ({x1}, {w1})"
+            );
+        }
+
+        // Cycle from medium -> very long ("Shale Mock Delta (SQLite + Rust Long Display Name)") via composer pill.
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-model-picker").label(),
+            Some("Active model: Shale Mock Delta (SQLite + Rust Long Display Name)")
+        );
+        let after_long = snapshot_bounds(window);
+        for ((id, x0, w0), (_, x1, w1)) in baseline.iter().zip(after_long.iter()) {
+            assert!(
+                (x0 - x1).abs() < 0.5 && (w0 - w1).abs() < 0.5,
+                "{id} shifted after switching to long model: baseline=({x0}, {w0}) vs ({x1}, {w1})"
+            );
+        }
+
+        // Toggling the perf chip in the right cluster must also leave the centered mode tabs unmoved.
+        view.update(cx, |v, cx| {
+            v.state.show_perf_chip = !v.state.show_perf_chip;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        for (id, x0, w0) in baseline.iter().take(3) {
+            let b = window.find(*id).bounds();
+            let (x1, w1) = (f32::from(b.origin.x), f32::from(b.size.width));
+            assert!(
+                (x0 - x1).abs() < 0.5 && (w0 - w1).abs() < 0.5,
+                "{id} shifted after toggling perf chip: baseline=({x0}, {w0}) vs ({x1}, {w1})"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = demo_showcase_state();
+    state.models = vec![
+        shale_core::ModelInfo {
+            id: "o3".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "o3".into(),
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            pricing: None,
+            supports_tools: true,
+            supports_vision: true,
+            supports_reasoning: true,
+        },
+        shale_core::ModelInfo {
+            id: "very-long-model".into(),
+            provider_kind: ProviderKind::Ollama,
+            display_name: "Shale Mock Delta (SQLite + Rust Long Display Name)".into(),
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            pricing: None,
+            supports_tools: true,
+            supports_vision: false,
+            supports_reasoning: true,
+        },
+    ];
+    state.active_provider = ProviderKind::OpenAi;
+    state.active_model_id = "o3".into();
+
+    let cb: CommandCallback = Arc::new(|_| {});
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        Root::new(view, window, cx)
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let ids = [
+            "mode-switcher",
+            "mode-chat",
+            "mode-arena",
+            "composer-model-picker",
+            "composer-preset-pill",
+            "composer-mcp-toggle",
+        ];
+
+        let baseline: Vec<(&'static str, f32, f32)> = ids
+            .iter()
+            .map(|id| {
+                let b = window.find(*id).bounds();
+                (*id, f32::from(b.origin.x), f32::from(b.size.width))
+            })
+            .collect();
+
+        window.click("composer-model-picker", cx);
+        window.render_frame(cx);
+
+        for (id, x0, w0) in baseline {
+            let b = window.find(id).bounds();
+            let (x1, w1) = (f32::from(b.origin.x), f32::from(b.size.width));
+            assert!(
+                (x0 - x1).abs() < 0.5 && (w0 - w1).abs() < 0.5,
+                "compact viewport: {id} shifted from ({x0}, {w0}) to ({x1}, {w1})"
+            );
+        }
+    })
+    .unwrap();
+}
