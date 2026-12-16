@@ -28,7 +28,7 @@ use crate::theme::{
     ShalePalette, focus_ring_shadow, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
-use crate::views::{ShaleRootView, approval_args, keyed_focus_handle};
+use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -1696,10 +1696,20 @@ fn render_tool_call_card(
                 .duration_ms()
                 .map(|ms| format!("Output · {ms}ms"))
                 .unwrap_or_else(|| "Output".into());
-            let out_text = output.content.clone();
             let is_err = output.is_error;
             let out_toggle_focus =
                 keyed_focus_handle(("focus-mcp-out-toggle", row_ix * 16 + tc_idx), window, cx);
+            let expanded_preview = if output_open {
+                let root = view.read(cx);
+                Some(tool_output_preview::cached_preview(
+                    &root.tool_output_preview_cache,
+                    tc_id,
+                    &output.content,
+                ))
+            } else {
+                None
+            };
+            let view_copy_output = view.clone();
             this.child(
                 v_flex()
                     .px(px(12.))
@@ -1749,27 +1759,66 @@ fn render_tool_call_card(
                             )
                             .child(duration_label),
                     )
-                    .when(output_open, |el| {
-                        el.child(
-                            div()
-                                .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
-                                .w_full()
-                                .overflow_x_scroll()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(6.))
-                                .bg(p.muted)
-                                .border_1()
-                                .border_color(if is_err {
-                                    p.danger.opacity(0.45)
-                                } else {
-                                    p.border_subtle
-                                })
-                                .text_size(px(11.5))
-                                .font_family(mono.clone())
-                                .text_color(if is_err { p.danger } else { p.muted_foreground })
-                                .child(out_text),
-                        )
+                    .when_some(expanded_preview, |el, preview| {
+                        let truncation_note = preview.truncation_label();
+                        let preview_text = preview.text;
+                        let out_box = div()
+                            .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
+                            .test_support()
+                            .aria_label(preview_text.clone())
+                            .w_full()
+                            .overflow_x_scroll()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.muted)
+                            .border_1()
+                            .border_color(if is_err {
+                                p.danger.opacity(0.45)
+                            } else {
+                                p.border_subtle
+                            })
+                            .text_size(px(11.5))
+                            .font_family(mono.clone())
+                            .text_color(if is_err { p.danger } else { p.muted_foreground })
+                            .child(preview_text);
+                        el.child(out_box).when_some(truncation_note, |el, note| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(approval_note(
+                                        ("mcp-out-truncated", row_ix * 16 + tc_idx),
+                                        note,
+                                        p,
+                                        mono.clone(),
+                                    ))
+                                    .child(
+                                        Button::new(("mcp-out-copy", row_ix * 16 + tc_idx))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label("Copy full output")
+                                            .accessibility_label("Copy full tool output")
+                                            .on_click(move |_, _, cx| {
+                                                view_copy_output.update(cx, |this, cx| {
+                                                    let Some(text) =
+                                                        copy_tool_output(&this.state, tc_id)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(text),
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                        })
                     }),
             )
         })
@@ -1892,6 +1941,21 @@ fn copy_tool_arguments(
         return None;
     }
     serde_json::to_string_pretty(&arguments).ok()
+}
+
+/// Copies the full un-truncated tool output on demand.
+fn copy_tool_output(
+    state: &crate::state::ShaleUiState,
+    id: shale_core::ToolCallId,
+) -> Option<String> {
+    state.active_messages().into_iter().find_map(|message| {
+        message
+            .tool_calls
+            .iter()
+            .find(|call| call.id == id)
+            .and_then(|call| call.output.as_ref())
+            .map(|out| out.content.clone())
+    })
 }
 
 /// Renders typed argument spans that soft-wrap inside the card.

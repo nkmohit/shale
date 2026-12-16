@@ -28,7 +28,7 @@ use shale_core::{
     SecretStore, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord, UpdateCheckStatus,
     builtin_model_catalog, estimate_cost_for_model, import_zed_theme_json,
 };
-use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager};
+use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager, ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, FinishReason,
     HttpClientPool, LocalRuntimeTarget, MAX_CONFIG_IMPORT_BYTES, ProviderError, UpdateChecker,
@@ -115,6 +115,10 @@ pub struct EngineConfig {
     /// Start in lightweight Quick Ask mode, skipping initial conversation tree
     /// loading and persisted MCP server connections during bootstrap.
     pub quick_ask_mode: bool,
+    /// Optional explicit byte budget for tool outputs sent back to the model.
+    /// When `None`, derived from the active model's context window (falling back
+    /// to [`ToolOutputBudget::default`]).
+    pub tool_output_budget: Option<ToolOutputBudget>,
 }
 
 impl Default for EngineConfig {
@@ -129,6 +133,7 @@ impl Default for EngineConfig {
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
+            tool_output_budget: None,
         }
     }
 }
@@ -159,6 +164,14 @@ impl EngineConfig {
     #[must_use]
     pub fn with_quick_ask_mode(mut self, enabled: bool) -> Self {
         self.quick_ask_mode = enabled;
+        self
+    }
+
+    /// Overrides the per-call and total byte budget for tool outputs sent back
+    /// to the model across a turn/conversation.
+    #[must_use]
+    pub fn with_tool_output_budget(mut self, budget: ToolOutputBudget) -> Self {
+        self.tool_output_budget = Some(budget);
         self
     }
 }
@@ -1678,6 +1691,42 @@ impl EngineState {
             .lock()
             .ok()
             .and_then(|map| find_limit(map.get(&provider)?))
+    }
+
+    fn cached_context_window(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<u32> {
+        let find_window = |models: &[ModelInfo]| -> Option<u32> {
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.context_window)
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+                    models
+                        .iter()
+                        .find(|m| m.id == bare)
+                        .map(|m| m.context_window)
+                        .filter(|&n| n > 0)
+                })
+        };
+        if let Some(pid) = provider_id
+            && let Some(window) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_window(map.get(&pid)?))
+        {
+            return Some(window);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_window(map.get(&provider)?))
     }
 
     async fn emit_conversations_loaded(self: &Arc<Self>) -> Option<ConversationId> {
@@ -4327,6 +4376,13 @@ fn spawn_assistant_stream(
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
+        let tool_output_budget = state.config.tool_output_budget.unwrap_or_else(|| {
+            ToolOutputBudget::for_context_window(state.cached_context_window(
+                effective_provider_id,
+                provider_kind,
+                &model_id,
+            ))
+        });
 
         for round in 0..max_rounds {
             if cancel.is_cancelled() {
@@ -4343,8 +4399,24 @@ fn spawn_assistant_stream(
                 return;
             }
 
+            let mut req_history = history.clone();
+            let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
+            if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
+                tracing::debug!(
+                    round,
+                    outputs_seen = budget_report.outputs_seen,
+                    outputs_truncated = budget_report.outputs_truncated,
+                    outputs_omitted = budget_report.outputs_omitted,
+                    original_bytes = budget_report.original_bytes,
+                    kept_bytes = budget_report.kept_bytes,
+                    per_call_budget = tool_output_budget.per_call_bytes,
+                    total_budget = tool_output_budget.total_bytes,
+                    "applied model-facing tool output budget"
+                );
+            }
+
             let tools = state.mcp.tools();
-            let chat_req = ChatRequest::new(model_id.clone(), history.clone(), params.clone())
+            let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(

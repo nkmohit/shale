@@ -26,7 +26,11 @@ pub use client::{
 pub use error::{McpError, McpResult};
 pub use jsonrpc::{MAX_BATCH_SIZE, MAX_JSON_DEPTH, exceeds_json_depth};
 pub use manager::{DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT, MAX_CONSECUTIVE_FAILURES, McpManager};
-pub use output::{MAX_OUTPUT_BYTES, TRUNCATION_MARKER, format_tool_result, truncate_utf8};
+pub use output::{
+    DEFAULT_MODEL_TOOL_OUTPUT_PER_CALL_BYTES, DEFAULT_MODEL_TOOL_OUTPUT_TOTAL_BYTES,
+    MAX_OUTPUT_BYTES, TOOL_OUTPUT_OMITTED_PREFIX, TRUNCATION_MARKER, ToolOutputBudget,
+    ToolOutputBudgetReport, apply_tool_output_budget, format_tool_result, truncate_utf8,
+};
 pub use transport::{
     MAX_MESSAGE_BYTES, MAX_NOTIFICATION_METHOD_BYTES, MAX_NOTIFICATION_PARAMS_BYTES,
     TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, TransportEventReceiver,

@@ -13,6 +13,7 @@ mod sidebar;
 pub mod thread;
 mod titlebar;
 mod toast;
+pub mod tool_output_preview;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -137,6 +138,9 @@ pub struct ShaleRootView {
     pub(crate) editing_mcp_server_id: Option<String>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
+    /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
+    /// avoiding multi-KB clones on collapsed or repeated expanded frames.
+    tool_output_preview_cache: RefCell<tool_output_preview::ToolOutputPreviewCache>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -742,6 +746,7 @@ impl ShaleRootView {
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
             approval_preview_cache: RefCell::default(),
+            tool_output_preview_cache: RefCell::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
@@ -751,6 +756,14 @@ impl ShaleRootView {
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view
+    }
+
+    /// Number of expanded tool-output previews currently cached on this view.
+    #[must_use]
+    pub fn cached_tool_output_preview_count(&self) -> usize {
+        self.tool_output_preview_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.len())
     }
 
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
