@@ -791,3 +791,139 @@ fn compute_cost_summary_tracks_cache_writes_legacy_json_and_unpriced_requests() 
     assert_eq!(local_row.unpriced_requests, 0);
     assert!((local_row.cost_usd - 0.0).abs() < 1e-9);
 }
+
+#[test]
+fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
+    let store = mem_store();
+    let conv = Conversation::new("Chat + Arena");
+    store.create_conversation(&conv).unwrap();
+
+    // 1. Baseline chat message on gpt-4o: 1M input => $2.50.
+    let mut chat_msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "chat reply",
+        MessageStatus::Complete,
+    );
+    chat_msg.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    store.insert_message(&chat_msg).unwrap();
+
+    // 2. Arena session with 4 columns:
+    //    - col 0: gpt-4o (cost_usd: None -> falls back to estimate_cost_for_model = $2.25)
+    //    - col 1: claude-sonnet-4-6 (explicit cost_usd: Some(1.35))
+    //    - col 2: unpriced OpenRouter model (cost_usd: None -> unpriced_requests += 1)
+    //    - col 3: failed column with usage: None (ignored)
+    let mut col0 = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+    col0.content = "arena gpt-4o reply".into();
+    col0.status = MessageStatus::Complete;
+    col0.usage = Some(TokenUsage {
+        input_tokens: 500_000,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+
+    let mut col1 = ArenaColumn::new(
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        ModelParams::default(),
+    );
+    col1.content = "arena claude reply".into();
+    col1.status = MessageStatus::Complete;
+    col1.usage = Some(TokenUsage {
+        input_tokens: 200_000,
+        output_tokens: 50_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    col1.cost_usd = Some(1.35);
+
+    let mut col2 = ArenaColumn::new(
+        ProviderKind::OpenRouter,
+        "vendor/unpriced-arena-model",
+        ModelParams::default(),
+    );
+    col2.content = "arena unpriced reply".into();
+    col2.status = MessageStatus::Complete;
+    col2.usage = Some(TokenUsage {
+        input_tokens: 10_000,
+        output_tokens: 2_000,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+
+    let mut col3 = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o-mini", ModelParams::default());
+    col3.status = MessageStatus::Error("timeout".into());
+
+    let mut session =
+        ArenaSession::new("Compare models", vec![col0, col1, col2, col3]).expect("valid session");
+    store.save_arena_session(&session).unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    // 1 chat message + 3 arena columns with usage = 4 requests (failed col3 ignored).
+    assert_eq!(summary.total_requests, 4);
+    assert_eq!(summary.unpriced_requests, 1);
+    assert_eq!(summary.total_usage.input_tokens, 1_710_000);
+    assert_eq!(summary.total_usage.output_tokens, 152_000);
+    // $2.50 (chat gpt-4o) + $2.25 (arena gpt-4o) + $1.35 (arena claude) = $6.10.
+    assert!(
+        (summary.total_cost_usd - 6.10).abs() < 1e-9,
+        "expected $6.10, got {}",
+        summary.total_cost_usd
+    );
+
+    let gpt_row = summary
+        .by_model
+        .iter()
+        .find(|r| r.provider_kind == ProviderKind::OpenAi && r.model_id == "gpt-4o")
+        .expect("merged gpt-4o row");
+    assert_eq!(gpt_row.request_count, 2);
+    assert_eq!(gpt_row.usage.input_tokens, 1_500_000);
+    assert_eq!(gpt_row.usage.output_tokens, 100_000);
+    assert!((gpt_row.cost_usd - 4.75).abs() < 1e-9);
+
+    let unpriced_row = summary
+        .by_model
+        .iter()
+        .find(|r| r.model_id == "vendor/unpriced-arena-model")
+        .expect("unpriced arena row");
+    assert_eq!(unpriced_row.request_count, 1);
+    assert_eq!(unpriced_row.unpriced_requests, 1);
+    assert!((unpriced_row.cost_usd - 0.0).abs() < 1e-9);
+
+    // 3. Picking winner and promoting into a chat with usage=None must not double-count.
+    session.pick_winner(0).unwrap();
+    store.save_arena_session(&session).unwrap();
+    let promoted = Conversation::new("Promoted Arena Winner");
+    store.create_conversation(&promoted).unwrap();
+    let promoted_msg = Message::assistant(
+        promoted.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "arena gpt-4o reply",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&promoted_msg).unwrap();
+
+    let after_promote = store.compute_cost_summary().unwrap();
+    assert_eq!(after_promote.total_requests, 4);
+    assert!((after_promote.total_cost_usd - 6.10).abs() < 1e-9);
+
+    // 4. Deleting the arena session removes its spend while keeping the chat message.
+    assert!(store.delete_arena_session(session.id).unwrap());
+    let after_delete = store.compute_cost_summary().unwrap();
+    assert_eq!(after_delete.total_requests, 1);
+    assert!((after_delete.total_cost_usd - 2.50).abs() < 1e-9);
+}

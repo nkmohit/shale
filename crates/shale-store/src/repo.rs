@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::{
-    ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
+    ArenaColumn, ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreError, CostSummary, Folder, FolderId,
     McpServerConfig, McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId,
     ProviderConfig, ProviderId, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
@@ -1519,21 +1519,24 @@ impl Store {
 /// Analytics.
 impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
-    /// from the usage recorded on stored messages.
+    /// from the usage recorded on stored messages and arena session columns.
     ///
     /// Cost is priced per message with [`shale_core::estimate_cost_for_model`];
-    /// models without known pricing contribute tokens and increment
-    /// `unpriced_requests` instead of silently counting as `$0.00`.
+    /// arena columns use their recorded `cost_usd` when finite and non-negative,
+    /// falling back to [`shale_core::estimate_cost_for_model`]. Models without
+    /// known pricing contribute tokens and increment `unpriced_requests` instead
+    /// of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
+                HashMap::new();
+
+            let mut msg_stmt = conn.prepare(
                 "SELECT provider_id, model_id, usage_json FROM messages
                  WHERE usage_json IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL",
             )?;
-            let mut rows = stmt.query([])?;
-            let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
-                HashMap::new();
-            while let Some(row) = rows.next()? {
+            let mut msg_rows = msg_stmt.query([])?;
+            while let Some(row) = msg_rows.next()? {
                 let provider: String = row.get(0)?;
                 let model: String = row.get(1)?;
                 let usage_json: String = row.get(2)?;
@@ -1545,14 +1548,33 @@ impl Store {
                     continue;
                 };
                 let cost = estimate_cost_for_model(kind, &model, &usage);
-                let entry = acc.entry((kind, model)).or_default();
-                entry.0 += 1;
-                match cost {
-                    Some(usd) => entry.3 += usd,
-                    None => entry.1 += 1,
-                }
-                entry.2 += usage;
+                record_cost_entry(&mut acc, kind, model, usage, cost);
             }
+
+            let mut arena_stmt = conn.prepare("SELECT columns_json FROM arena_sessions")?;
+            let mut arena_rows = arena_stmt.query([])?;
+            while let Some(row) = arena_rows.next()? {
+                let columns_json: String = row.get(0)?;
+                let Ok(columns) = serde_json::from_str::<Vec<ArenaColumn>>(&columns_json) else {
+                    continue;
+                };
+                for col in columns {
+                    let Some(usage) = col.usage else {
+                        continue;
+                    };
+                    if col.model_id.is_empty() {
+                        continue;
+                    }
+                    let cost = col
+                        .cost_usd
+                        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                        .or_else(|| {
+                            estimate_cost_for_model(col.provider_kind, &col.model_id, &usage)
+                        });
+                    record_cost_entry(&mut acc, col.provider_kind, col.model_id, usage, cost);
+                }
+            }
+
             let breakdowns = acc
                 .into_iter()
                 .map(
@@ -1574,4 +1596,20 @@ impl Store {
             Ok(CostSummary::from_breakdowns(breakdowns))
         })
     }
+}
+
+fn record_cost_entry(
+    acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
+    kind: ProviderKind,
+    model: String,
+    usage: TokenUsage,
+    cost: Option<f64>,
+) {
+    let entry = acc.entry((kind, model)).or_default();
+    entry.0 += 1;
+    match cost {
+        Some(usd) => entry.3 += usd,
+        None => entry.1 += 1,
+    }
+    entry.2 += usage;
 }

@@ -503,6 +503,7 @@ struct ArenaRun {
     session: ArenaSession,
     cancel: CancellationToken,
     remaining_columns: usize,
+    persist_lock: Arc<AsyncMutex<()>>,
 }
 
 /// RAII cleanup guard ensuring every spawned Arena column task always decrements
@@ -4305,6 +4306,7 @@ async fn handle_run_arena(state: &Arc<EngineState>, prompt: String, targets: Vec
                 session: session.clone(),
                 cancel: cancel.clone(),
                 remaining_columns: targets.len(),
+                persist_lock: Arc::new(AsyncMutex::new(())),
             },
         );
         state.sync_active_arena_count(guard.len());
@@ -4569,38 +4571,56 @@ async fn finish_arena_column(
     status: MessageStatus,
     guard: &mut ArenaColumnGuard,
 ) {
-    let snapshot = {
-        state.active_arenas.lock().ok().and_then(|mut arenas| {
-            let mut should_remove = false;
-            let snap = if let Some(run) = arenas.get_mut(&session_id) {
-                if let Some(col) = run.session.columns.get_mut(column_index) {
-                    col.usage = usage;
-                    col.latency = latency;
-                    col.cost_usd = cost_usd;
-                    col.status = status.clone();
+    let persist_lock = state.active_arenas.lock().ok().and_then(|arenas| {
+        arenas
+            .get(&session_id)
+            .map(|run| Arc::clone(&run.persist_lock))
+    });
+    let _persist_guard = match persist_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    let (snapshot, is_last_column) = {
+        state
+            .active_arenas
+            .lock()
+            .ok()
+            .map_or((None, false), |mut arenas| {
+                let mut should_remove = false;
+                let snap = if let Some(run) = arenas.get_mut(&session_id) {
+                    if let Some(col) = run.session.columns.get_mut(column_index) {
+                        col.usage = usage;
+                        col.latency = latency;
+                        col.cost_usd = cost_usd;
+                        col.status = status.clone();
+                    }
+                    run.remaining_columns = run.remaining_columns.saturating_sub(1);
+                    let all_terminal = run.session.columns.iter().all(|c| {
+                        !matches!(c.status, MessageStatus::Pending | MessageStatus::Streaming)
+                    });
+                    should_remove = run.remaining_columns == 0 || all_terminal;
+                    Some(run.session.clone())
+                } else {
+                    None
+                };
+                if should_remove {
+                    arenas.remove(&session_id);
                 }
-                run.remaining_columns = run.remaining_columns.saturating_sub(1);
-                let all_terminal = run.session.columns.iter().all(|c| {
-                    !matches!(c.status, MessageStatus::Pending | MessageStatus::Streaming)
-                });
-                should_remove = run.remaining_columns == 0 || all_terminal;
-                Some(run.session.clone())
-            } else {
-                None
-            };
-            if should_remove {
-                arenas.remove(&session_id);
-            }
-            state.sync_active_arena_count(arenas.len());
-            snap
-        })
+                state.sync_active_arena_count(arenas.len());
+                (snap, should_remove)
+            })
     };
     guard.finished = true;
 
+    let mut should_emit_cost = false;
     if let Some(sess) = snapshot {
+        let session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                should_emit_cost = usage.is_some() || (is_last_column && session_has_usage);
+            }
             Ok(Err(err)) => {
                 state.report_persistence_error("Failed to persist Arena session", err);
             }
@@ -4609,6 +4629,7 @@ async fn finish_arena_column(
             }
         }
     }
+    drop(_persist_guard);
 
     state.emit(CoreEvent::ArenaColumnFinished {
         session_id,
@@ -4618,6 +4639,10 @@ async fn finish_arena_column(
         cost_usd,
         status,
     });
+
+    if should_emit_cost {
+        state.emit_cost_summary().await;
+    }
 }
 
 async fn handle_pick_arena_winner(

@@ -4089,3 +4089,212 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
 
     drop(handle);
 }
+
+/// Issue #110: Arena runs must be included in `Store::compute_cost_summary` /
+/// monthly spend analytics, emit updated `CoreEvent::CostSummaryUpdated` when
+/// columns finish, and must not double-count when a winner is continued in chat.
+#[tokio::test]
+async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_count() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(400.0, 5, 24))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock.base_url_v1(), ProviderKind::OpenAi)
+        .await;
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            account: ProviderKind::OpenAi.default_keychain_account().to_owned(),
+            api_key: SecretKey::new("sk-test-arena-cost-110"),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::OpenAi) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 1. Baseline cost summary is empty.
+    handle.send(AppCommand::RequestCostSummary).unwrap();
+    let baseline = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(baseline.total_requests, 0);
+    assert!((baseline.total_cost_usd - 0.0).abs() < 1e-12);
+
+    // 2. Run a 2-model Arena on priced OpenAI models.
+    let prompt = "Explain borrow checker lifetimes concisely.".to_owned();
+    let targets = vec![
+        ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            params: ModelParams::default(),
+        },
+        ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+        },
+    ];
+    handle
+        .send(AppCommand::RunArena {
+            prompt: prompt.clone(),
+            targets,
+        })
+        .unwrap();
+
+    let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        _ => None,
+    })
+    .await;
+
+    let mut finished_cols: HashMap<usize, (Option<shale_core::TokenUsage>, Option<f64>)> =
+        HashMap::new();
+    let mut col0_text = String::new();
+    let mut latest_cost_summary = None;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while finished_cols.len() < 2
+            || latest_cost_summary
+                .as_ref()
+                .is_none_or(|s: &shale_core::CostSummary| s.total_requests < 2)
+        {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaDelta {
+                    session_id: sid,
+                    column_index: 0,
+                    text_delta,
+                    ..
+                } if sid == session_id => {
+                    col0_text.push_str(&text_delta);
+                }
+                CoreEvent::ArenaColumnFinished {
+                    session_id: sid,
+                    column_index,
+                    usage,
+                    cost_usd,
+                    status,
+                    ..
+                } if sid == session_id => {
+                    assert_eq!(status, MessageStatus::Complete);
+                    finished_cols.insert(column_index, (usage, cost_usd));
+                }
+                CoreEvent::CostSummaryUpdated { summary } => {
+                    latest_cost_summary = Some(summary);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for arena columns and automatic CostSummaryUpdated");
+
+    let after_arena = latest_cost_summary.expect("automatic CostSummaryUpdated emitted");
+    assert_eq!(after_arena.total_requests, 2);
+    assert_eq!(after_arena.unpriced_requests, 0);
+    assert!(
+        after_arena.total_cost_usd > 0.0,
+        "expected positive arena USD spend, got {}",
+        after_arena.total_cost_usd
+    );
+
+    let expected_cost: f64 = finished_cols
+        .values()
+        .map(|(_, cost)| cost.expect("priced OpenAI column should have cost_usd"))
+        .sum();
+    let expected_input_tokens: u64 = finished_cols
+        .values()
+        .map(|(usage, _)| usage.expect("column usage").input_tokens)
+        .sum();
+    let expected_output_tokens: u64 = finished_cols
+        .values()
+        .map(|(usage, _)| usage.expect("column usage").output_tokens)
+        .sum();
+    assert!(
+        (after_arena.total_cost_usd - expected_cost).abs() < 1e-12,
+        "summary cost {} != sum of column costs {}",
+        after_arena.total_cost_usd,
+        expected_cost
+    );
+    assert_eq!(after_arena.total_usage.input_tokens, expected_input_tokens);
+    assert_eq!(
+        after_arena.total_usage.output_tokens,
+        expected_output_tokens
+    );
+    assert!(
+        after_arena
+            .by_model
+            .iter()
+            .any(|r| r.provider_kind == ProviderKind::OpenAi && r.model_id == "gpt-4o")
+    );
+    assert!(
+        after_arena
+            .by_model
+            .iter()
+            .any(|r| r.provider_kind == ProviderKind::OpenAi && r.model_id == "gpt-4.1")
+    );
+
+    // 3. Pick winner and continue winner in chat (same command emitted by Arena UI).
+    handle
+        .send(AppCommand::PickArenaWinner {
+            session_id,
+            column_index: 0,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaWinnerPicked {
+            session_id: sid,
+            column_index: 0,
+        } if sid == session_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            prompt,
+            response: col0_text,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            usage: None,
+            latency: None,
+        })
+        .unwrap();
+    let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(promoted_tree.len(), 2);
+
+    // 4. Request cost summary again: continuing winner must NOT double-count.
+    handle.send(AppCommand::RequestCostSummary).unwrap();
+    let after_continue = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(after_continue.total_requests, 2);
+    assert!((after_continue.total_cost_usd - after_arena.total_cost_usd).abs() < 1e-12);
+    assert_eq!(after_continue.total_usage, after_arena.total_usage);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
