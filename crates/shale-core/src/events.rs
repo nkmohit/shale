@@ -94,6 +94,49 @@ impl Default for GlobalHotkeyStatus {
     }
 }
 
+/// Optional configuration for semantic neural embeddings via an Ollama or
+/// OpenAI-compatible `/v1/embeddings` endpoint.
+///
+/// When disabled, unconfigured, or unreachable at index/query time, Shale
+/// automatically falls back to its built-in zero-dependency lexical BM25 +
+/// 256-dim feature-hashed vector retrieval.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeEmbeddingConfig {
+    /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
+    pub enabled: bool,
+    /// Base URL of an Ollama or OpenAI-compatible server (e.g.
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    pub endpoint_url: String,
+    /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
+    pub model: String,
+}
+
+impl KnowledgeEmbeddingConfig {
+    /// Returns `true` when semantic embeddings are enabled with both a non-empty
+    /// endpoint URL and model identifier.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.endpoint_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    /// Trims whitespace and strips ASCII control characters from configured fields.
+    pub fn sanitize(&mut self) {
+        self.endpoint_url = self
+            .endpoint_url
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        self.model = self
+            .model
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+    }
+}
+
 /// Versioned, forward-compatible user preferences persisted across restarts
 /// under `ui.preferences.v1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +158,8 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    #[serde(default)]
+    pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
@@ -141,6 +186,7 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
@@ -178,6 +224,7 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.knowledge_embeddings.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {

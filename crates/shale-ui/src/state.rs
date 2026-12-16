@@ -616,6 +616,7 @@ pub struct CoreEventEffect {
     pub apply_preferences_theme: Option<(String, bool, f32)>,
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
+    pub sync_knowledge_embeddings: bool,
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
@@ -1239,6 +1240,7 @@ pub struct ShaleUiState {
     pub expanded_tool_args: HashSet<ToolCallId>,
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
+    pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     pub copied_message_id: Option<MessageId>,
@@ -1361,6 +1363,7 @@ impl Default for ShaleUiState {
             expanded_tool_args: HashSet::new(),
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
+            knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
             copied_message_id: None,
@@ -2340,6 +2343,7 @@ impl ShaleUiState {
                 self.keep_in_tray = preferences.keep_in_tray;
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
+                self.knowledge_embeddings = preferences.knowledge_embeddings;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -2358,6 +2362,7 @@ impl ShaleUiState {
                 ));
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
+                effect.sync_knowledge_embeddings = true;
                 effect.sync_model_params = true;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
@@ -2995,6 +3000,7 @@ impl ShaleUiState {
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
+            knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,

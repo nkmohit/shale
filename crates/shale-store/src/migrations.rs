@@ -363,6 +363,17 @@ CREATE INDEX idx_messages_usage_period
       AND model_id IS NOT NULL;
 "#;
 
+/// Schema version 7: optional neural semantic embedding storage on
+/// `knowledge_chunks` alongside the built-in 256-byte lexical feature-hashed
+/// `vector_blob` fallback.
+const V7_KNOWLEDGE_SEMANTIC_EMBEDDINGS: &str = r#"
+ALTER TABLE knowledge_chunks ADD COLUMN semantic_vector_blob BLOB;
+ALTER TABLE knowledge_chunks ADD COLUMN semantic_model TEXT;
+CREATE INDEX idx_knowledge_chunks_semantic_model
+    ON knowledge_chunks(folder_id, semantic_model)
+    WHERE semantic_vector_blob IS NOT NULL;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -394,6 +405,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "perf_sidebar_and_cost_indexes",
         sql: V6_PERF_SIDEBAR_AND_COST_INDEXES,
+    },
+    Migration {
+        version: 7,
+        name: "knowledge_semantic_embeddings",
+        sql: V7_KNOWLEDGE_SEMANTIC_EMBEDDINGS,
     },
 ];
 

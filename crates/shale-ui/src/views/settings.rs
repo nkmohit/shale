@@ -3279,7 +3279,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Index local Markdown, code, and notes folders for hybrid BM25 + semantic citations.",
+                                        "Index local Markdown, code, and notes folders with built-in lexical BM25 + hashed feature-vector citations (plus optional Ollama / OpenAI-compatible semantic embeddings).",
                                     ),
                             ),
                     )
@@ -3457,6 +3457,101 @@ impl ShaleRootView {
             }
             knowledge_card = knowledge_card.child(folder_list);
         }
+
+        let semantic_enabled = self.state.knowledge_embeddings.enabled;
+        let semantic_panel = v_flex()
+            .id("settings-knowledge-semantic-panel")
+            .w_full()
+            .p(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.muted)
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child("Semantic Embeddings (Optional)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted_foreground)
+                                    .child(
+                                        "Built-in retrieval is lexical BM25 + 256-dim feature hashing. Enable an Ollama or OpenAI-compatible /v1/embeddings endpoint for neural semantic search (falls back to lexical automatically).",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Switch::new("settings-knowledge-semantic-toggle")
+                            .small()
+                            .checked(semantic_enabled)
+                            .label("Semantic")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.state.knowledge_embeddings.enabled = *checked;
+                                this.state.knowledge_embeddings.endpoint_url = this
+                                    .knowledge_embed_endpoint_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                this.state.knowledge_embeddings.model = this
+                                    .knowledge_embed_model_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                this.state.knowledge_embeddings.sanitize();
+                                this.persist_preferences();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(semantic_enabled, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.knowledge_embed_endpoint_input)
+                                    .id("settings-knowledge-embed-endpoint-input")
+                                    .small()
+                                    .aria_label("Semantic embeddings endpoint URL"),
+                            ),
+                        )
+                        .child(
+                            div().w(px(180.)).child(
+                                Input::new(&self.knowledge_embed_model_input)
+                                    .id("settings-knowledge-embed-model-input")
+                                    .small()
+                                    .aria_label("Semantic embeddings model name"),
+                            ),
+                        )
+                        .child(
+                            Button::new("settings-knowledge-embed-save-btn")
+                                .small()
+                                .label("Save")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_knowledge_embedding_settings(cx);
+                                })),
+                        ),
+                )
+            });
+
+        knowledge_card = knowledge_card.child(semantic_panel);
 
         // 2. Universal Chat Archive Import (8 Formats)
         let format_pills = |items: &[&'static str]| {
