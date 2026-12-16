@@ -1545,6 +1545,7 @@ impl ShaleUiState {
             let mut existing = self.notifications.remove(idx);
             existing.count = existing.count.saturating_add(1);
             existing.remaining_ms = duration;
+            existing.paused = false;
             self.notifications.push(existing);
             return;
         }
@@ -4311,6 +4312,23 @@ mod tests {
         assert_eq!(state.notifications.len(), 2);
         assert_eq!(state.notifications[0].count, 4);
         assert_eq!(state.notifications[1].count, 1);
+
+        // Coalescing a paused toast moves it to the end and resets paused = false.
+        let first_id = state.notifications[0].id;
+        assert!(state.set_notification_paused(first_id, true));
+        assert!(state.notifications[0].paused);
+        state.push_notification(
+            NotificationLevel::Error,
+            "Stream error",
+            "API key is not configured",
+        );
+        assert_eq!(state.notifications.len(), 2);
+        assert_eq!(state.notifications[1].id, first_id);
+        assert_eq!(state.notifications[1].count, 5);
+        assert!(
+            !state.notifications[1].paused,
+            "coalescing must reset paused so a reordered toast never stays stuck"
+        );
     }
 
     #[test]

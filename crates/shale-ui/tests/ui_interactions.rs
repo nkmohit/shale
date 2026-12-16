@@ -6237,3 +6237,234 @@ fn toast_stack_in_arena_mode_does_not_cover_arena_controls(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    // 1. Eviction shift: hover id=2 (slot 1), push 4th toast evicting id=1 so id=2 shifts to slot 0,
+    //    then move pointer away -> id=2 must unpause and auto-dismiss cleanly.
+    let toast2_id = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                for idx in 1..=3 {
+                    v.apply_core_event(
+                        CoreEvent::Notification {
+                            level: NotificationLevel::Info,
+                            title: format!("Toast {idx}"),
+                            message: format!("Body {idx}"),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            });
+            window.render_frame(cx);
+            let toast2_id = view.read(cx).state().notifications[1].id;
+
+            // Hover slot 1 (Toast 2) -> Toast 2 becomes paused.
+            window.hover("shale-toast-1", cx);
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .state()
+                    .notifications
+                    .iter()
+                    .find(|t| t.id == toast2_id)
+                    .expect("Toast 2 present")
+                    .paused,
+                "hovering shale-toast-1 must pause Toast 2"
+            );
+
+            // Push Toast 4 -> evicts Toast 1; Toast 2 shifts to slot 0 and Toast 3 shifts to slot 1.
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::Notification {
+                        level: NotificationLevel::Info,
+                        title: "Toast 4".into(),
+                        message: "Body 4".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state().notifications[0].id, toast2_id);
+
+            // Move pointer away from the toast stack -> Toast 2 must unpause (never orphaned).
+            window.hover("mode-chat", cx);
+            window.render_frame(cx);
+            assert!(
+                !view
+                    .read(cx)
+                    .state()
+                    .notifications
+                    .iter()
+                    .find(|t| t.id == toast2_id)
+                    .expect("Toast 2 still present before expiry")
+                    .paused,
+                "moving pointer away after eviction shift must unpause shifted Toast 2"
+            );
+            toast2_id
+        })
+        .unwrap();
+
+    // Advance virtual clock by Info duration -> all 3 toasts including Toast 2 expire cleanly.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_INFO_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    // 2. Coalescing reorder: hover Toast A at slot 0, coalesce Toast A to the end -> paused resets.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .all(|t| t.id != toast2_id),
+            "shifted Toast 2 must auto-dismiss after unhover"
+        );
+        assert!(view.read(cx).state().notifications.is_empty());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Coalesce A".into(),
+                    message: "Same payload".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Other B".into(),
+                    message: "Different payload".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let toast_a_id = view.read(cx).state().notifications[0].id;
+        window.hover("shale-toast-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications[0].paused);
+
+        // Coalesce Toast A -> moves to bottom and resets paused = false.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Coalesce A".into(),
+                    message: "Same payload".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications[1].id, toast_a_id);
+        assert_eq!(view.read(cx).state().notifications[1].count, 2);
+        assert!(
+            !view.read(cx).state().notifications[1].paused,
+            "coalesced toast moved to the end must reset paused = false"
+        );
+        window.hover("mode-chat", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_INFO_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    // 3. Expiry shift: Info (4s) at slot 0 + Warning (8s) at slot 1; hover slot 1 while slot 0
+    //    expires -> Warning stays paused until pointer leaves, then auto-dismisses cleanly.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Fast Info".into(),
+                    message: "Expires in 4s".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: "Hovered Warning".into(),
+                    message: "Expires in 8s".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        window.hover("shale-toast-1", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().notifications[0].paused);
+        assert!(view.read(cx).state().notifications[1].paused);
+    })
+    .unwrap();
+
+    // Advance 4s -> Info expires; Warning remains paused with full 8s remaining and shifts to slot 0.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_INFO_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            "Hovered Warning"
+        );
+        assert!(view.read(cx).state().notifications[0].paused);
+        assert_eq!(
+            view.read(cx).state().notifications[0].remaining_ms,
+            Some(shale_ui::TOAST_WARNING_DURATION_MS)
+        );
+
+        // Move pointer away -> Warning must unpause even though it shifted from slot 1 to slot 0.
+        window.hover("mode-chat", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().notifications[0].paused,
+            "moving pointer away after expiry shift must unpause Warning toast"
+        );
+    })
+    .unwrap();
+
+    // Advance 8s -> Warning expires cleanly and stack disappears.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_WARNING_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+        assert!(window.try_find("shale-toast-stack").is_none());
+    })
+    .unwrap();
+}
