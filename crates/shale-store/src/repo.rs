@@ -12,8 +12,8 @@ use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, AssistantPreset, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreError, CostPeriod, CostSummary, Folder, FolderId,
     McpServerConfig, McpTransport, Message, MessageId, MessageStatus, ModelCostBreakdown, PresetId,
-    ProviderConfig, ProviderId, ProviderKind, ResponseLatency, SecretKey, SecretStore, TokenUsage,
-    ToolCallRecord, estimate_cost_for_model,
+    ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role, SecretKey, SecretStore,
+    TokenUsage, ToolCallRecord, estimate_cost_for_model,
 };
 
 use crate::db::Store;
@@ -167,11 +167,35 @@ impl MessageRow {
     }
 
     fn into_message(self) -> StoreResult<Message> {
+        let role = match self.role.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "system" => Role::System,
+            "tool" => Role::Tool,
+            other => enum_from_string("message role", other)?,
+        };
+        let attachments = if self.attachments_json == "[]" {
+            Vec::new()
+        } else {
+            parse_json("message attachments", &self.attachments_json)?
+        };
+        let tool_calls = if self.tool_calls_json == "[]" {
+            Vec::new()
+        } else {
+            parse_json("message tool calls", &self.tool_calls_json)?
+        };
+        let status = match self.status_json.as_str() {
+            r#"{"status":"complete"}"# => MessageStatus::Complete,
+            r#"{"status":"pending"}"# => MessageStatus::Pending,
+            r#"{"status":"streaming"}"# => MessageStatus::Streaming,
+            r#"{"status":"cancelled"}"# => MessageStatus::Cancelled,
+            other => parse_json("message status", other)?,
+        };
         Ok(Message {
             id: parse_id("message id", &self.id)?,
             conversation_id: parse_id("message conversation", &self.conversation_id)?,
             parent_id: parse_opt_id("message parent", self.parent_id)?,
-            role: enum_from_string("message role", &self.role)?,
+            role,
             content: self.content,
             reasoning: self.reasoning,
             model_id: self.model_id,
@@ -179,12 +203,12 @@ impl MessageRow {
                 .provider_id
                 .map(|p| enum_from_string::<ProviderKind>("message provider", &p))
                 .transpose()?,
-            attachments: parse_json("message attachments", &self.attachments_json)?,
-            tool_calls: parse_json("message tool calls", &self.tool_calls_json)?,
+            attachments,
+            tool_calls,
             usage: parse_opt_json("message usage", self.usage_json)?,
             latency: parse_opt_json("message latency", self.latency_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
-            status: parse_json("message status", &self.status_json)?,
+            status,
         })
     }
 }
@@ -662,19 +686,25 @@ impl Store {
 
     /// Loads the whole conversation (every branch) in one indexed query.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
-        self.with_read_snapshot(|conn| {
+        self.record_load_tree_call();
+        let (conversation, raw_rows) = self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt.query_map(params![id.to_string()], MessageRow::read)?;
-            let mut messages = Vec::new();
+            let mut raw_rows = Vec::new();
             for row in rows {
-                messages.push(row?.into_message()?);
+                raw_rows.push(row?);
             }
-            Ok(ConversationTree::from_messages(conversation, messages)?)
-        })
+            Ok((conversation, raw_rows))
+        })?;
+        let mut messages = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            messages.push(row.into_message()?);
+        }
+        Ok(ConversationTree::from_messages(conversation, messages)?)
     }
 
     /// Persists a complete tree (header and every message) atomically.

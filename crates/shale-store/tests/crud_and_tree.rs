@@ -1110,3 +1110,125 @@ fn compute_cost_summary_filters_by_7d_30d_and_all_time_periods() {
     assert_eq!(with_arena_all.total_requests, 6);
     assert!((with_arena_all.total_cost_usd - (cost_2d + cost_15d + cost_60d + 7.0)).abs() < 1e-9);
 }
+
+#[test]
+fn load_tree_call_count_and_fast_path_message_decoding() {
+    let store = mem_store();
+    assert_eq!(store.load_tree_call_count(), 0);
+
+    let conv = Conversation::new("Fast-Path Decode Check");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+
+    let sys = Message {
+        id: MessageId::new(),
+        conversation_id: conv_id,
+        parent_id: None,
+        role: Role::System,
+        content: "System prompt".into(),
+        reasoning: None,
+        model_id: None,
+        provider_id: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        latency: None,
+        created_at: chrono::Utc::now(),
+        status: MessageStatus::Complete,
+    };
+    let sys_id = tree.insert_message(sys).unwrap();
+
+    let mut usr = Message::user(conv_id, Some(sys_id), "Hello with attachment");
+    usr.attachments.push(shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "note.txt".into(),
+        mime_type: "text/plain".into(),
+        kind: shale_core::AttachmentKind::TextSnippet,
+        size_bytes: 5,
+        path: None,
+        data_base64: Some("aGVsbG8=".into()),
+    });
+    let usr_id = tree.insert_message(usr).unwrap();
+
+    let mut asst_streaming = Message::assistant(
+        conv_id,
+        Some(usr_id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "partial",
+        MessageStatus::Streaming,
+    );
+    asst_streaming
+        .tool_calls
+        .push(shale_core::ToolCallRecord::pending(
+            "local",
+            "search",
+            serde_json::json!({"q": "rust"}),
+        ));
+    let _asst_streaming_id = tree.insert_message(asst_streaming).unwrap();
+
+    let asst_pending = Message::assistant(
+        conv_id,
+        Some(usr_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-5",
+        "",
+        MessageStatus::Pending,
+    );
+    let _asst_pending_id = tree.insert_message(asst_pending).unwrap();
+
+    let asst_cancelled = Message::assistant(
+        conv_id,
+        Some(usr_id),
+        ProviderKind::Google,
+        "gemini-2.5-pro",
+        "stopped",
+        MessageStatus::Cancelled,
+    );
+    let _asst_cancelled_id = tree.insert_message(asst_cancelled).unwrap();
+
+    let asst_error = Message::assistant(
+        conv_id,
+        Some(usr_id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "",
+        MessageStatus::Error("upstream timeout".into()),
+    );
+    let asst_error_id = tree.insert_message(asst_error).unwrap();
+
+    let tool_msg = Message {
+        id: MessageId::new(),
+        conversation_id: conv_id,
+        parent_id: Some(asst_error_id),
+        role: Role::Tool,
+        content: "tool output".into(),
+        reasoning: None,
+        model_id: None,
+        provider_id: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        latency: None,
+        created_at: chrono::Utc::now(),
+        status: MessageStatus::Complete,
+    };
+    let tool_id = tree.insert_message(tool_msg).unwrap();
+
+    store.save_tree(&tree).unwrap();
+    assert_eq!(store.load_tree_call_count(), 0);
+
+    let loaded = store.load_tree(conv_id).unwrap();
+    assert_eq!(store.load_tree_call_count(), 1);
+    assert_eq!(loaded.len(), 7);
+    assert_eq!(loaded.get(sys_id).unwrap().role, Role::System);
+    assert_eq!(loaded.get(usr_id).unwrap().attachments.len(), 1);
+    assert_eq!(
+        loaded.get(asst_error_id).unwrap().status,
+        MessageStatus::Error("upstream timeout".into())
+    );
+    assert_eq!(loaded.get(tool_id).unwrap().role, Role::Tool);
+
+    let _ = store.load_tree(conv_id).unwrap();
+    assert_eq!(store.load_tree_call_count(), 2);
+}
