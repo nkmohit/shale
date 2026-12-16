@@ -1,4 +1,4 @@
-//! Top 34px hairline title bar with the Shale brand, navigation toggles, 4-mode switcher, model pill, and perf chip.
+//! Top 34px hairline title bar with the Shale brand, navigation toggles, 2-mode Chat/Arena switcher, and compact utility actions.
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, provider_dot, shale_strata_mark, tabular_mono_features};
+use crate::theme::{ShalePalette, shale_strata_mark, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
@@ -26,8 +26,6 @@ impl ShaleRootView {
 
         let active_mode = self.state.mode;
         let title = self.state.active_conversation_title().to_owned();
-        let model_label = self.state.active_model_short_name();
-        let provider = self.state.active_provider;
         let sidebar_collapsed = self.state.sidebar_collapsed;
         let inspector_collapsed = self.effective_inspector_collapsed(window);
         let show_perf = self.state.show_perf_chip && !ultra_compact;
@@ -139,50 +137,11 @@ impl ShaleRootView {
             .child(mode_btn(AppMode::Arena, "mode-arena", cx));
 
         let right_cluster = h_flex()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
             .gap(px(6.))
             .items_center()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id("titlebar-model-pill")
-                    .test_support()
-                    .aria_label(format!("Active model: {model_label}"))
-                    .cursor_pointer()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.elevated)
-                    .border_1()
-                    .border_color(p.border)
-                    .hover(|s| s.border_color(p.input_border))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.cycle_model();
-                        this.persist_preferences();
-                        cx.notify();
-                    }))
-                    .child(provider_dot(provider, cx))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .text_color(p.foreground)
-                            .max_w(px(if compact_bar { 108. } else { 156. }))
-                            .truncate()
-                            .child(model_label),
-                    )
-                    .child(
-                        gpui_kit::component::Icon::new(IconName::ChevronDown)
-                            .xsmall()
-                            .text_color(p.muted_foreground),
-                    ),
-            )
             .when(show_perf, |this| {
                 this.child(
                     div()
@@ -271,6 +230,25 @@ impl ShaleRootView {
                     .tooltip("Toggle inspector")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_inspector(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("titlebar-settings")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Settings)
+                    .accessibility_label("Open Settings")
+                    .tooltip(format!(
+                        "Settings ({})",
+                        crate::theme::platform_shortcut("⌘,", "Ctrl+,")
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = if this.state.mode == AppMode::Settings {
+                            AppMode::Chat
+                        } else {
+                            AppMode::Settings
+                        };
+                        this.set_mode(next, window, cx);
                     })),
             );
 

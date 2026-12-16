@@ -5343,3 +5343,140 @@ fn perf_chip_is_off_by_default_and_measures_real_fps_when_toggled(cx: &mut TestA
         .collect();
     assert_eq!(saved_flags, vec![true, false, true]);
 }
+
+#[gpui_kit::test]
+fn issue_163_titlebar_simplified_no_duplicate_model_picker_and_perf_chip_off_by_default(
+    cx: &mut TestAppContext,
+) {
+    // Both default state and demo showcase state must default the perf chip to off.
+    assert!(!shale_ui::ShaleUiState::default().show_perf_chip);
+    assert!(!shale_core::AppPreferences::default().show_perf_chip);
+    let state = demo_showcase_state();
+    assert!(!state.show_perf_chip);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Mode tabs: only Chat and Arena (no Settings or Quick Ask peer tabs).
+        assert!(window.try_find("mode-chat").is_some());
+        assert!(window.try_find("mode-arena").is_some());
+        assert!(window.try_find("mode-settings").is_none());
+        assert!(window.try_find("mode-quick-ask").is_none());
+
+        // Single model picker lives in the composer, never duplicated in the title bar.
+        assert!(window.try_find("titlebar-model-pill").is_none());
+        assert!(window.try_find("composer-model-picker").is_some());
+
+        // Perf readout is hidden by default, and toggles cleanly on/off via shortcut.
+        assert!(window.try_find("titlebar-perf-chip").is_none());
+        window.press(&mod_shortcut("shift-p"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().show_perf_chip);
+        assert!(window.try_find("titlebar-perf-chip").is_some());
+        window.press(&mod_shortcut("shift-p"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().show_perf_chip);
+        assert!(window.try_find("titlebar-perf-chip").is_none());
+
+        // Settings gear icon in the title bar works even when the sidebar is collapsed.
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().sidebar_collapsed);
+        window.click("titlebar-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert!(window.try_find("shale-settings-view").is_some());
+
+        // Clicking the Settings gear again returns to Chat.
+        window.click("titlebar-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Chat);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_changes(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    // Add models with drastically different name lengths to stress horizontal stability.
+    state.models.push(shale_core::ModelInfo {
+        id: "short-m".into(),
+        provider_kind: ProviderKind::OpenAi,
+        display_name: "M1".into(),
+        context_window: 128_000,
+        max_output_tokens: 4096,
+        supports_vision: false,
+        supports_tools: true,
+        supports_reasoning: false,
+        pricing: None,
+    });
+    state.models.push(shale_core::ModelInfo {
+        id: "very-long-model-name-for-jitter-test".into(),
+        provider_kind: ProviderKind::Anthropic,
+        display_name: "Shale Ultra Long Benchmark Model Name (Extended Context Preview)".into(),
+        context_window: 200_000,
+        max_output_tokens: 8192,
+        supports_vision: true,
+        supports_tools: true,
+        supports_reasoning: true,
+        pricing: None,
+    });
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let snapshot_x = |window: &mut gpui_kit::Window| -> Vec<(&'static str, f32)> {
+            [
+                "mode-switcher",
+                "mode-chat",
+                "mode-arena",
+                "titlebar-quick-ask",
+                "toggle-theme",
+                "toggle-inspector",
+                "titlebar-settings",
+            ]
+            .into_iter()
+            .map(|id| {
+                let bounds = window
+                    .try_find(id)
+                    .unwrap_or_else(|| panic!("expected titlebar element {id}"))
+                    .bounds();
+                let x: f32 = bounds.origin.x.into();
+                (id, x)
+            })
+            .collect()
+        };
+
+        let baseline = snapshot_x(window);
+
+        // Cycle through all models via the composer model picker; nothing in the title bar may move.
+        let model_count = view.read(cx).state().models.len();
+        for _ in 0..model_count {
+            window.click("composer-model-picker", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                snapshot_x(window),
+                baseline,
+                "title bar element shifted horizontally after model change"
+            );
+        }
+
+        // Toggle perf chip on: center mode switcher and right-hand icon buttons must not shift.
+        window.press(&mod_shortcut("shift-p"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().show_perf_chip);
+        assert!(window.try_find("titlebar-perf-chip").is_some());
+        assert_eq!(
+            snapshot_x(window),
+            baseline,
+            "title bar element shifted horizontally after toggling perf chip"
+        );
+    })
+    .unwrap();
+}
