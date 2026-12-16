@@ -691,17 +691,28 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
         );
     }
 
-    // Verify Gate 3 uses consistent MiB units and isolated child-process RSS delta.
+    // Verify Gate 3 uses consistent MiB units, headless scope labels, and isolated child-process RSS delta.
     let gate3 = report
         .gates
         .iter()
         .find(|g| g.gate_id == "gate3_working_set_rss")
         .expect("gate 3 present");
+    assert_eq!(gate3.title, "Store Working-Set RSS (Headless)");
     assert_eq!(gate3.unit, "MiB");
     assert_eq!(gate3.budget_label, "< 250 MiB");
     assert!(
+        gate3.workload.contains("Store::load_tree"),
+        "expected Gate 3 workload to disclose headless Store::load_tree scope, got: {}",
+        gate3.workload
+    );
+    assert!(
         gate3.notes.contains("isolated child process"),
         "expected Gate 3 to execute in isolated child process, got: {}",
+        gate3.notes
+    );
+    assert!(
+        gate3.notes.contains("not full GUI app RAM"),
+        "expected Gate 3 notes to distinguish library RSS from full GUI RAM, got: {}",
         gate3.notes
     );
     assert!(
@@ -710,17 +721,49 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
         gate3.notes
     );
 
-    // Verify Gate 4 genuinely coalesced bursts and parsed Markdown blocks.
+    // Verify Gate 4 genuinely coalesced bursts, parsed Markdown blocks, and labels dropped tokens honestly.
+    let gate4 = report
+        .gates
+        .iter()
+        .find(|g| g.gate_id == "gate4_arena_4way_sse")
+        .expect("gate 4 present");
+    assert_eq!(
+        gate4.title,
+        "4-Way Arena Flush CPU, Tokens Dropped (Headless)"
+    );
+    assert!(
+        gate4.budget_label.contains("0 dropped tokens"),
+        "expected Gate 4 budget label to specify dropped tokens, got: {}",
+        gate4.budget_label
+    );
+    assert!(
+        gate4
+            .notes
+            .contains("does not measure token-to-pixel or dropped frames"),
+        "expected Gate 4 notes to clarify it does not measure token-to-pixel or dropped frames, got: {}",
+        gate4.notes
+    );
     assert!(report.arena_detail.total_flushes < report.arena_detail.total_tokens_received);
     assert!(report.arena_detail.total_markdown_blocks_parsed > 0);
 
     let md = format_ci_markdown(&report);
     assert!(md.contains("# Shale Performance Benchmarks"));
     assert!(md.contains("Host & Build Environment Disclosure"));
+    assert!(md.contains("Measurement Scope:"));
+    assert!(md.contains("Deterministic Headless CI Gates"));
+    assert!(md.contains("Store Working-Set RSS (Headless)"));
+    assert!(md.contains("4-Way Arena Flush CPU, Tokens Dropped (Headless)"));
+    assert!(md.contains("Methodology & Scope Notes"));
     assert!(md.contains("Knowledge Base Hybrid Search"));
     assert!(md.contains("Local Knowledge Base Indexing & Hybrid Search Telemetry"));
     assert!(md.contains("docs/sec"));
+    assert!(md.contains("Unmeasured Full-GUI Desktop & Cross-Application Targets"));
+    assert!(md.contains("Not yet measured"));
     assert!(md.contains("Run `shale-bench compare` on target hardware"));
+    assert!(
+        !md.to_ascii_lowercase().contains("120 fps"),
+        "generated BENCHMARKS.md must not claim unmeasured 120 FPS"
+    );
 
     let csv = format_ci_csv(&report);
     assert_eq!(csv.lines().count(), 8); // header + 7 gates
@@ -840,5 +883,49 @@ async fn ci_suite_reports_failure_when_gate7_exceeds_budget() {
     assert!(
         report.has_failures(),
         "CiSuiteReport::has_failures() must return true when Gate 7 fails (--fail-on-budget)"
+    );
+}
+
+#[test]
+fn readme_and_benchmarks_disclose_headless_scope_and_unmeasured_gui_metrics() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let readme = fs::read_to_string(repo_root.join("README.md")).expect("read README.md");
+    let benchmarks =
+        fs::read_to_string(repo_root.join("BENCHMARKS.md")).expect("read BENCHMARKS.md");
+
+    for (name, doc) in [("README.md", &readme), ("BENCHMARKS.md", &benchmarks)] {
+        assert!(
+            !doc.to_ascii_lowercase().contains("120 fps"),
+            "{name} must not claim unmeasured 120 FPS"
+        );
+        assert!(
+            doc.contains("Store Working-Set RSS (Headless)"),
+            "{name} must label Gate 3 as headless store working-set RSS"
+        );
+        assert!(
+            doc.contains("4-Way Arena Flush CPU, Tokens Dropped (Headless)"),
+            "{name} must label Gate 4 as headless Arena flush CPU and dropped tokens"
+        );
+        assert!(
+            doc.contains("not yet measured"),
+            "{name} must explicitly disclose unmeasured full-GUI metrics"
+        );
+        assert!(
+            doc.contains("Lavapipe"),
+            "{name} must disclose the Lavapipe software-Vulkan VM host"
+        );
+    }
+
+    assert!(
+        readme.contains("Measurement scope:"),
+        "README.md must include an explicit measurement scope note under the benchmark table"
+    );
+    assert!(
+        benchmarks.contains("Methodology & Scope Notes"),
+        "BENCHMARKS.md must include Methodology & Scope Notes"
+    );
+    assert!(
+        benchmarks.contains("Unmeasured Full-GUI Desktop & Cross-Application Targets"),
+        "BENCHMARKS.md must separate unmeasured full-GUI targets in Section 4"
     );
 }
