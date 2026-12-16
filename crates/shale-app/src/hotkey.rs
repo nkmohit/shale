@@ -3772,13 +3772,54 @@ pub fn macos_permission_guidance() -> String {
     "Grant Accessibility and Input Monitoring access in System Settings -> Privacy & Security -> Accessibility (and Input Monitoring) for Shale, then toggle Global Shortcuts back on. Until granted, use ⌘⇧Space while Shale is focused.".to_owned()
 }
 
+/// Carbon `noErr` (`0`) returned when a Shale hotkey event is handled.
+pub const CARBON_NO_ERR: i32 = 0;
+/// Carbon `eventNotHandledErr` (`-9874`) returned when an event does not belong
+/// to Shale so other handlers on `GetApplicationEventTarget()` still see it.
+pub const CARBON_EVENT_NOT_HANDLED_ERR: i32 = -9874;
+/// Four-character Carbon hotkey signature (`'SHAL'`) identifying Shale hotkeys.
+pub const CARBON_HOT_KEY_SIGNATURE: u32 = u32::from_be_bytes(*b"SHAL");
+
+/// Dispatches a decoded Carbon `EventHotKeyID` against Shale's active bindings.
+///
+/// Returns [`CARBON_NO_ERR`] (`0`) only when `signature` matches
+/// [`CARBON_HOT_KEY_SIGNATURE`] and `carbon_id` is registered in `by_carbon_id`.
+/// Otherwise returns [`CARBON_EVENT_NOT_HANDLED_ERR`] (`-9874`) so unrelated
+/// Carbon hotkeys are never swallowed.
+#[must_use]
+pub fn dispatch_macos_carbon_hotkey(
+    signature: u32,
+    carbon_id: u32,
+    by_carbon_id: &BTreeMap<u32, RegisteredShortcut>,
+    sink: &HotkeyEventSink,
+) -> i32 {
+    if signature != CARBON_HOT_KEY_SIGNATURE {
+        return CARBON_EVENT_NOT_HANDLED_ERR;
+    }
+    if let Some(registered) = by_carbon_id.get(&carbon_id) {
+        sink.emit(HotkeyEvent::Triggered {
+            id: registered.id.clone(),
+            action: registered.action.clone(),
+            shortcut: registered.effective,
+            backend: BackendKind::MacOs,
+            timestamp_ms: None,
+        });
+        CARBON_NO_ERR
+    } else {
+        CARBON_EVENT_NOT_HANDLED_ERR
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_carbon {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
-    use super::{BackendKind, HotkeyEvent, HotkeyEventSink, MacOsKeySpec, RegisteredShortcut};
+    use super::{
+        CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, HotkeyEventSink, MacOsKeySpec,
+        RegisteredShortcut, dispatch_macos_carbon_hotkey,
+    };
 
     pub type OSStatus = i32;
     pub type OSType = u32;
@@ -3794,7 +3835,8 @@ mod macos_carbon {
     pub const EVENT_HOT_KEY_PRESSED: u32 = 5;
     pub const EVENT_PARAM_DIRECT_OBJECT: OSType = u32::from_be_bytes(*b"----");
     pub const TYPE_EVENT_HOT_KEY_ID: OSType = u32::from_be_bytes(*b"hkid");
-    pub const HOT_KEY_SIGNATURE: OSType = u32::from_be_bytes(*b"SHAL");
+    pub const HOT_KEY_SIGNATURE: OSType = CARBON_HOT_KEY_SIGNATURE;
+    pub const EVENT_NOT_HANDLED_ERR: OSStatus = CARBON_EVENT_NOT_HANDLED_ERR;
     pub const EVENT_HOT_KEY_EXISTS_ERR: OSStatus = -9878;
 
     #[repr(C)]
@@ -3843,7 +3885,8 @@ mod macos_carbon {
         ) -> OSStatus;
     }
 
-    /// Wrapper for opaque Carbon handles only accessed under `&mut MacOsBackend`.
+    /// Wrapper for opaque Carbon handles only accessed on the main thread
+    /// under `&mut MacOsBackend`.
     #[derive(Clone, Copy)]
     pub struct SendPtr(pub *mut c_void);
 
@@ -3871,7 +3914,7 @@ mod macos_carbon {
         user_data: *mut c_void,
     ) -> OSStatus {
         if user_data.is_null() {
-            return -50; // paramErr
+            return EVENT_NOT_HANDLED_ERR;
         }
         let mut hk_id = EventHotKeyID {
             signature: 0,
@@ -3888,23 +3931,15 @@ mod macos_carbon {
                 (&raw mut hk_id).cast::<c_void>(),
             )
         };
-        if status != 0 || hk_id.signature != HOT_KEY_SIGNATURE {
-            return status;
+        if status != 0 {
+            return EVENT_NOT_HANDLED_ERR;
         }
         // SAFETY: `user_data` is kept alive by `MacOsNativeState` until after
-        // `RemoveEventHandler` completes in `stop()`.
+        // `RemoveEventHandler` completes synchronously on the main thread in
+        // `MacOsBackend::stop()`.
         let shared = unsafe { &*(user_data as *const Mutex<MacOsCallbackState>) };
         let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(registered) = guard.by_carbon_id.get(&hk_id.id) {
-            guard.sink.emit(HotkeyEvent::Triggered {
-                id: registered.id.clone(),
-                action: registered.action.clone(),
-                shortcut: registered.effective,
-                backend: BackendKind::MacOs,
-                timestamp_ms: None,
-            });
-        }
-        0
+        dispatch_macos_carbon_hotkey(hk_id.signature, hk_id.id, &guard.by_carbon_id, &guard.sink)
     }
 }
 
@@ -4362,22 +4397,192 @@ pub const fn keycode_to_windows_vk(key: KeyCode) -> u32 {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+mod win_queue {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{Mutex, mpsc as std_mpsc};
+
+    use super::{
+        BackendKind, HotkeyError, HotkeyEvent, HotkeyEventSink, RegisteredShortcut, WindowsKeySpec,
+    };
+
+    pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+    pub enum WinCommand {
+        Register {
+            cmd_seq: u64,
+            atom_id: i32,
+            spec: WindowsKeySpec,
+            entry: RegisteredShortcut,
+            reply: std_mpsc::SyncSender<Result<(), HotkeyError>>,
+        },
+        Unregister {
+            cmd_seq: u64,
+            atom_id: i32,
+            reply: std_mpsc::SyncSender<()>,
+        },
+    }
+
+    impl WinCommand {
+        pub fn seq(&self) -> u64 {
+            match self {
+                Self::Register { cmd_seq, .. } | Self::Unregister { cmd_seq, .. } => *cmd_seq,
+            }
+        }
+    }
+
+    pub struct WindowsSharedState {
+        pub sink: HotkeyEventSink,
+        pub registered: BTreeMap<String, (i32, WindowsKeySpec, RegisteredShortcut)>,
+        pub commands: VecDeque<WinCommand>,
+        pub next_cmd_seq: u64,
+    }
+
+    impl WindowsSharedState {
+        pub fn new(sink: HotkeyEventSink) -> Self {
+            Self {
+                sink,
+                registered: BTreeMap::new(),
+                commands: VecDeque::new(),
+                next_cmd_seq: 1,
+            }
+        }
+    }
+
+    /// Enqueues a [`WinCommand`] and notifies the worker thread via `post_fn`.
+    /// If `post_fn` fails (`false`), removes the exact command from the queue
+    /// so it is never left orphaned for a subsequent wakeup.
+    pub fn enqueue_and_post(
+        shared: &Mutex<WindowsSharedState>,
+        make_cmd: impl FnOnce(u64) -> WinCommand,
+        post_fn: impl FnOnce() -> bool,
+    ) -> bool {
+        let cmd_seq = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = guard.next_cmd_seq;
+            guard.next_cmd_seq = guard.next_cmd_seq.wrapping_add(1).max(1);
+            guard.commands.push_back(make_cmd(seq));
+            seq
+        };
+        if !post_fn() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commands.retain(|cmd| cmd.seq() != cmd_seq);
+            return false;
+        }
+        true
+    }
+
+    /// Drains all pending [`WinCommand`]s on the worker thread.
+    ///
+    /// On a successful `RegisterHotKey`, inserts `entry` into
+    /// `shared.registered` immediately on the worker thread *before* sending
+    /// the reply so:
+    /// 1. An immediately arriving `WM_HOTKEY` can never race ahead of insertion.
+    /// 2. A caller `recv_timeout` can never leak an untracked `atom_id` across
+    ///    `stop()`.
+    pub fn drain_commands(
+        shared: &Mutex<WindowsSharedState>,
+        mut register_fn: impl FnMut(i32, WindowsKeySpec) -> Result<(), u32>,
+        mut unregister_fn: impl FnMut(i32),
+    ) {
+        loop {
+            let cmd = {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.commands.pop_front()
+            };
+            let Some(cmd) = cmd else {
+                break;
+            };
+            match cmd {
+                WinCommand::Register {
+                    cmd_seq: _,
+                    atom_id,
+                    spec,
+                    entry,
+                    reply,
+                } => {
+                    let result = match register_fn(atom_id, spec) {
+                        Ok(()) => {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .registered
+                                .insert(entry.id.clone(), (atom_id, spec, entry));
+                            Ok(())
+                        }
+                        Err(err_code) => {
+                            if err_code == ERROR_HOTKEY_ALREADY_REGISTERED {
+                                Err(HotkeyError::Conflict {
+                                    id: entry.id,
+                                    shortcut: entry.effective,
+                                    conflicting_id: None,
+                                    detail: "ERROR_HOTKEY_ALREADY_REGISTERED (1409)".to_owned(),
+                                })
+                            } else {
+                                Err(HotkeyError::BackendFailure {
+                                    backend: BackendKind::Windows,
+                                    detail: format!(
+                                        "Win32 RegisterHotKey failed with error {err_code}"
+                                    ),
+                                })
+                            }
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
+                WinCommand::Unregister {
+                    cmd_seq: _,
+                    atom_id,
+                    reply,
+                } => {
+                    unregister_fn(atom_id);
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    pub fn dispatch_wm_hotkey(
+        shared: &Mutex<WindowsSharedState>,
+        atom_id: i32,
+        timestamp_ms: Option<u64>,
+    ) -> bool {
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        for (id_atom, _, registered) in guard.registered.values() {
+            if *id_atom == atom_id {
+                return guard.sink.emit(HotkeyEvent::Triggered {
+                    id: registered.id.clone(),
+                    action: registered.action.clone(),
+                    shortcut: registered.effective,
+                    backend: BackendKind::Windows,
+                    timestamp_ms,
+                });
+            }
+        }
+        false
+    }
+
+    pub fn drain_registered_atoms(shared: &Mutex<WindowsSharedState>) -> Vec<i32> {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.registered.values().map(|(a, _, _)| *a).collect();
+        guard.registered.clear();
+        list
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_hotkey {
-    use std::collections::{BTreeMap, VecDeque};
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-    use super::{
-        BackendKind, GlobalShortcut, HotkeyError, HotkeyEvent, HotkeyEventSink, RegisteredShortcut,
-        WindowsKeySpec,
+    pub use super::win_queue::{
+        WinCommand, WindowsSharedState, dispatch_wm_hotkey, drain_commands, drain_registered_atoms,
+        enqueue_and_post,
     };
 
     pub const WM_QUIT: u32 = 0x0012;
     pub const WM_HOTKEY: u32 = 0x0312;
     pub const WM_APP_HOTKEY_CMD: u32 = 0x8001;
     pub const PM_NOREMOVE: u32 = 0x0000;
-    pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -4395,7 +4600,6 @@ mod win32_hotkey {
         pub l_param: isize,
         pub time: u32,
         pub pt: Point,
-        pub l_private: u32,
     }
 
     impl Default for Msg {
@@ -4407,7 +4611,6 @@ mod win32_hotkey {
                 l_param: 0,
                 time: 0,
                 pt: Point::default(),
-                l_private: 0,
             }
         }
     }
@@ -4438,26 +4641,6 @@ mod win32_hotkey {
         pub fn GetLastError() -> u32;
     }
 
-    pub enum WinCommand {
-        Register {
-            id: String,
-            shortcut: GlobalShortcut,
-            atom_id: i32,
-            spec: WindowsKeySpec,
-            reply: std_mpsc::SyncSender<Result<(), HotkeyError>>,
-        },
-        Unregister {
-            atom_id: i32,
-            reply: std_mpsc::SyncSender<()>,
-        },
-    }
-
-    pub struct WindowsSharedState {
-        pub sink: HotkeyEventSink,
-        pub registered: BTreeMap<String, (i32, WindowsKeySpec, RegisteredShortcut)>,
-        pub commands: VecDeque<WinCommand>,
-    }
-
     pub struct WindowsNativeState {
         pub thread_id: u32,
         pub shared: Arc<Mutex<WindowsSharedState>>,
@@ -4484,36 +4667,12 @@ mod win32_hotkey {
             match msg.message {
                 WM_HOTKEY => {
                     let atom_id = msg.w_param as i32;
-                    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    for (id_atom, _, registered) in guard.registered.values() {
-                        if *id_atom == atom_id {
-                            guard.sink.emit(HotkeyEvent::Triggered {
-                                id: registered.id.clone(),
-                                action: registered.action.clone(),
-                                shortcut: registered.effective,
-                                backend: BackendKind::Windows,
-                                timestamp_ms: Some(u64::from(msg.time)),
-                            });
-                            break;
-                        }
-                    }
+                    let _ = dispatch_wm_hotkey(&shared, atom_id, Some(u64::from(msg.time)));
                 }
-                WM_APP_HOTKEY_CMD => loop {
-                    let cmd = {
-                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.commands.pop_front()
-                    };
-                    let Some(cmd) = cmd else {
-                        break;
-                    };
-                    match cmd {
-                        WinCommand::Register {
-                            id,
-                            shortcut,
-                            atom_id,
-                            spec,
-                            reply,
-                        } => {
+                WM_APP_HOTKEY_CMD => {
+                    drain_commands(
+                        &shared,
+                        |atom_id, spec| {
                             let ok = unsafe {
                                 RegisterHotKey(
                                     std::ptr::null_mut(),
@@ -4522,48 +4681,23 @@ mod win32_hotkey {
                                     spec.vk_code,
                                 )
                             };
-                            let result = if ok != 0 {
+                            if ok != 0 {
                                 Ok(())
                             } else {
-                                let err_code = unsafe { GetLastError() };
-                                if err_code == ERROR_HOTKEY_ALREADY_REGISTERED {
-                                    Err(HotkeyError::Conflict {
-                                        id,
-                                        shortcut,
-                                        conflicting_id: None,
-                                        detail: "ERROR_HOTKEY_ALREADY_REGISTERED (1409)".to_owned(),
-                                    })
-                                } else {
-                                    Err(HotkeyError::BackendFailure {
-                                        backend: BackendKind::Windows,
-                                        detail: format!(
-                                            "Win32 RegisterHotKey failed with error {err_code}"
-                                        ),
-                                    })
-                                }
-                            };
-                            let _ = reply.send(result);
-                        }
-                        WinCommand::Unregister { atom_id, reply } => {
-                            unsafe {
-                                let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
+                                Err(unsafe { GetLastError() })
                             }
-                            let _ = reply.send(());
-                        }
-                    }
-                },
+                        },
+                        |atom_id| unsafe {
+                            let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
+                        },
+                    );
+                }
                 _ => {}
             }
         }
 
         // Unregister any remaining hotkeys owned by this thread before exit.
-        let atoms: Vec<i32> = {
-            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let list = guard.registered.values().map(|(a, _, _)| *a).collect();
-            guard.registered.clear();
-            list
-        };
-        for atom_id in atoms {
+        for atom_id in drain_registered_atoms(&shared) {
             unsafe {
                 let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
             }
@@ -4606,19 +4740,7 @@ impl WindowsBackend {
             let Some(native) = &self.native else {
                 return false;
             };
-            let guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
-            for (atom_id, _, registered) in guard.registered.values() {
-                if *atom_id == hotkey_atom_id {
-                    return guard.sink.emit(HotkeyEvent::Triggered {
-                        id: registered.id.clone(),
-                        action: registered.action.clone(),
-                        shortcut: registered.effective,
-                        backend: BackendKind::Windows,
-                        timestamp_ms: None,
-                    });
-                }
-            }
-            false
+            win32_hotkey::dispatch_wm_hotkey(&native.shared, hotkey_atom_id, None)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -4714,7 +4836,6 @@ impl HotkeyBackend for WindowsBackend {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::collections::VecDeque;
             use std::sync::mpsc as std_mpsc;
             use win32_hotkey::{WindowsNativeState, WindowsSharedState, run_message_loop};
 
@@ -4722,11 +4843,7 @@ impl HotkeyBackend for WindowsBackend {
                 return Ok(());
             }
 
-            let shared = Arc::new(Mutex::new(WindowsSharedState {
-                sink,
-                registered: BTreeMap::new(),
-                commands: VecDeque::new(),
-            }));
+            let shared = Arc::new(Mutex::new(WindowsSharedState::new(sink)));
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<u32>(1);
             let worker_shared = Arc::clone(&shared);
             let worker_thread = std::thread::Builder::new()
@@ -4769,7 +4886,9 @@ impl HotkeyBackend for WindowsBackend {
         #[cfg(target_os = "windows")]
         {
             use std::sync::mpsc as std_mpsc;
-            use win32_hotkey::{PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand};
+            use win32_hotkey::{
+                PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand, enqueue_and_post,
+            };
 
             let Some(native) = &self.native else {
                 return Err(HotkeyError::PortalUnavailable {
@@ -4806,19 +4925,31 @@ impl HotkeyBackend for WindowsBackend {
                 self.next_atom_id + 1
             };
 
+            let entry = RegisteredShortcut {
+                id: binding.id.clone(),
+                action: binding.action.clone(),
+                requested: binding.shortcut,
+                effective,
+                description: binding.description.clone(),
+                backend: BackendKind::Windows,
+                portal_trigger_description: None,
+            };
+
             let (reply_tx, reply_rx) = std_mpsc::sync_channel::<Result<(), HotkeyError>>(1);
-            {
-                let mut guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.commands.push_back(WinCommand::Register {
-                    id: binding.id.clone(),
-                    shortcut: effective,
+            let thread_id = native.thread_id;
+            let entry_for_worker = entry.clone();
+            let posted = enqueue_and_post(
+                &native.shared,
+                move |cmd_seq| WinCommand::Register {
+                    cmd_seq,
                     atom_id,
                     spec,
+                    entry: entry_for_worker,
                     reply: reply_tx,
-                });
-            }
-            let posted = unsafe { PostThreadMessageW(native.thread_id, WM_APP_HOTKEY_CMD, 0, 0) };
-            if posted == 0 {
+                },
+                || unsafe { PostThreadMessageW(thread_id, WM_APP_HOTKEY_CMD, 0, 0) != 0 },
+            );
+            if !posted {
                 return Err(HotkeyError::BackendFailure {
                     backend: BackendKind::Windows,
                     detail: "failed to post RegisterHotKey command to Windows hotkey thread"
@@ -4832,22 +4963,6 @@ impl HotkeyBackend for WindowsBackend {
                     detail: format!("timed out waiting for Windows RegisterHotKey reply: {err}"),
                 })?;
             outcome?;
-
-            let entry = RegisteredShortcut {
-                id: binding.id.clone(),
-                action: binding.action.clone(),
-                requested: binding.shortcut,
-                effective,
-                description: binding.description.clone(),
-                backend: BackendKind::Windows,
-                portal_trigger_description: None,
-            };
-            native
-                .shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .registered
-                .insert(binding.id.clone(), (atom_id, spec, entry.clone()));
             Ok(entry)
         }
         #[cfg(not(target_os = "windows"))]
@@ -4868,7 +4983,9 @@ impl HotkeyBackend for WindowsBackend {
         #[cfg(target_os = "windows")]
         {
             use std::sync::mpsc as std_mpsc;
-            use win32_hotkey::{PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand};
+            use win32_hotkey::{
+                PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand, enqueue_and_post,
+            };
 
             if let Some(native) = &self.native {
                 let removed = native
@@ -4879,16 +4996,17 @@ impl HotkeyBackend for WindowsBackend {
                     .remove(id);
                 if let Some((atom_id, _, _)) = removed {
                     let (reply_tx, reply_rx) = std_mpsc::sync_channel::<()>(1);
-                    {
-                        let mut guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.commands.push_back(WinCommand::Unregister {
+                    let thread_id = native.thread_id;
+                    let posted = enqueue_and_post(
+                        &native.shared,
+                        move |cmd_seq| WinCommand::Unregister {
+                            cmd_seq,
                             atom_id,
                             reply: reply_tx,
-                        });
-                    }
-                    let posted =
-                        unsafe { PostThreadMessageW(native.thread_id, WM_APP_HOTKEY_CMD, 0, 0) };
-                    if posted != 0 {
+                        },
+                        || unsafe { PostThreadMessageW(thread_id, WM_APP_HOTKEY_CMD, 0, 0) != 0 },
+                    );
+                    if posted {
                         let _ = reply_rx.recv_timeout(std::time::Duration::from_secs(2));
                     }
                 }
@@ -5309,5 +5427,222 @@ impl HotkeyBackend for MockHotkeyBackend {
             s.stopped_count = s.stopped_count.saturating_add(1);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, mpsc as std_mpsc};
+
+    use super::{
+        BackendKind, CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, CARBON_NO_ERR,
+        GlobalShortcut, HotkeyAction, HotkeyError, HotkeyEvent, HotkeyEventSink, Platform,
+        QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, WindowsKeySpec, dispatch_macos_carbon_hotkey,
+        win_queue::{
+            ERROR_HOTKEY_ALREADY_REGISTERED, WinCommand, WindowsSharedState, dispatch_wm_hotkey,
+            drain_commands, drain_registered_atoms, enqueue_and_post,
+        },
+    };
+
+    fn sample_registered(backend: BackendKind, platform: Platform) -> RegisteredShortcut {
+        let requested = GlobalShortcut::default_quick_ask();
+        RegisteredShortcut {
+            id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+            action: HotkeyAction::ToggleQuickAsk,
+            requested,
+            effective: requested.normalize_for_platform(platform),
+            description: "Toggle Shale Quick Ask".to_owned(),
+            backend,
+            portal_trigger_description: None,
+        }
+    }
+
+    #[test]
+    fn macos_carbon_dispatch_returns_event_not_handled_for_foreign_or_unknown_hotkeys() {
+        let (sink, mut rx) = HotkeyEventSink::channel();
+        let mut by_carbon_id = BTreeMap::new();
+        let entry = sample_registered(BackendKind::MacOs, Platform::MacOs);
+        by_carbon_id.insert(42, entry.clone());
+
+        // Foreign Carbon signature must return eventNotHandledErr (-9874) and emit nothing.
+        let foreign_sig = u32::from_be_bytes(*b"OTHR");
+        assert_eq!(
+            dispatch_macos_carbon_hotkey(foreign_sig, 42, &by_carbon_id, &sink),
+            CARBON_EVENT_NOT_HANDLED_ERR
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Matching Shale signature with unknown ID must also return eventNotHandledErr (-9874).
+        assert_eq!(
+            dispatch_macos_carbon_hotkey(CARBON_HOT_KEY_SIGNATURE, 999, &by_carbon_id, &sink),
+            CARBON_EVENT_NOT_HANDLED_ERR
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Matching Shale signature and registered ID must return noErr (0) and emit Triggered.
+        assert_eq!(
+            dispatch_macos_carbon_hotkey(CARBON_HOT_KEY_SIGNATURE, 42, &by_carbon_id, &sink),
+            CARBON_NO_ERR
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(HotkeyEvent::Triggered {
+                id: entry.id,
+                action: entry.action,
+                shortcut: entry.effective,
+                backend: BackendKind::MacOs,
+                timestamp_ms: None,
+            })
+        );
+    }
+
+    #[test]
+    fn windows_queue_removes_orphaned_command_when_post_fails() {
+        let (sink, _rx) = HotkeyEventSink::channel();
+        let shared = Mutex::new(WindowsSharedState::new(sink));
+        let entry = sample_registered(BackendKind::Windows, Platform::Windows);
+        let spec = WindowsKeySpec::from_shortcut(entry.effective);
+
+        let (reply_tx, _reply_rx) = std_mpsc::sync_channel::<Result<(), HotkeyError>>(1);
+        let posted = enqueue_and_post(
+            &shared,
+            move |cmd_seq| WinCommand::Register {
+                cmd_seq,
+                atom_id: 7,
+                spec,
+                entry,
+                reply: reply_tx,
+            },
+            || false,
+        );
+        assert!(!posted);
+
+        // Failed post must not leave an orphaned command in the queue.
+        assert!(shared.lock().expect("lock").commands.is_empty());
+
+        let mut register_calls = 0usize;
+        drain_commands(
+            &shared,
+            |_, _| {
+                register_calls += 1;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(register_calls, 0);
+        assert!(shared.lock().expect("lock").registered.is_empty());
+    }
+
+    #[test]
+    fn windows_worker_inserts_registered_before_reply_preventing_race_and_timeout_leak() {
+        let (sink, mut rx) = HotkeyEventSink::channel();
+        let shared = Mutex::new(WindowsSharedState::new(sink));
+        let entry = sample_registered(BackendKind::Windows, Platform::Windows);
+        let spec = WindowsKeySpec::from_shortcut(entry.effective);
+
+        // Simulate caller dropping reply_rx (e.g., recv_timeout elapsed) before worker finishes.
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel::<Result<(), HotkeyError>>(1);
+        drop(reply_rx);
+
+        let posted = enqueue_and_post(
+            &shared,
+            move |cmd_seq| WinCommand::Register {
+                cmd_seq,
+                atom_id: 11,
+                spec,
+                entry,
+                reply: reply_tx,
+            },
+            || true,
+        );
+        assert!(posted);
+
+        // Worker executes RegisterHotKey and records atom_id in shared.registered immediately.
+        drain_commands(&shared, |_atom, _spec| Ok(()), |_| {});
+
+        // Immediate WM_HOTKEY dispatch succeeds without waiting on caller thread.
+        assert!(dispatch_wm_hotkey(&shared, 11, Some(1234)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HotkeyEvent::Triggered {
+                backend: BackendKind::Windows,
+                timestamp_ms: Some(1234),
+                ..
+            })
+        ));
+
+        // Even though the caller dropped reply_rx (timeout), stop() still sees atom 11 for cleanup.
+        assert_eq!(drain_registered_atoms(&shared), vec![11]);
+    }
+
+    #[test]
+    fn windows_worker_conflict_does_not_insert_into_registered() {
+        let (sink, _rx) = HotkeyEventSink::channel();
+        let shared = Mutex::new(WindowsSharedState::new(sink));
+        let entry = sample_registered(BackendKind::Windows, Platform::Windows);
+        let spec = WindowsKeySpec::from_shortcut(entry.effective);
+
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel::<Result<(), HotkeyError>>(1);
+        let posted = enqueue_and_post(
+            &shared,
+            move |cmd_seq| WinCommand::Register {
+                cmd_seq,
+                atom_id: 15,
+                spec,
+                entry,
+                reply: reply_tx,
+            },
+            || true,
+        );
+        assert!(posted);
+
+        drain_commands(
+            &shared,
+            |_atom, _spec| Err(ERROR_HOTKEY_ALREADY_REGISTERED),
+            |_| {},
+        );
+
+        let reply = reply_rx.try_recv().expect("conflict reply");
+        assert!(matches!(reply, Err(HotkeyError::Conflict { .. })));
+        assert!(shared.lock().expect("lock").registered.is_empty());
+    }
+
+    #[test]
+    fn windows_worker_unregister_and_failed_post_cleanup() {
+        let (sink, _rx) = HotkeyEventSink::channel();
+        let shared = Mutex::new(WindowsSharedState::new(sink));
+
+        // Failed post for Unregister must remove the orphaned command.
+        let (reply_tx, _reply_rx) = std_mpsc::sync_channel::<()>(1);
+        let posted = enqueue_and_post(
+            &shared,
+            move |cmd_seq| WinCommand::Unregister {
+                cmd_seq,
+                atom_id: 21,
+                reply: reply_tx,
+            },
+            || false,
+        );
+        assert!(!posted);
+        assert!(shared.lock().expect("lock").commands.is_empty());
+
+        // Successful post for Unregister invokes unregister_fn and sends reply.
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel::<()>(1);
+        let posted = enqueue_and_post(
+            &shared,
+            move |cmd_seq| WinCommand::Unregister {
+                cmd_seq,
+                atom_id: 21,
+                reply: reply_tx,
+            },
+            || true,
+        );
+        assert!(posted);
+
+        let mut unregistered = Vec::new();
+        drain_commands(&shared, |_, _| Ok(()), |atom_id| unregistered.push(atom_id));
+        assert_eq!(unregistered, vec![21]);
+        reply_rx.try_recv().expect("unregister reply");
     }
 }
