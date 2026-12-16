@@ -11,7 +11,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder,
-    SharedString, Styled as _, canvas, div, point, prelude::*, px,
+    SharedString, Styled as _, WeakEntity, canvas, div, point, prelude::*, px,
 };
 use shale_core::MessageId;
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
@@ -25,7 +25,11 @@ use shale_core::mermaid::{
 };
 
 use crate::theme::{ShalePalette, tabular_mono_features};
-use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::ShaleRootView;
+use crate::views::thread::{
+    build_blockquote_style, build_markdown_style, code_block_actions_with_pane,
+    code_block_copy_actions,
+};
 
 /// Maximum recursion depth when translating a [`MathNode`] AST into nested GPUI boxes.
 const MAX_MATH_RENDER_DEPTH: usize = 16;
@@ -41,6 +45,7 @@ pub(crate) fn render_rich_message_body(
     is_assistant: bool,
     is_streaming: bool,
     reduced_motion: bool,
+    workspace: Option<WeakEntity<ShaleRootView>>,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
@@ -64,13 +69,20 @@ pub(crate) fn render_rich_message_body(
     // Fast path for plain Markdown messages (zero overhead for 10k-message threads).
     if !has_rich_card && !has_inline_math {
         let md_id: SharedString = format!("msg-md-{}", msg_id.as_uuid()).into();
-        return TextView::markdown(md_id, content.to_owned())
+        let tv = TextView::markdown(md_id, content.to_owned())
             .style(md_style)
             .blockquote_style(bq_style)
             .selectable(true)
-            .stream_fade(enable_stream_fade)
-            .code_block_actions(code_block_copy_actions)
-            .into_any_element();
+            .stream_fade(enable_stream_fade);
+        return if let Some(ws) = workspace {
+            tv.code_block_actions(move |block, window, cx| {
+                code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+            })
+            .into_any_element()
+        } else {
+            tv.code_block_actions(code_block_copy_actions)
+                .into_any_element()
+        };
     }
 
     let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
@@ -85,15 +97,24 @@ pub(crate) fn render_rich_message_body(
         let chunk = std::mem::take(buf);
         let id: SharedString = format!("msg-md-{}-{chunk_idx}", msg_id.as_uuid()).into();
         *chunk_idx += 1;
-        out.push(
-            TextView::markdown(id, chunk)
-                .style(md_style.clone())
-                .blockquote_style(bq_style.clone())
-                .selectable(true)
-                .stream_fade(enable_stream_fade)
-                .code_block_actions(code_block_copy_actions)
+        let tv = TextView::markdown(id, chunk)
+            .style(md_style.clone())
+            .blockquote_style(bq_style.clone())
+            .selectable(true)
+            .stream_fade(enable_stream_fade);
+        if let Some(ws) = workspace.clone() {
+            out.push(
+                tv.code_block_actions(move |block, window, cx| {
+                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                })
                 .into_any_element(),
-        );
+            );
+        } else {
+            out.push(
+                tv.code_block_actions(code_block_copy_actions)
+                    .into_any_element(),
+            );
+        }
     };
 
     for (block_idx, block) in blocks.into_iter().enumerate() {
@@ -612,7 +633,7 @@ fn render_math_node(
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
-fn render_mermaid_diagram_card(
+pub(crate) fn render_mermaid_diagram_card(
     row_ix: usize,
     block_idx: usize,
     source: &str,
@@ -620,11 +641,30 @@ fn render_mermaid_diagram_card(
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
+    render_mermaid_diagram_card_with_id_suffix(
+        &format!("r{row_ix}-b{block_idx}"),
+        source,
+        closed,
+        p,
+        cx,
+    )
+}
+
+/// Renders a Mermaid fenced block with a caller-supplied element ID suffix so
+/// non-thread surfaces (such as the Artifact Pane preview) never collide with
+/// chat row element IDs.
+pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
+    id_suffix: &str,
+    source: &str,
+    closed: bool,
+    p: ShalePalette,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let mono = cx.theme().mono_font_family.clone();
     let trimmed = source.trim();
     let copy_source = trimmed.to_owned();
-    let card_id: SharedString = format!("mermaid-card-r{row_ix}-b{block_idx}").into();
-    let copy_id: SharedString = format!("copy-mermaid-r{row_ix}-b{block_idx}").into();
+    let card_id: SharedString = format!("mermaid-card-{id_suffix}").into();
+    let copy_id: SharedString = format!("copy-mermaid-{id_suffix}").into();
 
     if !closed {
         return render_mermaid_fallback_card(
@@ -665,7 +705,7 @@ fn render_mermaid_diagram_card(
     };
     let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
 
-    let diagram_body = render_mermaid_canvas(&graph, row_ix, block_idx, p, &mono);
+    let diagram_body = render_mermaid_canvas(&graph, id_suffix, p, &mono);
 
     v_flex()
         .id(card_id)
@@ -822,8 +862,7 @@ fn render_mermaid_fallback_card(
 
 fn render_mermaid_canvas(
     graph: &LayoutGraph,
-    row_ix: usize,
-    block_idx: usize,
+    id_suffix: &str,
     p: ShalePalette,
     mono: &SharedString,
 ) -> impl IntoElement + use<> {
@@ -961,7 +1000,7 @@ fn render_mermaid_canvas(
         let node_el = match node.shape {
             NodeShape::StateStart => div()
                 .id(SharedString::from(format!(
-                    "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                    "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .absolute()
                 .left(px(nx))
@@ -975,7 +1014,7 @@ fn render_mermaid_canvas(
                 .into_any_element(),
             NodeShape::StateEnd => div()
                 .id(SharedString::from(format!(
-                    "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                    "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .absolute()
                 .left(px(nx))
@@ -1023,7 +1062,7 @@ fn render_mermaid_canvas(
 
                 div()
                     .id(SharedString::from(format!(
-                        "mermaid-node-r{row_ix}-b{block_idx}-{n_idx}"
+                        "mermaid-node-{id_suffix}-{n_idx}"
                     )))
                     .absolute()
                     .left(px(nx))
@@ -1075,7 +1114,7 @@ fn render_mermaid_canvas(
         stage = stage.child(
             div()
                 .id(SharedString::from(format!(
-                    "mermaid-edge-lbl-r{row_ix}-b{block_idx}-{e_idx}"
+                    "mermaid-edge-lbl-{id_suffix}-{e_idx}"
                 )))
                 .absolute()
                 .left(px(lx))
@@ -1100,9 +1139,7 @@ fn render_mermaid_canvas(
     }
 
     div()
-        .id(SharedString::from(format!(
-            "mermaid-scroll-r{row_ix}-b{block_idx}"
-        )))
+        .id(SharedString::from(format!("mermaid-scroll-{id_suffix}")))
         .w_full()
         .overflow_x_scroll()
         .p(px(12.))

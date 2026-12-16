@@ -617,6 +617,7 @@ enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    ExportArtifact(u64),
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
@@ -3544,6 +3545,55 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 tracing::debug!(
                     %conversation_id,
                     "deduplicated in-flight ExportConversation request"
+                );
+            }
+        }
+        AppCommand::ExportArtifact { filename, content } => {
+            let s = Arc::clone(state);
+            let export_dir_override = state.config.export_dir_override.clone();
+            let safe_name = shale_core::sanitize_artifact_filename(
+                &filename,
+                None,
+                shale_core::ArtifactKind::Code,
+            );
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&safe_name, &mut hasher);
+            let task_key = BackgroundTaskKey::ExportArtifact(std::hash::Hasher::finish(&hasher));
+            if !state.try_spawn_background_task(task_key, move |_cancel| async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let base = default_export_dir(export_dir_override.as_deref());
+                    let target = base.join(&safe_name);
+                    write_private_file_atomic(&target, content.as_bytes())?;
+                    Ok::<_, shale_store::StoreError>(target)
+                })
+                .await;
+                match res {
+                    Ok(Ok(path)) => {
+                        s.notify(
+                            NotificationLevel::Success,
+                            "Artifact Saved",
+                            format!("Saved artifact to {}", path.display()),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        s.notify(
+                            NotificationLevel::Error,
+                            "Artifact Save Failed",
+                            format!("Could not save artifact: {err}"),
+                        );
+                    }
+                    Err(err) => {
+                        s.notify(
+                            NotificationLevel::Error,
+                            "Artifact Save Failed",
+                            format!("Artifact export task failed: {err}"),
+                        );
+                    }
+                }
+            }) {
+                tracing::debug!(
+                    filename = %filename,
+                    "deduplicated in-flight ExportArtifact request"
                 );
             }
         }
