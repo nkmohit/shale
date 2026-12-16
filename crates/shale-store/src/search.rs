@@ -110,7 +110,7 @@ impl Store {
 
         let highlight_terms = extract_highlight_terms(query);
 
-        let hits = self.with_conn(|conn| {
+        let hits = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
                 "WITH top_hits AS MATERIALIZED (
                      SELECT rowid AS fts_rowid, rank AS fts_rank

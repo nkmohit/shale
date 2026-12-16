@@ -627,7 +627,7 @@ pub fn checkpoint_store_wal(store: &Store) -> StoreResult<WalCheckpointReport> {
 
 /// Executes a lightweight SQLite structural integrity check (`PRAGMA quick_check(1)`).
 pub fn quick_check_store(store: &Store) -> StoreResult<()> {
-    store.with_conn(|conn| {
+    store.with_read_conn(|conn| {
         let status: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
         if status.eq_ignore_ascii_case("ok") {
             Ok(())

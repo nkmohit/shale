@@ -241,7 +241,7 @@ impl Store {
 
     /// Lists all registered knowledge folders ordered by name then id.
     pub fn list_knowledge_folders(&self) -> StoreResult<Vec<KnowledgeFolder>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
                  FROM knowledge_folders
@@ -256,7 +256,7 @@ impl Store {
 
     /// Fetches a single knowledge folder by id.
     pub fn get_knowledge_folder(&self, folder_id: &str) -> StoreResult<KnowledgeFolder> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let row = conn
                 .query_row(
                     "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
@@ -315,6 +315,10 @@ impl Store {
     /// modified files have their chunks atomically replaced, and files deleted
     /// from disk are pruned from SQLite and FTS5.
     pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
+        const DELETE_BATCH_DOCS: usize = 64;
+        const WRITE_BATCH_DOCS: usize = 32;
+        const STAT_BATCH_DOCS: usize = 64;
+
         let started = Instant::now();
         let started_unix = Utc::now().timestamp();
         let persistable_modified_unix = |raw_modified_unix: i64| -> i64 {
@@ -325,7 +329,7 @@ impl Store {
             }
         };
 
-        let (root_path, existing_docs) = self.with_conn(|conn| {
+        let (root_path, existing_docs) = self.with_read_snapshot(|conn| {
             let root: String = conn
                 .query_row(
                     "SELECT root_path FROM knowledge_folders WHERE id = ?1",
@@ -511,8 +515,7 @@ impl Store {
         let files_removed = removed_doc_ids.len();
         let mut chunks_written: usize = 0;
 
-        self.with_tx(|tx| {
-            // 0. Verify the folder still exists (guards concurrent remove_knowledge_folder).
+        let ensure_folder_exists_tx = |tx: &rusqlite::Transaction<'_>| -> StoreResult<()> {
             let folder_exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM knowledge_folders WHERE id = ?1)",
                 params![folder_id],
@@ -521,133 +524,188 @@ impl Store {
             if !folder_exists {
                 return Err(StoreError::not_found("knowledge folder", folder_id));
             }
+            Ok(())
+        };
 
-            // 1. Prune removed documents and their chunks.
-            if !removed_doc_ids.is_empty() {
-                let mut del_chunks =
-                    tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
-                let mut del_doc =
-                    tx.prepare_cached("DELETE FROM knowledge_documents WHERE id = ?1")?;
-                for doc_id in &removed_doc_ids {
-                    del_chunks.execute(params![doc_id])?;
-                    del_doc.execute(params![doc_id])?;
-                }
+        let prune_removed_tx = |tx: &rusqlite::Transaction<'_>,
+                                doc_ids: &[String]|
+         -> StoreResult<()> {
+            if doc_ids.is_empty() {
+                return Ok(());
             }
+            let mut del_chunks =
+                tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
+            let mut del_doc = tx.prepare_cached("DELETE FROM knowledge_documents WHERE id = ?1")?;
+            for doc_id in doc_ids {
+                del_chunks.execute(params![doc_id])?;
+                del_doc.execute(params![doc_id])?;
+            }
+            Ok(())
+        };
 
-            // 2. Idempotently upsert new and modified documents and replace their chunks.
-            if !pending_writes.is_empty() {
-                let mut find_doc = tx.prepare_cached(
-                    "SELECT id FROM knowledge_documents
+        let upsert_docs_tx = |tx: &rusqlite::Transaction<'_>,
+                              docs: &[PendingDoc]|
+         -> StoreResult<usize> {
+            if docs.is_empty() {
+                return Ok(0);
+            }
+            let mut find_doc = tx.prepare_cached(
+                "SELECT id FROM knowledge_documents
                      WHERE folder_id = ?1 AND relative_path = ?2",
-                )?;
-                let mut del_chunks =
-                    tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
-                let mut insert_doc = tx.prepare_cached(
+            )?;
+            let mut del_chunks =
+                tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
+            let mut insert_doc = tx.prepare_cached(
                     "INSERT INTO knowledge_documents
                         (id, folder_id, relative_path, content_hash, byte_size, modified_unix, line_count)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
-                let mut update_doc = tx.prepare_cached(
-                    "UPDATE knowledge_documents
+            let mut update_doc = tx.prepare_cached(
+                "UPDATE knowledge_documents
                      SET content_hash = ?1, byte_size = ?2, modified_unix = ?3, line_count = ?4
                      WHERE id = ?5",
-                )?;
-                let mut insert_chunk = tx.prepare_cached(
+            )?;
+            let mut insert_chunk = tx.prepare_cached(
                     "INSERT INTO knowledge_chunks
                         (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
 
-                for doc in &pending_writes {
-                    let existing_id: Option<String> = find_doc
-                        .query_row(params![folder_id, doc.relative_path], |r| r.get(0))
-                        .optional()?;
+            let mut written = 0usize;
+            for doc in docs {
+                let existing_id: Option<String> = find_doc
+                    .query_row(params![folder_id, doc.relative_path], |r| r.get(0))
+                    .optional()?;
 
-                    let target_doc_id = if let Some(live_id) = existing_id {
-                        del_chunks.execute(params![live_id])?;
-                        update_doc.execute(params![
-                            doc.content_hash,
-                            doc.byte_size,
-                            doc.modified_unix,
-                            doc.line_count,
-                            live_id,
-                        ])?;
-                        live_id
-                    } else {
-                        insert_doc.execute(params![
-                            doc.id,
-                            folder_id,
-                            doc.relative_path,
-                            doc.content_hash,
-                            doc.byte_size,
-                            doc.modified_unix,
-                            doc.line_count,
-                        ])?;
-                        doc.id.clone()
-                    };
-
-                    for chunk in &doc.chunks {
-                        insert_chunk.execute(params![
-                            chunk.id,
-                            folder_id,
-                            target_doc_id,
-                            doc.relative_path,
-                            i64::try_from(chunk.start_line).unwrap_or(i64::MAX),
-                            i64::try_from(chunk.end_line).unwrap_or(i64::MAX),
-                            chunk.content,
-                            chunk.vector_blob,
-                        ])?;
-                        chunks_written += 1;
-                    }
-                }
-            }
-
-            // 2b. Refresh (byte_size, modified_unix) for unchanged files whose content hash matched
-            //     so previously racily-clean or touched files can take the fast path on later runs.
-            if !pending_stat_updates.is_empty() {
-                let mut refresh_stat = tx.prepare_cached(
-                    "UPDATE knowledge_documents
-                     SET byte_size = ?1, modified_unix = ?2
-                     WHERE folder_id = ?3 AND relative_path = ?4 AND content_hash = ?5",
-                )?;
-                for (rel_path, content_hash, byte_size, modified_unix) in &pending_stat_updates {
-                    refresh_stat.execute(params![
-                        byte_size,
-                        modified_unix,
-                        folder_id,
-                        rel_path,
-                        content_hash,
+                let target_doc_id = if let Some(live_id) = existing_id {
+                    del_chunks.execute(params![live_id])?;
+                    update_doc.execute(params![
+                        doc.content_hash,
+                        doc.byte_size,
+                        doc.modified_unix,
+                        doc.line_count,
+                        live_id,
                     ])?;
+                    live_id
+                } else {
+                    insert_doc.execute(params![
+                        doc.id,
+                        folder_id,
+                        doc.relative_path,
+                        doc.content_hash,
+                        doc.byte_size,
+                        doc.modified_unix,
+                        doc.line_count,
+                    ])?;
+                    doc.id.clone()
+                };
+
+                for chunk in &doc.chunks {
+                    insert_chunk.execute(params![
+                        chunk.id,
+                        folder_id,
+                        target_doc_id,
+                        doc.relative_path,
+                        i64::try_from(chunk.start_line).unwrap_or(i64::MAX),
+                        i64::try_from(chunk.end_line).unwrap_or(i64::MAX),
+                        chunk.content,
+                        chunk.vector_blob,
+                    ])?;
+                    written += 1;
                 }
             }
+            Ok(written)
+        };
 
-            // 3. Refresh cached folder document/chunk counts and timestamp.
-            let doc_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1",
-                params![folder_id],
-                |r| r.get(0),
+        let refresh_stats_tx = |tx: &rusqlite::Transaction<'_>,
+                                updates: &[(String, String, i64, i64)]|
+         -> StoreResult<()> {
+            if updates.is_empty() {
+                return Ok(());
+            }
+            let mut refresh_stat = tx.prepare_cached(
+                "UPDATE knowledge_documents
+                 SET byte_size = ?1, modified_unix = ?2
+                 WHERE folder_id = ?3 AND relative_path = ?4 AND content_hash = ?5",
             )?;
-            let chunk_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1",
-                params![folder_id],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "UPDATE knowledge_folders
+            for (rel_path, content_hash, byte_size, modified_unix) in updates {
+                refresh_stat.execute(params![
+                    byte_size,
+                    modified_unix,
+                    folder_id,
+                    rel_path,
+                    content_hash,
+                ])?;
+            }
+            Ok(())
+        };
+
+        let finalize_folder_tx =
+            |tx: &rusqlite::Transaction<'_>, total_chunks_written: usize| -> StoreResult<()> {
+                let doc_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1",
+                    params![folder_id],
+                    |r| r.get(0),
+                )?;
+                let chunk_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1",
+                    params![folder_id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE knowledge_folders
                  SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3
                  WHERE id = ?4",
-                params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
-            )?;
-
-            if chunks_written >= 64 || files_removed >= 32 {
-                tx.execute(
-                    "INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')",
-                    [],
+                    params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
                 )?;
-            }
 
-            Ok(())
-        })?;
+                if total_chunks_written >= 64 || files_removed >= 32 {
+                    tx.execute(
+                        "INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')",
+                        [],
+                    )?;
+                }
+                Ok(())
+            };
+
+        let fits_single_tx = removed_doc_ids.len() <= DELETE_BATCH_DOCS
+            && pending_writes.len() <= WRITE_BATCH_DOCS
+            && pending_stat_updates.len() <= STAT_BATCH_DOCS;
+
+        if fits_single_tx {
+            self.with_tx(|tx| {
+                ensure_folder_exists_tx(tx)?;
+                prune_removed_tx(tx, &removed_doc_ids)?;
+                chunks_written = upsert_docs_tx(tx, &pending_writes)?;
+                refresh_stats_tx(tx, &pending_stat_updates)?;
+                finalize_folder_tx(tx, chunks_written)
+            })?;
+        } else {
+            // Chunk large indexing jobs into bounded transactions so the writer
+            // lock is released periodically for streaming checkpoints and UI writes.
+            for batch in removed_doc_ids.chunks(DELETE_BATCH_DOCS) {
+                self.with_tx(|tx| {
+                    ensure_folder_exists_tx(tx)?;
+                    prune_removed_tx(tx, batch)
+                })?;
+            }
+            for batch in pending_writes.chunks(WRITE_BATCH_DOCS) {
+                chunks_written += self.with_tx(|tx| {
+                    ensure_folder_exists_tx(tx)?;
+                    upsert_docs_tx(tx, batch)
+                })?;
+            }
+            for batch in pending_stat_updates.chunks(STAT_BATCH_DOCS) {
+                self.with_tx(|tx| {
+                    ensure_folder_exists_tx(tx)?;
+                    refresh_stats_tx(tx, batch)
+                })?;
+            }
+            self.with_tx(|tx| {
+                ensure_folder_exists_tx(tx)?;
+                finalize_folder_tx(tx, chunks_written)
+            })?;
+        }
 
         Ok(IndexStats {
             files_indexed,
@@ -699,7 +757,7 @@ impl Store {
         let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
         let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
 
-        let passages = self.with_conn(|conn| {
+        let passages = self.with_read_snapshot(|conn| {
             let mut candidates: HashMap<i64, CandidateChunk> = HashMap::new();
             let mut fts_order: Vec<i64> = Vec::new();
             let mut seen_fts: HashSet<i64> = HashSet::new();

@@ -578,12 +578,29 @@ fn import_bytes(
         trees.push(tree);
     }
 
-    store.with_tx(|tx| {
-        for tree in trees {
-            persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
+    const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
+    const IMPORT_TX_BATCH_MESSAGES: usize = 500;
+
+    let mut iter = trees.into_iter().peekable();
+    while iter.peek().is_some() {
+        let mut batch = Vec::new();
+        let mut batch_messages = 0usize;
+        for tree in iter.by_ref() {
+            batch_messages = batch_messages.saturating_add(tree.len());
+            batch.push(tree);
+            if batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
+                || batch_messages >= IMPORT_TX_BATCH_MESSAGES
+            {
+                break;
+            }
         }
-        Ok(())
-    })?;
+        store.with_tx(|tx| {
+            for tree in batch {
+                persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
+            }
+            Ok(())
+        })?;
+    }
 
     if report.messages_imported > 0 && options.optimize_fts {
         store.optimize_fts()?;

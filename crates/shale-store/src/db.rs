@@ -2,9 +2,10 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
@@ -363,6 +364,22 @@ PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
 
+/// Number of read-only SQLite connections kept in the WAL read pool for
+/// file-backed databases.
+const READ_POOL_SIZE: usize = 4;
+
+/// Pragmas applied to each read-only WAL pool connection.
+///
+/// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
+/// `query_only = ON` enforces read-only semantics at the SQLite layer in
+/// addition to `SQLITE_OPEN_READ_ONLY`.
+const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA query_only = ON;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -64000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;";
+
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
 /// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
@@ -393,6 +410,53 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+/// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
+///
+/// Checkout starts at a round-robin slot and scans for an uncontended
+/// connection via `try_lock` before falling back to a blocking `lock`, so a
+/// single slow FTS5 or vector scan does not stall fast sidebar/tree reads.
+struct ReadPool {
+    conns: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReadPool {
+    fn open(path: &Path, size: usize) -> StoreResult<Self> {
+        let count = size.max(1);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let conn = Connection::open_with_flags(path, flags)?;
+            conn.execute_batch(READ_ONLY_PRAGMAS)?;
+            conns.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            conns,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.conns.len()
+    }
+
+    fn checkout(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        let len = self.conns.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.conns[idx].try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+            }
+        }
+        self.conns[start]
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)
+    }
+}
+
 /// Setting flag recording that built-in presets were seeded once.
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
@@ -400,18 +464,26 @@ const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 
 /// Handle to the local Shale database.
 ///
-/// `Store` is `Send + Sync`: the single SQLite connection is guarded by a
-/// mutex, so it can be shared behind an `Arc` across background workers.
+/// `Store` is `Send + Sync`: writes serialize through a single writer
+/// `Mutex<Connection>`, while file-backed databases also maintain a small pool
+/// of read-only WAL connections so concurrent reads (search, tree loads,
+/// sidebar listings, knowledge queries, cost summaries) never block behind
+/// active writes or stall streaming checkpoints. In-memory (`:memory:`) stores
+/// fall back cleanly to the primary connection for all queries.
 /// Every method is synchronous and must not be called from a UI thread.
 pub struct Store {
     conn: Mutex<Connection>,
+    read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
     path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store").field("path", &self.path).finish()
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("read_pool_size", &self.read_pool_size())
+            .finish()
     }
 }
 
@@ -475,8 +547,13 @@ impl Store {
     ) -> StoreResult<Self> {
         apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
+        let read_pool = match &path {
+            Some(db_path) => Some(ReadPool::open(db_path, READ_POOL_SIZE)?),
+            None => None,
+        };
         let store = Self {
             conn: Mutex::new(conn),
+            read_pool,
             secrets,
             path,
         };
@@ -490,6 +567,13 @@ impl Store {
         self.path.as_deref()
     }
 
+    /// Number of dedicated read-only WAL connections in the read pool (`0` for
+    /// in-memory stores, which fall back to the primary connection).
+    #[must_use]
+    pub fn read_pool_size(&self) -> usize {
+        self.read_pool.as_ref().map_or(0, ReadPool::len)
+    }
+
     /// The secret store used for API keys and MCP secret values.
     #[must_use]
     pub fn secrets(&self) -> &Arc<dyn SecretStore> {
@@ -498,20 +582,51 @@ impl Store {
 
     /// Current schema version.
     pub fn schema_version(&self) -> StoreResult<i64> {
-        self.with_conn(|conn| migrations::current_version(conn))
+        self.with_read_conn(migrations::current_version)
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| StoreError::LockPoisoned)
     }
 
-    /// Runs `f` with exclusive access to the connection.
+    /// Runs `f` with exclusive access to the primary (writer) connection.
     pub(crate) fn with_conn<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let mut guard = self.lock()?;
         f(&mut guard)
+    }
+
+    /// Runs a read-only query `f` on a connection from the WAL read-only pool
+    /// when file-backed, or falls back to the primary connection for `:memory:`
+    /// databases.
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        if let Some(pool) = &self.read_pool {
+            let guard = pool.checkout()?;
+            f(&guard)
+        } else {
+            let guard = self.lock()?;
+            f(&guard)
+        }
+    }
+
+    /// Runs a multi-statement read-only query inside a `DEFERRED` read
+    /// transaction so all statements observe a single consistent WAL snapshot
+    /// without taking a write lock.
+    pub(crate) fn with_read_snapshot<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.with_read_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
     }
 
     /// Runs `f` inside a `BEGIN IMMEDIATE` write transaction that commits on
@@ -564,5 +679,150 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
+    use tempfile::tempdir;
+
+    use super::Store;
+    use crate::MemorySecretStore;
+
+    #[test]
+    fn reads_proceed_while_store_write_mutex_and_tx_are_held() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("wal_read_pool.db");
+        let docs_dir = dir.path().join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(
+            docs_dir.join("guide.md"),
+            "# Guide\nSQLite WAL allows concurrent readers while a writer transaction is active.\n",
+        )
+        .unwrap();
+
+        let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+        assert!(store.read_pool_size() >= 2);
+
+        let conv = Conversation::new("Concurrent Read Pool Chat");
+        store.create_conversation(&conv).unwrap();
+        let mut msg = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "SQLite WAL concurrency needle_token verification",
+            MessageStatus::Complete,
+        );
+        msg.usage = Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            ..TokenUsage::default()
+        });
+        store.insert_message(&msg).unwrap();
+        store.set_setting("theme", "dark").unwrap();
+
+        let folder = store.add_knowledge_folder("Guide Docs", &docs_dir).unwrap();
+        store.index_knowledge_folder(&folder.id).unwrap();
+
+        let (entered_tx_tx, entered_tx_rx) = mpsc::channel();
+        let (release_tx_tx, release_tx_rx) = mpsc::channel();
+
+        let writer_store = Arc::clone(&store);
+        let writer = thread::spawn(move || {
+            writer_store
+                .with_tx(|tx| {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+                        rusqlite::params!["in_flight", "1"],
+                    )?;
+                    entered_tx_tx.send(()).unwrap();
+                    release_tx_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("reads should finish and release writer tx");
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        // Wait until the writer holds BOTH `Store::conn` mutex and SQLite's BEGIN IMMEDIATE lock.
+        entered_tx_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer entered transaction");
+
+        // Every read query must succeed concurrently through the WAL read pool
+        // BEFORE the writer releases its transaction.
+        let reader_store = Arc::clone(&store);
+        let conv_id = conv.id;
+        let msg_id = msg.id;
+        let folder_id = folder.id;
+        let (reads_done_tx, reads_done_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            assert_eq!(reader_store.list_conversations().unwrap().len(), 1);
+            assert_eq!(reader_store.load_tree(conv_id).unwrap().len(), 1);
+            assert!(reader_store.conversation_exists(conv_id).unwrap());
+            assert_eq!(
+                reader_store.get_conversation(conv_id).unwrap().title,
+                "Concurrent Read Pool Chat"
+            );
+            assert_eq!(reader_store.get_message(msg_id).unwrap().id, msg_id);
+            assert_eq!(reader_store.count_messages().unwrap(), 1);
+            let (hits, _) = reader_store.search_messages("needle_token", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            let cost = reader_store.compute_cost_summary().unwrap();
+            assert_eq!(cost.total_requests, 1);
+            assert!(!reader_store.list_presets().unwrap().is_empty());
+            assert!(!reader_store.list_provider_configs().unwrap().is_empty());
+            assert_eq!(
+                reader_store.get_setting("theme").unwrap().as_deref(),
+                Some("dark")
+            );
+            // Uncommitted write must not be visible to readers.
+            assert_eq!(reader_store.get_setting("in_flight").unwrap(), None);
+            assert_eq!(reader_store.list_knowledge_folders().unwrap().len(), 1);
+            assert_eq!(
+                reader_store.get_knowledge_folder(&folder_id).unwrap().id,
+                folder_id
+            );
+            let kb = reader_store
+                .query_knowledge(None, "concurrent readers", 5)
+                .unwrap();
+            assert!(!kb.passages.is_empty());
+            reads_done_tx.send(()).unwrap();
+        });
+
+        reads_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("read queries stalled behind active write transaction");
+        release_tx_tx.send(()).unwrap();
+
+        reader.join().expect("reader thread panicked");
+        writer.join().expect("writer thread panicked");
+
+        // Once committed, the write is immediately visible through the read pool.
+        assert_eq!(
+            store.get_setting("in_flight").unwrap().as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn in_memory_store_falls_back_to_primary_connection() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+        assert_eq!(store.read_pool_size(), 0);
+        let conv = Conversation::new("In-Memory Chat");
+        store.create_conversation(&conv).unwrap();
+        store
+            .insert_message(&Message::user(conv.id, None, "Hello in-memory"))
+            .unwrap();
+        assert_eq!(store.list_conversations().unwrap().len(), 1);
+        assert_eq!(store.load_tree(conv.id).unwrap().len(), 1);
+        assert_eq!(store.search_messages("in-memory", 5).unwrap().0.len(), 1);
+        assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
     }
 }
