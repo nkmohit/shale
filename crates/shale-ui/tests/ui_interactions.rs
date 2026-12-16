@@ -10507,3 +10507,304 @@ fn issue_47_inspector_inline_system_prompt_editor_updates_params_and_persists_on
         "expected Save as New Preset to emit SavePreset with edited system_prompt"
     );
 }
+
+#[gpui_kit::test]
+fn issue_47_prompt_var_bar_does_not_hijack_global_keys_outside_var_inputs(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Open `/review` inline variable bar.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_value("/rev", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+
+        // 1. Focusing Inspector System Prompt textarea: pressing Enter must NOT commit
+        //    the background variable bar.
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+        let sys_input = view.read(cx).inspector_system_prompt_input().clone();
+        sys_input.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("shale-prompt-var-bar").is_some(),
+            "Enter inside Inspector system prompt must not commit background variable bar"
+        );
+
+        // 2. Opening Command Palette while variable bar is open: Escape closes Command
+        //    Palette without prematurely dismissing the background variable bar.
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).state().command_palette_open);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().command_palette_open,
+            "Escape should close Command Palette"
+        );
+        assert!(
+            window.try_find("shale-prompt-var-bar").is_some(),
+            "Closing Command Palette should not simultaneously wipe background variable bar"
+        );
+
+        // 3. When focused inside a variable input in Chat mode with no overlay,
+        //    Tab cycles focus to the next variable input and Enter commits.
+        let var_inputs = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(var_inputs.len(), 2);
+        var_inputs[0].update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert!(
+            var_inputs[1].read(cx).focus_handle(cx).is_focused(window),
+            "Tab inside variable input should cycle to next variable input"
+        );
+
+        // 4. Switching mode to Settings clears active_prompt_vars.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).active_prompt_var_inputs().is_empty(),
+            "Switching to Settings mode must clear active_prompt_vars"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_47_prompt_library_slug_conflict_rename_and_delete_while_editing(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let review_only = state
+        .prompt_library
+        .get("/review")
+        .expect("builtin /review")
+        .clone();
+    state.prompt_library = shale_core::PromptLibrary::from_templates(vec![review_only]);
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Prompts;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let initial_count = view.read(cx).state().prompt_library.len();
+        let builtin_review_before = view
+            .read(cx)
+            .state()
+            .prompt_library
+            .get("/review")
+            .expect("builtin /review")
+            .clone();
+
+        let cmd_in = view.read(cx).prompt_cmd_input().clone();
+        let title_in = view.read(cx).prompt_title_input().clone();
+        let body_in = view.read(cx).prompt_body_input().clone();
+
+        // 1. Creating a new template with an existing slug (`/review`) is rejected
+        //    before mutating UI state or emitting SavePromptTemplate.
+        cmd_in.update(cx, |s, cx| s.set_value("/review", window, cx));
+        title_in.update(cx, |s, cx| s.set_value("Conflicting Review", window, cx));
+        body_in.update(cx, |s, cx| s.set_value("Should not overwrite", window, cx));
+        window.render_frame(cx);
+        window.click("settings-save-prompt-btn", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            view.read(cx).state().prompt_library.get("/review"),
+            Some(&builtin_review_before),
+            "conflicting create must not overwrite builtin:review"
+        );
+        assert_eq!(view.read(cx).state().prompt_library.len(), initial_count);
+
+        // 2. Create `/alpha`, then edit and rename it to `/beta` -> updates in place by ID.
+        cmd_in.update(cx, |s, cx| s.set_value("/alpha", window, cx));
+        title_in.update(cx, |s, cx| s.set_value("Alpha Prompt", window, cx));
+        body_in.update(cx, |s, cx| s.set_value("Alpha body", window, cx));
+        window.render_frame(cx);
+        window.click("settings-save-prompt-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().prompt_library.len(),
+            initial_count + 1
+        );
+        let alpha = view
+            .read(cx)
+            .state()
+            .prompt_library
+            .get("/alpha")
+            .expect("/alpha created")
+            .clone();
+
+        let alpha_idx = view
+            .read(cx)
+            .state()
+            .prompt_library
+            .all()
+            .iter()
+            .position(|t| t.id == alpha.id)
+            .expect("/alpha index");
+        window.click(
+            gpui_kit::SharedString::from(format!("settings-edit-prompt-{alpha_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_prompt_id(), Some(alpha.id.as_str()));
+
+        cmd_in.update(cx, |s, cx| s.set_value("/beta", window, cx));
+        window.render_frame(cx);
+        window.click("settings-save-prompt-btn", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            view.read(cx).state().prompt_library.len(),
+            initial_count + 1,
+            "slug rename must not append a duplicate"
+        );
+        assert!(view.read(cx).state().prompt_library.get("/alpha").is_none());
+        let beta = view
+            .read(cx)
+            .state()
+            .prompt_library
+            .get("/beta")
+            .expect("/beta renamed")
+            .clone();
+        assert_eq!(beta.id, alpha.id);
+
+        // 3. Edit `/beta` then delete `/beta` -> clears editing_prompt_id.
+        let beta_idx = view
+            .read(cx)
+            .state()
+            .prompt_library
+            .all()
+            .iter()
+            .position(|t| t.id == beta.id)
+            .expect("/beta index");
+        window.click(
+            gpui_kit::SharedString::from(format!("settings-edit-prompt-{beta_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_prompt_id(), Some(beta.id.as_str()));
+
+        window.click(
+            gpui_kit::SharedString::from(format!("settings-delete-prompt-{beta_idx}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).editing_prompt_id(),
+            None,
+            "deleting the template being edited must clear editing_prompt_id"
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePromptTemplate { template } if template.title == "Conflicting Review"
+        )),
+        "conflicting slug create must not emit SavePromptTemplate"
+    );
+}
+
+#[gpui_kit::test]
+fn issue_47_preset_editor_respects_auto_blank_fields_and_all_providers(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // OpenRouter and LM Studio pills must be rendered.
+        assert!(
+            window
+                .try_find("settings-preset-provider-OpenRouter")
+                .is_some(),
+            "expected OpenRouter provider pill in Preset editor"
+        );
+        assert!(
+            window
+                .try_find("settings-preset-provider-LM Studio")
+                .is_some(),
+            "expected LM Studio provider pill in Preset editor"
+        );
+
+        let name_in = view.read(cx).new_preset_name_input().clone();
+        let prompt_in = view.read(cx).new_preset_prompt_input().clone();
+        let temp_in = view.read(cx).new_preset_temp_input().clone();
+
+        // 1. Invalid numeric input warns and does not emit SavePreset.
+        name_in.update(cx, |s, cx| s.set_value("Bad Temp Preset", window, cx));
+        temp_in.update(cx, |s, cx| s.set_value("not-a-number", window, cx));
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.render_frame(cx);
+
+        // 2. Auto provider + blank model/temp/top_p/max_tokens saves None for all optional fields.
+        temp_in.update(cx, |s, cx| s.set_value("", window, cx));
+        name_in.update(cx, |s, cx| s.set_value("Provider Agnostic", window, cx));
+        prompt_in.update(cx, |s, cx| s.set_value("Be concise.", window, cx));
+        window.click("settings-preset-provider-auto", cx);
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.render_frame(cx);
+
+        // 3. Selecting OpenRouter saves Some(ProviderKind::OpenRouter).
+        name_in.update(cx, |s, cx| s.set_value("OpenRouter Helper", window, cx));
+        window.click("settings-preset-provider-OpenRouter", cx);
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset } if preset.name == "Bad Temp Preset"
+        )),
+        "invalid numeric temperature must abort SavePreset"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset }
+                if preset.name == "Provider Agnostic"
+                    && preset.default_provider.is_none()
+                    && preset.default_model.is_none()
+                    && preset.default_params.temperature.is_none()
+                    && preset.default_params.top_p.is_none()
+                    && preset.default_params.max_tokens.is_none()
+        )),
+        "Auto provider and blank fields must persist as None"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreset { preset }
+                if preset.name == "OpenRouter Helper"
+                    && preset.default_provider == Some(shale_core::ProviderKind::OpenRouter)
+        )),
+        "OpenRouter provider pill must persist ProviderKind::OpenRouter"
+    );
+}

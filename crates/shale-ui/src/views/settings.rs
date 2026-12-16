@@ -3002,13 +3002,7 @@ impl ShaleRootView {
                         cx.notify();
                     })),
             );
-        for prov in [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAi,
-            ProviderKind::Google,
-            ProviderKind::Ollama,
-            ProviderKind::OpenAiCompatible,
-        ] {
+        for &prov in ProviderKind::ALL {
             let is_sel = self.preset_editor_provider == Some(prov);
             provider_row = provider_row.child(
                 Button::new(SharedString::from(format!(
@@ -3299,6 +3293,7 @@ impl ShaleRootView {
         for (idx, tpl) in templates.iter().enumerate() {
             let tpl_for_edit = tpl.clone();
             let cmd_for_delete = tpl.command.clone();
+            let id_for_delete = tpl.id.clone();
             let vars = tpl.variables();
 
             list = list.child(
@@ -3431,8 +3426,13 @@ impl ShaleRootView {
                                 .icon(IconName::Delete)
                                 .accessibility_label(format!("Delete prompt {}", tpl.command))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         this.state.prompt_library.remove(&cmd_for_delete);
+                                        if this.editing_prompt_id.as_deref()
+                                            == Some(id_for_delete.as_str())
+                                        {
+                                            this.reset_prompt_editor(window, cx);
+                                        }
                                         this.emit_command(AppCommand::DeletePromptTemplate {
                                             command: cmd_for_delete.clone(),
                                         });

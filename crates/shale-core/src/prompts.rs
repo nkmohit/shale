@@ -40,6 +40,10 @@ pub enum PromptError {
     #[error("unsupported prompt library schema version {found} (max supported {supported})")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
 
+    /// Another template with a different ID already uses this slash command.
+    #[error("slash command '{0}' is already in use by another template")]
+    DuplicateCommand(String),
+
     /// JSON serialization or deserialization failure.
     #[error("prompt library json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -420,7 +424,11 @@ impl PromptLibrary {
         self.templates.iter().find(|t| t.command == normalized)
     }
 
-    /// Inserts a new template or replaces an existing one sharing the same normalized command.
+    /// Inserts a new template or updates an existing one matching `template.id`.
+    ///
+    /// Mirrors SQLite's `PRIMARY KEY(id)` + `UNIQUE(slug)` invariants: returns
+    /// [`PromptError::DuplicateCommand`] if a different template ID already owns
+    /// the normalized command slug.
     pub fn upsert(&mut self, mut template: PromptTemplate) -> Result<(), PromptError> {
         template.command = normalize_command(&template.command);
         if template.id.trim().is_empty() {
@@ -428,11 +436,15 @@ impl PromptLibrary {
         }
         template.validate()?;
 
-        if let Some(existing) = self
+        if self
             .templates
-            .iter_mut()
-            .find(|t| t.command == template.command)
+            .iter()
+            .any(|t| t.command == template.command && t.id != template.id)
         {
+            return Err(PromptError::DuplicateCommand(template.command));
+        }
+
+        if let Some(existing) = self.templates.iter_mut().find(|t| t.id == template.id) {
             *existing = template;
         } else {
             self.templates.push(template);
@@ -544,11 +556,14 @@ impl PromptLibrary {
             self.templates.clear();
         }
 
-        for tpl in normalized_batch {
-            if let Some(existing) = self.templates.iter_mut().find(|t| t.command == tpl.command) {
+        for mut tpl in normalized_batch {
+            if let Some(idx) = self.templates.iter().position(|t| t.command == tpl.command) {
                 match mode {
                     PromptImportMode::Merge | PromptImportMode::Replace => {
-                        *existing = tpl;
+                        if self.has_id_collision(&tpl.id, Some(idx)) {
+                            tpl.id = self.allocate_unique_id("imported", tpl.slug(), Some(idx));
+                        }
+                        self.templates[idx] = tpl;
                         report.updated += 1;
                     }
                     PromptImportMode::SkipExisting => {
@@ -556,12 +571,46 @@ impl PromptLibrary {
                     }
                 }
             } else {
+                if self.has_id_collision(&tpl.id, None) {
+                    tpl.id = self.allocate_unique_id("imported", tpl.slug(), None);
+                }
                 self.templates.push(tpl);
                 report.added += 1;
             }
         }
 
         Ok(report)
+    }
+
+    /// Returns `true` if another template (excluding `ignore_idx`) already owns `id`.
+    fn has_id_collision(&self, id: &str, ignore_idx: Option<usize>) -> bool {
+        self.templates
+            .iter()
+            .enumerate()
+            .any(|(i, t)| Some(i) != ignore_idx && t.id == id)
+    }
+
+    /// Generates a deterministic unique template ID (`{prefix}:{slug}`, `{prefix}:{slug}-2`, ...)
+    /// that does not collide with any existing template (excluding `ignore_idx`).
+    #[must_use]
+    pub fn allocate_unique_id(
+        &self,
+        prefix: &str,
+        slug: &str,
+        ignore_idx: Option<usize>,
+    ) -> String {
+        let base = format!("{prefix}:{slug}");
+        if !self.has_id_collision(&base, ignore_idx) {
+            return base;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            if !self.has_id_collision(&candidate, ignore_idx) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
     }
 }
 
@@ -1059,4 +1108,89 @@ fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<u32> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_rejects_duplicate_command_owned_by_different_id() {
+        let mut lib = PromptLibrary::with_defaults();
+        let original = lib.get("/review").expect("builtin /review").clone();
+        let conflicting = PromptTemplate::new("/review", "My Review", "Custom body");
+        assert_ne!(conflicting.id, original.id);
+
+        let err = lib
+            .upsert(conflicting)
+            .expect_err("different ID claiming existing slug must fail");
+        assert!(matches!(err, PromptError::DuplicateCommand(cmd) if cmd == "/review"));
+        assert_eq!(lib.get("/review"), Some(&original));
+    }
+
+    #[test]
+    fn upsert_updates_in_place_on_slug_rename_by_id() {
+        let mut lib = PromptLibrary::new();
+        let mut tpl = PromptTemplate::new("/alpha", "Alpha", "Body A");
+        let id = tpl.id.clone();
+        lib.upsert(tpl.clone()).expect("initial insert");
+        assert_eq!(lib.len(), 1);
+
+        tpl.command = "/beta".into();
+        tpl.title = "Beta".into();
+        lib.upsert(tpl).expect("rename by id should succeed");
+
+        assert_eq!(
+            lib.len(),
+            1,
+            "rename must update in place without duplicating"
+        );
+        assert!(lib.get("/alpha").is_none());
+        let renamed = lib.get("/beta").expect("renamed template");
+        assert_eq!(renamed.id, id);
+        assert_eq!(renamed.title, "Beta");
+    }
+
+    #[test]
+    fn import_json_deduplicates_colliding_ids_across_distinct_commands() {
+        let mut lib = PromptLibrary::new();
+        let existing = PromptTemplate::new("/existing", "Existing", "Existing body");
+        let existing_id = existing.id.clone();
+        lib.upsert(existing).expect("insert existing");
+
+        let payload = serde_json::json!([
+            {
+                "id": "shared-id",
+                "command": "/alpha",
+                "title": "Alpha",
+                "body": "Body alpha"
+            },
+            {
+                "id": "shared-id",
+                "command": "/beta",
+                "title": "Beta",
+                "body": "Body beta"
+            },
+            {
+                "id": existing_id,
+                "command": "/gamma",
+                "title": "Gamma",
+                "body": "Body gamma"
+            }
+        ])
+        .to_string();
+
+        let report = lib
+            .import_json(&payload, PromptImportMode::Merge)
+            .expect("import should succeed");
+        assert_eq!(report.added, 3);
+        assert_eq!(lib.len(), 4);
+
+        let unique_ids: HashSet<&str> = lib.all().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            lib.len(),
+            "every imported template must have a distinct ID"
+        );
+    }
 }

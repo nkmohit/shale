@@ -838,20 +838,25 @@ impl ShaleRootView {
             let shift = ks.modifiers.shift;
             let _ = weak_self.update(cx, |this, cx| {
                 if this.active_prompt_vars.is_some() {
-                    match key {
-                        "tab" => {
-                            this.cycle_prompt_var_focus(shift, window, cx);
-                            cx.stop_propagation();
+                    if this.state.mode == AppMode::Chat
+                        && !this.has_modal_overlay_open()
+                        && this.is_prompt_var_input_focused(window, cx)
+                    {
+                        match key {
+                            "tab" => {
+                                this.cycle_prompt_var_focus(shift, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "enter" if !shift => {
+                                this.commit_prompt_var_fill(window, cx);
+                                cx.stop_propagation();
+                            }
+                            "escape" => {
+                                this.cancel_prompt_var_fill(window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
-                        "enter" if !shift => {
-                            this.commit_prompt_var_fill(window, cx);
-                            cx.stop_propagation();
-                        }
-                        "escape" => {
-                            this.cancel_prompt_var_fill(window, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
                     }
                     return;
                 }
@@ -1397,8 +1402,11 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
-        if mode != AppMode::Chat && self.state.in_chat_find_open {
-            self.close_in_chat_find_state(cx);
+        if mode != AppMode::Chat {
+            self.active_prompt_vars = None;
+            if self.state.in_chat_find_open {
+                self.close_in_chat_find_state(cx);
+            }
         }
         if mode == AppMode::Arena {
             self.state.sync_default_arena_slots();
@@ -2198,30 +2206,80 @@ impl ShaleRootView {
             .value()
             .trim()
             .to_owned();
-        let temp = self
+        let temp_raw = self
             .new_preset_temp_input
             .read(cx)
             .value()
             .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && (0.0..=2.0).contains(v));
-        let top_p = self
+            .to_owned();
+        let temp = if temp_raw.is_empty() {
+            None
+        } else {
+            match temp_raw
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
+            {
+                Some(v) => Some(v),
+                None => {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Invalid temperature",
+                        "Temperature must be a number between 0.0 and 2.0 (or leave blank).",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let top_p_raw = self
             .new_preset_top_p_input
             .read(cx)
             .value()
             .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
-        let max_tokens = self
+            .to_owned();
+        let top_p = if top_p_raw.is_empty() {
+            None
+        } else {
+            match top_p_raw
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            {
+                Some(v) => Some(v),
+                None => {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Invalid top-p",
+                        "Top-p must be a number between 0.0 and 1.0 (or leave blank).",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let max_tokens_raw = self
             .new_preset_max_tokens_input
             .read(cx)
             .value()
             .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|v| *v > 0);
+            .to_owned();
+        let max_tokens = if max_tokens_raw.is_empty() {
+            None
+        } else {
+            match max_tokens_raw.parse::<u32>().ok().filter(|v| *v > 0) {
+                Some(v) => Some(v),
+                None => {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Invalid max tokens",
+                        "Max tokens must be a positive integer (or leave blank).",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let prompt = self
             .new_preset_prompt_input
             .read(cx)
@@ -2232,9 +2290,9 @@ impl ShaleRootView {
         let is_editing = self.editing_preset_id.is_some();
         let preset_id = self.editing_preset_id.unwrap_or_default();
         let default_params = ModelParams {
-            temperature: temp.or(self.state.model_params.temperature),
-            top_p: top_p.or(self.state.model_params.top_p),
-            max_tokens: max_tokens.or(self.state.model_params.max_tokens),
+            temperature: temp,
+            top_p,
+            max_tokens,
             reasoning_effort: self.preset_editor_reasoning_effort,
             system_prompt: None,
         };
@@ -2248,14 +2306,8 @@ impl ShaleRootView {
             },
             icon: if icon.is_empty() { "bot".into() } else { icon },
             system_prompt: prompt,
-            default_provider: self
-                .preset_editor_provider
-                .or(Some(self.state.active_provider)),
-            default_model: if model_raw.is_empty() {
-                Some(self.state.active_model_id.clone())
-            } else {
-                Some(model_raw)
-            },
+            default_provider: self.preset_editor_provider,
+            default_model: (!model_raw.is_empty()).then_some(model_raw),
             default_params,
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
             hotkey_slot: self.preset_editor_hotkey_slot,
@@ -2442,6 +2494,23 @@ impl ShaleRootView {
                 tpl.is_builtin = prev.is_builtin;
                 tpl.tags = prev.tags.clone();
             }
+        } else {
+            if self.state.prompt_library.get(&tpl.command).is_some() {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Duplicate slash command",
+                    format!(
+                        "{} is already in use. Edit the existing template or choose a different command.",
+                        tpl.command
+                    ),
+                );
+                cx.notify();
+                return;
+            }
+            tpl.id = self
+                .state
+                .prompt_library
+                .allocate_unique_id("custom", tpl.slug(), None);
         }
         tpl.description = desc;
         tpl.category = self.prompt_editor_category;
@@ -2518,18 +2587,11 @@ impl ShaleRootView {
             return;
         }
         match self.state.prompt_library.import_json(&raw, mode) {
-            Ok(report) => {
+            Ok(_report) => {
+                // Engine emits the authoritative "Prompt Library Imported" toast after SQLite persistence.
                 self.emit_command(AppCommand::ImportPromptTemplates { json: raw, mode });
                 self.prompt_json_io_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.state.push_notification(
-                    NotificationLevel::Success,
-                    "Prompts imported",
-                    format!(
-                        "Added {}, updated {}, skipped {} templates.",
-                        report.added, report.updated, report.skipped
-                    ),
-                );
             }
             Err(err) => {
                 self.state.push_notification(
@@ -3137,6 +3199,25 @@ impl ShaleRootView {
         self.active_prompt_vars = None;
         self.composer_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    /// Returns `true` when any modal overlay is currently open above the main workspace.
+    pub(crate) fn has_modal_overlay_open(&self) -> bool {
+        self.state.command_palette_open
+            || self.state.global_search_open
+            || self.state.quick_ask_open
+            || self.state.model_picker_target.is_some()
+            || self.state.keyboard_cheatsheet_open
+    }
+
+    /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
+    pub(crate) fn is_prompt_var_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.active_prompt_vars.as_ref().is_some_and(|active| {
+            active
+                .inputs
+                .iter()
+                .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        })
     }
 
     /// Applies the currently highlighted inline `/` slash command or prompt template.
@@ -4385,6 +4466,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conv_id) {
             self.state.highlighted_message_id = None;
+            self.active_prompt_vars = None;
         }
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
@@ -4867,6 +4949,18 @@ impl ShaleRootView {
         &self.prompt_json_io_input
     }
 
+    /// Returns the ID of the prompt template currently being edited in Settings -> Prompts, if any.
+    #[must_use]
+    pub fn editing_prompt_id(&self) -> Option<&str> {
+        self.editing_prompt_id.as_deref()
+    }
+
+    /// Returns the Settings -> Presets temperature [`InputState`] entity.
+    #[must_use]
+    pub fn new_preset_temp_input(&self) -> &Entity<InputState> {
+        &self.new_preset_temp_input
+    }
+
     /// Returns the active Composer inline template variable [`InputState`] entities, if open.
     #[must_use]
     pub fn active_prompt_var_inputs(&self) -> Vec<Entity<InputState>> {
@@ -4935,6 +5029,7 @@ impl ShaleRootView {
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
+        self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
@@ -5678,6 +5773,7 @@ impl Render for ShaleRootView {
                     this.dismiss_quick_ask(window, cx);
                     return;
                 }
+                let had_modal_overlay = this.has_modal_overlay_open();
                 let dismissed_transient = this.state.command_palette_open
                     || this.state.model_picker_target.is_some()
                     || this.state.quick_ask_open
@@ -5693,7 +5789,8 @@ impl Render for ShaleRootView {
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
                     || this.state.active_thread_menu_id.is_some()
-                    || this.state.in_chat_find_open;
+                    || this.state.in_chat_find_open
+                    || (!had_modal_overlay && this.active_prompt_vars.is_some());
                 this.close_command_palette(window, cx);
                 this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
@@ -5706,6 +5803,9 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
+                if !had_modal_overlay && this.active_prompt_vars.is_some() {
+                    this.active_prompt_vars = None;
+                }
                 let was_creating_folder = this.state.creating_folder;
                 this.state.creating_folder = false;
                 if was_creating_folder {
