@@ -17,6 +17,7 @@ pub mod import_chatgpt;
 pub mod importers;
 pub mod knowledge;
 pub mod migrations;
+pub mod pdf;
 pub mod repo;
 pub mod search;
 pub mod secrets;
