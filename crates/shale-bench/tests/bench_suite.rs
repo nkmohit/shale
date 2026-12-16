@@ -929,3 +929,70 @@ fn readme_and_benchmarks_disclose_headless_scope_and_unmeasured_gui_metrics() {
         "BENCHMARKS.md must separate unmeasured full-GUI targets in Section 4"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn compare_harness_uses_shale_ready_file_and_isolated_db_without_extra_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mock_shale = dir.path().join("mock_shale.py");
+    let script = r#"#!/usr/bin/env python3
+import os
+import sys
+import time
+
+if "--version" in sys.argv:
+    print("shale 0.1.0-mock")
+    sys.exit(0)
+
+if "--db" not in sys.argv:
+    sys.exit(3)
+
+db_idx = sys.argv.index("--db")
+if db_idx + 1 >= len(sys.argv) or not sys.argv[db_idx + 1].endswith("shale.db"):
+    sys.exit(4)
+
+ready_file = os.environ.get("SHALE_BENCH_READY_FILE")
+if not ready_file:
+    sys.exit(5)
+
+time.sleep(0.02)
+with open(ready_file, "w", encoding="utf-8") as f:
+    f.write("ready\n")
+
+while True:
+    time.sleep(0.1)
+"#;
+    fs::write(&mock_shale, script).expect("write mock shale");
+    let mut perms = fs::metadata(&mock_shale).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_shale, perms).expect("chmod +x");
+
+    let cfg = CompareConfig {
+        apps: vec![AppTargetSpec {
+            name: "shale".to_owned(),
+            binary_override: Some(mock_shale),
+            extra_args: Vec::new(),
+        }],
+        runs: 2,
+        settle_ms: 40,
+        startup_timeout_ms: 5_000,
+        warm_profile: false,
+        strict: true,
+    };
+
+    let report = run_comparison(&cfg).expect("run shale comparison");
+    assert_eq!(report.summaries.len(), 1);
+    assert_eq!(report.summaries[0].verified_startup_runs, 2);
+    assert_eq!(report.summaries[0].info.version, "shale 0.1.0-mock");
+    assert_eq!(report.rows.len(), 2);
+    for row in &report.rows {
+        assert!(row.startup_ms.is_some_and(|ms| ms >= 15.0));
+        assert!(
+            row.notes.contains("signal=ready-file-signal"),
+            "expected ready-file-signal, got: {}",
+            row.notes
+        );
+    }
+}

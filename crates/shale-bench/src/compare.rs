@@ -377,7 +377,7 @@ fn execute_single_app_run(
     let root_pid = child.id();
 
     let timeout = Duration::from_millis(startup_timeout_ms.max(20));
-    let ready_only = ready_file_expected(&app.extra_args);
+    let ready_only = ready_file_expected(&app.name, &app.extra_args);
     let window_probe_interval = if cfg!(target_os = "windows") {
         Duration::from_millis(100)
     } else {
@@ -480,10 +480,11 @@ fn execute_single_app_run(
     })
 }
 
-fn ready_file_expected(extra_args: &[String]) -> bool {
-    extra_args
-        .iter()
-        .any(|a| a.contains("SHALE_BENCH_READY_FILE"))
+fn ready_file_expected(app_name: &str, extra_args: &[String]) -> bool {
+    app_name.eq_ignore_ascii_case("shale")
+        || extra_args
+            .iter()
+            .any(|a| a.contains("SHALE_BENCH_READY_FILE"))
 }
 
 fn native_window_probe_possible() -> bool {
@@ -1032,5 +1033,17 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("--user-data-dir="))
         );
+    }
+
+    #[test]
+    fn ready_file_expected_recognizes_shale_and_explicit_flag() {
+        assert!(ready_file_expected("shale", &[]));
+        assert!(ready_file_expected("Shale", &[]));
+        assert!(ready_file_expected(
+            "custom-app",
+            &["--use-SHALE_BENCH_READY_FILE".to_owned()]
+        ));
+        assert!(!ready_file_expected("cherry-studio", &[]));
+        assert!(!ready_file_expected("chatbox", &[]));
     }
 }
