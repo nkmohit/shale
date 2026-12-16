@@ -16,6 +16,13 @@ use crate::error::{StoreError, StoreResult};
 pub const EXPORT_FORMAT: &str = "shale.conversation";
 /// Current JSON export schema version.
 pub const EXPORT_VERSION: u32 = 1;
+/// Document-level HTML comment marker written into Shale Markdown exports so
+/// [`crate::importers`] knows export trailers are explicitly delimited.
+pub(crate) const MARKDOWN_EXPORT_MARKER: &str = "<!-- shale:markdown v=2 -->";
+/// Opening HTML comment marker delimiting Shale-generated Markdown export trailers.
+pub(crate) const MARKDOWN_META_START: &str = "<!-- shale:meta:start -->";
+/// Closing HTML comment marker delimiting Shale-generated Markdown export trailers.
+pub(crate) const MARKDOWN_META_END: &str = "<!-- shale:meta:end -->";
 
 #[derive(Serialize)]
 struct JsonExportRef<'a> {
@@ -154,7 +161,7 @@ pub fn export_conversation_markdown(tree: &ConversationTree) -> String {
             if branch_points == 1 { "" } else { "s" }
         );
     }
-    out.push_str("\n---\n");
+    let _ = writeln!(out, "\n---\n{MARKDOWN_EXPORT_MARKER}");
 
     for msg in path {
         out.push('\n');
@@ -183,30 +190,43 @@ fn write_message(out: &mut String, tree: &ConversationTree, msg: &Message) {
     out.push_str(msg.content.trim_end());
     out.push_str("\n\n");
 
+    let mut trailers: Vec<String> = Vec::new();
     if !msg.attachments.is_empty() {
-        let names: Vec<&str> = msg.attachments.iter().map(|a| a.name.as_str()).collect();
-        let _ = writeln!(out, "_Attachments: {}_\n", names.join(", "));
+        let names: Vec<String> = msg
+            .attachments
+            .iter()
+            .map(|a| sanitize_markdown_heading(&a.name))
+            .collect();
+        trailers.push(format!("_Attachments: {}_", names.join(", ")));
     }
     for call in &msg.tool_calls {
-        let _ = writeln!(
-            out,
-            "_Tool call: `{}` on `{}`_\n",
-            call.tool_name, call.server_id
-        );
+        trailers.push(format!(
+            "_Tool call: `{}` on `{}`_",
+            sanitize_markdown_heading(&call.tool_name),
+            sanitize_markdown_heading(&call.server_id)
+        ));
     }
     match &msg.status {
-        MessageStatus::Cancelled => out.push_str("_(generation cancelled)_\n\n"),
+        MessageStatus::Cancelled => trailers.push("_(generation cancelled)_".to_owned()),
         MessageStatus::Error(e) => {
-            let _ = writeln!(out, "_(generation failed: {e})_\n");
+            trailers.push(format!(
+                "_(generation failed: {})_",
+                sanitize_markdown_heading(e)
+            ));
         }
         _ => {}
     }
     if let Some(usage) = msg.usage {
-        let _ = writeln!(
-            out,
-            "_Tokens: {} in / {} out_\n",
+        trailers.push(format!(
+            "_Tokens: {} in / {} out_",
             usage.input_tokens, usage.output_tokens
-        );
+        ));
+    }
+
+    if !trailers.is_empty() {
+        let _ = writeln!(out, "{MARKDOWN_META_START}");
+        out.push_str(&trailers.join("\n\n"));
+        let _ = writeln!(out, "\n{MARKDOWN_META_END}\n");
     }
 }
 

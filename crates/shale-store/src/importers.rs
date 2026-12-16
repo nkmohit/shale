@@ -34,7 +34,10 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::export::{EXPORT_FORMAT, parse_conversation_json};
+use crate::export::{
+    EXPORT_FORMAT, MARKDOWN_EXPORT_MARKER, MARKDOWN_META_END, MARKDOWN_META_START,
+    parse_conversation_json,
+};
 use crate::import_chatgpt::import_chatgpt_in_tx;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
@@ -2944,6 +2947,130 @@ fn extract_leading_reasoning_block(content: &str) -> (String, Option<String>) {
     (remaining.to_owned(), Some(reasoning.to_owned()))
 }
 
+fn is_marked_shale_meta_line(trimmed: &str) -> bool {
+    (trimmed.starts_with("<!-- shale:meta") && trimmed.ends_with("-->"))
+        || trimmed.ends_with("<!-- shale:meta -->")
+}
+
+fn is_legacy_shale_trailer(trimmed: &str) -> bool {
+    if trimmed == "_(generation cancelled)_" {
+        return true;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("_(generation failed: ")
+        .and_then(|s| s.strip_suffix(")_"))
+    {
+        return !inner.trim().is_empty();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("_Attachments: ")
+        .and_then(|s| s.strip_suffix('_'))
+    {
+        return !inner.trim().is_empty();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("_Model: ")
+        .and_then(|s| s.strip_suffix('_'))
+    {
+        return !inner.trim().is_empty();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("_Tool call: `")
+        .and_then(|s| s.strip_suffix("`_"))
+        && let Some((tool_name, server_id)) = inner.split_once("` on `")
+    {
+        return !tool_name.trim().is_empty() && !server_id.trim().is_empty();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("_Tokens: ")
+        .and_then(|s| s.strip_suffix(" out_"))
+        && let Some((in_toks, out_toks)) = inner.split_once(" in / ")
+    {
+        return !in_toks.is_empty()
+            && !out_toks.is_empty()
+            && in_toks.bytes().all(|b| b.is_ascii_digit())
+            && out_toks.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Returns the prefix length of `lines` after stripping trailing Shale export
+/// metadata blocks (and, for legacy exports without a v2 marker, unmarked
+/// trailing Shale metadata lines outside fenced code blocks).
+fn strip_shale_export_trailers(lines: &[(String, bool)], has_v2_marker: bool) -> usize {
+    let mut end = lines.len();
+
+    let trim_trailing_blanks = |end: &mut usize| {
+        while *end > 0 {
+            let (ref line, in_fence) = lines[*end - 1];
+            if !in_fence && line.trim().is_empty() {
+                *end -= 1;
+            } else {
+                break;
+            }
+        }
+    };
+
+    trim_trailing_blanks(&mut end);
+
+    let mut stripped_marked = false;
+    loop {
+        if end == 0 {
+            return 0;
+        }
+        let (ref last_line, in_fence) = lines[end - 1];
+        if in_fence {
+            break;
+        }
+        let trimmed = last_line.trim();
+        if trimmed == MARKDOWN_META_END {
+            let mut found_start = None;
+            let mut idx = end - 1;
+            while idx > 0 {
+                idx -= 1;
+                let (ref candidate, cand_in_fence) = lines[idx];
+                if !cand_in_fence && candidate.trim() == MARKDOWN_META_START {
+                    found_start = Some(idx);
+                    break;
+                }
+            }
+            if let Some(start_idx) = found_start {
+                end = start_idx;
+                stripped_marked = true;
+                trim_trailing_blanks(&mut end);
+                continue;
+            }
+            break;
+        }
+        if is_marked_shale_meta_line(trimmed) {
+            end -= 1;
+            stripped_marked = true;
+            trim_trailing_blanks(&mut end);
+            continue;
+        }
+        break;
+    }
+
+    if has_v2_marker || stripped_marked {
+        return end;
+    }
+
+    while end > 0 {
+        let (ref last_line, in_fence) = lines[end - 1];
+        if in_fence {
+            break;
+        }
+        if is_legacy_shale_trailer(last_line.trim()) {
+            end -= 1;
+            trim_trailing_blanks(&mut end);
+        } else {
+            break;
+        }
+    }
+
+    end
+}
+
 fn parse_markdown(
     text: &str,
     default_title: Option<&str>,
@@ -2952,16 +3079,18 @@ fn parse_markdown(
     let mut title: Option<String> = None;
     let mut created_at: Option<DateTime<Utc>> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
+    let mut has_v2_marker = false;
     let mut active_fence: Option<(char, usize)> = None;
 
     let mut messages: Vec<ParsedMessage> = Vec::new();
     let mut current_role: Option<Role> = None;
     let mut current_model: Option<String> = None;
-    let mut current_lines: Vec<String> = Vec::new();
+    let mut current_lines: Vec<(String, bool)> = Vec::new();
 
     let flush_turn = |role_slot: &mut Option<Role>,
                       model_slot: &mut Option<String>,
-                      lines: &mut Vec<String>,
+                      lines: &mut Vec<(String, bool)>,
+                      has_v2_marker: bool,
                       out: &mut Vec<ParsedMessage>| {
         let Some(role) = role_slot.take() else {
             lines.clear();
@@ -2969,7 +3098,12 @@ fn parse_markdown(
             return;
         };
         let model_id = model_slot.take();
-        let raw_body = lines.join("\n");
+        let kept_len = strip_shale_export_trailers(lines, has_v2_marker);
+        let raw_body = lines[..kept_len]
+            .iter()
+            .map(|(line, _)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         lines.clear();
         let trimmed = raw_body.trim();
         if trimmed.is_empty() {
@@ -2999,7 +3133,7 @@ fn parse_markdown(
 
         if was_in_fence || fence_toggled {
             if current_role.is_some() {
-                current_lines.push(line.to_owned());
+                current_lines.push((line.to_owned(), true));
             }
             continue;
         }
@@ -3007,6 +3141,10 @@ fn parse_markdown(
         // Before the first turn, inspect `# Title` and optional Shale metadata lines.
         if current_role.is_none() {
             let trimmed = line.trim();
+            if trimmed == MARKDOWN_EXPORT_MARKER {
+                has_v2_marker = true;
+                continue;
+            }
             if title.is_none()
                 && let Some(h1) = trimmed.strip_prefix("# ")
                 && !h1.starts_with('#')
@@ -3036,18 +3174,19 @@ fn parse_markdown(
                 &mut current_role,
                 &mut current_model,
                 &mut current_lines,
+                has_v2_marker,
                 &mut messages,
             );
             current_role = Some(header.role);
             current_model = header.model_id;
             if let Some(inline) = header.inline_text {
-                current_lines.push(inline);
+                current_lines.push((inline, false));
             }
             continue;
         }
 
         if current_role.is_some() {
-            current_lines.push(line.to_owned());
+            current_lines.push((line.to_owned(), false));
         }
     }
 
@@ -3055,6 +3194,7 @@ fn parse_markdown(
         &mut current_role,
         &mut current_model,
         &mut current_lines,
+        has_v2_marker,
         &mut messages,
     );
 
