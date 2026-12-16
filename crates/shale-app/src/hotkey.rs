@@ -31,6 +31,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use shale_core::{CoreEvent, NotificationLevel};
 use tokio::sync::mpsc;
 
 /// D-Bus well-known bus name for the XDG Desktop Portal.
@@ -1267,6 +1268,26 @@ pub enum RegistrationFailureReason {
     },
 }
 
+impl fmt::Display for RegistrationFailureReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict {
+                existing_id: Some(existing),
+                detail,
+            } => write!(f, "conflicts with '{existing}' ({detail})"),
+            Self::Conflict {
+                existing_id: None,
+                detail,
+            } => write!(f, "already in use ({detail})"),
+            Self::PermissionDenied { detail } => write!(f, "permission denied ({detail})"),
+            Self::ReservedBySystem { detail } => write!(f, "reserved by OS ({detail})"),
+            Self::InvalidShortcut { detail } => write!(f, "invalid shortcut ({detail})"),
+            Self::BackendUnavailable { detail } => write!(f, "backend unavailable ({detail})"),
+            Self::BackendError { detail } => write!(f, "{detail}"),
+        }
+    }
+}
+
 /// Events emitted asynchronously by the global hotkey subsystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -1291,6 +1312,75 @@ pub enum HotkeyEvent {
         reason: String,
         fallback_instructions: String,
     },
+}
+
+/// Maps a [`HotkeyEvent`] from [`HotkeyDaemon`] into a UI-consumable [`CoreEvent`].
+///
+/// - [`HotkeyAction::ToggleQuickAsk`] triggers [`CoreEvent::QuickAskTriggered`]
+///   so the UI activates the window and opens/focuses Quick Ask.
+/// - [`HotkeyEvent::RegistrationFailed`] surfaces an actionable warning
+///   notification with fallback instructions.
+/// - [`HotkeyEvent::PortalUnavailable`] is logged at `info` level without
+///   emitting a repetitive startup toast on headless or unsupported desktops.
+#[must_use]
+pub fn hotkey_event_to_core_event(event: HotkeyEvent) -> Option<CoreEvent> {
+    match event {
+        HotkeyEvent::Triggered {
+            id,
+            action,
+            shortcut,
+            backend,
+            timestamp_ms,
+        } => {
+            tracing::debug!(
+                id = %id,
+                action = ?action,
+                shortcut = %shortcut,
+                backend = %backend,
+                timestamp_ms = ?timestamp_ms,
+                "global hotkey triggered"
+            );
+            match action {
+                HotkeyAction::ToggleQuickAsk => Some(CoreEvent::QuickAskTriggered),
+                HotkeyAction::FocusMainWindow
+                | HotkeyAction::NewConversation
+                | HotkeyAction::Custom(_) => None,
+            }
+        }
+        HotkeyEvent::RegistrationFailed {
+            id,
+            shortcut,
+            reason,
+            fallback_instructions,
+        } => {
+            tracing::warn!(
+                id = %id,
+                shortcut = %shortcut,
+                reason = %reason,
+                "global hotkey registration failed"
+            );
+            Some(CoreEvent::Notification {
+                level: NotificationLevel::Warning,
+                title: "Global Hotkey Unavailable".to_owned(),
+                message: format!(
+                    "Could not register global shortcut {shortcut} for '{id}': {reason}. {fallback_instructions}"
+                ),
+            })
+        }
+        HotkeyEvent::PortalUnavailable {
+            backend,
+            reason,
+            fallback_instructions,
+        } => {
+            tracing::info!(
+                backend = %backend,
+                reason = %reason,
+                fallback = %fallback_instructions,
+                "global hotkey backend unavailable; falling back to in-app shortcut"
+            );
+            None
+        }
+    }
 }
 
 /// Non-blocking, thread-safe event sink delivering [`HotkeyEvent`]s without polling.
@@ -1641,6 +1731,34 @@ impl HotkeyDaemon {
                 self.enter_degraded(backend_kind, reason, fallback_instructions)
             }
         }
+    }
+
+    /// Starts the daemon and registers the default Quick Ask global shortcut
+    /// when the backend is active.
+    ///
+    /// Degraded startup or registration failures are logged and emitted on the
+    /// event channel without failing application startup.
+    pub fn start_with_quick_ask(&mut self) -> DaemonStartOutcome {
+        let outcome = self.start();
+        if let DaemonStartOutcome::Active { backend } = &outcome {
+            match self.register(ShortcutBinding::default_quick_ask()) {
+                Ok(registered) => {
+                    tracing::info!(
+                        backend = %backend,
+                        shortcut = %registered.effective,
+                        "registered global Quick Ask hotkey"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        backend = %backend,
+                        error = %err,
+                        "failed to register default global Quick Ask hotkey"
+                    );
+                }
+            }
+        }
+        outcome
     }
 
     fn enter_degraded(
@@ -2978,11 +3096,49 @@ pub const fn keycode_to_x11_keysym(key: KeyCode) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct X11SharedState {
+    sink: HotkeyEventSink,
+    grabs: BTreeMap<String, (X11KeySpec, Vec<u8>, RegisteredShortcut)>,
+}
+
+#[cfg(target_os = "linux")]
+struct X11NativeState {
+    conn: Arc<x11rb::rust_connection::RustConnection>,
+    root: x11rb::protocol::xproto::Window,
+    wakeup_window: x11rb::protocol::xproto::Window,
+    min_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: Vec<u32>,
+    shared: Arc<Mutex<X11SharedState>>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl X11NativeState {
+    fn keycodes_for_keysym(&self, target_keysym: u32) -> Vec<u8> {
+        if self.keysyms_per_keycode == 0 {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for (offset, chunk) in self.keysyms.chunks(self.keysyms_per_keycode).enumerate() {
+            if chunk.contains(&target_keysym)
+                && let Ok(offset_u8) = u8::try_from(offset)
+                && let Some(keycode) = self.min_keycode.checked_add(offset_u8)
+            {
+                matches.push(keycode);
+            }
+        }
+        matches
+    }
+}
+
 /// Linux X11 global key-grab backend adapter.
 pub struct X11Backend {
     env: SessionEnv,
-    sink: Option<HotkeyEventSink>,
-    grabs: BTreeMap<String, (X11KeySpec, RegisteredShortcut)>,
+    #[cfg(target_os = "linux")]
+    native: Option<X11NativeState>,
 }
 
 impl X11Backend {
@@ -2991,29 +3147,45 @@ impl X11Backend {
     pub fn new(env: SessionEnv) -> Self {
         Self {
             env,
-            sink: None,
-            grabs: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            native: None,
         }
     }
 
     /// Dispatches an X11 `KeyPress` event matching `spec` to the registered sink.
     pub fn dispatch_x11_keypress(&self, spec: X11KeySpec, timestamp_ms: u64) -> bool {
-        let Some(sink) = &self.sink else {
-            return false;
-        };
-        let normalized_mask = spec.modifier_mask & !(X11KeySpec::LOCK_MASK | X11KeySpec::MOD2_MASK);
-        for (grab_spec, registered) in self.grabs.values() {
-            if grab_spec.keysym == spec.keysym && grab_spec.modifier_mask == normalized_mask {
-                return sink.emit(HotkeyEvent::Triggered {
-                    id: registered.id.clone(),
-                    action: registered.action.clone(),
-                    shortcut: registered.effective,
-                    backend: BackendKind::X11,
-                    timestamp_ms: Some(timestamp_ms),
-                });
+        #[cfg(target_os = "linux")]
+        {
+            let Some(native) = &self.native else {
+                return false;
+            };
+            let normalized_mask =
+                spec.modifier_mask & !(X11KeySpec::LOCK_MASK | X11KeySpec::MOD2_MASK);
+            let shared = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for (grab_spec, _, registered) in shared.grabs.values() {
+                if grab_spec.keysym == spec.keysym && grab_spec.modifier_mask == normalized_mask {
+                    return shared.sink.emit(HotkeyEvent::Triggered {
+                        id: registered.id.clone(),
+                        action: registered.action.clone(),
+                        shortcut: registered.effective,
+                        backend: BackendKind::X11,
+                        timestamp_ms: Some(timestamp_ms),
+                    });
+                }
             }
+            false
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (spec, timestamp_ms);
+            false
+        }
+    }
+}
+
+impl Drop for X11Backend {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -3034,16 +3206,31 @@ impl HotkeyBackend for X11Backend {
                     "No X11 display detected. Run inside an X11/Wayland desktop or bind `shale --quick-ask` in your window manager.".to_owned(),
             };
         }
-        BackendAvailability::Unavailable {
-            reason: "X11 XGrabKey native connection is disabled in zero-dependency build"
-                .to_owned(),
-            fallback_instructions:
-                "Bind `shale --quick-ask` in your X11 window manager (e.g. sxhkd, i3, or desktop shortcut settings), or use Ctrl+Shift+Space inside Shale.".to_owned(),
+        #[cfg(target_os = "linux")]
+        {
+            match x11rb::rust_connection::RustConnection::connect(self.env.x11_display.as_deref()) {
+                Ok(_) => BackendAvailability::Available,
+                Err(err) => BackendAvailability::Unavailable {
+                    reason: format!("unable to connect to X11 display: {err}"),
+                    fallback_instructions:
+                        "Bind `shale --quick-ask` in your X11 window manager (e.g. sxhkd, i3, or desktop shortcut settings), or use Ctrl+Shift+Space inside Shale.".to_owned(),
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            BackendAvailability::Unavailable {
+                reason: "X11 global hotkey backend is only supported on Linux".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Linux,
+                    BackendKind::X11,
+                ),
+            }
         }
     }
 
     fn start(&mut self, sink: HotkeyEventSink) -> Result<(), HotkeyError> {
-        if self.env.x11_display.is_none() {
+        let Some(display) = self.env.x11_display.as_deref() else {
             return Err(HotkeyError::PortalUnavailable {
                 backend: BackendKind::X11,
                 reason: "X11 DISPLAY is unset".to_owned(),
@@ -3052,52 +3239,399 @@ impl HotkeyBackend for X11Backend {
                     BackendKind::X11,
                 ),
             });
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::Event;
+            use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+            use x11rb::rust_connection::RustConnection;
+
+            if self.native.is_some() {
+                return Ok(());
+            }
+
+            let (conn, screen_num) = RustConnection::connect(Some(display)).map_err(|err| {
+                HotkeyError::PortalUnavailable {
+                    backend: BackendKind::X11,
+                    reason: format!("failed to connect to X11 display '{display}': {err}"),
+                    fallback_instructions: generic_fallback_instructions(
+                        Platform::Linux,
+                        BackendKind::X11,
+                    ),
+                }
+            })?;
+            let conn = Arc::new(conn);
+
+            let root = conn
+                .setup()
+                .roots
+                .get(screen_num)
+                .ok_or_else(|| HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!("X11 screen {screen_num} not found"),
+                })?
+                .root;
+
+            let wakeup_window = conn
+                .generate_id()
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!("failed to allocate X11 wakeup window ID: {err}"),
+                })?;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                wakeup_window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .map_err(x11rb::errors::ReplyError::from)
+            .and_then(|cookie| cookie.check())
+            .map_err(|err| HotkeyError::BackendFailure {
+                backend: BackendKind::X11,
+                detail: format!("failed to create X11 wakeup window: {err}"),
+            })?;
+
+            let min_keycode = conn.setup().min_keycode;
+            let max_keycode = conn.setup().max_keycode;
+            let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
+            let mapping = conn
+                .get_keyboard_mapping(min_keycode, count)
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!("failed to request X11 keyboard mapping: {err}"),
+                })?
+                .reply()
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!("failed to read X11 keyboard mapping: {err}"),
+                })?;
+
+            let shared = Arc::new(Mutex::new(X11SharedState {
+                sink,
+                grabs: BTreeMap::new(),
+            }));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+
+            let thread_conn = Arc::clone(&conn);
+            let thread_shared = Arc::clone(&shared);
+            let thread_stop = Arc::clone(&stop_flag);
+            let listener_thread = std::thread::Builder::new()
+                .name("shale-x11-hotkey".to_owned())
+                .spawn(move || {
+                    const RELEVANT_MODS: u16 = X11KeySpec::CONTROL_MASK
+                        | X11KeySpec::SHIFT_MASK
+                        | X11KeySpec::MOD1_MASK
+                        | X11KeySpec::MOD4_MASK;
+                    while !thread_stop.load(Ordering::Acquire) {
+                        match thread_conn.wait_for_event() {
+                            Ok(Event::KeyPress(ev)) => {
+                                let normalized_mask = u16::from(ev.state) & RELEVANT_MODS;
+                                let guard = thread_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                for (grab_spec, keycodes, registered) in guard.grabs.values() {
+                                    if grab_spec.modifier_mask == normalized_mask
+                                        && keycodes.contains(&ev.detail)
+                                    {
+                                        guard.sink.emit(HotkeyEvent::Triggered {
+                                            id: registered.id.clone(),
+                                            action: registered.action.clone(),
+                                            shortcut: registered.effective,
+                                            backend: BackendKind::X11,
+                                            timestamp_ms: Some(u64::from(ev.time)),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Event::ClientMessage(ev)) if ev.window == wakeup_window => {
+                                if thread_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                if !thread_stop.load(Ordering::Acquire) {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "X11 global hotkey event loop disconnected"
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                })
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!("failed to spawn X11 hotkey listener thread: {err}"),
+                })?;
+
+            self.native = Some(X11NativeState {
+                conn,
+                root,
+                wakeup_window,
+                min_keycode,
+                keysyms_per_keycode: usize::from(mapping.keysyms_per_keycode),
+                keysyms: mapping.keysyms,
+                shared,
+                stop_flag,
+                listener_thread: Some(listener_thread),
+            });
+            Ok(())
         }
-        self.sink = Some(sink);
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (sink, display);
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::X11,
+                reason: "X11 global hotkey backend is only supported on Linux".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Linux,
+                    BackendKind::X11,
+                ),
+            })
+        }
     }
 
     fn register(&mut self, binding: &ShortcutBinding) -> Result<RegisteredShortcut, HotkeyError> {
-        let effective = binding.shortcut.normalize_for_platform(Platform::Linux);
-        let spec = X11KeySpec::from_shortcut(effective);
-        if let Some((existing_id, _)) = self
-            .grabs
-            .iter()
-            .find(|(_, (s, _))| s.keysym == spec.keysym && s.modifier_mask == spec.modifier_mask)
+        #[cfg(target_os = "linux")]
         {
-            return Err(HotkeyError::Conflict {
+            use x11rb::connection::Connection as _;
+            use x11rb::errors::ReplyError;
+            use x11rb::protocol::ErrorKind;
+            use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask};
+
+            let Some(native) = &self.native else {
+                return Err(HotkeyError::PortalUnavailable {
+                    backend: BackendKind::X11,
+                    reason: "X11 hotkey backend is not started".to_owned(),
+                    fallback_instructions: generic_fallback_instructions(
+                        Platform::Linux,
+                        BackendKind::X11,
+                    ),
+                });
+            };
+
+            let effective = binding.shortcut.normalize_for_platform(Platform::Linux);
+            let spec = X11KeySpec::from_shortcut(effective);
+            {
+                let shared = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((existing_id, _)) = shared.grabs.iter().find(|(_, (s, _, _))| {
+                    s.keysym == spec.keysym && s.modifier_mask == spec.modifier_mask
+                }) {
+                    return Err(HotkeyError::Conflict {
+                        id: binding.id.clone(),
+                        shortcut: effective,
+                        conflicting_id: Some(existing_id.clone()),
+                        detail: "XGrabKey BadAccess: key combination already grabbed".to_owned(),
+                    });
+                }
+            }
+
+            let keycodes = native.keycodes_for_keysym(spec.keysym);
+            if keycodes.is_empty() {
+                return Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::X11,
+                    detail: format!(
+                        "X11 keymap has no keycode mapped to keysym 0x{:04x}",
+                        spec.keysym
+                    ),
+                });
+            }
+
+            let mut applied: Vec<(u8, u16)> = Vec::new();
+            for &keycode in &keycodes {
+                for &lock_mask in &spec.ignore_lock_masks {
+                    let mod_bits = spec.modifier_mask | lock_mask;
+                    let grab_res = native
+                        .conn
+                        .grab_key(
+                            false,
+                            native.root,
+                            ModMask::from(mod_bits),
+                            keycode,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                        )
+                        .map_err(ReplyError::from)
+                        .and_then(|cookie| cookie.check());
+
+                    match grab_res {
+                        Ok(()) => applied.push((keycode, mod_bits)),
+                        Err(err) => {
+                            for (kc, mb) in applied {
+                                let _ = native.conn.ungrab_key(kc, native.root, ModMask::from(mb));
+                            }
+                            let _ = native.conn.flush();
+                            if matches!(
+                                &err,
+                                ReplyError::X11Error(x11_err)
+                                    if x11_err.error_kind == ErrorKind::Access
+                            ) {
+                                return Err(HotkeyError::Conflict {
+                                    id: binding.id.clone(),
+                                    shortcut: effective,
+                                    conflicting_id: None,
+                                    detail:
+                                        "XGrabKey BadAccess: key combination already grabbed by another X11 client"
+                                            .to_owned(),
+                                });
+                            }
+                            return Err(HotkeyError::BackendFailure {
+                                backend: BackendKind::X11,
+                                detail: format!("XGrabKey failed: {err}"),
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = native.conn.flush();
+
+            let registered = RegisteredShortcut {
                 id: binding.id.clone(),
-                shortcut: effective,
-                conflicting_id: Some(existing_id.clone()),
-                detail: "XGrabKey BadAccess: key combination already grabbed".to_owned(),
-            });
+                action: binding.action.clone(),
+                requested: binding.shortcut,
+                effective,
+                description: binding.description.clone(),
+                backend: BackendKind::X11,
+                portal_trigger_description: None,
+            };
+            native
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .grabs
+                .insert(binding.id.clone(), (spec, keycodes, registered.clone()));
+            Ok(registered)
         }
-        let registered = RegisteredShortcut {
-            id: binding.id.clone(),
-            action: binding.action.clone(),
-            requested: binding.shortcut,
-            effective,
-            description: binding.description.clone(),
-            backend: BackendKind::X11,
-            portal_trigger_description: None,
-        };
-        self.grabs
-            .insert(binding.id.clone(), (spec, registered.clone()));
-        Ok(registered)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = binding;
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::X11,
+                reason: "X11 global hotkey backend is only supported on Linux".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Linux,
+                    BackendKind::X11,
+                ),
+            })
+        }
     }
 
     fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
-        self.grabs.remove(id);
+        #[cfg(target_os = "linux")]
+        {
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{ConnectionExt as _, ModMask};
+
+            if let Some(native) = &self.native {
+                let removed = native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .grabs
+                    .remove(id);
+                if let Some((spec, keycodes, _)) = removed {
+                    for keycode in keycodes {
+                        for &lock_mask in &spec.ignore_lock_masks {
+                            let _ = native.conn.ungrab_key(
+                                keycode,
+                                native.root,
+                                ModMask::from(spec.modifier_mask | lock_mask),
+                            );
+                        }
+                    }
+                    let _ = native.conn.flush();
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+        }
         Ok(())
     }
 
     fn active_bindings(&self) -> Vec<RegisteredShortcut> {
-        self.grabs.values().map(|(_, r)| r.clone()).collect()
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(native) = &self.native {
+                return native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .grabs
+                    .values()
+                    .map(|(_, _, r)| r.clone())
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     fn stop(&mut self) -> Result<(), HotkeyError> {
-        self.grabs.clear();
-        self.sink = None;
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::Ordering;
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{
+                CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent, ConnectionExt as _,
+                EventMask, ModMask,
+            };
+
+            if let Some(mut native) = self.native.take() {
+                let grabs: Vec<(X11KeySpec, Vec<u8>)> = {
+                    let mut shared = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let items = shared
+                        .grabs
+                        .values()
+                        .map(|(spec, keycodes, _)| (*spec, keycodes.clone()))
+                        .collect();
+                    shared.grabs.clear();
+                    items
+                };
+                for (spec, keycodes) in grabs {
+                    for keycode in keycodes {
+                        for &lock_mask in &spec.ignore_lock_masks {
+                            let _ = native.conn.ungrab_key(
+                                keycode,
+                                native.root,
+                                ModMask::from(spec.modifier_mask | lock_mask),
+                            );
+                        }
+                    }
+                }
+                native.stop_flag.store(true, Ordering::Release);
+                let wake_event = ClientMessageEvent {
+                    response_type: CLIENT_MESSAGE_EVENT,
+                    format: 32,
+                    sequence: 0,
+                    window: native.wakeup_window,
+                    type_: 0,
+                    data: ClientMessageData::from([0u32; 5]),
+                };
+                let _ = native.conn.send_event(
+                    false,
+                    native.wakeup_window,
+                    EventMask::NO_EVENT,
+                    wake_event,
+                );
+                let _ = native.conn.destroy_window(native.wakeup_window);
+                let _ = native.conn.flush();
+                if let Some(handle) = native.listener_thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -3238,11 +3772,147 @@ pub fn macos_permission_guidance() -> String {
     "Grant Accessibility and Input Monitoring access in System Settings -> Privacy & Security -> Accessibility (and Input Monitoring) for Shale, then toggle Global Shortcuts back on. Until granted, use ⌘⇧Space while Shale is focused.".to_owned()
 }
 
-/// macOS Carbon / CGEvent global hotkey backend adapter.
+#[cfg(target_os = "macos")]
+mod macos_carbon {
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex};
+
+    use super::{BackendKind, HotkeyEvent, HotkeyEventSink, MacOsKeySpec, RegisteredShortcut};
+
+    pub type OSStatus = i32;
+    pub type OSType = u32;
+    pub type EventTargetRef = *mut c_void;
+    pub type EventHandlerRef = *mut c_void;
+    pub type EventHandlerCallRef = *mut c_void;
+    pub type EventRef = *mut c_void;
+    pub type EventHotKeyRef = *mut c_void;
+    pub type EventHandlerUPP =
+        extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
+
+    pub const EVENT_CLASS_KEYBOARD: OSType = u32::from_be_bytes(*b"keyb");
+    pub const EVENT_HOT_KEY_PRESSED: u32 = 5;
+    pub const EVENT_PARAM_DIRECT_OBJECT: OSType = u32::from_be_bytes(*b"----");
+    pub const TYPE_EVENT_HOT_KEY_ID: OSType = u32::from_be_bytes(*b"hkid");
+    pub const HOT_KEY_SIGNATURE: OSType = u32::from_be_bytes(*b"SHAL");
+    pub const EVENT_HOT_KEY_EXISTS_ERR: OSStatus = -9878;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EventTypeSpec {
+        pub event_class: OSType,
+        pub event_kind: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EventHotKeyID {
+        pub signature: OSType,
+        pub id: u32,
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        pub fn GetApplicationEventTarget() -> EventTargetRef;
+        pub fn InstallEventHandler(
+            in_target: EventTargetRef,
+            in_handler: EventHandlerUPP,
+            in_num_types: u32,
+            in_list: *const EventTypeSpec,
+            in_user_data: *mut c_void,
+            out_ref: *mut EventHandlerRef,
+        ) -> OSStatus;
+        pub fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> OSStatus;
+        pub fn RegisterEventHotKey(
+            in_hot_key_code: u32,
+            in_hot_key_modifiers: u32,
+            in_hot_key_id: EventHotKeyID,
+            in_target: EventTargetRef,
+            in_options: u32,
+            out_ref: *mut EventHotKeyRef,
+        ) -> OSStatus;
+        pub fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
+        pub fn GetEventParameter(
+            in_event: EventRef,
+            in_name: OSType,
+            in_desired_type: OSType,
+            out_actual_type: *mut OSType,
+            in_buffer_size: usize,
+            out_actual_size: *mut usize,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+    }
+
+    /// Wrapper for opaque Carbon handles only accessed under `&mut MacOsBackend`.
+    #[derive(Clone, Copy)]
+    pub struct SendPtr(pub *mut c_void);
+
+    // SAFETY: Carbon handles are only mutated under `&mut MacOsBackend`.
+    unsafe impl Send for SendPtr {}
+    // SAFETY: Carbon handles are never dereferenced concurrently from shared refs.
+    unsafe impl Sync for SendPtr {}
+
+    pub struct MacOsCallbackState {
+        pub sink: HotkeyEventSink,
+        pub by_carbon_id: BTreeMap<u32, RegisteredShortcut>,
+    }
+
+    pub struct MacOsNativeState {
+        pub handler_ref: SendPtr,
+        pub user_data_ptr: SendPtr,
+        pub shared: Arc<Mutex<MacOsCallbackState>>,
+        pub next_carbon_id: u32,
+        pub registered: BTreeMap<String, (u32, SendPtr, MacOsKeySpec, RegisteredShortcut)>,
+    }
+
+    pub extern "C" fn hotkey_event_handler(
+        _call_ref: EventHandlerCallRef,
+        event: EventRef,
+        user_data: *mut c_void,
+    ) -> OSStatus {
+        if user_data.is_null() {
+            return -50; // paramErr
+        }
+        let mut hk_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                std::ptr::null_mut(),
+                std::mem::size_of::<EventHotKeyID>(),
+                std::ptr::null_mut(),
+                (&raw mut hk_id).cast::<c_void>(),
+            )
+        };
+        if status != 0 || hk_id.signature != HOT_KEY_SIGNATURE {
+            return status;
+        }
+        // SAFETY: `user_data` is kept alive by `MacOsNativeState` until after
+        // `RemoveEventHandler` completes in `stop()`.
+        let shared = unsafe { &*(user_data as *const Mutex<MacOsCallbackState>) };
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(registered) = guard.by_carbon_id.get(&hk_id.id) {
+            guard.sink.emit(HotkeyEvent::Triggered {
+                id: registered.id.clone(),
+                action: registered.action.clone(),
+                shortcut: registered.effective,
+                backend: BackendKind::MacOs,
+                timestamp_ms: None,
+            });
+        }
+        0
+    }
+}
+
+/// macOS Carbon global hotkey backend adapter.
 pub struct MacOsBackend {
     permission: MacOsPermissionState,
-    sink: Option<HotkeyEventSink>,
-    registered: BTreeMap<String, (MacOsKeySpec, RegisteredShortcut)>,
+    #[cfg(target_os = "macos")]
+    native: Option<macos_carbon::MacOsNativeState>,
 }
 
 impl MacOsBackend {
@@ -3251,8 +3921,8 @@ impl MacOsBackend {
     pub fn with_permission(permission: MacOsPermissionState) -> Self {
         Self {
             permission,
-            sink: None,
-            registered: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            native: None,
         }
     }
 
@@ -3269,9 +3939,16 @@ impl Default for MacOsBackend {
     }
 }
 
+impl Drop for MacOsBackend {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn probe_macos_permission() -> MacOsPermissionState {
-    MacOsPermissionState::Unknown
+    // Carbon RegisterEventHotKey does not require Accessibility permissions.
+    MacOsPermissionState::Granted
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3290,7 +3967,6 @@ impl HotkeyBackend for MacOsBackend {
 
     fn availability(&self) -> BackendAvailability {
         match self.permission {
-            MacOsPermissionState::Granted => BackendAvailability::Available,
             MacOsPermissionState::Denied => BackendAvailability::Unavailable {
                 reason: "macOS Accessibility / Input Monitoring permission is not granted"
                     .to_owned(),
@@ -3300,6 +3976,20 @@ impl HotkeyBackend for MacOsBackend {
                 reason: "macOS Accessibility permission state could not be verified".to_owned(),
                 fallback_instructions: macos_permission_guidance(),
             },
+            MacOsPermissionState::Granted => {
+                #[cfg(target_os = "macos")]
+                {
+                    BackendAvailability::Available
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    BackendAvailability::Unavailable {
+                        reason: "macOS Carbon global hotkey backend is only supported on macOS"
+                            .to_owned(),
+                        fallback_instructions: macos_permission_guidance(),
+                    }
+                }
+            }
         }
     }
 
@@ -3311,39 +4001,240 @@ impl HotkeyBackend for MacOsBackend {
                 fallback_instructions: macos_permission_guidance(),
             });
         }
-        self.sink = Some(sink);
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            use macos_carbon::{
+                EVENT_CLASS_KEYBOARD, EVENT_HOT_KEY_PRESSED, EventHandlerRef, EventTypeSpec,
+                GetApplicationEventTarget, InstallEventHandler, MacOsCallbackState,
+                MacOsNativeState, SendPtr, hotkey_event_handler,
+            };
+
+            if self.native.is_some() {
+                return Ok(());
+            }
+
+            let shared = Arc::new(Mutex::new(MacOsCallbackState {
+                sink,
+                by_carbon_id: BTreeMap::new(),
+            }));
+            let user_data_raw = Arc::into_raw(Arc::clone(&shared)) as *mut std::ffi::c_void;
+            let spec = EventTypeSpec {
+                event_class: EVENT_CLASS_KEYBOARD,
+                event_kind: EVENT_HOT_KEY_PRESSED,
+            };
+            let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+            let status = unsafe {
+                InstallEventHandler(
+                    GetApplicationEventTarget(),
+                    hotkey_event_handler,
+                    1,
+                    &spec,
+                    user_data_raw,
+                    &mut handler_ref,
+                )
+            };
+            if status != 0 || handler_ref.is_null() {
+                // SAFETY: `InstallEventHandler` failed so the callback will never fire.
+                unsafe {
+                    drop(Arc::from_raw(
+                        user_data_raw as *const Mutex<MacOsCallbackState>,
+                    ));
+                }
+                return Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::MacOs,
+                    detail: format!("Carbon InstallEventHandler failed with OSStatus {status}"),
+                });
+            }
+
+            self.native = Some(MacOsNativeState {
+                handler_ref: SendPtr(handler_ref),
+                user_data_ptr: SendPtr(user_data_raw),
+                shared,
+                next_carbon_id: 1,
+                registered: BTreeMap::new(),
+            });
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = sink;
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::MacOs,
+                reason: "macOS Carbon global hotkey backend is only supported on macOS".to_owned(),
+                fallback_instructions: macos_permission_guidance(),
+            })
+        }
     }
 
     fn register(&mut self, binding: &ShortcutBinding) -> Result<RegisteredShortcut, HotkeyError> {
-        let effective = binding.shortcut.normalize_for_platform(Platform::MacOs);
-        let spec = MacOsKeySpec::from_shortcut(effective);
-        let entry = RegisteredShortcut {
-            id: binding.id.clone(),
-            action: binding.action.clone(),
-            requested: binding.shortcut,
-            effective,
-            description: binding.description.clone(),
-            backend: BackendKind::MacOs,
-            portal_trigger_description: None,
-        };
-        self.registered
-            .insert(binding.id.clone(), (spec, entry.clone()));
-        Ok(entry)
+        #[cfg(target_os = "macos")]
+        {
+            use macos_carbon::{
+                EVENT_HOT_KEY_EXISTS_ERR, EventHotKeyID, EventHotKeyRef, GetApplicationEventTarget,
+                HOT_KEY_SIGNATURE, RegisterEventHotKey, SendPtr,
+            };
+
+            let Some(native) = &mut self.native else {
+                return Err(HotkeyError::PortalUnavailable {
+                    backend: BackendKind::MacOs,
+                    reason: "macOS Carbon hotkey backend is not started".to_owned(),
+                    fallback_instructions: macos_permission_guidance(),
+                });
+            };
+
+            let effective = binding.shortcut.normalize_for_platform(Platform::MacOs);
+            let spec = MacOsKeySpec::from_shortcut(effective);
+            if let Some((existing_id, _)) = native
+                .registered
+                .iter()
+                .find(|(_, (_, _, s, _))| *s == spec)
+            {
+                return Err(HotkeyError::Conflict {
+                    id: binding.id.clone(),
+                    shortcut: effective,
+                    conflicting_id: Some(existing_id.clone()),
+                    detail: "Carbon RegisterEventHotKey: shortcut already registered".to_owned(),
+                });
+            }
+
+            let carbon_id = native.next_carbon_id;
+            native.next_carbon_id = native.next_carbon_id.wrapping_add(1).max(1);
+            let mut hotkey_ref: EventHotKeyRef = std::ptr::null_mut();
+            let status = unsafe {
+                RegisterEventHotKey(
+                    u32::from(spec.virtual_keycode),
+                    spec.carbon_modifiers,
+                    EventHotKeyID {
+                        signature: HOT_KEY_SIGNATURE,
+                        id: carbon_id,
+                    },
+                    GetApplicationEventTarget(),
+                    0,
+                    &mut hotkey_ref,
+                )
+            };
+            if status == EVENT_HOT_KEY_EXISTS_ERR {
+                return Err(HotkeyError::Conflict {
+                    id: binding.id.clone(),
+                    shortcut: effective,
+                    conflicting_id: None,
+                    detail: "Carbon RegisterEventHotKey returned eventHotKeyExistsErr (-9878)"
+                        .to_owned(),
+                });
+            }
+            if status != 0 || hotkey_ref.is_null() {
+                return Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::MacOs,
+                    detail: format!("Carbon RegisterEventHotKey failed with OSStatus {status}"),
+                });
+            }
+
+            let entry = RegisteredShortcut {
+                id: binding.id.clone(),
+                action: binding.action.clone(),
+                requested: binding.shortcut,
+                effective,
+                description: binding.description.clone(),
+                backend: BackendKind::MacOs,
+                portal_trigger_description: None,
+            };
+            native
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .by_carbon_id
+                .insert(carbon_id, entry.clone());
+            native.registered.insert(
+                binding.id.clone(),
+                (carbon_id, SendPtr(hotkey_ref), spec, entry.clone()),
+            );
+            Ok(entry)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = binding;
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::MacOs,
+                reason: "macOS Carbon global hotkey backend is only supported on macOS".to_owned(),
+                fallback_instructions: macos_permission_guidance(),
+            })
+        }
     }
 
     fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
-        self.registered.remove(id);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(native) = &mut self.native
+                && let Some((carbon_id, hotkey_ref, _, _)) = native.registered.remove(id)
+            {
+                native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_carbon_id
+                    .remove(&carbon_id);
+                if !hotkey_ref.0.is_null() {
+                    unsafe {
+                        let _ = macos_carbon::UnregisterEventHotKey(hotkey_ref.0);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+        }
         Ok(())
     }
 
     fn active_bindings(&self) -> Vec<RegisteredShortcut> {
-        self.registered.values().map(|(_, r)| r.clone()).collect()
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(native) = &self.native {
+                return native
+                    .registered
+                    .values()
+                    .map(|(_, _, _, r)| r.clone())
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     fn stop(&mut self) -> Result<(), HotkeyError> {
-        self.registered.clear();
-        self.sink = None;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut native) = self.native.take() {
+                for (_, (_, hotkey_ref, _, _)) in std::mem::take(&mut native.registered) {
+                    if !hotkey_ref.0.is_null() {
+                        unsafe {
+                            let _ = macos_carbon::UnregisterEventHotKey(hotkey_ref.0);
+                        }
+                    }
+                }
+                native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_carbon_id
+                    .clear();
+                if !native.handler_ref.0.is_null() {
+                    unsafe {
+                        let _ = macos_carbon::RemoveEventHandler(native.handler_ref.0);
+                    }
+                }
+                if !native.user_data_ptr.0.is_null() {
+                    // SAFETY: Handler has been removed above, so Carbon will not
+                    // invoke `hotkey_event_handler` again.
+                    unsafe {
+                        drop(Arc::from_raw(
+                            native.user_data_ptr.0
+                                as *const Mutex<macos_carbon::MacOsCallbackState>,
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -3471,12 +4362,222 @@ pub const fn keycode_to_windows_vk(key: KeyCode) -> u32 {
     }
 }
 
-/// Windows `RegisterHotKey` message-only window (`HWND_MESSAGE`) backend adapter.
+#[cfg(target_os = "windows")]
+mod win32_hotkey {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+
+    use super::{
+        BackendKind, GlobalShortcut, HotkeyError, HotkeyEvent, HotkeyEventSink, RegisteredShortcut,
+        WindowsKeySpec,
+    };
+
+    pub const WM_QUIT: u32 = 0x0012;
+    pub const WM_HOTKEY: u32 = 0x0312;
+    pub const WM_APP_HOTKEY_CMD: u32 = 0x8001;
+    pub const PM_NOREMOVE: u32 = 0x0000;
+    pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Msg {
+        pub hwnd: *mut c_void,
+        pub message: u32,
+        pub w_param: usize,
+        pub l_param: isize,
+        pub time: u32,
+        pub pt: Point,
+        pub l_private: u32,
+    }
+
+    impl Default for Msg {
+        fn default() -> Self {
+            Self {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point::default(),
+                l_private: 0,
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn RegisterHotKey(h_wnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        pub fn UnregisterHotKey(h_wnd: *mut c_void, id: i32) -> i32;
+        pub fn PeekMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        pub fn GetMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        pub fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThreadId() -> u32;
+        pub fn GetLastError() -> u32;
+    }
+
+    pub enum WinCommand {
+        Register {
+            id: String,
+            shortcut: GlobalShortcut,
+            atom_id: i32,
+            spec: WindowsKeySpec,
+            reply: std_mpsc::SyncSender<Result<(), HotkeyError>>,
+        },
+        Unregister {
+            atom_id: i32,
+            reply: std_mpsc::SyncSender<()>,
+        },
+    }
+
+    pub struct WindowsSharedState {
+        pub sink: HotkeyEventSink,
+        pub registered: BTreeMap<String, (i32, WindowsKeySpec, RegisteredShortcut)>,
+        pub commands: VecDeque<WinCommand>,
+    }
+
+    pub struct WindowsNativeState {
+        pub thread_id: u32,
+        pub shared: Arc<Mutex<WindowsSharedState>>,
+        pub worker_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    pub fn run_message_loop(
+        shared: Arc<Mutex<WindowsSharedState>>,
+        ready_tx: std_mpsc::SyncSender<u32>,
+    ) {
+        let mut msg = Msg::default();
+        // Force creation of this thread's message queue before publishing thread_id.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send(thread_id);
+
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+            match msg.message {
+                WM_HOTKEY => {
+                    let atom_id = msg.w_param as i32;
+                    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id_atom, _, registered) in guard.registered.values() {
+                        if *id_atom == atom_id {
+                            guard.sink.emit(HotkeyEvent::Triggered {
+                                id: registered.id.clone(),
+                                action: registered.action.clone(),
+                                shortcut: registered.effective,
+                                backend: BackendKind::Windows,
+                                timestamp_ms: Some(u64::from(msg.time)),
+                            });
+                            break;
+                        }
+                    }
+                }
+                WM_APP_HOTKEY_CMD => loop {
+                    let cmd = {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.commands.pop_front()
+                    };
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        WinCommand::Register {
+                            id,
+                            shortcut,
+                            atom_id,
+                            spec,
+                            reply,
+                        } => {
+                            let ok = unsafe {
+                                RegisterHotKey(
+                                    std::ptr::null_mut(),
+                                    atom_id,
+                                    spec.mod_flags,
+                                    spec.vk_code,
+                                )
+                            };
+                            let result = if ok != 0 {
+                                Ok(())
+                            } else {
+                                let err_code = unsafe { GetLastError() };
+                                if err_code == ERROR_HOTKEY_ALREADY_REGISTERED {
+                                    Err(HotkeyError::Conflict {
+                                        id,
+                                        shortcut,
+                                        conflicting_id: None,
+                                        detail: "ERROR_HOTKEY_ALREADY_REGISTERED (1409)".to_owned(),
+                                    })
+                                } else {
+                                    Err(HotkeyError::BackendFailure {
+                                        backend: BackendKind::Windows,
+                                        detail: format!(
+                                            "Win32 RegisterHotKey failed with error {err_code}"
+                                        ),
+                                    })
+                                }
+                            };
+                            let _ = reply.send(result);
+                        }
+                        WinCommand::Unregister { atom_id, reply } => {
+                            unsafe {
+                                let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
+                            }
+                            let _ = reply.send(());
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Unregister any remaining hotkeys owned by this thread before exit.
+        let atoms: Vec<i32> = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let list = guard.registered.values().map(|(a, _, _)| *a).collect();
+            guard.registered.clear();
+            list
+        };
+        for atom_id in atoms {
+            unsafe {
+                let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
+            }
+        }
+    }
+}
+
+/// Windows `RegisterHotKey` dedicated message-loop backend adapter.
 pub struct WindowsBackend {
     desktop_available: bool,
-    sink: Option<HotkeyEventSink>,
+    #[cfg(target_os = "windows")]
     next_atom_id: i32,
-    registered: BTreeMap<String, (i32, WindowsKeySpec, RegisteredShortcut)>,
+    #[cfg(target_os = "windows")]
+    native: Option<win32_hotkey::WindowsNativeState>,
 }
 
 impl WindowsBackend {
@@ -3485,9 +4586,10 @@ impl WindowsBackend {
     pub fn with_availability(desktop_available: bool) -> Self {
         Self {
             desktop_available,
-            sink: None,
+            #[cfg(target_os = "windows")]
             next_atom_id: 1,
-            registered: BTreeMap::new(),
+            #[cfg(target_os = "windows")]
+            native: None,
         }
     }
 
@@ -3499,33 +4601,58 @@ impl WindowsBackend {
 
     /// Dispatches a `WM_HOTKEY` message with `hotkey_atom_id` to the sink.
     pub fn dispatch_wm_hotkey(&self, hotkey_atom_id: i32) -> bool {
-        let Some(sink) = &self.sink else {
-            return false;
-        };
-        for (atom_id, _, registered) in self.registered.values() {
-            if *atom_id == hotkey_atom_id {
-                return sink.emit(HotkeyEvent::Triggered {
-                    id: registered.id.clone(),
-                    action: registered.action.clone(),
-                    shortcut: registered.effective,
-                    backend: BackendKind::Windows,
-                    timestamp_ms: None,
-                });
+        #[cfg(target_os = "windows")]
+        {
+            let Some(native) = &self.native else {
+                return false;
+            };
+            let guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for (atom_id, _, registered) in guard.registered.values() {
+                if *atom_id == hotkey_atom_id {
+                    return guard.sink.emit(HotkeyEvent::Triggered {
+                        id: registered.id.clone(),
+                        action: registered.action.clone(),
+                        shortcut: registered.effective,
+                        backend: BackendKind::Windows,
+                        timestamp_ms: None,
+                    });
+                }
             }
+            false
         }
-        false
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = hotkey_atom_id;
+            false
+        }
     }
 
     /// Returns the Win32 `RegisterHotKey` atom ID assigned to `id`, if registered.
     #[must_use]
     pub fn atom_id_for(&self, id: &str) -> Option<i32> {
-        self.registered.get(id).map(|(atom, _, _)| *atom)
+        #[cfg(target_os = "windows")]
+        {
+            let native = self.native.as_ref()?;
+            let guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.registered.get(id).map(|(atom, _, _)| *atom)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = id;
+            None
+        }
     }
 }
 
 impl Default for WindowsBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for WindowsBackend {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -3549,11 +4676,23 @@ impl HotkeyBackend for WindowsBackend {
     }
 
     fn availability(&self) -> BackendAvailability {
-        if self.desktop_available {
-            BackendAvailability::Available
-        } else {
-            BackendAvailability::Unavailable {
+        if !self.desktop_available {
+            return BackendAvailability::Unavailable {
                 reason: "Windows interactive desktop station is unavailable".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Windows,
+                    BackendKind::Windows,
+                ),
+            };
+        }
+        #[cfg(target_os = "windows")]
+        {
+            BackendAvailability::Available
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            BackendAvailability::Unavailable {
+                reason: "Windows RegisterHotKey backend is only supported on Windows".to_owned(),
                 fallback_instructions: generic_fallback_instructions(
                     Platform::Windows,
                     BackendKind::Windows,
@@ -3573,61 +4712,226 @@ impl HotkeyBackend for WindowsBackend {
                 ),
             });
         }
-        self.sink = Some(sink);
-        Ok(())
+        #[cfg(target_os = "windows")]
+        {
+            use std::collections::VecDeque;
+            use std::sync::mpsc as std_mpsc;
+            use win32_hotkey::{WindowsNativeState, WindowsSharedState, run_message_loop};
+
+            if self.native.is_some() {
+                return Ok(());
+            }
+
+            let shared = Arc::new(Mutex::new(WindowsSharedState {
+                sink,
+                registered: BTreeMap::new(),
+                commands: VecDeque::new(),
+            }));
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<u32>(1);
+            let worker_shared = Arc::clone(&shared);
+            let worker_thread = std::thread::Builder::new()
+                .name("shale-win-hotkey".to_owned())
+                .spawn(move || run_message_loop(worker_shared, ready_tx))
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::Windows,
+                    detail: format!("failed to spawn Windows hotkey message thread: {err}"),
+                })?;
+
+            let thread_id = ready_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::Windows,
+                    detail: format!("Windows hotkey message thread failed to initialize: {err}"),
+                })?;
+
+            self.native = Some(WindowsNativeState {
+                thread_id,
+                shared,
+                worker_thread: Some(worker_thread),
+            });
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = sink;
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::Windows,
+                reason: "Windows RegisterHotKey backend is only supported on Windows".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Windows,
+                    BackendKind::Windows,
+                ),
+            })
+        }
     }
 
     fn register(&mut self, binding: &ShortcutBinding) -> Result<RegisteredShortcut, HotkeyError> {
-        let effective = binding.shortcut.normalize_for_platform(Platform::Windows);
-        let spec = WindowsKeySpec::from_shortcut(effective);
-        if let Some((existing_id, _)) = self
-            .registered
-            .iter()
-            .find(|(_, (_, s, _))| s.mod_flags == spec.mod_flags && s.vk_code == spec.vk_code)
+        #[cfg(target_os = "windows")]
         {
-            return Err(HotkeyError::Conflict {
+            use std::sync::mpsc as std_mpsc;
+            use win32_hotkey::{PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand};
+
+            let Some(native) = &self.native else {
+                return Err(HotkeyError::PortalUnavailable {
+                    backend: BackendKind::Windows,
+                    reason: "Windows hotkey backend is not started".to_owned(),
+                    fallback_instructions: generic_fallback_instructions(
+                        Platform::Windows,
+                        BackendKind::Windows,
+                    ),
+                });
+            };
+
+            let effective = binding.shortcut.normalize_for_platform(Platform::Windows);
+            let spec = WindowsKeySpec::from_shortcut(effective);
+            {
+                let guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((existing_id, _)) = guard.registered.iter().find(|(_, (_, s, _))| {
+                    s.mod_flags == spec.mod_flags && s.vk_code == spec.vk_code
+                }) {
+                    return Err(HotkeyError::Conflict {
+                        id: binding.id.clone(),
+                        shortcut: effective,
+                        conflicting_id: Some(existing_id.clone()),
+                        detail: "ERROR_HOTKEY_ALREADY_REGISTERED (1409)".to_owned(),
+                    });
+                }
+            }
+
+            let atom_id = self.next_atom_id;
+            // Win32 RegisterHotKey application IDs must stay within 0x0000..=0xBFFF.
+            self.next_atom_id = if self.next_atom_id >= 0xBFFF {
+                1
+            } else {
+                self.next_atom_id + 1
+            };
+
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel::<Result<(), HotkeyError>>(1);
+            {
+                let mut guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.commands.push_back(WinCommand::Register {
+                    id: binding.id.clone(),
+                    shortcut: effective,
+                    atom_id,
+                    spec,
+                    reply: reply_tx,
+                });
+            }
+            let posted = unsafe { PostThreadMessageW(native.thread_id, WM_APP_HOTKEY_CMD, 0, 0) };
+            if posted == 0 {
+                return Err(HotkeyError::BackendFailure {
+                    backend: BackendKind::Windows,
+                    detail: "failed to post RegisterHotKey command to Windows hotkey thread"
+                        .to_owned(),
+                });
+            }
+            let outcome = reply_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|err| HotkeyError::BackendFailure {
+                    backend: BackendKind::Windows,
+                    detail: format!("timed out waiting for Windows RegisterHotKey reply: {err}"),
+                })?;
+            outcome?;
+
+            let entry = RegisteredShortcut {
                 id: binding.id.clone(),
-                shortcut: effective,
-                conflicting_id: Some(existing_id.clone()),
-                detail: "ERROR_HOTKEY_ALREADY_REGISTERED (1409)".to_owned(),
-            });
+                action: binding.action.clone(),
+                requested: binding.shortcut,
+                effective,
+                description: binding.description.clone(),
+                backend: BackendKind::Windows,
+                portal_trigger_description: None,
+            };
+            native
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .registered
+                .insert(binding.id.clone(), (atom_id, spec, entry.clone()));
+            Ok(entry)
         }
-        let atom_id = self.next_atom_id;
-        // Win32 RegisterHotKey application IDs must stay within 0x0000..=0xBFFF.
-        self.next_atom_id = if self.next_atom_id >= 0xBFFF {
-            1
-        } else {
-            self.next_atom_id + 1
-        };
-        let entry = RegisteredShortcut {
-            id: binding.id.clone(),
-            action: binding.action.clone(),
-            requested: binding.shortcut,
-            effective,
-            description: binding.description.clone(),
-            backend: BackendKind::Windows,
-            portal_trigger_description: None,
-        };
-        self.registered
-            .insert(binding.id.clone(), (atom_id, spec, entry.clone()));
-        Ok(entry)
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = binding;
+            Err(HotkeyError::PortalUnavailable {
+                backend: BackendKind::Windows,
+                reason: "Windows RegisterHotKey backend is only supported on Windows".to_owned(),
+                fallback_instructions: generic_fallback_instructions(
+                    Platform::Windows,
+                    BackendKind::Windows,
+                ),
+            })
+        }
     }
 
     fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
-        self.registered.remove(id);
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::mpsc as std_mpsc;
+            use win32_hotkey::{PostThreadMessageW, WM_APP_HOTKEY_CMD, WinCommand};
+
+            if let Some(native) = &self.native {
+                let removed = native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .registered
+                    .remove(id);
+                if let Some((atom_id, _, _)) = removed {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel::<()>(1);
+                    {
+                        let mut guard = native.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.commands.push_back(WinCommand::Unregister {
+                            atom_id,
+                            reply: reply_tx,
+                        });
+                    }
+                    let posted =
+                        unsafe { PostThreadMessageW(native.thread_id, WM_APP_HOTKEY_CMD, 0, 0) };
+                    if posted != 0 {
+                        let _ = reply_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = id;
+        }
         Ok(())
     }
 
     fn active_bindings(&self) -> Vec<RegisteredShortcut> {
-        self.registered
-            .values()
-            .map(|(_, _, r)| r.clone())
-            .collect()
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(native) = &self.native {
+                return native
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .registered
+                    .values()
+                    .map(|(_, _, r)| r.clone())
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     fn stop(&mut self) -> Result<(), HotkeyError> {
-        self.registered.clear();
-        self.sink = None;
+        #[cfg(target_os = "windows")]
+        {
+            use win32_hotkey::{PostThreadMessageW, WM_QUIT};
+
+            if let Some(mut native) = self.native.take() {
+                unsafe {
+                    let _ = PostThreadMessageW(native.thread_id, WM_QUIT, 0, 0);
+                }
+                if let Some(handle) = native.worker_thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
         Ok(())
     }
 }

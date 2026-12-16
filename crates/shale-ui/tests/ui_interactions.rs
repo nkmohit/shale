@@ -8465,3 +8465,43 @@ fn sidebar_preserves_scroll_position_across_updates_and_keyboard_reveal(cx: &mut
     })
     .unwrap();
 }
+
+#[gpui::test]
+fn global_hotkey_quick_ask_triggered_opens_and_focuses_quick_ask(cx: &mut TestAppContext) {
+    let state = shale_ui::ShaleUiState::default();
+    let (handle, view, _cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).state().quick_ask_open);
+
+        // Open another overlay first to verify QuickAskTriggered closes competing overlays.
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        assert!(view.read(cx).state().command_palette_open);
+
+        // Simulate a global hotkey trigger arriving via CoreEvent::QuickAskTriggered.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::QuickAskTriggered, window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx).state().quick_ask_open,
+            "QuickAskTriggered must open the Quick Ask overlay"
+        );
+        assert!(
+            !view.read(cx).state().command_palette_open,
+            "QuickAskTriggered must dismiss competing overlays"
+        );
+        let qa_focus = view.read(cx).quick_ask_input().read(cx).focus_handle(cx);
+        assert_eq!(
+            window.focused(cx),
+            Some(qa_focus),
+            "QuickAskTriggered must focus the Quick Ask input ready for typing"
+        );
+
+        // Toggling Quick Ask closes the overlay cleanly.
+        view.update(cx, |v, cx| v.toggle_quick_ask(window, cx));
+        assert!(!view.read(cx).state().quick_ask_open);
+    })
+    .unwrap();
+}

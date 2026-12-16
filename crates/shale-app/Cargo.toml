@@ -37,6 +37,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13.2"
+
 [dev-dependencies]
 shale-bench = { path = "../shale-bench" }
 tempfile.workspace = true

@@ -561,6 +561,8 @@ pub enum CoreEvent {
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
     QuickAskError { request_id: u64, error: String },
+    /// A global hotkey or external trigger requested opening and focusing Quick Ask.
+    QuickAskTriggered,
     /// An MCP tool call requires explicit user approval before execution.
     ToolApprovalRequested {
         conversation_id: ConversationId,

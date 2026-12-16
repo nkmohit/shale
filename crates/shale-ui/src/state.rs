@@ -619,6 +619,7 @@ pub struct CoreEventEffect {
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
+    pub open_quick_ask: bool,
 }
 
 /// Which text field of a message an In-Chat Find occurrence belongs to.
@@ -2195,6 +2196,9 @@ impl ShaleUiState {
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
                     self.quick_ask.error = Some(error);
                 }
+            }
+            CoreEvent::QuickAskTriggered => {
+                effect.open_quick_ask = true;
             }
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
@@ -7150,5 +7154,16 @@ mod tests {
                 .iter()
                 .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
         );
+    }
+
+    #[test]
+    fn quick_ask_triggered_core_event_sets_open_quick_ask_effect() {
+        let mut state = ShaleUiState::default();
+        assert!(!state.quick_ask_open);
+
+        let effect = state.apply_core_event(CoreEvent::QuickAskTriggered);
+        assert!(effect.open_quick_ask);
+        assert!(effect.reset_scroller.is_none());
+        assert!(!effect.scroll_to_end);
     }
 }

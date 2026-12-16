@@ -899,6 +899,16 @@ impl ShaleRootView {
                 use_knowledge: pending.use_knowledge,
             });
         }
+        if effect.open_quick_ask {
+            cx.activate(true);
+            window.activate_window();
+            if self.state.standalone_quick_ask {
+                self.quick_ask_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            } else {
+                self.open_quick_ask(window, cx);
+            }
+        }
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
         cx.notify();

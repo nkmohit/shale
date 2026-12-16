@@ -17,8 +17,8 @@ use shale_app::cli::{
     secret_store_status_event,
 };
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, EngineHandle, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, EngineConfig, EngineHandle, HotkeyDaemon, ShaleEngine, help_text,
+    hotkey_event_to_core_event, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
@@ -79,6 +79,7 @@ fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
 
 struct ShutdownResources {
     engine_handle: EngineHandle,
+    hotkey_daemon: HotkeyDaemon,
     runtime: Runtime,
     store: Arc<Store>,
 }
@@ -94,12 +95,18 @@ struct ShutdownCoordinator {
 }
 
 impl ShutdownCoordinator {
-    fn new(engine_handle: EngineHandle, runtime: Runtime, store: Arc<Store>) -> Arc<Self> {
+    fn new(
+        engine_handle: EngineHandle,
+        hotkey_daemon: HotkeyDaemon,
+        runtime: Runtime,
+        store: Arc<Store>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             ui_stop: CancellationToken::new(),
             integrity_cancel: IntegrityCheckCancel::new(),
             resources: Mutex::new(Some(ShutdownResources {
                 engine_handle,
+                hotkey_daemon,
                 runtime,
                 store,
             })),
@@ -193,9 +200,15 @@ impl ShutdownCoordinator {
 fn execute_clean_shutdown(resources: ShutdownResources) {
     let ShutdownResources {
         engine_handle,
+        mut hotkey_daemon,
         runtime,
         store,
     } = resources;
+
+    // 0. Unregister all global hotkeys and stop any OS hotkey listener thread.
+    if let Err(err) = hotkey_daemon.shutdown() {
+        tracing::warn!(error = %err, "global hotkey daemon shutdown reported an error");
+    }
 
     // 1. Signal engine cancellation and await clean teardown of `run_engine_loop`,
     //    tracked background tasks (imports/exports/refreshes/cost summaries),
@@ -321,7 +334,13 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
     let integrity_store = Arc::downgrade(&store);
     let integrity_db_path = db_path;
-    let shutdown = ShutdownCoordinator::new(engine_handle, runtime, store);
+
+    // Start the OS global hotkey daemon and register Quick Ask (degrades
+    // non-fatally on headless/Wayland/unsupported sessions).
+    let (mut hotkey_daemon, mut hotkey_rx) = HotkeyDaemon::with_default_backend();
+    let _hotkey_outcome = hotkey_daemon.start_with_quick_ask();
+
+    let shutdown = ShutdownCoordinator::new(engine_handle, hotkey_daemon, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
 
     gpui_kit::application()
@@ -569,6 +588,34 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 })
                 .detach();
 
+                // Stream global hotkey events into ShaleRootView so external
+                // Quick Ask triggers activate the window and focus Quick Ask.
+                let hotkey_view = view.clone();
+                let hotkey_stop = bridge_shutdown.ui_stop_token();
+                cx.spawn(async move |cx| {
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            () = hotkey_stop.cancelled() => break,
+                            maybe_ev = hotkey_rx.recv() => match maybe_ev {
+                                Some(ev) => ev,
+                                None => break,
+                            },
+                        };
+                        if let Some(core_event) = hotkey_event_to_core_event(event) {
+                            let updated = window_handle.update(cx, |_, window, cx| {
+                                hotkey_view.update(cx, |v, cx| {
+                                    v.apply_core_event(core_event, window, cx);
+                                });
+                            });
+                            if updated.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+
                 // Stream CoreEvents from the background engine into ShaleRootView,
                 // waking immediately when the window closes or app quits while idle.
                 let bridge_stop = bridge_shutdown.ui_stop_token();
@@ -646,7 +693,14 @@ mod tests {
         let (handle, _event_rx) =
             ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
 
-        let coord = ShutdownCoordinator::new(handle, runtime, store);
+        let (mock_backend, controller) =
+            shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
+        let (mut hotkey_daemon, _hotkey_rx) = HotkeyDaemon::new(Box::new(mock_backend));
+        hotkey_daemon.start_with_quick_ask();
+        assert_eq!(controller.active_bindings().len(), 1);
+        assert_eq!(controller.stopped_count(), 0);
+
+        let coord = ShutdownCoordinator::new(handle, hotkey_daemon, runtime, store);
         let ui_stop = coord.ui_stop_token();
         assert!(!ui_stop.is_cancelled());
 
@@ -654,6 +708,8 @@ mod tests {
         coord.shutdown_and_wait();
         coord.shutdown_and_wait();
         assert!(ui_stop.is_cancelled());
+        assert_eq!(controller.stopped_count(), 1);
+        assert!(controller.active_bindings().is_empty());
 
         // Reopen database and confirm conversation survived clean WAL checkpoint.
         let reopened_store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
