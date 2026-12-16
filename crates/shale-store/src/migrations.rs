@@ -270,6 +270,99 @@ BEGIN
 END;
 "#;
 
+/// Schema version 6: denormalized sidebar summary columns on `conversations`,
+/// real `status` and token-count columns on `messages`, and partial indexes
+/// for fast startup recovery and SQL `GROUP BY` cost aggregation.
+const V6_PERF_SIDEBAR_AND_COST_INDEXES: &str = r#"
+ALTER TABLE conversations ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN last_preview TEXT;
+
+UPDATE conversations
+SET
+    message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = conversations.id),
+    last_preview = (
+        SELECT substr(m.content, 1, 160)
+        FROM messages m
+        WHERE m.conversation_id = conversations.id
+        ORDER BY m.created_at DESC, m.seq DESC
+        LIMIT 1
+    );
+
+CREATE TRIGGER messages_conv_summary_insert AFTER INSERT ON messages BEGIN
+    UPDATE conversations
+    SET
+        message_count = message_count + 1,
+        last_preview = (
+            SELECT substr(m.content, 1, 160)
+            FROM messages m
+            WHERE m.conversation_id = new.conversation_id
+            ORDER BY m.created_at DESC, m.seq DESC
+            LIMIT 1
+        )
+    WHERE id = new.conversation_id;
+END;
+
+CREATE TRIGGER messages_conv_summary_update AFTER UPDATE OF content ON messages
+WHEN old.content IS NOT new.content
+BEGIN
+    UPDATE conversations
+    SET last_preview = (
+        SELECT substr(m.content, 1, 160)
+        FROM messages m
+        WHERE m.conversation_id = new.conversation_id
+        ORDER BY m.created_at DESC, m.seq DESC
+        LIMIT 1
+    )
+    WHERE id = new.conversation_id;
+END;
+
+CREATE TRIGGER messages_conv_summary_delete AFTER DELETE ON messages BEGIN
+    UPDATE conversations
+    SET
+        message_count = MAX(0, message_count - 1),
+        last_preview = (
+            SELECT substr(m.content, 1, 160)
+            FROM messages m
+            WHERE m.conversation_id = old.conversation_id
+            ORDER BY m.created_at DESC, m.seq DESC
+            LIMIT 1
+        )
+    WHERE id = old.conversation_id;
+END;
+
+ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'complete';
+UPDATE messages
+SET status = COALESCE(json_extract(status_json, '$.status'), 'complete');
+
+CREATE INDEX idx_messages_in_progress
+    ON messages(status)
+    WHERE status IN ('pending', 'streaming');
+
+ALTER TABLE messages ADD COLUMN usage_input_tokens INTEGER;
+ALTER TABLE messages ADD COLUMN usage_output_tokens INTEGER;
+ALTER TABLE messages ADD COLUMN usage_reasoning_tokens INTEGER;
+ALTER TABLE messages ADD COLUMN usage_cached_tokens INTEGER;
+ALTER TABLE messages ADD COLUMN usage_cache_creation_tokens INTEGER;
+
+UPDATE messages
+SET
+    usage_input_tokens = CAST(COALESCE(json_extract(usage_json, '$.input_tokens'), 0) AS INTEGER),
+    usage_output_tokens = CAST(COALESCE(json_extract(usage_json, '$.output_tokens'), 0) AS INTEGER),
+    usage_reasoning_tokens = CAST(COALESCE(json_extract(usage_json, '$.reasoning_tokens'), 0) AS INTEGER),
+    usage_cached_tokens = CAST(COALESCE(json_extract(usage_json, '$.cached_tokens'), 0) AS INTEGER),
+    usage_cache_creation_tokens = CAST(COALESCE(json_extract(usage_json, '$.cache_creation_tokens'), 0) AS INTEGER)
+WHERE usage_json IS NOT NULL
+  AND json_valid(usage_json)
+  AND json_type(usage_json, '$.input_tokens') = 'integer'
+  AND json_type(usage_json, '$.output_tokens') = 'integer';
+
+CREATE INDEX idx_messages_usage_period
+    ON messages(created_at, provider_id, model_id)
+    WHERE usage_input_tokens IS NOT NULL
+      AND provider_id IS NOT NULL
+      AND model_id IS NOT NULL;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -296,6 +389,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "defer_streaming_fts",
         sql: V5_DEFER_STREAMING_FTS,
+    },
+    Migration {
+        version: 6,
+        name: "perf_sidebar_and_cost_indexes",
+        sql: V6_PERF_SIDEBAR_AND_COST_INDEXES,
     },
 ];
 
