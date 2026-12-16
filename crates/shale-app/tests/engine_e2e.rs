@@ -4438,3 +4438,126 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
 
     drop(handle);
 }
+
+#[tokio::test]
+async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
+    // Slow stream (20 tok/s, 80 tokens -> ~4s) so we collect multiple deltas then cancel mid-stream.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(20.0, 5, 80))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Cancelled Partial Usage".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Write a long explanation that we will stop midway.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    // Collect several non-empty deltas so partial output tokens are substantial.
+    let mut target_msg_id = None;
+    let mut delta_count = 0usize;
+    let msg_id = tokio::time::timeout(Duration::from_secs(4), async {
+        while delta_count < 6 {
+            if let Some(CoreEvent::StreamDelta {
+                conversation_id,
+                message_id,
+                text_delta,
+                ..
+            }) = rx.recv().await
+                && conversation_id == conv_id
+                && !text_delta.is_empty()
+            {
+                target_msg_id = Some(message_id);
+                delta_count += 1;
+            }
+        }
+        target_msg_id.expect("received message_id")
+    })
+    .await
+    .expect("should receive multiple stream deltas before stop");
+
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id: conv_id,
+            message_id: Some(msg_id),
+        })
+        .unwrap();
+
+    let (ev_usage, ev_latency) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            usage,
+            latency,
+            status: MessageStatus::Cancelled,
+        } if conversation_id == conv_id && message_id == msg_id => Some((usage, latency)),
+        _ => None,
+    })
+    .await;
+
+    let usage = ev_usage.expect("cancelled stream with partial text must report estimated usage");
+    assert!(
+        usage.output_tokens > 0,
+        "partial output tokens must be > 0, got {:?}",
+        usage
+    );
+    let latency = ev_latency.expect("cancelled stream with partial text must report latency");
+    assert!(
+        latency.tokens_per_sec >= 0.5,
+        "partial tok/s must be positive (never 0 tok/s), got {}",
+        latency.tokens_per_sec
+    );
+
+    // Persisted SQLite message and conversation active-path usage must include the partial tokens.
+    let persisted = store.get_message(msg_id).unwrap();
+    assert_eq!(persisted.status, MessageStatus::Cancelled);
+    assert_eq!(persisted.usage, Some(usage));
+    assert_eq!(persisted.latency, Some(latency));
+
+    let reloaded_tree = store.load_tree(conv_id).unwrap();
+    let session_usage = reloaded_tree.active_path_usage();
+    assert!(
+        session_usage.output_tokens >= usage.output_tokens,
+        "Session usage must include cancelled turn's partial output tokens"
+    );
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
