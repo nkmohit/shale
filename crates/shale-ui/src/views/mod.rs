@@ -704,6 +704,7 @@ impl ShaleRootView {
     ) -> Self {
         state.mode = AppMode::QuickAsk;
         state.standalone_quick_ask = true;
+        state.sync_quick_ask_model();
         let view = Self::with_state(state, on_command, window, cx);
         view.quick_ask_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -859,6 +860,7 @@ impl ShaleRootView {
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.mode == AppMode::QuickAsk && mode != AppMode::QuickAsk {
             self.cancel_quick_ask(cx);
+            self.state.quick_ask.model_picker_open = false;
         }
         self.state.mode = mode;
         self.close_command_palette(window, cx);
@@ -868,6 +870,8 @@ impl ShaleRootView {
             self.close_in_chat_find_state(cx);
         }
         if mode == AppMode::QuickAsk {
+            self.state.quick_ask.model_picker_open = false;
+            self.state.sync_quick_ask_model();
             self.quick_ask_input
                 .update(cx, |input, cx| input.focus(window, cx));
         }
@@ -1769,6 +1773,37 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Selects a model inside Quick Ask's inline picker and refocuses the prompt input (#157).
+    pub(crate) fn select_quick_ask_model(
+        &mut self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .select_quick_ask_model(provider_id, provider, model_id);
+        if !self.state.quick_ask.is_streaming {
+            self.state.quick_ask.error = None;
+        }
+        self.quick_ask_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Resolves the [`ProviderId`] to attach to Quick Ask requests and promotions.
+    fn resolved_quick_ask_provider_id(&self) -> Option<ProviderId> {
+        let provider = self.state.quick_ask.provider;
+        self.state.quick_ask.provider_id.or_else(|| {
+            if self.state.active_provider == provider {
+                self.state.active_provider_id
+            } else {
+                None
+            }
+        })
+    }
+
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
     pub(crate) fn submit_quick_ask(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.quick_ask_input.read(cx).value().to_string();
@@ -1781,14 +1816,22 @@ impl ShaleRootView {
             return;
         }
 
+        self.state.quick_ask.model_picker_open = false;
+
+        if self.state.is_quick_ask_provider_missing_key() {
+            let provider_label = self.state.quick_ask_provider_label();
+            self.state.quick_ask.prompt = prompt;
+            self.state.quick_ask.error = Some(format!(
+                "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
+            ));
+            cx.notify();
+            return;
+        }
+
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
-        let provider_id = if self.state.active_provider == provider {
-            self.state.active_provider_id
-        } else {
-            None
-        };
+        let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
@@ -1831,9 +1874,19 @@ impl ShaleRootView {
         if prompt.trim().is_empty() {
             return;
         }
+        self.state.quick_ask.model_picker_open = false;
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
         // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
+        if !can_promote_answer && self.state.is_quick_ask_provider_missing_key() {
+            let provider_label = self.state.quick_ask_provider_label();
+            self.state.quick_ask.prompt = prompt;
+            self.state.quick_ask.error = Some(format!(
+                "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
+            ));
+            cx.notify();
+            return;
+        }
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
         let response = if can_promote_answer {
@@ -1851,6 +1904,7 @@ impl ShaleRootView {
         } else {
             None
         };
+        let provider_id = self.resolved_quick_ask_provider_id();
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
 
@@ -1863,7 +1917,7 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content: prompt,
                 attachments: Vec::new(),
-                provider_id: None,
+                provider_id,
                 provider,
                 model_id,
                 params: self.state.model_params.clone(),
@@ -1903,6 +1957,7 @@ impl ShaleRootView {
             typed
         };
         self.cancel_quick_ask(cx);
+        self.state.quick_ask.model_picker_open = false;
         self.state.quick_ask.clear_answer();
         if !prompt.trim().is_empty() {
             self.state.quick_ask.prompt = prompt.clone();
@@ -1919,6 +1974,7 @@ impl ShaleRootView {
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_quick_ask(cx);
+        self.state.quick_ask.model_picker_open = false;
         self.state.quick_ask.clear_answer();
         if self.state.standalone_quick_ask {
             window.remove_window();
@@ -2427,7 +2483,15 @@ impl ShaleRootView {
                     cx.stop_propagation();
                 }
                 "escape" => {
-                    self.dismiss_quick_ask(window, cx);
+                    if self.state.quick_ask.model_picker_open {
+                        self.state.quick_ask.model_picker_open = false;
+                        self.quick_ask_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        window.prevent_default();
+                        cx.notify();
+                    } else {
+                        self.dismiss_quick_ask(window, cx);
+                    }
                     cx.stop_propagation();
                 }
                 _ => {}
@@ -3006,7 +3070,14 @@ impl Render for ShaleRootView {
                     this.cancel_quick_ask(cx);
                 }))
                 .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                    this.dismiss_quick_ask(window, cx);
+                    if this.state.quick_ask.model_picker_open {
+                        this.state.quick_ask.model_picker_open = false;
+                        this.quick_ask_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    } else {
+                        this.dismiss_quick_ask(window, cx);
+                    }
                 }))
                 .child(self.render_quick_ask_card(window, cx))
                 .into_any_element();
@@ -3171,6 +3242,13 @@ impl Render for ShaleRootView {
                     this.close_in_chat_find_state(cx);
                 }
                 if this.state.mode == AppMode::QuickAsk {
+                    if this.state.quick_ask.model_picker_open {
+                        this.state.quick_ask.model_picker_open = false;
+                        this.quick_ask_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                        return;
+                    }
                     this.dismiss_quick_ask(window, cx);
                     return;
                 }

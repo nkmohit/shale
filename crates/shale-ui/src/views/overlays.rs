@@ -1445,6 +1445,9 @@ impl ShaleRootView {
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {
+                if self.state.mode == AppMode::QuickAsk {
+                    self.state.quick_ask.custom_model_selected = false;
+                }
                 self.state.select_model(provider, model_id);
                 self.persist_preferences();
             }

@@ -13,13 +13,12 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, AssistantPreset, Attachment,
     AttachmentKind, Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent,
-    CostPeriod, CostSummary, DEFAULT_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID,
-    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, ImportSummary, McpServerConfig,
-    McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
-    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model,
+    CostPeriod, CostSummary, DEFAULT_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder,
+    FolderId, ImportSummary, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role,
+    SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
+    builtin_model_catalog, builtin_presets, estimate_cost_for_model,
 };
 
 pub use shale_core::SendMode;
@@ -294,6 +293,17 @@ impl Default for PerfMetrics {
     }
 }
 
+/// Selectable model entry shown in the Quick Ask inline model picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickAskModelOption {
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub provider_label: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub is_configured: bool,
+}
+
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuickAskState {
@@ -301,8 +311,11 @@ pub struct QuickAskState {
     /// Prompt text that `response` / `error` / `latency` / `usage` / `response_status` belong to.
     pub answered_prompt: Option<String>,
     pub response: String,
+    pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
+    pub model_picker_open: bool,
+    pub custom_model_selected: bool,
     pub is_streaming: bool,
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
@@ -343,8 +356,11 @@ impl Default for QuickAskState {
             prompt: String::new(),
             answered_prompt: None,
             response: String::new(),
-            provider: ProviderKind::OpenAi,
-            model_id: DEFAULT_QUICK_ASK_MODEL_ID.into(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: DEFAULT_MODEL_ID.into(),
+            model_picker_open: false,
+            custom_model_selected: false,
             is_streaming: false,
             latency: None,
             usage: None,
@@ -722,12 +738,14 @@ impl ShaleUiState {
         let next = &self.models[(idx + 1) % self.models.len()];
         self.active_provider = next.provider_kind;
         self.active_model_id = next.id.clone();
+        self.sync_quick_ask_model();
     }
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.sync_quick_ask_model();
     }
 
     /// Activates a preset by 1-based hotkey slot (`1..=5`), returning its [`PresetId`].
@@ -754,6 +772,7 @@ impl ShaleUiState {
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
         }
+        self.sync_quick_ask_model();
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine.
@@ -1103,6 +1122,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
+                self.sync_quick_ask_model();
             }
             CoreEvent::ProvidersUpdated {
                 providers,
@@ -1112,6 +1132,7 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.sync_quick_ask_model();
                 effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
@@ -1143,6 +1164,7 @@ impl ShaleUiState {
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
+                self.sync_quick_ask_model();
                 effect.apply_preferences_theme = Some((
                     self.active_theme_name.clone(),
                     self.is_dark,
@@ -1232,6 +1254,7 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
+                self.sync_quick_ask_model();
             }
             CoreEvent::ExternalConfigImported {
                 source_app,
@@ -1647,6 +1670,281 @@ impl ShaleUiState {
             return true;
         }
         cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
+    /// and can therefore be called without an API key (matching `shale-providers` where
+    /// `needs_key = false` for `OpenAiCompatible`, e.g., mock-server, vLLM, llama-server, LocalAI).
+    #[must_use]
+    fn is_openai_compatible_endpoint_ready(cfg: &ProviderConfig) -> bool {
+        cfg.kind == ProviderKind::OpenAiCompatible && !cfg.base_url.trim().is_empty()
+    }
+
+    /// Returns `true` when `(provider_id, provider)` is configured and reachable for requests.
+    ///
+    /// Local providers require an online runtime probe; `OpenAiCompatible` endpoints are ready
+    /// with either a stored API key or a configured non-empty `base_url`; cloud providers
+    /// require a configured API key.
+    #[must_use]
+    pub fn is_provider_ready(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    ) -> bool {
+        if provider.is_local() {
+            return self.is_local_provider_online(provider);
+        }
+        if let Some(pid) = provider_id {
+            if let Some(cfg) = self.providers.iter().find(|c| c.id == pid) {
+                return self.is_provider_configured(cfg)
+                    || Self::is_openai_compatible_endpoint_ready(cfg);
+            }
+            return self.configured_provider_ids.contains(&pid)
+                || (provider != ProviderKind::OpenAiCompatible
+                    && self.configured_keys.contains(&provider));
+        }
+        if provider == ProviderKind::OpenAiCompatible {
+            return self.providers.iter().any(|c| {
+                c.kind == provider
+                    && (self.is_provider_configured(c)
+                        || Self::is_openai_compatible_endpoint_ready(c))
+            });
+        }
+        self.configured_keys.contains(&provider)
+            || self
+                .providers
+                .iter()
+                .any(|c| c.kind == provider && self.is_provider_configured(c))
+    }
+
+    /// Returns `true` when the currently selected Quick Ask cloud provider has no API key configured.
+    #[must_use]
+    pub fn is_quick_ask_provider_missing_key(&self) -> bool {
+        !self.quick_ask.provider.is_local()
+            && !self.is_provider_ready(self.quick_ask.provider_id, self.quick_ask.provider)
+    }
+
+    /// Clears a stale missing-key Quick Ask error once the selected provider is ready.
+    fn clear_stale_quick_ask_missing_key_error(&mut self) {
+        if !self.quick_ask.is_streaming
+            && !self.is_quick_ask_provider_missing_key()
+            && self
+                .quick_ask
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("API key is not configured"))
+        {
+            self.quick_ask.error = None;
+        }
+    }
+
+    /// Returns the display label for the currently selected Quick Ask provider.
+    #[must_use]
+    pub fn quick_ask_provider_label(&self) -> String {
+        if let Some(pid) = self.quick_ask.provider_id
+            && let Some(cfg) = self.providers.iter().find(|c| c.id == pid)
+        {
+            return cfg.display_name.clone();
+        }
+        self.quick_ask.provider.display_name().to_owned()
+    }
+
+    /// Returns a compact display label for the currently selected Quick Ask model.
+    #[must_use]
+    pub fn quick_ask_model_short_name(&self) -> String {
+        if let Some(pid) = self.quick_ask.provider_id
+            && let Some(list) = self.models_by_provider_id.get(&pid)
+            && let Some(model) = list.iter().find(|m| m.id == self.quick_ask.model_id)
+        {
+            return model.display_name.clone();
+        }
+        self.models
+            .iter()
+            .find(|m| m.id == self.quick_ask.model_id && m.provider_kind == self.quick_ask.provider)
+            .or_else(|| self.models.iter().find(|m| m.id == self.quick_ask.model_id))
+            .map_or_else(
+                || short_model_label(&self.quick_ask.model_id),
+                |m| m.display_name.clone(),
+            )
+    }
+
+    /// Returns `active_provider_id` only when its configured [`ProviderKind`] matches `active_provider`.
+    #[must_use]
+    fn matching_active_provider_id(&self) -> Option<ProviderId> {
+        let pid = self.active_provider_id?;
+        match self.providers.iter().find(|c| c.id == pid) {
+            Some(cfg) if cfg.kind == self.active_provider => Some(pid),
+            Some(_) => None,
+            None => Some(pid),
+        }
+    }
+
+    /// Returns the first configured/reachable `(provider_id, provider, model_id)` in the workspace.
+    #[must_use]
+    pub fn first_configured_model_selection(
+        &self,
+    ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
+        for cfg in &self.providers {
+            if !self.is_provider_ready(Some(cfg.id), cfg.kind) {
+                continue;
+            }
+            if let Some(model) = self
+                .models_by_provider_id
+                .get(&cfg.id)
+                .and_then(|list| list.first())
+            {
+                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
+            }
+            if cfg.kind.is_local()
+                && let Some(model) = self
+                    .discovered_runtimes
+                    .iter()
+                    .find(|r| r.online && r.kind == cfg.kind)
+                    .and_then(|r| r.models.first())
+            {
+                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
+            }
+            if cfg.kind != ProviderKind::OpenAiCompatible
+                && let Some(model) = self.models.iter().find(|m| m.provider_kind == cfg.kind)
+            {
+                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
+            }
+        }
+        for &kind in &self.configured_keys {
+            if let Some(model) = self.models.iter().find(|m| m.provider_kind == kind) {
+                let pid = self.providers.iter().find(|c| c.kind == kind).map(|c| c.id);
+                return Some((pid, kind, model.id.clone()));
+            }
+        }
+        None
+    }
+
+    /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
+    /// prefers the active model when ready, otherwise the first configured/reachable provider,
+    /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
+    #[must_use]
+    pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
+        let active_pid = self.matching_active_provider_id();
+        if !self.active_model_id.trim().is_empty()
+            && self.is_provider_ready(active_pid, self.active_provider)
+        {
+            return (
+                active_pid,
+                self.active_provider,
+                self.active_model_id.clone(),
+            );
+        }
+        if let Some(configured) = self.first_configured_model_selection() {
+            return configured;
+        }
+        if !self.active_model_id.trim().is_empty() {
+            (
+                active_pid,
+                self.active_provider,
+                self.active_model_id.clone(),
+            )
+        } else {
+            (None, self.active_provider, DEFAULT_MODEL_ID.into())
+        }
+    }
+
+    /// Synchronizes Quick Ask's target model to the resolved default unless the user
+    /// explicitly chose a model inside Quick Ask, and clears any stale missing-key error
+    /// once the active Quick Ask provider is ready.
+    pub fn sync_quick_ask_model(&mut self) {
+        if !self.quick_ask.custom_model_selected || self.quick_ask.model_id.trim().is_empty() {
+            let (provider_id, provider, model_id) = self.resolve_quick_ask_default_model();
+            self.quick_ask.provider_id = provider_id;
+            self.quick_ask.provider = provider;
+            self.quick_ask.model_id = model_id;
+        }
+        self.clear_stale_quick_ask_missing_key_error();
+    }
+
+    /// Explicitly selects a model inside Quick Ask and closes its inline picker.
+    pub fn select_quick_ask_model(
+        &mut self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: impl Into<String>,
+    ) {
+        self.quick_ask.provider_id = provider_id;
+        self.quick_ask.provider = provider;
+        self.quick_ask.model_id = model_id.into();
+        self.quick_ask.custom_model_selected = true;
+        self.quick_ask.model_picker_open = false;
+    }
+
+    /// Returns the ordered list of selectable models for Quick Ask's inline model picker,
+    /// placing configured/reachable providers ahead of unconfigured ones.
+    #[must_use]
+    pub fn quick_ask_model_options(&self) -> Vec<QuickAskModelOption> {
+        let mut ready = Vec::new();
+        let mut unready = Vec::new();
+        let mut seen: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
+        let mut seen_kind_model: HashSet<(ProviderKind, String)> = HashSet::new();
+
+        for cfg in &self.providers {
+            if let Some(list) = self.models_by_provider_id.get(&cfg.id) {
+                let is_configured = self.is_provider_ready(Some(cfg.id), cfg.kind);
+                for model in list {
+                    let key = (Some(cfg.id), cfg.kind, model.id.clone());
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    seen_kind_model.insert((cfg.kind, model.id.clone()));
+                    let option = QuickAskModelOption {
+                        provider_id: Some(cfg.id),
+                        provider: cfg.kind,
+                        provider_label: cfg.display_name.clone(),
+                        model_id: model.id.clone(),
+                        display_name: model.display_name.clone(),
+                        is_configured,
+                    };
+                    if is_configured {
+                        ready.push(option);
+                    } else {
+                        unready.push(option);
+                    }
+                }
+            }
+        }
+
+        for model in &self.models {
+            if seen_kind_model.contains(&(model.provider_kind, model.id.clone())) {
+                continue;
+            }
+            let matched_cfg = self
+                .providers
+                .iter()
+                .find(|c| c.kind == model.provider_kind);
+            let provider_id = matched_cfg.map(|c| c.id);
+            let provider_label = matched_cfg.map_or_else(
+                || model.provider_kind.display_name().to_owned(),
+                |c| c.display_name.clone(),
+            );
+            let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
+            let key = (provider_id, model.provider_kind, model.id.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let option = QuickAskModelOption {
+                provider_id,
+                provider: model.provider_kind,
+                provider_label,
+                model_id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                is_configured,
+            };
+            if is_configured {
+                ready.push(option);
+            } else {
+                unready.push(option);
+            }
+        }
+
+        ready.extend(unready);
+        ready
     }
 
     /// Returns the number of catalog models associated with a specific provider instance.
@@ -2661,8 +2959,11 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
         answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
+        provider_id: None,
         provider: ProviderKind::OpenAi,
         model_id: "gpt-6-luna".into(),
+        model_picker_open: false,
+        custom_model_selected: false,
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
         usage: None,
@@ -3262,5 +3563,190 @@ mod tests {
         let llm_ranges = find_case_insensitive_ranges(llm_text, "verified");
         let llm_slices: Vec<&str> = llm_ranges.iter().map(|r| &llm_text[r.clone()]).collect();
         assert_eq!(llm_slices, vec!["Verified", "VERIFIED"]);
+    }
+
+    #[test]
+    fn quick_ask_defaults_to_active_model_or_first_configured_provider() {
+        let mut state = ShaleUiState::default();
+        assert_ne!(state.quick_ask.model_id, "gpt-4.1-mini");
+        assert_eq!(state.quick_ask.provider, state.active_provider);
+        assert_eq!(state.quick_ask.model_id, state.active_model_id);
+        assert!(state.is_quick_ask_provider_missing_key());
+
+        // Configure only an OpenAI-compatible provider while default Anthropic has no key.
+        let mut compat = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        compat.display_name = "OpenRouter".into();
+        let compat_id = compat.id;
+        state.providers.push(compat);
+        state.configured_provider_ids.push(compat_id);
+        state.models_by_provider_id.insert(
+            compat_id,
+            vec![ModelInfo {
+                id: "anthropic/claude-sonnet-4".into(),
+                display_name: "Claude Sonnet 4".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 200_000,
+                max_output_tokens: 8_192,
+                supports_vision: true,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+        );
+
+        state.sync_quick_ask_model();
+        assert_eq!(state.quick_ask.provider_id, Some(compat_id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::OpenAiCompatible);
+        assert_eq!(state.quick_ask.model_id, "anthropic/claude-sonnet-4");
+        assert_eq!(state.quick_ask_provider_label(), "OpenRouter");
+        assert!(!state.is_quick_ask_provider_missing_key());
+
+        // Configured options must appear first in the inline picker list.
+        let options = state.quick_ask_model_options();
+        assert!(!options.is_empty());
+        assert!(options[0].is_configured);
+        assert_eq!(options[0].provider_id, Some(compat_id));
+    }
+
+    #[test]
+    fn quick_ask_allows_keyless_openai_compatible_endpoint_with_base_url() {
+        let mut state = ShaleUiState::default();
+        // Default blank OpenAiCompatible (empty base_url, no key) is not ready.
+        let blank_compat_id = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::OpenAiCompatible)
+            .map(|c| c.id);
+        assert!(!state.is_provider_ready(blank_compat_id, ProviderKind::OpenAiCompatible));
+
+        // Add a keyless local/self-hosted OpenAI-compatible server (e.g., mock-server / vLLM).
+        let mut local_compat = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        local_compat.display_name = "Local vLLM".into();
+        local_compat.base_url = "http://127.0.0.1:18080/v1".into();
+        let local_compat_id = local_compat.id;
+        state.providers.push(local_compat);
+        state.models_by_provider_id.insert(
+            local_compat_id,
+            vec![ModelInfo {
+                id: "mock-model".into(),
+                display_name: "Mock Model".into(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                context_window: 32_768,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            }],
+        );
+
+        assert!(state.is_provider_ready(Some(local_compat_id), ProviderKind::OpenAiCompatible));
+        assert!(state.is_provider_ready(None, ProviderKind::OpenAiCompatible));
+
+        state.sync_quick_ask_model();
+        assert_eq!(state.quick_ask.provider_id, Some(local_compat_id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::OpenAiCompatible);
+        assert_eq!(state.quick_ask.model_id, "mock-model");
+        assert!(!state.is_quick_ask_provider_missing_key());
+
+        let options = state.quick_ask_model_options();
+        assert!(!options.is_empty());
+        assert!(options[0].is_configured);
+        assert_eq!(options[0].provider_id, Some(local_compat_id));
+    }
+
+    #[test]
+    fn quick_ask_syncs_after_models_updated_then_local_runtimes_discovered() {
+        let mut state = ShaleUiState::default();
+        let ollama_id = state
+            .providers
+            .iter()
+            .find(|c| c.kind == ProviderKind::Ollama)
+            .expect("default providers should include Ollama")
+            .id;
+
+        // Simulate a stale missing-key error before local discovery completes.
+        state.quick_ask.error = Some(
+            "Anthropic: API key is not configured. Switch models or add a key in Settings → Providers."
+                .into(),
+        );
+
+        let ollama_model = ModelInfo {
+            id: "llama3.2:latest".into(),
+            display_name: "Llama 3.2".into(),
+            provider_kind: ProviderKind::Ollama,
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+
+        // Engine emits ModelsUpdated BEFORE LocalRuntimesDiscovered.
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(ollama_id),
+            provider: ProviderKind::Ollama,
+            models: vec![ollama_model.clone()],
+        });
+        // Ollama is not yet marked online, so Quick Ask is still on unconfigured Anthropic.
+        assert_eq!(state.quick_ask.provider, ProviderKind::Anthropic);
+        assert!(state.is_quick_ask_provider_missing_key());
+
+        // Now LocalRuntimesDiscovered arrives and marks Ollama online.
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://localhost:11434".into(),
+                online: true,
+                models: vec![ollama_model],
+                detected_server: Some("Ollama".into()),
+            }],
+        });
+        assert_eq!(state.quick_ask.provider_id, Some(ollama_id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::Ollama);
+        assert_eq!(state.quick_ask.model_id, "llama3.2:latest");
+        assert!(!state.is_quick_ask_provider_missing_key());
+        assert_eq!(
+            state.quick_ask.error, None,
+            "Stale missing-key error should clear once Quick Ask switches to an online local runtime"
+        );
+    }
+
+    #[test]
+    fn quick_ask_clears_stale_missing_key_error_on_providers_updated_but_preserves_other_errors() {
+        let mut state = ShaleUiState::default();
+        // User explicitly picked OpenAI in Quick Ask while it has no key.
+        state.select_quick_ask_model(None, ProviderKind::OpenAi, "gpt-4.1");
+        assert!(state.is_quick_ask_provider_missing_key());
+        state.quick_ask.error = Some(
+            "OpenAI: API key is not configured. Switch models or add a key in Settings → Providers."
+                .into(),
+        );
+
+        // Adding the OpenAI key via ProvidersUpdated clears the stale missing-key error
+        // even when custom_model_selected is true.
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::OpenAi],
+            configured_provider_ids: Vec::new(),
+        });
+        assert!(!state.is_quick_ask_provider_missing_key());
+        assert_eq!(state.quick_ask.error, None);
+
+        // Non-key errors must NOT be cleared by background ModelsUpdated syncs.
+        state.quick_ask.error = Some("OpenAI: rate limit exceeded".into());
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            models: Vec::new(),
+        });
+        assert_eq!(
+            state.quick_ask.error.as_deref(),
+            Some("OpenAI: rate limit exceeded")
+        );
     }
 }
