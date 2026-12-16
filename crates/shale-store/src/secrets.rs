@@ -625,7 +625,34 @@ pub fn checkpoint_store_wal(store: &Store) -> StoreResult<WalCheckpointReport> {
     })
 }
 
-/// Executes a lightweight SQLite structural integrity check (`PRAGMA quick_check(1)`).
+/// Setting key storing the Unix timestamp (seconds) of the last successful
+/// background `PRAGMA quick_check(1)` run.
+pub const LAST_INTEGRITY_CHECK_SETTING_KEY: &str = "maintenance.last_quick_check_unix";
+
+/// Default throttle interval between background `PRAGMA quick_check(1)` runs (7 days).
+pub const DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Outcome of a throttled background SQLite integrity check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegrityCheckOutcome {
+    /// Skipped because the store is in-memory or a recent check already succeeded
+    /// within the throttle interval.
+    Skipped,
+    /// `PRAGMA quick_check(1)` reported `"ok"`.
+    Healthy,
+    /// `PRAGMA quick_check(1)` reported a non-fatal finding that was repaired in
+    /// place via `REINDEX` / FTS5 `rebuild` and then passed `quick_check`.
+    Repaired { initial_finding: String },
+    /// `PRAGMA quick_check(1)` reported an issue that persisted even after
+    /// non-destructive `REINDEX` / FTS5 `rebuild`. The database is left intact so
+    /// the user can decide how to back up or recover their data.
+    NeedsUserAttention { detail: String },
+}
+
+/// Executes a SQLite structural integrity check (`PRAGMA quick_check(1)`).
+///
+/// Note that `PRAGMA quick_check(1)` still scans every page of the database;
+/// call this from a background worker rather than synchronously on startup.
 pub fn quick_check_store(store: &Store) -> StoreResult<()> {
     store.with_read_conn(|conn| {
         let status: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -637,18 +664,106 @@ pub fn quick_check_store(store: &Store) -> StoreResult<()> {
     })
 }
 
-/// Returns `true` when `err` indicates on-disk SQLite corruption or a non-SQLite file
-/// (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or [`StoreError::Corrupt`]).
+/// Attempts non-destructive in-place repair of SQLite B-tree and FTS5 indexes.
+///
+/// Runs `REINDEX` and rebuilds known FTS5 virtual tables (`messages_fts`,
+/// `knowledge_chunks_fts`) when present. Never deletes or quarantines user data.
+pub fn repair_store_indexes(store: &Store) -> StoreResult<()> {
+    store.with_conn(|conn| {
+        conn.execute_batch("REINDEX;")?;
+
+        for fts_table in ["messages_fts", "knowledge_chunks_fts"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [fts_table],
+                |row| row.get(0),
+            )?;
+            if exists {
+                let sql = format!("INSERT INTO {fts_table}({fts_table}) VALUES('rebuild');");
+                conn.execute_batch(&sql)?;
+            }
+        }
+
+        Ok(())
+    })
+}
+
+/// Runs a throttled `PRAGMA quick_check(1)` off the startup path, attempting
+/// non-destructive [`repair_store_indexes`] before reporting an unresolved issue.
+///
+/// Never quarantines or moves the database file. Transient lock/busy errors
+/// (`SQLITE_BUSY` / `SQLITE_LOCKED`) are returned as `Err(...)` without updating
+/// the throttle timestamp or reporting corruption.
+pub fn run_throttled_integrity_check(
+    store: &Store,
+    now_unix_secs: i64,
+    min_interval_secs: i64,
+) -> StoreResult<IntegrityCheckOutcome> {
+    if store.path().is_none() {
+        return Ok(IntegrityCheckOutcome::Skipped);
+    }
+
+    if min_interval_secs > 0
+        && let Some(raw) = store.get_setting(LAST_INTEGRITY_CHECK_SETTING_KEY)?
+        && let Ok(last_ts) = raw.trim().parse::<i64>()
+        && now_unix_secs >= last_ts
+        && now_unix_secs.saturating_sub(last_ts) < min_interval_secs
+    {
+        return Ok(IntegrityCheckOutcome::Skipped);
+    }
+
+    match quick_check_store(store) {
+        Ok(()) => {
+            let _ = store.set_setting(LAST_INTEGRITY_CHECK_SETTING_KEY, &now_unix_secs.to_string());
+            Ok(IntegrityCheckOutcome::Healthy)
+        }
+        Err(err) if is_locked_store_error(&err) => Err(err),
+        Err(initial_err) => {
+            let initial_finding = initial_err.to_string();
+            match repair_store_indexes(store) {
+                Ok(()) => match quick_check_store(store) {
+                    Ok(()) => {
+                        let _ = store.set_setting(
+                            LAST_INTEGRITY_CHECK_SETTING_KEY,
+                            &now_unix_secs.to_string(),
+                        );
+                        Ok(IntegrityCheckOutcome::Repaired { initial_finding })
+                    }
+                    Err(err) if is_locked_store_error(&err) => Err(err),
+                    Err(after_err) => Ok(IntegrityCheckOutcome::NeedsUserAttention {
+                        detail: format!(
+                            "{initial_finding}; still failing after index rebuild ({after_err})"
+                        ),
+                    }),
+                },
+                Err(err) if is_locked_store_error(&err) => Err(err),
+                Err(repair_err) => Ok(IntegrityCheckOutcome::NeedsUserAttention {
+                    detail: format!(
+                        "{initial_finding}; automatic index repair failed ({repair_err})"
+                    ),
+                }),
+            }
+        }
+    }
+}
+
+/// Returns `true` when `err` indicates genuine on-disk SQLite corruption or a
+/// non-SQLite file (`SQLITE_CORRUPT` or `SQLITE_NOTADB`).
+///
+/// Domain-level decoding errors ([`StoreError::Corrupt`]), transient lock/busy
+/// errors (`SQLITE_BUSY` / `SQLITE_LOCKED`), schema version mismatches, and I/O
+/// errors return `false` so they never trigger destructive quarantine of the
+/// database.
 #[must_use]
 pub fn is_corrupt_store_error(err: &StoreError) -> bool {
-    match err {
-        StoreError::Corrupt { .. } => true,
-        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _)) => matches!(
-            ffi_err.code,
-            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-        ),
-        _ => false,
-    }
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _))
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
 }
 
 /// Returns `true` when `err` indicates the SQLite file is locked/busy (`SQLITE_BUSY` /

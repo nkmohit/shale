@@ -11,7 +11,8 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    adjust_event_for_secret_status, open_store_with_recovery, secret_store_status_event,
+    adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
+    secret_store_status_event,
 };
 use shale_app::{
     CliAction, CliConfig, EngineConfig, EngineHandle, ShaleEngine, help_text, parse_args,
@@ -19,7 +20,10 @@ use shale_app::{
 };
 use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
-use shale_store::secrets::{DeferredSecretStore, checkpoint_store_wal};
+use shale_store::secrets::{
+    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
+    checkpoint_store_wal, run_throttled_integrity_check,
+};
 use shale_ui::{
     CommandCallback, ShaleRootView, ShaleUiState, apply_shale_dark, register_keybindings,
 };
@@ -269,6 +273,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
+    let integrity_store = Arc::clone(&store);
+    let integrity_db_path = db_path;
     let shutdown = ShutdownCoordinator::new(engine_handle, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
 
@@ -395,6 +401,72 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                             }
                         });
                     });
+                })
+                .detach();
+
+                // Run a throttled weekly SQLite integrity check off the UI
+                // thread after the window has opened so cold start never blocks
+                // on a full-DB scan. Non-fatal findings try REINDEX / FTS5
+                // rebuild; unresolved issues notify the user without moving data.
+                let integrity_view = view.clone();
+                let integrity_stop = bridge_shutdown.ui_stop_token();
+                cx.spawn(async move |cx| {
+                    let cancelled = tokio::select! {
+                        biased;
+                        () = integrity_stop.cancelled() => true,
+                        () = cx.background_executor().timer(Duration::from_secs(2)) => false,
+                    };
+                    if cancelled {
+                        return;
+                    }
+                    let check_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            run_throttled_integrity_check(
+                                &integrity_store,
+                                chrono::Utc::now().timestamp(),
+                                DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS,
+                            )
+                        })
+                        .await;
+                    match check_result {
+                        Ok(outcome) => {
+                            match &outcome {
+                                IntegrityCheckOutcome::Skipped => {}
+                                IntegrityCheckOutcome::Healthy => {
+                                    tracing::debug!("background SQLite quick_check passed");
+                                }
+                                IntegrityCheckOutcome::Repaired { initial_finding } => {
+                                    tracing::warn!(
+                                        finding = %initial_finding,
+                                        "background SQLite quick_check repaired index inconsistency"
+                                    );
+                                }
+                                IntegrityCheckOutcome::NeedsUserAttention { detail } => {
+                                    tracing::warn!(
+                                        path = %integrity_db_path.display(),
+                                        detail = %detail,
+                                        "background SQLite quick_check reported an unresolved integrity issue"
+                                    );
+                                }
+                            }
+                            if let Some(event) =
+                                integrity_check_notification(&integrity_db_path, &outcome)
+                            {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    integrity_view.update(cx, |v, cx| {
+                                        v.apply_core_event(event, window, cx);
+                                    });
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "background SQLite integrity check skipped due to error"
+                            );
+                        }
+                    }
                 })
                 .detach();
 
