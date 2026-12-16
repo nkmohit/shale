@@ -671,3 +671,295 @@ fn fts5_snippets_are_bounded_on_whitespace_free_json_and_cjk_blobs() {
             .contains(&format!("{SNIPPET_OPEN}endneedle{SNIPPET_CLOSE}"))
     );
 }
+
+#[test]
+fn wal_read_pool_serves_concurrent_reads_while_write_tx_is_held() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use shale_core::{MessageStatus, TokenUsage};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("wal_concurrent_reads.db");
+    let docs_dir = dir.path().join("docs");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::write(
+        docs_dir.join("wal.md"),
+        "# WAL Concurrency\nReaders proceed in parallel while a write transaction is held.\n",
+    )
+    .unwrap();
+
+    let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+    assert!(
+        store.read_pool_size() >= 2,
+        "file-backed store must initialize a WAL read pool"
+    );
+
+    let conv = Conversation::new("WAL Reader Pool Chat");
+    store.create_conversation(&conv).unwrap();
+    let mut msg = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "WAL snapshot isolation keyword_alpha",
+        MessageStatus::Complete,
+    );
+    msg.usage = Some(TokenUsage {
+        input_tokens: 120,
+        output_tokens: 45,
+        ..TokenUsage::default()
+    });
+    store.insert_message(&msg).unwrap();
+    store.set_setting("ui.density", "compact").unwrap();
+
+    let folder = store.add_knowledge_folder("WAL Docs", &docs_dir).unwrap();
+    store.index_knowledge_folder(&folder.id).unwrap();
+
+    // Hold an uncommitted BEGIN IMMEDIATE write transaction on a separate connection.
+    let mut writer_conn = Connection::open(&db_path).unwrap();
+    writer_conn
+        .execute_batch("PRAGMA busy_timeout = 5000;")
+        .unwrap();
+    let tx = writer_conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+        rusqlite::params!["tx.uncommitted", "yes"],
+    )
+    .unwrap();
+
+    let reader_count = 6usize;
+    let barrier = Arc::new(Barrier::new(reader_count));
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut handles = Vec::with_capacity(reader_count);
+
+    for _ in 0..reader_count {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let done_tx = done_tx.clone();
+        let conv_id = conv.id;
+        let folder_id = folder.id.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..10 {
+                assert_eq!(store.list_conversations().unwrap().len(), 1);
+                assert_eq!(store.load_tree(conv_id).unwrap().len(), 1);
+                let (hits, _) = store.search_messages("keyword_alpha", 10).unwrap();
+                assert_eq!(hits.len(), 1);
+                let cost = store.compute_cost_summary().unwrap();
+                assert_eq!(cost.total_requests, 1);
+                assert_eq!(
+                    store.get_setting("ui.density").unwrap().as_deref(),
+                    Some("compact")
+                );
+                assert_eq!(store.get_setting("tx.uncommitted").unwrap(), None);
+                assert_eq!(
+                    store.get_knowledge_folder(&folder_id).unwrap().id,
+                    folder_id
+                );
+                let kb = store
+                    .query_knowledge(None, "parallel write transaction", 5)
+                    .unwrap();
+                assert!(!kb.passages.is_empty());
+            }
+            done_tx.send(()).unwrap();
+        }));
+    }
+    drop(done_tx);
+
+    // All reader threads must complete while the write transaction is still held.
+    for _ in 0..reader_count {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent readers should not block on held write transaction");
+    }
+    for handle in handles {
+        handle.join().expect("reader thread panicked");
+    }
+
+    // Commit and verify immediate visibility via the read pool.
+    tx.commit().unwrap();
+    assert_eq!(
+        store.get_setting("tx.uncommitted").unwrap().as_deref(),
+        Some("yes")
+    );
+}
+
+#[test]
+fn concurrent_readers_and_writers_on_shared_store_never_deadlock_or_busy() {
+    use shale_core::MessageStatus;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("shared_store_rw.db");
+    let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+
+    let conv = Conversation::new("Streaming Checkpoint Chat");
+    store.create_conversation(&conv).unwrap();
+    let root = Message::user(conv.id, None, "Initial prompt with searchable_token");
+    store.insert_message(&root).unwrap();
+    let streaming_msg = Message::assistant(
+        conv.id,
+        Some(root.id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial 0",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&streaming_msg).unwrap();
+
+    let readers = 4usize;
+    let writers = 3usize;
+    let barrier = Arc::new(Barrier::new(readers + writers));
+    let mut handles = Vec::with_capacity(readers + writers);
+
+    for _ in 0..readers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let conv_id = conv.id;
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..25 {
+                let list = store.list_conversations()?;
+                assert!(!list.is_empty());
+                let tree = store.load_tree(conv_id)?;
+                assert!(tree.len() >= 2);
+                let (hits, _) = store.search_messages("searchable_token", 10)?;
+                assert!(!hits.is_empty());
+                let _ = store.compute_cost_summary()?;
+                let _ = store.list_presets()?;
+            }
+            Ok::<(), StoreError>(())
+        }));
+    }
+
+    for writer_idx in 0..writers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let conv_id = conv.id;
+        let root_id = root.id;
+        let streaming_id = streaming_msg.id;
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..25 {
+                if writer_idx == 0 {
+                    // Simulate periodic streaming checkpoint writes.
+                    store.update_message_content(
+                        streaming_id,
+                        &format!("partial checkpoint {iter} searchable_token"),
+                        None,
+                    )?;
+                } else {
+                    let msg = Message::user(
+                        conv_id,
+                        Some(root_id),
+                        format!("writer {writer_idx} iter {iter} searchable_token"),
+                    );
+                    store.insert_message(&msg)?;
+                    store.set_active_leaf(conv_id, Some(msg.id))?;
+                }
+            }
+            Ok::<(), StoreError>(())
+        }));
+    }
+
+    for handle in handles {
+        let res = handle.join().expect("rw worker panicked");
+        assert!(res.is_ok(), "concurrent rw failed: {:?}", res.err());
+    }
+
+    // 2 initial messages + 2 writer threads * 25 inserted messages = 52.
+    assert_eq!(store.count_messages().unwrap(), 52);
+    let report = shale_store::secrets::checkpoint_store_wal(&store).unwrap();
+    assert_eq!(report.busy, 0, "WAL checkpoint should not be blocked");
+}
+
+#[test]
+fn chunked_knowledge_indexing_and_bulk_import_interleave_cleanly_with_streaming_writes() {
+    use shale_core::MessageStatus;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("chunked_jobs.db");
+    let docs_dir = dir.path().join("bulk_docs");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+
+    // 70 files exceeds the per-transaction knowledge indexing batch size (32).
+    for i in 0..70 {
+        std::fs::write(
+            docs_dir.join(format!("doc_{i:03}.md")),
+            format!("# Document {i}\nChunked indexing content marker_{i}.\n"),
+        )
+        .unwrap();
+    }
+
+    // 70 JSONL conversations exceeds the per-transaction import batch size (32).
+    let mut jsonl = String::new();
+    for i in 0..70 {
+        jsonl.push_str(&format!(
+            "{{\"conversation_id\":\"bulk-conv-{i}\",\"role\":\"user\",\"content\":\"Bulk import body {i}\"}}\n"
+        ));
+    }
+
+    let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+    let stream_conv = Conversation::new("Active Stream");
+    store.create_conversation(&stream_conv).unwrap();
+    let stream_msg = Message::assistant(
+        stream_conv.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "token 0",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&stream_msg).unwrap();
+
+    let folder = store.add_knowledge_folder("Bulk Docs", &docs_dir).unwrap();
+
+    let barrier = Arc::new(Barrier::new(3));
+
+    let s1 = Arc::clone(&store);
+    let b1 = Arc::clone(&barrier);
+    let folder_id = folder.id.clone();
+    let indexer = thread::spawn(move || {
+        b1.wait();
+        s1.index_knowledge_folder(&folder_id)
+    });
+
+    let s2 = Arc::clone(&store);
+    let b2 = Arc::clone(&barrier);
+    let importer = thread::spawn(move || {
+        b2.wait();
+        s2.import_auto(jsonl.as_bytes(), shale_store::ImportOptions::default())
+    });
+
+    let s3 = Arc::clone(&store);
+    let b3 = Arc::clone(&barrier);
+    let stream_msg_id = stream_msg.id;
+    let streamer = thread::spawn(move || {
+        b3.wait();
+        for step in 1..=30 {
+            s3.update_message_content(stream_msg_id, &format!("token {step}"), None)?;
+            let _ = s3.list_conversations()?;
+            let _ = s3.search_messages("token", 5)?;
+        }
+        Ok::<(), StoreError>(())
+    });
+
+    let index_stats = indexer.join().expect("indexer panicked").unwrap();
+    let import_report = importer.join().expect("importer panicked").unwrap();
+    streamer.join().expect("streamer panicked").unwrap();
+
+    assert_eq!(index_stats.files_indexed, 70);
+    assert_eq!(import_report.conversations_imported, 70);
+    assert_eq!(import_report.messages_imported, 70);
+    assert_eq!(
+        store.get_knowledge_folder(&folder.id).unwrap().doc_count,
+        70
+    );
+    assert_eq!(
+        store.get_message(stream_msg.id).unwrap().content,
+        "token 30"
+    );
+    assert_eq!(store.list_conversations().unwrap().len(), 71);
+}

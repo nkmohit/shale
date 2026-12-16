@@ -611,17 +611,17 @@ impl Store {
 
     /// Returns `true` if the conversation exists.
     pub fn conversation_exists(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| conversation_exists_tx(conn, id))
+        self.with_read_conn(|conn| conversation_exists_tx(conn, id))
     }
 
     /// Loads a conversation header without its messages.
     pub fn get_conversation(&self, id: ConversationId) -> StoreResult<Conversation> {
-        self.with_conn(|conn| load_conversation(conn, id))
+        self.with_read_conn(|conn| load_conversation(conn, id))
     }
 
     /// Loads the whole conversation (every branch) in one indexed query.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
-        self.with_conn(|conn| {
+        self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
@@ -677,7 +677,7 @@ impl Store {
         &self,
         folder: Option<Option<FolderId>>,
     ) -> StoreResult<Vec<ConversationSummary>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let filter = match folder {
                 None => "",
                 Some(None) => "WHERE c.folder_id IS NULL",
@@ -861,7 +861,7 @@ impl Store {
 
     /// Loads a single message.
     pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
             conn.query_row(&sql, params![id.to_string()], MessageRow::read)
                 .optional()?
@@ -1040,7 +1040,7 @@ impl Store {
 
     /// Total number of stored messages across every conversation.
     pub fn count_messages(&self) -> StoreResult<u64> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let n: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
             Ok(u64::try_from(n).unwrap_or(0))
         })
@@ -1062,7 +1062,7 @@ impl Store {
 
     /// Lists folders by `sort_order`, then name.
     pub fn list_folders(&self) -> StoreResult<Vec<Folder>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, name, sort_order FROM folders ORDER BY sort_order, name, id",
             )?;
@@ -1121,7 +1121,7 @@ impl Store {
 impl Store {
     /// Lists presets in display order.
     pub fn list_presets(&self) -> StoreResult<Vec<AssistantPreset>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT data_json FROM presets ORDER BY sort_order, name, id")?;
             let rows = stmt
@@ -1133,7 +1133,7 @@ impl Store {
 
     /// Loads one preset.
     pub fn get_preset(&self, id: PresetId) -> StoreResult<AssistantPreset> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let json: String = conn
                 .query_row(
                     "SELECT data_json FROM presets WHERE id = ?1",
@@ -1167,7 +1167,7 @@ impl Store {
 impl Store {
     /// Lists provider configurations in display order.
     pub fn list_provider_configs(&self) -> StoreResult<Vec<ProviderConfig>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, kind, display_name, base_url, enabled, keychain_account
                  FROM provider_configs ORDER BY sort_order, display_name, id",
@@ -1229,7 +1229,7 @@ impl Store {
 impl Store {
     /// Lists MCP servers with secret values rehydrated from the secret store.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
-        let rows = self.with_conn(|conn| {
+        let rows = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, name, transport_json, enabled, tool_timeout_secs FROM mcp_servers ORDER BY sort_order, name, id",
             )?;
@@ -1254,7 +1254,7 @@ impl Store {
 
     /// Loads one MCP server with secrets rehydrated.
     pub fn get_mcp_server(&self, id: &str) -> StoreResult<McpServerConfig> {
-        let row = self.with_conn(|conn| {
+        let row = self.with_read_conn(|conn| {
             Ok(conn
                 .query_row(
                     "SELECT id, name, transport_json, enabled, tool_timeout_secs FROM mcp_servers WHERE id = ?1",
@@ -1479,7 +1479,7 @@ impl Store {
 
     /// Loads one arena session.
     pub fn load_arena_session(&self, id: ArenaSessionId) -> StoreResult<ArenaSession> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let row = conn
                 .query_row(
                     "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions WHERE id = ?1",
@@ -1494,7 +1494,7 @@ impl Store {
 
     /// Lists arena sessions, newest first, up to `limit`.
     pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
@@ -1537,7 +1537,7 @@ fn arena_from_row((id, prompt, columns, winner, created): ArenaRow) -> StoreResu
 impl Store {
     /// Reads a setting.
     pub fn get_setting(&self, key: &str) -> StoreResult<Option<String>> {
-        self.with_conn(|conn| get_setting_tx(conn, key))
+        self.with_read_conn(|conn| get_setting_tx(conn, key))
     }
 
     /// Writes a setting.
@@ -1596,7 +1596,7 @@ impl Store {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
-        self.with_conn(|conn| {
+        self.with_read_snapshot(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
             let accumulate_message_row =
