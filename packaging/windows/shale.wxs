@@ -13,6 +13,7 @@
       Manufacturer="Shale Contributors" />
 
     <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of Shale is already installed." />
 
     <MediaTemplate EmbedCab="yes" />

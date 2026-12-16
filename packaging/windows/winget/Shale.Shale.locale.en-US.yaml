@@ -1,4 +1,5 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
 PackageIdentifier: Shale.Shale
 PackageVersion: 0.1.0
 PackageLocale: en-US
@@ -25,19 +26,5 @@ Tags:
   - gpui
   - developer-tools
 ReleaseNotesUrl: https://github.com/nkmohit/shale/releases/tag/v0.1.0
-Installers:
-  - Architecture: x64
-    InstallerType: zip
-    NestedInstallerType: portable
-    NestedInstallerFiles:
-      - RelativeFilePath: shale.exe
-        PortableCommandAlias: shale
-    InstallerUrl: https://github.com/nkmohit/shale/releases/download/v0.1.0/shale-0.1.0-x86_64-pc-windows-msvc.zip
-    InstallerSha256: REPLACE_WITH_X86_64_WINDOWS_ZIP_SHA256
-  - Architecture: x64
-    InstallerType: wix
-    Scope: user
-    InstallerUrl: https://github.com/nkmohit/shale/releases/download/v0.1.0/shale-0.1.0-x86_64.msi
-    InstallerSha256: REPLACE_WITH_X86_64_WINDOWS_MSI_SHA256
-ManifestType: singleton
+ManifestType: defaultLocale
 ManifestVersion: 1.6.0
