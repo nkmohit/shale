@@ -471,9 +471,9 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
 
     Ok(GateMeasurement {
         gate_id: "gate3_working_set_rss".to_owned(),
-        title: "Working-Set Memory RSS".to_owned(),
+        title: "Store Working-Set RSS (Headless)".to_owned(),
         workload: format!(
-            "{} chats × {} messages = {} loaded `shale-store` trees + summaries + WAL handle",
+            "{} chats × {} messages = {} loaded `shale-store` trees + summaries + WAL handle (headless `Store::load_tree` probe; excludes GPUI, fonts, layout, GPU buffers)",
             probe.loaded_chats, config.working_set_messages_per_chat, probe.loaded_messages
         ),
         unit: "MiB".to_owned(),
@@ -482,7 +482,7 @@ fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
         stats: Some(SummaryStats::single(rss_after_mib)),
         status,
         notes: format!(
-            "VmRSS {rss_after_mib:.1} MiB ({pss_note}; working-set delta +{delta_mib:.1} MiB; {isolation_label})"
+            "VmRSS {rss_after_mib:.1} MiB ({pss_note}; working-set delta +{delta_mib:.1} MiB; {isolation_label}; library-only, not full GUI app RAM)"
         ),
     })
 }
@@ -713,23 +713,24 @@ async fn bench_arena_parallel_sse(
 
     let gate = GateMeasurement {
         gate_id: "gate4_arena_4way_sse".to_owned(),
-        title: "4-Way Arena Parallel SSE Flush CPU".to_owned(),
+        title: "4-Way Arena Flush CPU, Tokens Dropped (Headless)".to_owned(),
         workload: format!(
-            "4 concurrent `shale-providers` streams × {:.0} tok/s ({} tokens, 8 ms coalescer + incremental Markdown)",
+            "4 concurrent `shale-providers` streams × {:.0} tok/s ({} tokens, 8 ms coalescer + Markdown string append/block split; no GPUI layout/paint)",
             config.arena_tps, report.expected_total_tokens
         ),
         unit: "ms".to_owned(),
         budget_label: format!(
-            "p95 < {:.1} ms/flush & 0 dropped",
+            "p95 < {:.1} ms/flush & 0 dropped tokens",
             config.budgets.arena_flush_cpu_p95_ms
         ),
         budget_limit: config.budgets.arena_flush_cpu_p95_ms,
         stats: Some(report.flush_cpu_stats_ms),
         status,
         notes: format!(
-            "{}/{} tokens verified (0 dropped), {:.1} agg tok/s, avg TTFT {:.1} ms, {} coalesced flushes ({reduction_pct:.0}% reduction), {} Markdown blocks parsed",
+            "{}/{} tokens verified ({} dropped tokens; does not measure token-to-pixel or dropped frames), {:.1} agg tok/s, avg TTFT {:.1} ms, {} coalesced flushes ({reduction_pct:.0}% reduction), {} Markdown blocks parsed",
             report.total_tokens_received,
             report.expected_total_tokens,
+            report.dropped_tokens,
             report.aggregate_tokens_per_sec,
             avg_ttft,
             report.total_flushes,
@@ -856,11 +857,17 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     let mut md = String::with_capacity(4096);
 
     md.push_str("# Shale Performance Benchmarks\n\n");
-    md.push_str("All numbers below are real measurements captured directly by `shale-bench`. ");
+    md.push_str("All numbers below are real measurements captured directly by `shale-bench`.\n\n");
     md.push_str(
-        "Hardware-dependent GPU frame-pacing and cross-application desktop comparisons are ",
+        "**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks** ",
     );
-    md.push_str("cleanly separated from deterministic headless CI gates and never fabricated.\n\n");
+    md.push_str("plus release binary size captured on the host disclosed below. ");
+    md.push_str("They do **not** measure full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), ");
+    md.push_str("end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), ");
+    md.push_str(
+        "or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics ",
+    );
+    md.push_str("are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.\n\n");
 
     md.push_str("## Host & Build Environment Disclosure\n\n");
     md.push_str("| Property | Value |\n");
@@ -874,8 +881,11 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     let _ = writeln!(md, "| Rust Toolchain | `{}` |", hw.rustc_version);
     let _ = writeln!(md, "| Build Profile | `{}` |", hw.build_profile);
     let _ = writeln!(md, "| Deterministic Seed | `0x{:016X}` |\n", report.seed);
+    md.push_str(
+        "> Interpret all timings and memory figures strictly in the context of the host hardware and graphics environment disclosed above.\n\n",
+    );
 
-    md.push_str("## 1. Deterministic CI Performance Gates (Measured)\n\n");
+    md.push_str("## 1. Deterministic Headless CI Gates (Library & Storage Microbenchmarks)\n\n");
     md.push_str("| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |\n");
     md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |\n");
 
@@ -907,7 +917,21 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         );
     }
 
-    md.push_str("\n## 2. 4-Way Parallel Arena SSE Stream Telemetry\n\n");
+    md.push_str("\n### Methodology & Scope Notes\n\n");
+    md.push_str(
+        "- **Store Working-Set RSS (Headless)**: Runs `shale-bench working-set-probe` in an isolated child process that only calls `Store::list_conversations` and `Store::load_tree`. It does **not** initialize GPUI, load fonts, run text layout, or allocate GPU buffers; full-GUI application RAM with 50 chats × 500 messages loaded is **not yet measured**.\n",
+    );
+    md.push_str(
+        "- **4-Way Arena Flush CPU, Tokens Dropped (Headless)**: Measures only headless 8 ms coalescer flush CPU (string append + incremental Markdown block splitting) and verifies dropped *tokens* against a local mock SSE server. It does **not** measure end-to-end token-to-pixel latency or UI dropped frames; both are **not yet measured**.\n",
+    );
+    md.push_str(
+        "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, and Local Knowledge Base hybrid search time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
+    );
+
+    md.push_str("\n## 2. 4-Way Parallel Arena SSE Stream Telemetry (Headless)\n\n");
+    md.push_str(
+        "Headless `shale-providers` + `shale-core::markdown` telemetry against the local deterministic mock SSE server (no GPU layout or painting):\n\n",
+    );
     md.push_str("| Column | Model | Tokens | Coalesced Flushes | Markdown Blocks | TTFT (ms) | Total (ms) | Stream Rate (tok/s) |\n");
     md.push_str("| :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for col in &report.arena_detail.columns {
@@ -928,7 +952,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     let kd = &report.knowledge_detail;
     let corpus_mib = (kd.corpus_bytes as f64) / (1024.0 * 1024.0);
     let db_mib = (kd.db_bytes as f64) / (1024.0 * 1024.0);
-    md.push_str("\n## 3. Local Knowledge Base Indexing & Hybrid Search Telemetry\n\n");
+    md.push_str("\n## 3. Local Knowledge Base Indexing & Hybrid Search Telemetry (Headless)\n\n");
     md.push_str("| Metric | Value |\n");
     md.push_str("| --- | ---: |\n");
     let _ = writeln!(
@@ -962,38 +986,49 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         kd.query_latency_ms.max
     );
 
-    md.push_str("\n## 4. Desktop GPU & Cross-Application Comparison Targets\n\n");
+    md.push_str("\n## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets\n\n");
     md.push_str(
-        "Headless CI VMs frequently run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) ",
+        "Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have ",
     );
     md.push_str(
-        "and do not have proprietary/third-party desktop clients installed. Run `shale-bench compare` ",
+        "third-party desktop clients installed. **None of the full-GUI metrics or Electron competitor ",
     );
     md.push_str(
-        "on target Metal (macOS) or hardware Vulkan (Linux/Windows) workstations to populate side-by-side numbers:\n\n",
+        "baselines below have been measured yet**, and no claims are made for them until captured on ",
     );
+    md.push_str("real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:\n\n");
 
-    md.push_str("| Metric | Shale Target Budget | Cherry Studio / Chatbox Baseline | Measurement Command |\n");
-    md.push_str("| --- | --- | --- | --- |\n");
+    md.push_str(
+        "| Metric | Design Target | Status | Competitor Baseline | Measurement Command |\n",
+    );
+    md.push_str("| --- | --- | :---: | --- | --- |\n");
     let _ = writeln!(
         md,
-        "| Cold start to first frame | `p50 < {:.0} ms` | Run `shale-bench compare` on target hardware | `cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv` |",
+        "| Cold start to first frame | `p50 < {:.0} ms` | Not yet measured | Run `shale-bench compare` on target hardware | `cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv` |",
         report.desktop_budgets.cold_start_p50_ms
     );
     let _ = writeln!(
         md,
-        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MiB` | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
+        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MiB` | Not yet measured | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
         report.desktop_budgets.idle_tree_rss_p50_mib
     );
     let _ = writeln!(
         md,
-        "| 10,000-message GPU scroll pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`, 120 FPS) | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |\n",
+        "| Full-GUI working-set RAM (50 chats × 500 msgs, incl. GPUI/fonts/GPU) | `< {:.0} MiB` | Not yet measured | Not yet measured | Measure live GUI process tree on desktop hardware |",
+        report.budgets.working_set_rss_max_mib
+    );
+    md.push_str(
+        "| Token-to-pixel streaming latency & 4-way Arena dropped frames | `< 1 frame` / `0 dropped frames` | Not yet measured | Not yet measured | Requires live GPU frame-timing instrumentation on desktop hardware |\n",
+    );
+    let _ = writeln!(
+        md,
+        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |\n",
         report.desktop_budgets.scroll_frame_p50_ms, report.desktop_budgets.scroll_frame_p95_ms
     );
 
     md.push_str("### Reproducing Benchmarks Locally\n\n");
     md.push_str("```bash\n");
-    md.push_str("# 1. Run all deterministic CI performance gates\n");
+    md.push_str("# 1. Run all deterministic headless CI performance gates\n");
     md.push_str("cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
     md.push_str("# 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives\n");
     md.push_str(

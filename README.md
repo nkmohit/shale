@@ -24,9 +24,9 @@ Shale is an open-source desktop workspace for working with cloud and local LLMs 
 
 ---
 
-## Measured Performance (7/7 Release Gates Passing)
+## Measured Performance (7/7 Headless CI Gates Passing)
 
-All numbers below are real, reproducible release measurements captured by [`shale-bench`](crates/shale-bench) on Ubuntu 24.04.5 LTS (`x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `rustc 1.100.0`, deterministic seed `0x5348414C455F4231`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure and percentiles.
+All numbers below are real, reproducible **headless library and storage microbenchmarks** (plus stripped release binary size) captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, `rustc 1.100.0`, deterministic seed `0x5348414C455F4231`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
 
 | Benchmark Gate | Workload | Budget | Measured (Release) |
 | --- | --- | --- | ---: |
@@ -35,10 +35,12 @@ All numbers below are real, reproducible release measurements captured by [`shal
 | **Branch Switch** | `switch_sibling` at depth 1,000 (100 switches) | `p50 < 1.0 ms` | **0.056 ms** (`56.3 µs`) |
 | **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
 | **Local Knowledge Base Hybrid RAG** | 1,000 local docs (`1,193` chunks indexed at `857 docs/s`), 30 BM25 + 256-dim `i8` RRF queries | `p50 < 200.0 ms` | **4.20 ms** (`p95 5.50 ms`) |
-| **Working-Set Memory RSS** | 50 chats × 500 messages (25,000 loaded `shale-store` trees + WAL handle, isolated child) | `< 250 MiB` | **134.66 MiB** (`132.2 MiB` PSS) |
-| **4-Way Arena SSE Throughput** | 4 concurrent `shale-providers` streams × 80 tok/s (`323.3` agg tok/s, 8 ms coalescer + Markdown) | `p95 < 2.0 ms`, 0 dropped | **0.014 ms p95** (`p50 0.008 ms`, `800/800`) |
+| **Store Working-Set RSS (Headless)** | 50 chats × 500 messages (25,000 `shale-store` trees via headless `Store::load_tree`, isolated child; excludes GPUI, fonts, layout, GPU buffers) | `< 250 MiB` | **134.66 MiB** (`132.2 MiB` PSS) |
+| **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (`323.3` agg tok/s, 8 ms coalescer + Markdown string append/block split; no GPUI paint) | `p95 < 2.0 ms`, 0 dropped tokens | **0.014 ms p95** (`p50 0.008 ms`, `800/800` tokens, 0 dropped) |
 
-Reproduce all 7 deterministic CI gates locally or benchmark cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
+> **Measurement scope:** The table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Full-GUI application RAM** (including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
+
+Reproduce all 7 deterministic headless CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 
 ```bash
 # Run all 7 deterministic release gates
@@ -111,7 +113,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 
 ## Core Capabilities
 
-- **GPU-Native 120 FPS Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms frame-coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
+- **GPU-Native Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
 - **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘5` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
 - **Non-Destructive Branching & Visual Branch Map**: Edit any user prompt or regenerate any assistant response to create a sibling branch (`< 2/3 >`), inspect every fork in the right-hand Branch Tree Map, and switch branches in microseconds (`O(depth)`).
 - **4-Model Side-by-Side Arena with Live Winner Badges & Myers Diff**: Send a single prompt to up to 4 models simultaneously, compare TTFT, throughput, and estimated USD cost with live `Fastest TTFT`, `Highest tok/s`, and `Lowest Cost` badges, toggle line-level **Myers `Diff vs Winner`** across columns, sync scroll, and promote the winning response into a full chat thread.
@@ -208,14 +210,14 @@ cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Crate boundaries, threading model, and 120 FPS streaming pipeline
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Crate boundaries, threading model, and coalesced GPU streaming pipeline
 - [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md) — Local Folder Knowledge Base RAG, hybrid BM25 + quantized vector RRF, and `[1]` citations
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — Switching from ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Claude Desktop, Cursor, VS Code, Zed, and Continue
 - [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 provider presets and 8 auto-discovered local inference runtimes
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
 - [`docs/THEMES.md`](docs/THEMES.md) — 6 built-in themes, design tokens, and live Zed theme JSON import
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
-- [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 7-gate benchmark disclosure and methodology
+- [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible headless CI benchmark disclosure, scope notes, and methodology
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`SECURITY.md`](SECURITY.md) — Contribution guidelines and security policy
 
 ## License
