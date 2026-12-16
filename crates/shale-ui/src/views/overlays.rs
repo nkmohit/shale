@@ -39,6 +39,7 @@ pub(crate) enum PaletteAction {
     OpenKeyboardCheatSheet,
     OpenSettings(SettingsTab),
     ToggleSidebar,
+    TogglePerfChip,
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -235,6 +236,14 @@ impl ShaleRootView {
                 None,
                 Some(platform_shortcut("⌘B", "Ctrl+B")),
                 PaletteAction::ToggleSidebar,
+            ),
+            (
+                "ACTIONS",
+                IconName::Cpu,
+                "Toggle Performance Chip",
+                Some("Show or hide live memory and frame rate in title bar"),
+                Some(platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
+                PaletteAction::TogglePerfChip,
             ),
             (
                 "ACTIONS",
@@ -1438,6 +1447,10 @@ impl ShaleRootView {
             PaletteAction::ToggleSidebar => {
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
                 self.persist_preferences();
+            }
+            PaletteAction::TogglePerfChip => {
+                let next = !self.state.show_perf_chip;
+                self.set_show_perf_chip(next, window, cx);
             }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {

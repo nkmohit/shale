@@ -44,8 +44,8 @@ use crate::actions::{
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, InChatFindField, InChatFindMatch, PendingSend, ProviderPreset,
-    SendMode, ShaleUiState, filtered_slash_commands,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, PendingSend,
+    ProviderPreset, SendMode, ShaleUiState, filtered_slash_commands,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_scale,
@@ -121,6 +121,12 @@ pub struct ShaleRootView {
     pub(crate) editing_mcp_server_id: Option<String>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
+    /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
+    frame_timing: FrameTimingTracker,
+    /// Whether an `on_next_frame` sampling chain is currently active.
+    frame_sampler_scheduled: bool,
+    /// Monotonic generation token that invalidates stale in-flight `on_next_frame` callbacks.
+    frame_sampler_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -651,7 +657,7 @@ impl ShaleRootView {
 
         focus_handle.focus(window, cx);
 
-        Self {
+        let mut view = Self {
             state,
             on_command,
             focus_handle,
@@ -690,8 +696,13 @@ impl ShaleRootView {
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
             approval_preview_cache: RefCell::default(),
+            frame_timing: FrameTimingTracker::new(),
+            frame_sampler_scheduled: false,
+            frame_sampler_generation: 0,
             _subscriptions: subscriptions,
-        }
+        };
+        view.sync_frame_sampler(window, cx);
+        view
     }
 
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
@@ -804,7 +815,91 @@ impl ShaleRootView {
                 use_knowledge: pending.use_knowledge,
             });
         }
+        self.sync_frame_sampler(window, cx);
         cx.notify();
+    }
+
+    /// Updates whether the titlebar performance chip is shown, persists preferences,
+    /// and starts or stops live GPUI frame-interval sampling accordingly.
+    pub fn set_show_perf_chip(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.show_perf_chip = show;
+        self.sync_frame_sampler(window, cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Starts or stops the `window.on_next_frame` frame-interval sampler based on
+    /// whether the performance chip is enabled. When disabled, no frame callbacks
+    /// are scheduled and stale samples are cleared.
+    pub(crate) fn sync_frame_sampler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.show_perf_chip {
+            self.frame_sampler_generation = self.frame_sampler_generation.wrapping_add(1);
+            self.frame_sampler_scheduled = false;
+            self.frame_timing.reset();
+            self.state.perf.fps = None;
+            self.state.perf.frame_time_ms = None;
+            self.state.perf.p95_frame_ms = None;
+            return;
+        }
+        if self.frame_sampler_scheduled {
+            return;
+        }
+        self.frame_sampler_scheduled = true;
+        self.frame_sampler_generation = self.frame_sampler_generation.wrapping_add(1);
+        let generation = self.frame_sampler_generation;
+        self.schedule_next_frame_sample(generation, window, cx);
+    }
+
+    fn schedule_next_frame_sample(
+        &self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |window, app| {
+            let _ = weak.update(app, |this, cx| {
+                this.on_frame_tick(generation, std::time::Instant::now(), window, cx);
+            });
+        });
+    }
+
+    /// Processes a single frame timestamp from the active `on_next_frame` loop.
+    fn on_frame_tick(
+        &mut self,
+        generation: u64,
+        now: std::time::Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.show_perf_chip || generation != self.frame_sampler_generation {
+            return;
+        }
+        self.record_frame_timestamp(now, cx);
+        self.schedule_next_frame_sample(generation, window, cx);
+    }
+
+    /// Feeds a measured frame timestamp into the rolling frame-timing tracker and
+    /// publishes updated FPS / frame-time metrics to [`PerfMetrics`] when due.
+    pub fn record_frame_timestamp(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+        if !self.state.show_perf_chip {
+            return;
+        }
+        if self.frame_timing.record_frame_at(now)
+            && self
+                .frame_timing
+                .should_publish(now, std::time::Duration::from_millis(250))
+        {
+            let (fps, avg_ms, p95_ms) = self.frame_timing.snapshot();
+            let changed = self.state.perf.fps.map(f32::round) != fps.map(f32::round)
+                || self.state.perf.fps.is_none() != fps.is_none();
+            self.state.perf.fps = fps;
+            self.state.perf.frame_time_ms = avg_ms;
+            self.state.perf.p95_frame_ms = p95_ms;
+            if changed {
+                cx.notify();
+            }
+        }
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
@@ -3224,10 +3319,8 @@ impl Render for ShaleRootView {
                 let next = !this.state.is_dark;
                 this.set_theme_dark(next, cx);
             }))
-            .on_action(cx.listener(|this, _: &TogglePerfChip, _, cx| {
-                this.state.show_perf_chip = !this.state.show_perf_chip;
-                this.persist_preferences();
-                cx.notify();
+            .on_action(cx.listener(|this, _: &TogglePerfChip, window, cx| {
+                this.set_show_perf_chip(!this.state.show_perf_chip, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 this.close_command_palette(window, cx);

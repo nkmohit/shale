@@ -187,6 +187,8 @@ impl ShaleRootView {
                 this.child(
                     div()
                         .id("titlebar-perf-chip")
+                        .test_support()
+                        .aria_label(perf.summary_label())
                         .h(px(22.))
                         .px(px(8.))
                         .rounded(px(5.))
@@ -203,9 +205,9 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(p.muted_foreground)
-                        .child(format!("{:.0} MB", perf.rss_mb))
+                        .child(perf.rss_label())
                         .child(div().text_color(p.border).child("·"))
-                        .child(format!("{:.0} fps", perf.fps)),
+                        .child(perf.fps_label()),
                 )
             })
             .child(
