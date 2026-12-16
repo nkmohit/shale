@@ -320,6 +320,28 @@ pub struct ImportSummary {
     pub warnings: Vec<String>,
 }
 
+/// Live `@knowledge` passage preview hit returned for composer autocomplete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgePreviewHit {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub relative_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub excerpt: String,
+    pub score: f32,
+}
+
+/// Indexed file entry from a local knowledge folder used for `@file` autocomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedFileEntry {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub size_bytes: u64,
+}
+
 /// Lightweight conversation list item rendered in the sidebar without loading
 /// full message bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +583,20 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
+    /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
+    AttachFiles { paths: Vec<String> },
+    /// Fetches and extracts readable text from a public URL off-thread with SSRF
+    /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`].
+    FetchUrlContext { url: String },
+    /// Queries indexed local knowledge folders live for `@knowledge` composer autocomplete.
+    SearchKnowledgePreview {
+        query: String,
+        folder_ids: Vec<String>,
+        limit: usize,
+    },
+    /// Lists indexed files across local knowledge folders for `@file` composer autocomplete.
+    ListIndexedFiles { query: String, limit: usize },
     /// Runs an explicit, manual opt-in check for newer Shale releases.
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
@@ -736,6 +772,26 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message_id: MessageId,
         citations: Vec<KnowledgeCitation>,
+    },
+    /// Live `@knowledge` passage preview hits for composer autocomplete.
+    KnowledgePreviewResults {
+        query: String,
+        hits: Vec<KnowledgePreviewHit>,
+    },
+    /// Indexed files across local knowledge folders for `@file` composer autocomplete.
+    IndexedFilesLoaded { files: Vec<IndexedFileEntry> },
+    /// An off-thread file ingestion or `@url` fetch produced a ready composer attachment.
+    ContextAttachmentReady {
+        attachment: Attachment,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+    },
+    /// An off-thread file ingestion or `@url` fetch failed cleanly without blocking the UI.
+    ContextAttachmentFailed {
+        label: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
     },
     /// Manual opt-in release update check completed.
     UpdateCheckCompleted { status: UpdateCheckStatus },

@@ -299,6 +299,49 @@ impl Store {
         })
     }
 
+    /// Lists indexed documents across registered knowledge folders for `@file`
+    /// composer autocomplete, optionally filtered by a case-insensitive substring
+    /// match against `relative_path` or `folder.name`.
+    pub fn list_indexed_files(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<shale_core::IndexedFileEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit.min(200)).unwrap_or(200);
+        let needle = query.trim().to_ascii_lowercase();
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.name, f.root_path, d.relative_path, d.byte_size
+                 FROM knowledge_documents d
+                 JOIN knowledge_folders f ON f.id = d.folder_id
+                 WHERE (?1 = '' OR LOWER(d.relative_path) LIKE '%' || ?1 || '%' OR LOWER(f.name) LIKE '%' || ?1 || '%')
+                 ORDER BY d.relative_path COLLATE NOCASE ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![needle, capped], |row| {
+                    let folder_id: String = row.get(0)?;
+                    let folder_name: String = row.get(1)?;
+                    let root_path: String = row.get(2)?;
+                    let relative_path: String = row.get(3)?;
+                    let byte_size: i64 = row.get(4)?;
+                    let abs = Path::new(&root_path).join(&relative_path);
+                    Ok(shale_core::IndexedFileEntry {
+                        folder_id,
+                        folder_name,
+                        relative_path,
+                        absolute_path: abs.to_string_lossy().into_owned(),
+                        size_bytes: u64::try_from(byte_size).unwrap_or(0),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Fetches a single knowledge folder by id.
     pub fn get_knowledge_folder(&self, folder_id: &str) -> StoreResult<KnowledgeFolder> {
         self.with_read_conn(|conn| {

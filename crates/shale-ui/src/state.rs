@@ -13,16 +13,17 @@ use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
-    ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentKind, Conversation,
-    ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
-    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
+    ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
+    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
+    CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, MAX_ARENA_COLUMNS, McpServerConfig,
-    McpServerStatus, McpToolSpec, McpTransport, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig,
-    ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model, extract_tree_artifacts,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
+    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
+    ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    estimate_attachment_tokens, estimate_cost_for_model, extract_tree_artifacts,
 };
 
 pub use shale_core::SendMode;
@@ -53,6 +54,30 @@ pub struct SlashCommand {
     pub category: &'static str,
     pub is_action: bool,
     pub template: &'static str,
+}
+
+/// Actionable item shown in the Composer inline `@` context mention popover.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MentionEntry {
+    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `).
+    SelectCategory(MentionCategory),
+    /// Attaches an indexed local file via [`AppCommand::AttachFiles`].
+    AttachIndexedFile(IndexedFileEntry),
+    /// Opens the native OS file picker to attach local files.
+    BrowseFile,
+    /// Enables a local [`KnowledgeFolder`] to ground this turn with cited RAG passages.
+    AttachKnowledgeFolder {
+        folder_id: String,
+        name: String,
+        indexed_files: usize,
+        enabled: bool,
+    },
+    /// Opens Settings / folder picker to register and index a new local folder.
+    AddLocalFolder,
+    /// Attaches a specific retrieved passage (`path:start-end`) as a `TextSnippet` chip.
+    AttachKnowledgePassage(KnowledgePreviewHit),
+    /// Fetches and attaches a public `https://` URL off-thread.
+    FetchUrl(String),
 }
 
 /// Ordered catalog of built-in Composer `/` slash commands.
@@ -1317,6 +1342,13 @@ pub struct ShaleUiState {
     pub quick_ask_open: bool,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
+    pub mention_menu_open: bool,
+    pub mention_trigger: Option<MentionTrigger>,
+    pub mention_selected: usize,
+    pub indexed_files: Vec<IndexedFileEntry>,
+    pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
+    pub pending_url_fetches: Vec<String>,
+    pub preview_attachment_id: Option<AttachmentId>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<InChatFindMatch>,
@@ -1445,6 +1477,13 @@ impl Default for ShaleUiState {
             quick_ask_open: false,
             slash_menu_open: false,
             slash_menu_selected: 0,
+            mention_menu_open: false,
+            mention_trigger: None,
+            mention_selected: 0,
+            indexed_files: Vec::new(),
+            knowledge_preview_hits: Vec::new(),
+            pending_url_fetches: Vec::new(),
+            preview_attachment_id: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
@@ -2760,6 +2799,36 @@ impl ShaleUiState {
                     effect.remeasure_row = Some(ix);
                 }
             }
+            CoreEvent::KnowledgePreviewResults { query, hits } => {
+                let matches_active = self.mention_trigger.as_ref().is_some_and(|t| {
+                    t.category == Some(MentionCategory::Knowledge)
+                        && t.filter.trim().eq_ignore_ascii_case(query.trim())
+                });
+                if matches_active {
+                    self.knowledge_preview_hits = hits;
+                    let len = self.mention_entries().len();
+                    if self.mention_selected >= len {
+                        self.mention_selected = 0;
+                    }
+                }
+            }
+            CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_files = files;
+            }
+            CoreEvent::ContextAttachmentReady {
+                attachment,
+                source_url,
+            } => {
+                if let Some(url) = source_url {
+                    self.pending_url_fetches.retain(|u| u != &url);
+                }
+                self.composer_attachments.push(attachment);
+            }
+            CoreEvent::ContextAttachmentFailed { source_url, .. } => {
+                if let Some(url) = source_url {
+                    self.pending_url_fetches.retain(|u| u != &url);
+                }
+            }
             CoreEvent::UpdateCheckCompleted { status } => {
                 self.update_check_result = Some(status.clone());
                 self.update_check_status = Some(match status {
@@ -3235,14 +3304,118 @@ impl ShaleUiState {
         let attachment_tokens: usize = self
             .composer_attachments
             .iter()
-            .map(|att| match att.kind {
-                AttachmentKind::Image => 850,
-                AttachmentKind::File | AttachmentKind::TextSnippet => {
-                    (att.size_bytes as usize).div_ceil(4)
-                }
-            })
+            .map(estimate_attachment_tokens)
             .sum();
         draft_tokens.saturating_add(attachment_tokens)
+    }
+
+    /// Computes the ordered list of entries to display in the composer `@` context
+    /// mention popover for the currently active [`MentionTrigger`].
+    #[must_use]
+    pub fn mention_entries(&self) -> Vec<MentionEntry> {
+        let Some(trigger) = self.mention_trigger.as_ref() else {
+            return Vec::new();
+        };
+        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+
+        match trigger.category {
+            None => {
+                let mut entries: Vec<MentionEntry> = MentionCategory::ALL
+                    .into_iter()
+                    .filter(|cat| {
+                        filter_lower.is_empty()
+                            || cat.keyword().contains(&filter_lower)
+                            || cat
+                                .description()
+                                .to_ascii_lowercase()
+                                .contains(&filter_lower)
+                    })
+                    .map(MentionEntry::SelectCategory)
+                    .collect();
+
+                if !filter_lower.is_empty() {
+                    for file in self
+                        .indexed_files
+                        .iter()
+                        .filter(|f| {
+                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
+                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
+                        })
+                        .take(6)
+                    {
+                        entries.push(MentionEntry::AttachIndexedFile(file.clone()));
+                    }
+                    for folder in self
+                        .knowledge_folders
+                        .iter()
+                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .take(4)
+                    {
+                        entries.push(MentionEntry::AttachKnowledgeFolder {
+                            folder_id: folder.id.clone(),
+                            name: folder.name.clone(),
+                            indexed_files: folder.indexed_files,
+                            enabled: folder.enabled,
+                        });
+                    }
+                }
+                entries
+            }
+            Some(MentionCategory::File) => {
+                let mut entries: Vec<MentionEntry> = self
+                    .indexed_files
+                    .iter()
+                    .filter(|f| {
+                        filter_lower.is_empty()
+                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
+                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
+                    })
+                    .take(8)
+                    .cloned()
+                    .map(MentionEntry::AttachIndexedFile)
+                    .collect();
+                entries.push(MentionEntry::BrowseFile);
+                entries
+            }
+            Some(MentionCategory::Folder) => {
+                let mut entries: Vec<MentionEntry> = self
+                    .knowledge_folders
+                    .iter()
+                    .filter(|f| {
+                        filter_lower.is_empty()
+                            || f.name.to_ascii_lowercase().contains(&filter_lower)
+                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                    })
+                    .take(8)
+                    .map(|f| MentionEntry::AttachKnowledgeFolder {
+                        folder_id: f.id.clone(),
+                        name: f.name.clone(),
+                        indexed_files: f.indexed_files,
+                        enabled: f.enabled,
+                    })
+                    .collect();
+                entries.push(MentionEntry::AddLocalFolder);
+                entries
+            }
+            Some(MentionCategory::Knowledge) => self
+                .knowledge_preview_hits
+                .iter()
+                .take(8)
+                .cloned()
+                .map(MentionEntry::AttachKnowledgePassage)
+                .collect(),
+            Some(MentionCategory::Url) => {
+                let raw = trigger.filter.trim();
+                let url = if raw.is_empty() {
+                    String::new()
+                } else if raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_owned()
+                } else {
+                    format!("https://{raw}")
+                };
+                vec![MentionEntry::FetchUrl(url)]
+            }
+        }
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.

@@ -303,7 +303,7 @@ impl Resolve for ValidatingDnsResolver {
     }
 }
 
-fn is_blocked_host(url: &Url) -> bool {
+pub(crate) fn is_blocked_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_blocked_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => is_blocked_ip(IpAddr::V6(ip)),
