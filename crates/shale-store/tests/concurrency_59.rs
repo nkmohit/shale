@@ -78,14 +78,31 @@ fn concurrent_migrations_serialize_without_busy_or_ddl_races() {
     for _ in 0..threads {
         let path = db_path.clone();
         let barrier = barrier.clone();
-        handles.push(thread::spawn(move || {
+        handles.push(thread::spawn(move || -> shale_store::StoreResult<i64> {
             let mut conn = Connection::open(&path)?;
-            // Configure busy_timeout before WAL so connections wait cleanly.
+            // Configure busy_timeout first, then retry `PRAGMA journal_mode = WAL`
+            // on transient SQLITE_BUSY/SQLITE_LOCKED (SQLite can return SQLITE_BUSY
+            // without invoking the busy handler when multiple connections race on
+            // the initial DELETE -> WAL transition on a fresh file).
             conn.execute_batch(
                 "PRAGMA busy_timeout = 5000;
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA journal_mode = WAL;",
+                 PRAGMA foreign_keys = ON;",
             )?;
+            const MAX_WAL_RETRIES: usize = 100;
+            for attempt in 0..MAX_WAL_RETRIES {
+                match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+                    Ok(()) => break,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) && attempt + 1 < MAX_WAL_RETRIES =>
+                    {
+                        thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             barrier.wait();
             migrations::run(&mut conn)?;
             migrations::current_version(&conn)

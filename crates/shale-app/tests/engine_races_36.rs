@@ -1564,7 +1564,33 @@ async fn rapid_select_conversation_enforces_latest_selection_wins() {
         secrets,
         test_engine_config(Duration::from_secs(60)),
     );
-    wait_bootstrap(&mut rx).await;
+    // Wait for full bootstrap including its initial auto-selected ConversationLoaded
+    // (for the most recently updated conversation) so that bootstrap's load cannot
+    // race with or be misread as the final rapid SelectConversation below.
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    let mut initial_loaded: Option<ConversationId> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_convs && got_providers && got_cost && initial_loaded.is_some()) {
+            match rx.recv().await.expect("channel closed during bootstrap") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                CoreEvent::ConversationLoaded { tree } => {
+                    initial_loaded = Some(tree.conversation().id);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap did not emit initial ConversationLoaded in time");
+
+    // Ensure the final target differs from bootstrap's initially loaded conversation.
+    if ids.last().copied() == initial_loaded {
+        ids.reverse();
+    }
 
     // Fire all 8 selections back-to-back without awaiting.
     for &cid in &ids {
@@ -1576,6 +1602,11 @@ async fn rapid_select_conversation_enforces_latest_selection_wins() {
     }
 
     let expected_last = *ids.last().expect("last id");
+    assert_ne!(
+        Some(expected_last),
+        initial_loaded,
+        "final selection target should differ from bootstrap auto-selection"
+    );
     let mut ui = ShaleUiState::default();
     recv_until(&mut rx, Duration::from_secs(3), |ev| {
         let matched = matches!(
