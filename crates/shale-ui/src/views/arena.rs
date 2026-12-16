@@ -49,6 +49,7 @@ impl ShaleRootView {
             .as_ref()
             .map_or_else(|| slots.len().max(1), |s| s.columns.len().max(1));
         let can_remove_col = col_count > MIN_ARENA_COLUMNS;
+        let is_arena_streaming = self.state.is_arena_streaming();
         let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
         let compact_col = col_w < 240.0;
         let compact_topbar = vw < 1180.0;
@@ -218,7 +219,7 @@ impl ShaleRootView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label(if compact_topbar { "Add" } else { "Add model" })
-                            .disabled(col_count >= MAX_ARENA_COLUMNS)
+                            .disabled(is_arena_streaming || col_count >= MAX_ARENA_COLUMNS)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.state.add_arena_slot() {
                                     cx.notify();
@@ -414,16 +415,20 @@ impl ShaleRootView {
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
                                     .test_support()
                                     .aria_label(format!("Choose model for column {}", idx + 1))
-                                    .cursor_pointer()
+                                    .when(!is_arena_streaming, |el| {
+                                        el.cursor_pointer().hover(|s| s.bg(p.sidebar_hover))
+                                    })
                                     .h(px(26.))
                                     .px(px(6.))
                                     .rounded(px(5.))
-                                    .hover(|s| s.bg(p.sidebar_hover))
                                     .gap(px(6.))
                                     .items_center()
                                     .min_w_0()
                                     .flex_1()
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.state.is_arena_streaming() {
+                                            return;
+                                        }
                                         this.open_model_picker(
                                             ModelPickerTarget::ArenaSlot(idx),
                                             window,
@@ -467,9 +472,11 @@ impl ShaleRootView {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
-                                        .disabled(!can_remove_col)
+                                        .disabled(is_arena_streaming || !can_remove_col)
                                         .accessibility_label(format!("Remove column {}", idx + 1))
-                                        .tooltip(if can_remove_col {
+                                        .tooltip(if is_arena_streaming {
+                                            "Wait for streaming to finish"
+                                        } else if can_remove_col {
                                             "Remove model column"
                                         } else {
                                             "Minimum 2 models required"
@@ -1139,7 +1146,6 @@ impl ShaleRootView {
         }
 
         // Shared Arena bottom composer
-        let is_arena_streaming = self.streaming_arena_session_id().is_some();
         let run_label = format!("Run ×{col_count}");
         let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(
             h_flex()

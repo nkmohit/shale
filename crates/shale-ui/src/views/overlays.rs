@@ -1044,7 +1044,7 @@ impl ShaleRootView {
             .aria_label(heading.clone())
             .absolute()
             .inset_0()
-            .bg(gpui_kit::black().opacity(0.45))
+            .bg(p.overlay_backdrop())
             .flex()
             .justify_center()
             .items_start()

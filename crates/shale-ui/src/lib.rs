@@ -18,9 +18,9 @@ pub use state::{
     PerfMetrics, ProviderPreset, QuickAskModelOption, QuickAskState, SendMode, SettingsTab,
     ShaleUiState, SlashCommand, TOAST_ERROR_DURATION_MS, TOAST_INFO_DURATION_MS,
     TOAST_PROGRESS_DURATION_MS, TOAST_WARNING_DURATION_MS, ToastMessage, benchmark_10k_state,
-    compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state,
-    demo_showcase_state, filtered_slash_commands, find_case_insensitive_ranges,
-    sanitized_export_filename, short_preset_label, strip_markdown_plain, word_count,
+    compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state, demo_showcase_state,
+    filtered_slash_commands, find_case_insensitive_ranges, sanitized_export_filename,
+    short_preset_label, strip_markdown_plain, word_count,
 };
 pub use theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme,

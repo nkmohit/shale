@@ -2225,7 +2225,10 @@ impl ShaleUiState {
                 c.kind == provider
                     && (self.is_provider_configured(c)
                         || Self::is_openai_compatible_endpoint_ready(c))
-            });
+            }) || self
+                .discovered_runtimes
+                .iter()
+                .any(|r| r.online && r.kind == ProviderKind::OpenAiCompatible);
         }
         self.configured_keys.contains(&provider)
             || self
@@ -2478,6 +2481,14 @@ impl ShaleUiState {
             } else {
                 "Local · Offline"
             }
+        } else if provider == ProviderKind::OpenAiCompatible
+            && provider_id.is_none()
+            && self
+                .discovered_runtimes
+                .iter()
+                .any(|r| r.online && r.kind == ProviderKind::OpenAiCompatible)
+        {
+            "Local · Online"
         } else if is_ready {
             "Configured"
         } else {
@@ -2497,43 +2508,49 @@ impl ShaleUiState {
         let mut seen: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
         let mut seen_kind_model: HashSet<(ProviderKind, String)> = HashSet::new();
 
-        let mut push_option = |provider_id: Option<ProviderId>,
-                               provider: ProviderKind,
-                               provider_label: String,
-                               model_id: String,
-                               display_name: String,
-                               skip_if_seen_kind: bool| {
-            if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
-                return;
-            }
-            let key = (provider_id, provider, model_id.clone());
-            if !seen.insert(key) {
-                return;
-            }
-            seen_kind_model.insert((provider, model_id.clone()));
-            let is_configured = self.is_provider_ready(provider_id, provider);
-            let status_label = self.provider_readiness_label(provider_id, provider);
-            let group_key = (provider_id, provider, provider_label.clone());
-            let group_idx = if let Some(&idx) = group_indices.get(&group_key) {
-                idx
-            } else {
-                let idx = groups.len();
-                group_indices.insert(group_key, idx);
-                groups.push((is_configured, Vec::new()));
-                idx
-            };
-            if let Some((_, items)) = groups.get_mut(group_idx) {
-                items.push(ModelPickerOption {
-                    provider_id,
-                    provider,
-                    provider_label,
-                    model_id,
-                    display_name,
-                    is_configured,
-                    status_label,
+        let mut push_option =
+            |provider_id: Option<ProviderId>,
+             provider: ProviderKind,
+             provider_label: String,
+             model_id: String,
+             display_name: String,
+             skip_if_seen_kind: bool,
+             readiness_override: Option<(bool, &'static str)>| {
+                if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
+                    return;
+                }
+                let key = (provider_id, provider, model_id.clone());
+                if !seen.insert(key) {
+                    return;
+                }
+                seen_kind_model.insert((provider, model_id.clone()));
+                let (is_configured, status_label) = readiness_override.unwrap_or_else(|| {
+                    (
+                        self.is_provider_ready(provider_id, provider),
+                        self.provider_readiness_label(provider_id, provider),
+                    )
                 });
-            }
-        };
+                let group_key = (provider_id, provider, provider_label.clone());
+                let group_idx = if let Some(&idx) = group_indices.get(&group_key) {
+                    idx
+                } else {
+                    let idx = groups.len();
+                    group_indices.insert(group_key, idx);
+                    groups.push((is_configured, Vec::new()));
+                    idx
+                };
+                if let Some((_, items)) = groups.get_mut(group_idx) {
+                    items.push(ModelPickerOption {
+                        provider_id,
+                        provider,
+                        provider_label,
+                        model_id,
+                        display_name,
+                        is_configured,
+                        status_label,
+                    });
+                }
+            };
 
         for cfg in &self.providers {
             if let Some(list) = self.models_by_provider_id.get(&cfg.id) {
@@ -2545,6 +2562,7 @@ impl ShaleUiState {
                         model.id.clone(),
                         model.display_name.clone(),
                         false,
+                        None,
                     );
                 }
             }
@@ -2562,6 +2580,7 @@ impl ShaleUiState {
                             model.id.clone(),
                             model.display_name.clone(),
                             false,
+                            Some((true, "Local · Online")),
                         );
                     }
                 }
@@ -2575,13 +2594,26 @@ impl ShaleUiState {
                         model.id.clone(),
                         model.display_name.clone(),
                         true,
+                        None,
                     );
                 }
             }
         }
 
         for runtime in self.discovered_runtimes.iter().filter(|r| r.online) {
-            let matched_cfg = self.providers.iter().find(|c| c.kind == runtime.kind);
+            let matched_cfg = if runtime.kind == ProviderKind::OpenAiCompatible {
+                let runtime_url = normalize_endpoint_url(&runtime.base_url);
+                if runtime_url.is_empty() {
+                    None
+                } else {
+                    self.providers.iter().find(|c| {
+                        c.kind == ProviderKind::OpenAiCompatible
+                            && normalize_endpoint_url(&c.base_url) == runtime_url
+                    })
+                }
+            } else {
+                self.providers.iter().find(|c| c.kind == runtime.kind)
+            };
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg
                 .map_or_else(|| runtime.display_name.clone(), |c| c.display_name.clone());
@@ -2593,6 +2625,7 @@ impl ShaleUiState {
                     model.id.clone(),
                     model.display_name.clone(),
                     true,
+                    Some((true, "Local · Online")),
                 );
             }
         }
@@ -2614,6 +2647,7 @@ impl ShaleUiState {
                 model.id.clone(),
                 model.display_name.clone(),
                 true,
+                None,
             );
         }
 
@@ -2668,7 +2702,7 @@ impl ShaleUiState {
             options.iter().filter(|opt| opt.is_configured).collect();
 
         let mut targets: Vec<ArenaTarget> = Vec::new();
-        let mut used_providers: HashSet<(Option<ProviderId>, ProviderKind)> = HashSet::new();
+        let mut used_providers: HashSet<(Option<ProviderId>, ProviderKind, &str)> = HashSet::new();
         let mut used_models: HashSet<(Option<ProviderId>, ProviderKind, String)> = HashSet::new();
 
         // Pass 1: pick one model from each distinct configured/online provider (up to MAX_ARENA_COLUMNS).
@@ -2676,7 +2710,7 @@ impl ShaleUiState {
             if targets.len() >= MAX_ARENA_COLUMNS {
                 break;
             }
-            if used_providers.insert((opt.provider_id, opt.provider)) {
+            if used_providers.insert((opt.provider_id, opt.provider, opt.provider_label.as_str())) {
                 used_models.insert((opt.provider_id, opt.provider, opt.model_id.clone()));
                 targets.push(ArenaTarget {
                     provider_id: opt.provider_id,
@@ -2859,61 +2893,57 @@ impl ShaleUiState {
         }
     }
 
-    /// Appends a new comparison slot/column in Arena mode (up to [`MAX_ARENA_COLUMNS`]).
-    pub fn add_arena_slot(&mut self) -> bool {
-        let current_len = self
-            .arena_session
+    /// Returns `true` while any column of the active Arena session is pending or streaming.
+    #[must_use]
+    pub fn is_arena_streaming(&self) -> bool {
+        self.arena_session
             .as_ref()
-            .map_or(self.arena_slots.len(), |s| s.columns.len());
-        if current_len >= MAX_ARENA_COLUMNS {
+            .is_some_and(|s| s.columns.iter().any(|col| col.status.is_in_progress()))
+    }
+
+    /// Appends a new comparison slot/column in Arena mode (up to [`MAX_ARENA_COLUMNS`]).
+    ///
+    /// Returns `false` while an Arena session is actively streaming. On a completed session,
+    /// clears `arena_session` and keeps the updated `arena_slots` ready for the next Run so
+    /// backend column indices are never mutated out from under a persisted session.
+    pub fn add_arena_slot(&mut self) -> bool {
+        if self.is_arena_streaming() {
             return false;
         }
-        if self.arena_slots.len() != current_len {
-            self.arena_slots = self.resolved_arena_targets();
+        let mut slots = self.resolved_arena_targets();
+        if slots.len() >= MAX_ARENA_COLUMNS {
+            return false;
         }
         let target = self.next_arena_model_target();
-        if let Some(sess) = &mut self.arena_session {
-            sess.columns.push(ArenaColumn::new(
-                target.provider_kind,
-                target.model_id.clone(),
-                target.params.clone(),
-            ));
-        }
-        self.arena_slots.push(target);
+        slots.push(target);
+        self.arena_slots = slots;
+        self.arena_session = None;
         self.arena_slots_customized = true;
         true
     }
 
     /// Removes the Arena slot/column at `idx`, enforcing at least [`MIN_ARENA_COLUMNS`] columns.
+    ///
+    /// Returns `false` while an Arena session is actively streaming. On a completed session,
+    /// clears `arena_session` and keeps the updated `arena_slots` ready for the next Run so
+    /// backend `PickArenaWinner` / stream column indices can never desynchronize.
     pub fn remove_arena_slot(&mut self, idx: usize) -> bool {
-        let current_len = self
-            .arena_session
-            .as_ref()
-            .map_or(self.arena_slots.len(), |s| s.columns.len());
-        if current_len <= MIN_ARENA_COLUMNS || idx >= current_len {
+        if self.is_arena_streaming() {
             return false;
         }
-        if self.arena_slots.len() != current_len {
-            self.arena_slots = self.resolved_arena_targets();
+        let mut slots = self.resolved_arena_targets();
+        if slots.len() <= MIN_ARENA_COLUMNS || idx >= slots.len() {
+            return false;
         }
-        if idx < self.arena_slots.len() {
-            self.arena_slots.remove(idx);
-        }
-        if let Some(sess) = &mut self.arena_session
-            && idx < sess.columns.len()
-        {
-            sess.columns.remove(idx);
-            sess.winner = match sess.winner {
-                Some(w) if w == idx => None,
-                Some(w) if w > idx => Some(w - 1),
-                other => other,
-            };
-        }
+        slots.remove(idx);
+        self.arena_slots = slots;
+        self.arena_session = None;
         self.arena_slots_customized = true;
         true
     }
 
-    /// Sets the model for Arena slot/column `idx` (works both before and after running a session).
+    /// Sets the model for Arena slot/column `idx` (works both before and after running a session,
+    /// but is blocked while an Arena session is actively streaming).
     pub fn set_arena_slot_model(
         &mut self,
         idx: usize,
@@ -2921,6 +2951,9 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) -> bool {
+        if self.is_arena_streaming() {
+            return false;
+        }
         let model_id = model_id.into();
         let current_len = self
             .arena_session
@@ -3218,6 +3251,11 @@ pub fn strip_markdown_plain(md: &str) -> String {
         out.push_str(&clean);
     }
     out.trim().to_owned()
+}
+
+/// Normalizes an HTTP endpoint URL for case-insensitive, trailing-slash-agnostic comparison.
+fn normalize_endpoint_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// Counts whitespace-delimited words in a message body.
@@ -5307,5 +5345,197 @@ mod tests {
         assert!(state.remove_arena_slot(2));
         assert_eq!(state.arena_slots.len(), MIN_ARENA_COLUMNS);
         assert!(!state.remove_arena_slot(1));
+    }
+
+    #[test]
+    fn model_picker_and_arena_defaults_treat_online_openai_compatible_runtime_as_ready() {
+        let mut state = ShaleUiState::default();
+        // Default blank OpenAI-Compatible config exists (empty base_url, no key).
+        let blank_compat_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::OpenAiCompatible && p.base_url.trim().is_empty())
+            .map(|p| p.id)
+            .expect("default blank OpenAI-Compatible provider");
+        let anthropic_id = state
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic)
+            .map(|p| p.id)
+            .expect("Anthropic provider");
+
+        let providers = state.providers.clone();
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: vec![ProviderKind::Anthropic],
+            configured_provider_ids: vec![anthropic_id],
+        });
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "vllm".into(),
+                display_name: "vLLM".into(),
+                kind: ProviderKind::OpenAiCompatible,
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                online: true,
+                models: vec![sample_model(
+                    "meta-llama/Llama-3.3-70B-Instruct",
+                    ProviderKind::OpenAiCompatible,
+                )],
+                detected_server: Some("vLLM".into()),
+            }],
+        });
+
+        let options = state.model_picker_options();
+        let vllm_opt = options
+            .iter()
+            .find(|o| o.model_id == "meta-llama/Llama-3.3-70B-Instruct")
+            .expect("vLLM model must appear in model picker options");
+        // Must NOT match the blank default OpenAI-Compatible config or be labeled "No key".
+        assert_ne!(vllm_opt.provider_id, Some(blank_compat_id));
+        assert_eq!(vllm_opt.provider_id, None);
+        assert_eq!(vllm_opt.provider_label, "vLLM");
+        assert!(vllm_opt.is_configured);
+        assert_eq!(vllm_opt.status_label, "Local · Online");
+
+        // Must be sorted in the ready section before unconfigured cloud providers.
+        let vllm_pos = options
+            .iter()
+            .position(|o| o.model_id == "meta-llama/Llama-3.3-70B-Instruct")
+            .expect("vLLM position");
+        let first_unready = options
+            .iter()
+            .position(|o| !o.is_configured)
+            .expect("unconfigured models present");
+        assert!(
+            vllm_pos < first_unready,
+            "online vLLM runtime must sort in ready section before unconfigured providers"
+        );
+
+        // Must be included in default_arena_targets() alongside configured Anthropic.
+        let targets = state.default_arena_targets();
+        assert_eq!(targets.len(), 2);
+        assert!(
+            targets.iter().any(|t| {
+                t.provider_kind == ProviderKind::OpenAiCompatible
+                    && t.model_id == "meta-llama/Llama-3.3-70B-Instruct"
+            }),
+            "online vLLM runtime should be included in default_arena_targets(), got {targets:?}"
+        );
+
+        // When a matching OpenAiCompatible provider config with normalized base_url exists,
+        // the discovered runtime binds to that provider's ID and label.
+        let mut vllm_cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        vllm_cfg.display_name = "My Local vLLM".into();
+        vllm_cfg.base_url = "http://127.0.0.1:8000/v1/".into();
+        vllm_cfg.enabled = true;
+        let vllm_cfg_id = vllm_cfg.id;
+        let mut updated_providers = state.providers.clone();
+        updated_providers.push(vllm_cfg);
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: updated_providers,
+            configured_keys: vec![ProviderKind::Anthropic],
+            configured_provider_ids: vec![anthropic_id],
+        });
+        let options_matched = state.model_picker_options();
+        let matched_opt = options_matched
+            .iter()
+            .find(|o| o.model_id == "meta-llama/Llama-3.3-70B-Instruct")
+            .expect("matched vLLM option");
+        assert_eq!(matched_opt.provider_id, Some(vllm_cfg_id));
+        assert_eq!(matched_opt.provider_label, "My Local vLLM");
+        assert!(matched_opt.is_configured);
+        assert_eq!(matched_opt.status_label, "Local · Online");
+    }
+
+    #[test]
+    fn arena_slot_mutations_are_blocked_while_streaming_and_reset_completed_session_cleanly() {
+        let mut state = ShaleUiState::default();
+        let columns = vec![
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+        ];
+        let mut session =
+            ArenaSession::new("Compare Rust vs Go", columns).expect("valid arena session");
+        session.columns[0].status = MessageStatus::Streaming;
+        session.columns[1].status = MessageStatus::Streaming;
+        session.columns[2].status = MessageStatus::Pending;
+        let session_id = session.id;
+        let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        });
+        assert!(state.is_arena_streaming());
+
+        // While streaming, removing, adding, or changing column models must be rejected so
+        // backend ArenaDelta / ArenaColumnFinished column indices never shift.
+        assert!(!state.remove_arena_slot(0));
+        assert!(!state.add_arena_slot());
+        assert!(!state.set_arena_slot_model(
+            1,
+            None,
+            ProviderKind::Anthropic,
+            "claude-opus-4-20250514"
+        ));
+        assert_eq!(
+            state.arena_session.as_ref().unwrap().columns.len(),
+            3,
+            "streaming session column count must remain unchanged"
+        );
+
+        // Backend deltas for indices 0, 1, 2 still land on the original columns.
+        let _ = state.apply_core_event(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 0,
+            text_delta: "Anthropic delta".into(),
+            reasoning_delta: None,
+        });
+        let _ = state.apply_core_event(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 1,
+            text_delta: "OpenAI delta".into(),
+            reasoning_delta: None,
+        });
+        let _ = state.apply_core_event(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 2,
+            text_delta: "Google delta".into(),
+            reasoning_delta: None,
+        });
+        for idx in 0..3 {
+            let _ = state.apply_core_event(CoreEvent::ArenaColumnFinished {
+                session_id,
+                column_index: idx,
+                status: MessageStatus::Complete,
+                usage: None,
+                latency: None,
+                cost_usd: None,
+            });
+        }
+        assert!(!state.is_arena_streaming());
+        let sess = state.arena_session.as_ref().expect("completed session");
+        assert_eq!(sess.columns[0].content, "Anthropic delta");
+        assert_eq!(sess.columns[1].content, "OpenAI delta");
+        assert_eq!(sess.columns[2].content, "Google delta");
+
+        // Once completed, removing column 0 clears arena_session (so PickArenaWinner can never
+        // fire with shifted indices against the old backend session) while preserving the
+        // remaining 2 slots [OpenAI, Google] ready for the next Run.
+        assert!(state.remove_arena_slot(0));
+        assert!(
+            state.arena_session.is_none(),
+            "removing a column from a completed session must reset arena_session"
+        );
+        let remaining = state.resolved_arena_targets();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].model_id, "gpt-4.1");
+        assert_eq!(remaining[1].model_id, "gemini-2.5-pro");
     }
 }

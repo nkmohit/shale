@@ -1920,6 +1920,7 @@ impl ShaleRootView {
     /// Toggles the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`).
     pub fn toggle_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
+        self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         let opening = !self.state.keyboard_cheatsheet_open;
         if opening {
@@ -2235,6 +2236,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(target, ModelPickerTarget::ArenaSlot(_)) && self.state.is_arena_streaming() {
+            return;
+        }
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
