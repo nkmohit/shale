@@ -7290,6 +7290,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "x11rb",
 ]
 
 [[package]]
