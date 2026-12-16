@@ -9,7 +9,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ListOffset,
     ParentElement as _, SharedString, Styled as _, Window, div, list, prelude::*, px, relative,
 };
 use shale_core::{AppCommand, FolderId};
@@ -21,10 +21,11 @@ use crate::theme::{ShalePalette, focus_ring_shadow, format_usd, tabular_mono_fea
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
-    fn sync_sidebar_list_state(&mut self, row_count: usize) {
+    pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
         let next_key = SidebarListSyncKey {
             cache_rebuilds: self.state.sidebar_cache_rebuilds(),
             row_count,
+            search_query: self.state.sidebar_search_query.clone(),
             compact_density: self.state.compact_density,
             active_thread_menu_id: self.state.active_thread_menu_id,
             renaming_conversation_id: self.state.renaming_conversation_id,
@@ -33,13 +34,35 @@ impl ShaleRootView {
         if next_key == self.sidebar_list_sync_key {
             return;
         }
-        let structure_changed = next_key.cache_rebuilds
-            != self.sidebar_list_sync_key.cache_rebuilds
-            || next_key.row_count != self.sidebar_list_sync_key.row_count;
-        if structure_changed {
-            self.sidebar_list_state.reset(row_count);
+
+        let row_h = if self.state.compact_density {
+            px(24.)
         } else {
+            px(30.)
+        };
+        let old_count = self.sidebar_list_state.item_count();
+        let search_changed = next_key.search_query != self.sidebar_list_sync_key.search_query;
+
+        if search_changed || old_count == 0 || row_count == 0 {
+            self.sidebar_list_state
+                .reset_with_uniform_height(row_count, row_h);
+        } else if row_count == old_count {
             self.sidebar_list_state.remeasure();
+        } else {
+            let prev_scroll = self.sidebar_list_state.logical_scroll_top();
+            if row_count > old_count {
+                self.sidebar_list_state
+                    .splice(old_count..old_count, row_count - old_count);
+            } else {
+                self.sidebar_list_state.splice(row_count..old_count, 0);
+            }
+            self.sidebar_list_state.remeasure();
+            if prev_scroll.item_ix >= row_count {
+                self.sidebar_list_state.scroll_to(ListOffset {
+                    item_ix: row_count - 1,
+                    offset_in_item: px(0.),
+                });
+            }
         }
         self.sidebar_list_sync_key = next_key;
     }

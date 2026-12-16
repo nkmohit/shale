@@ -94,11 +94,12 @@ pub(crate) struct McpSecretRowInput {
     pub(crate) value_input: Entity<InputState>,
 }
 
-/// Tracks when the virtualized sidebar [`ListState`] needs a structural reset vs. height remeasure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SidebarListSyncKey {
     pub(crate) cache_rebuilds: u64,
     pub(crate) row_count: usize,
+    pub(crate) search_query: String,
     pub(crate) compact_density: bool,
     pub(crate) active_thread_menu_id: Option<ConversationId>,
     pub(crate) renaming_conversation_id: Option<ConversationId>,
@@ -2746,8 +2747,21 @@ impl ShaleRootView {
             }
         };
         self.state.sidebar_focused_index = Some(next);
+        let row_count = self.state.sidebar_display_rows().len();
+        self.sync_sidebar_list_state(row_count);
         if let Some(display_ix) = self.state.sidebar_display_row_for_flat_index(next) {
-            self.sidebar_list_state.scroll_to_reveal_item(display_ix);
+            if self
+                .sidebar_list_state
+                .bounds_for_item(display_ix)
+                .is_some()
+            {
+                self.sidebar_list_state.scroll_to_reveal_item(display_ix);
+            } else {
+                self.sidebar_list_state.scroll_to(ListOffset {
+                    item_ix: display_ix,
+                    offset_in_item: px(0.),
+                });
+            }
         }
         cx.notify();
     }
@@ -3041,6 +3055,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn sidebar_search_input(&self) -> &Entity<InputState> {
         &self.sidebar_search_input
+    }
+
+    /// Returns the virtualized sidebar [`ListState`].
+    #[must_use]
+    pub fn sidebar_list_state(&self) -> &ListState {
+        &self.sidebar_list_state
     }
 
     /// Returns the Sidebar `+ Folder` [`InputState`] entity.
