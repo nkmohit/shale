@@ -10119,3 +10119,79 @@ fn settings_monthly_budget_update_immediately_updates_sidebar_spend_bar_and_guar
         "saving monthly budget must emit AppCommand::UpdateMonthlyBudget"
     );
 }
+
+#[gpui_kit::test]
+fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    state.monthly_budget_usd = 10.0;
+    state.budget_warning_pct = 80.0;
+    state.confirm_over_budget_send = true;
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 12.50,
+        ..CostSummary::default()
+    };
+    state.arena_slots = vec![
+        shale_core::ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        },
+        shale_core::ArenaTarget {
+            provider_id: None,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            params: ModelParams::default(),
+        },
+    ];
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let arena_input = view.read(cx).arena_composer_input().clone();
+        arena_input.update(cx, |s, cx| {
+            s.set_value("Compare Rust async runtimes", window, cx)
+        });
+        window.render_frame(cx);
+
+        // First click must hold the send and surface the Arena over-budget banner.
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+
+        assert!(
+            view.read(cx).state().pending_arena_over_budget_confirm,
+            "Arena submit over hard monthly budget must require confirmation"
+        );
+        assert!(
+            window.try_find("arena-over-budget-banner").is_some(),
+            "Arena over-budget confirmation banner must render"
+        );
+        assert!(
+            commands.lock().unwrap().is_empty(),
+            "RunArena must not be dispatched before confirmation"
+        );
+        assert_eq!(
+            arena_input.read(cx).value().as_ref(),
+            "Compare Rust async runtimes",
+            "Arena prompt must remain intact while awaiting confirmation"
+        );
+
+        // Clicking 'Run anyway' confirms and dispatches RunArena.
+        window.click("arena-over-budget-confirm", cx);
+        window.render_frame(cx);
+
+        assert!(
+            !view.read(cx).state().pending_arena_over_budget_confirm,
+            "confirming must clear pending_arena_over_budget_confirm"
+        );
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            &emitted[0],
+            AppCommand::RunArena { prompt, targets }
+                if prompt == "Compare Rust async runtimes" && targets.len() == 2
+        ));
+    })
+    .unwrap();
+}

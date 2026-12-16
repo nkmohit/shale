@@ -1476,4 +1476,42 @@ mod tests {
         assert_eq!(out["properties"]["ts"]["format"], "date-time");
         assert!(out["properties"]["uri"].get("format").is_none());
     }
+
+    #[test]
+    fn compacted_system_summary_is_preserved_in_gemini_request() {
+        use shale_core::{ConversationId, ModelParams};
+
+        let cfg = ProviderConfig::for_kind(ProviderKind::Google);
+        let provider = GeminiProvider::new(&cfg, None).expect("build gemini provider");
+        let conv_id = ConversationId::new();
+        let summary = Message::system(
+            conv_id,
+            None,
+            "### Compacted Branch Summary\n## Key Decisions\n- Keep O(1) cache",
+        );
+        let follow_up = Message::user(conv_id, Some(summary.id), "What should we do next?");
+        let params = ModelParams {
+            system_prompt: Some("You are a concise Rust architect.".into()),
+            ..ModelParams::default()
+        };
+        let req = ChatRequest::new("gemini-2.5-flash", vec![summary, follow_up], params);
+
+        let body = provider
+            .build_request_body(&req, ThinkingMode::Disabled)
+            .expect("build request body");
+        let sys_text = body["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("systemInstruction text");
+        assert!(
+            sys_text.contains("You are a concise Rust architect."),
+            "base system prompt missing: {sys_text}"
+        );
+        assert!(
+            sys_text.contains("Compacted Branch Summary") && sys_text.contains("Keep O(1) cache"),
+            "compacted branch summary must be preserved in Gemini systemInstruction: {sys_text}"
+        );
+        let contents = body["contents"].as_array().expect("contents array");
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["role"], "user");
+    }
 }

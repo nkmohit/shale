@@ -146,6 +146,7 @@ async fn compact_branch_preserves_original_branch_and_lowers_active_tokens() {
     let summary_msg = reloaded
         .get(summary_message_id)
         .expect("summary msg exists");
+    assert_eq!(summary_msg.role, shale_core::Role::System);
     assert!(summary_msg.content.contains("Key Decisions"));
 }
 
@@ -372,4 +373,221 @@ async fn spend_guardrail_emits_single_event_per_threshold_crossing() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn compact_branch_emits_failure_event_on_empty_or_missing_and_avoids_conversation_loaded() {
+    let (handle, mut rx, store) = spawn_test_engine();
+
+    // 1. Empty conversation must emit BranchCompactionFailed so UI clears compaction_in_progress.
+    let empty_conv = Conversation::new("Empty Thread");
+    let empty_id = empty_conv.id;
+    store
+        .create_conversation(&empty_conv)
+        .expect("create empty conv");
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: empty_id,
+            pivot_message_id: None,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch on empty");
+
+    let failed_empty = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::BranchCompactionFailed { conversation_id, .. } if *conversation_id == empty_id)
+    })
+    .await;
+    assert!(matches!(
+        failed_empty,
+        CoreEvent::BranchCompactionFailed { conversation_id, .. } if conversation_id == empty_id
+    ));
+
+    // 2. Non-existent conversation must also emit BranchCompactionFailed.
+    let missing_id = shale_core::ConversationId::new();
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: missing_id,
+            pivot_message_id: None,
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch on missing");
+
+    let failed_missing = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::BranchCompactionFailed { conversation_id, .. } if *conversation_id == missing_id)
+    })
+    .await;
+    assert!(matches!(
+        failed_missing,
+        CoreEvent::BranchCompactionFailed { conversation_id, .. } if conversation_id == missing_id
+    ));
+
+    // 3. Successful compaction must emit MessageAdded + BranchCompacted and NOT ConversationLoaded
+    //    (so navigating away while compaction runs is never hijacked).
+    let conv = Conversation::new("Active Thread");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).expect("create conv");
+    let u1 = Message::user(conv_id, None, "First message to compact.");
+    store.insert_message(&u1).expect("insert u1");
+    store
+        .set_active_leaf(conv_id, Some(u1.id))
+        .expect("set leaf");
+
+    handle
+        .send(AppCommand::CompactBranch {
+            conversation_id: conv_id,
+            pivot_message_id: Some(u1.id),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            params: ModelParams::default(),
+        })
+        .expect("send CompactBranch");
+
+    let mut saw_message_added = false;
+    let mut saw_conversation_loaded = false;
+    let mut saw_branch_compacted = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_branch_compacted {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            match ev {
+                CoreEvent::MessageAdded {
+                    conversation_id,
+                    message,
+                } if conversation_id == conv_id => {
+                    assert_eq!(message.role, shale_core::Role::System);
+                    saw_message_added = true;
+                }
+                CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => {
+                    saw_conversation_loaded = true;
+                }
+                CoreEvent::BranchCompacted {
+                    conversation_id, ..
+                } if conversation_id == conv_id => {
+                    saw_branch_compacted = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_branch_compacted, "expected BranchCompacted event");
+    assert!(saw_message_added, "expected incremental MessageAdded event");
+    assert!(
+        !saw_conversation_loaded,
+        "compaction must not emit ConversationLoaded and hijack active view"
+    );
+}
+
+#[tokio::test]
+async fn welcome_screen_auto_title_triggers_background_llm_refinement_and_skips_code_fences() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a lightweight local OpenAI-compatible SSE server:
+    // - Turn 1 returns a normal assistant reply.
+    // - Turn 2 (background auto-title request) returns a refined 4-word title.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("mock addr");
+    let server = tokio::spawn(async move {
+        for req_idx in 0..2usize {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let content = if req_idx == 0 {
+                "Use tokio CancellationToken for cooperative task cancellation."
+            } else {
+                "Tokio Cooperative Cancellation Guide"
+            };
+            let sse = format!(
+                "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let (handle, mut rx, store) = spawn_test_engine();
+    let mut provider_cfg = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider_cfg.base_url = format!("http://{addr}/v1");
+    provider_cfg.enabled = true;
+    let provider_id = provider_cfg.id;
+    store
+        .upsert_provider_config(&provider_cfg)
+        .expect("upsert mock provider");
+
+    // Simulate the Welcome screen flow: CreateConversation with generate_auto_title(&prompt)
+    // on a prompt starting with a fenced code block followed by prose.
+    let prompt =
+        "```rust\nlet x = 1;\n```\nCan you please explain cooperative async cancellation in Tokio?";
+    let welcome_title = shale_core::generate_auto_title(prompt);
+    assert!(
+        !welcome_title.contains("let x = 1"),
+        "fenced code block must not leak into auto-title: {welcome_title}"
+    );
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some(welcome_title.clone()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("send CreateConversation");
+    let loaded = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::ConversationLoaded { .. })
+    })
+    .await;
+    let CoreEvent::ConversationLoaded { tree } = loaded else {
+        unreachable!();
+    };
+    let conv_id = tree.conversation().id;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: prompt.to_owned(),
+            attachments: Vec::new(),
+            provider_id: Some(provider_id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send SendMessage");
+
+    // Background LLM auto-titling must recognize the Welcome-screen title as auto-eligible
+    // and refine it to the LLM-generated title.
+    let refined = recv_matching(&mut rx, Duration::from_secs(10), |ev| {
+        matches!(
+            ev,
+            CoreEvent::ConversationUpdated { conversation }
+                if conversation.id == conv_id
+                    && conversation.title == "Tokio Cooperative Cancellation Guide"
+        )
+    })
+    .await;
+    assert!(matches!(
+        refined,
+        CoreEvent::ConversationUpdated { conversation }
+            if conversation.title == "Tokio Cooperative Cancellation Guide"
+    ));
+
+    let _ = server.await;
 }

@@ -934,6 +934,11 @@ pub enum CoreEvent {
         tokens_before: usize,
         tokens_after: usize,
     },
+    /// Branch compaction failed, was cancelled, or had nothing to compact.
+    BranchCompactionFailed {
+        conversation_id: ConversationId,
+        reason: String,
+    },
     /// User-facing status toast notification.
     Notification {
         level: NotificationLevel,

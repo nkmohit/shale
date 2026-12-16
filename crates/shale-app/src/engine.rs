@@ -4826,7 +4826,9 @@ async fn handle_send_message(
         let mut conversations_changed = created_conversation;
         let existing_title = tree.conversation().title.trim();
         if auto_title_enabled
-            && (existing_title.is_empty() || existing_title.eq_ignore_ascii_case("new chat"))
+            && (existing_title.is_empty()
+                || existing_title.eq_ignore_ascii_case("new chat")
+                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
             && let Some(derived) = derive_conversation_title(&user_msg.content)
         {
             tree.conversation_mut().title = derived.clone();
@@ -8969,10 +8971,21 @@ async fn handle_import_zed_theme(state: &Arc<EngineState>, json: String) {
 }
 
 fn derive_conversation_title(content: &str) -> Option<String> {
-    let first_line = content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("```"))?;
+    let mut in_fence = false;
+    let mut first_line = None;
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        first_line = Some(trimmed);
+        break;
+    }
+    let first_line = first_line?;
     let mut cleaned = first_line
         .trim_start_matches('#')
         .trim_start_matches('>')
@@ -9102,9 +9115,12 @@ fn maybe_spawn_background_auto_title(
     if let Some(tree) = state.cached_tree_clone(conversation_id) {
         let current = tree.conversation().title.trim();
         let heuristic = derive_conversation_title(&first_user_content);
+        let core_auto_title = shale_core::generate_auto_title(&first_user_content);
         let is_auto_eligible = current.is_empty()
             || current.eq_ignore_ascii_case("new chat")
-            || heuristic.as_deref() == Some(current);
+            || current.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+            || heuristic.as_deref() == Some(current)
+            || current == core_auto_title;
         if !is_auto_eligible {
             return;
         }
@@ -9414,6 +9430,16 @@ async fn handle_compact_branch(
     model_id: String,
     params: ModelParams,
 ) {
+    if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+        if !state.shutdown.is_cancelled() {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Conversation was deleted before compaction started.".into(),
+            });
+        }
+        return;
+    }
+
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
@@ -9435,25 +9461,31 @@ async fn handle_compact_branch(
     {
         Ok(Ok(path)) => path,
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Compaction Failed",
-                format!("{err}"),
-            );
+            let reason = format!("{err}");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.notify(NotificationLevel::Error, "Compaction Failed", reason);
             return;
         }
         Err(err) => {
             tracing::error!(error = %err, "compact branch load panicked");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Compaction worker task failed while loading branch.".into(),
+            });
             return;
         }
     };
 
     if snapshot.is_empty() {
-        state.notify(
-            NotificationLevel::Info,
-            "Nothing to Compact",
-            "The active branch has no messages to summarize.",
-        );
+        let reason = "The active branch has no messages to summarize.".to_owned();
+        state.emit(CoreEvent::BranchCompactionFailed {
+            conversation_id,
+            reason: reason.clone(),
+        });
+        state.notify(NotificationLevel::Info, "Nothing to Compact", reason);
         return;
     }
 
@@ -9482,39 +9514,54 @@ async fn handle_compact_branch(
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
 
-    // Insert the compacted summary as a fresh sibling root branch (`parent_id: None`)
-    // so 100% of original messages remain untouched and recoverable in the Branch Map.
+    // Guard against conversation deletion or app shutdown while the provider summary was in flight.
+    if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+        if !state.shutdown.is_cancelled() {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Conversation was deleted while compaction was in progress.".into(),
+            });
+        }
+        return;
+    }
+
+    // Insert the compacted summary as a fresh sibling root `Role::System` message (`parent_id: None`)
+    // so 100% of original messages remain untouched and recoverable in the Branch Map, while
+    // every provider (Anthropic, Gemini, OpenAI, etc.) preserves the summary via `system_text`
+    // rather than dropping leading assistant turns before the first user turn.
     let epoch = state.tree_cache_epoch();
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
-    let model_for_msg = model_id.clone();
 
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        let summary_msg = Message::assistant(
-            conversation_id,
-            None,
-            provider,
-            model_for_msg,
-            summary_text,
-            MessageStatus::Complete,
-        );
+        let summary_msg = Message::system(conversation_id, None, summary_text);
         let summary_id = tree.insert_message(summary_msg.clone())?;
         store.insert_message(&summary_msg)?;
         store.set_active_leaf(conversation_id, Some(summary_id))?;
         let new_path = tree.active_path(summary_id);
         let tokens_after = estimate_context_usage(&new_path, 0).used_tokens;
-        Ok::<_, shale_store::StoreError>((tree, summary_id, tokens_after))
+        Ok::<_, shale_store::StoreError>((tree, summary_msg, summary_id, tokens_after))
     })
     .await
     {
-        Ok(Ok((tree, summary_message_id, tokens_after))) => {
-            state.cache_tree_if_fresh(tree.clone(), epoch);
-            state.emit(CoreEvent::ConversationLoaded {
-                tree: Box::new(tree),
+        Ok(Ok((tree, summary_msg, summary_message_id, tokens_after))) => {
+            if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
+                return;
+            }
+            let updated_conv = tree.conversation().clone();
+            state.cache_tree_if_fresh(tree, epoch);
+            // Use conversation-scoped incremental events instead of `ConversationLoaded` so
+            // navigating to another conversation while compaction was in flight is not hijacked.
+            state.emit(CoreEvent::MessageAdded {
+                conversation_id,
+                message: Box::new(summary_msg),
+            });
+            state.emit(CoreEvent::ConversationUpdated {
+                conversation: updated_conv,
             });
             state.emit(CoreEvent::BranchCompacted {
                 conversation_id,
@@ -9535,13 +9582,20 @@ async fn handle_compact_branch(
             );
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Compaction Failed",
-                format!("{err}"),
-            );
+            let reason = format!("{err}");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.notify(NotificationLevel::Error, "Compaction Failed", reason);
         }
-        Err(err) => tracing::error!(error = %err, "compact branch persist panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "compact branch persist panicked");
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: "Compaction worker task failed while saving summary.".into(),
+            });
+        }
     }
 }
 

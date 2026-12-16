@@ -36,9 +36,12 @@ pub use context_budget::{
     ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,
     DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT, DEFAULT_WARNING_THRESHOLD_PCT,
     FALLBACK_CONVERSATION_TITLE, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus,
-    build_compaction_prompt, calculate_context_budget, calculate_context_budget_with_thresholds,
-    evaluate_session_and_monthly_spend, generate_auto_title, generate_auto_title_with_max_chars,
-    plan_branch_compaction, plan_branch_compaction_for_budget,
+    build_compaction_prompt, calculate_context_budget,
+    calculate_context_budget_from_history_tokens,
+    calculate_context_budget_from_history_tokens_with_thresholds,
+    calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
+    generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
+    plan_branch_compaction_for_budget,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,

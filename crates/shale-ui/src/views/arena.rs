@@ -1240,53 +1240,114 @@ impl ShaleRootView {
 
         // Shared Arena bottom composer
         let run_label = format!("Run ×{col_count}");
-        let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(
-            h_flex()
-                .w_full()
-                .max_w(px(860.))
-                .mx_auto()
-                .px(px(12.))
-                .py(px(8.))
-                .gap(px(10.))
-                .rounded(px(10.))
-                .bg(p.popover)
-                .border_1()
-                .border_color(p.input_border)
-                .items_end()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Textarea::new(&self.arena_composer_input)
-                            .appearance(false)
-                            .aria_label("Arena prompt"),
-                    ),
-                )
-                .when(is_arena_streaming, |this| {
-                    this.child(
-                        Button::new("arena-stop-btn")
-                            .danger()
-                            .small()
-                            .icon(IconName::Square)
-                            .label("Stop")
-                            .accessibility_label("Stop Arena")
-                            .tooltip(format!(
-                                "Stop Arena ({})",
-                                platform_shortcut("⌘.", "Ctrl+.")
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_arena(cx);
-                            })),
+        let mut arena_composer_card = v_flex()
+            .w_full()
+            .max_w(px(860.))
+            .mx_auto()
+            .rounded(px(10.))
+            .bg(p.popover)
+            .border_1()
+            .border_color(p.input_border)
+            .overflow_hidden();
+
+        if self.state.pending_arena_over_budget_confirm {
+            let spend = self.state.monthly_cost_summary().total_cost_usd;
+            let limit = self.state.monthly_budget_usd;
+            arena_composer_card = arena_composer_card.child(
+                h_flex()
+                    .id("arena-over-budget-banner")
+                    .test_support()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(p.danger.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.danger.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.danger)
+                            .truncate()
+                            .child(format!(
+                                "Monthly spend ({}) reached your {} budget. Run Arena anyway?",
+                                format_usd(spend),
+                                format_usd(limit),
+                            )),
                     )
-                })
-                .child(
-                    Button::new("arena-run-btn")
-                        .primary()
-                        .small()
-                        .icon(IconName::Play)
-                        .label(run_label)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_arena(window, cx);
-                        })),
-                ),
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("arena-over-budget-confirm")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Run anyway")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_over_budget_arena_send(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("arena-over-budget-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.pending_arena_over_budget_confirm = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(
+            arena_composer_card.child(
+                h_flex()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(10.))
+                    .items_end()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Textarea::new(&self.arena_composer_input)
+                                .appearance(false)
+                                .aria_label("Arena prompt"),
+                        ),
+                    )
+                    .when(is_arena_streaming, |this| {
+                        this.child(
+                            Button::new("arena-stop-btn")
+                                .danger()
+                                .small()
+                                .icon(IconName::Square)
+                                .label("Stop")
+                                .accessibility_label("Stop Arena")
+                                .tooltip(format!(
+                                    "Stop Arena ({})",
+                                    platform_shortcut("⌘.", "Ctrl+.")
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_arena(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("arena-run-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label(run_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_arena(window, cx);
+                            })),
+                    ),
+            ),
         );
 
         v_flex()

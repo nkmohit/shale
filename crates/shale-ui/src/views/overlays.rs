@@ -44,16 +44,13 @@ pub(crate) enum PaletteAction {
     OpenSettings(SettingsTab),
     ToggleSidebar,
     TogglePerfChip,
-<<<<<<< HEAD
     ToggleReducedMotion,
     ToggleSendMode,
     NewWindow,
     OpenInNewWindow(shale_core::ConversationId),
-=======
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
->>>>>>> f98f65f (feat(core,app,ui): live context-window budget gauge, branch compaction, smart auto-titling, and spend guardrails (#56))
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),

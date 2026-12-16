@@ -4280,7 +4280,7 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.state.compaction_in_progress = true;
+        self.state.begin_compaction(conversation_id);
         self.state.context_budget_popover_open = false;
         self.emit_command(AppCommand::CompactBranch {
             conversation_id,
@@ -4314,17 +4314,45 @@ impl ShaleRootView {
     }
 
     pub(crate) fn submit_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_arena_inner(false, window, cx);
+    }
+
+    pub(crate) fn confirm_over_budget_arena_send(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_arena_over_budget_confirm = false;
+        self.submit_arena_inner(true, window, cx);
+    }
+
+    fn submit_arena_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prompt = self.arena_composer_input.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
             return;
         }
-        self.arena_composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-
         let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
         }
+        let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
+        if !bypass_budget_confirm
+            && self.state.confirm_over_budget_send
+            && has_remote_target
+            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
+        {
+            self.state.pending_arena_over_budget_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_arena_over_budget_confirm = false;
+        self.arena_composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.state.arena_slots = targets.clone();
 
         self.emit_command(AppCommand::RunArena { prompt, targets });
@@ -4844,6 +4872,7 @@ impl Render for ShaleRootView {
                     || this.state.preview_attachment_id.is_some()
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
+                    || this.state.pending_arena_over_budget_confirm
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -4860,6 +4889,7 @@ impl Render for ShaleRootView {
                 this.state.preview_attachment_id = None;
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
+                this.state.pending_arena_over_budget_confirm = false;
                 let was_creating_folder = this.state.creating_folder;
                 this.state.creating_folder = false;
                 if was_creating_folder {

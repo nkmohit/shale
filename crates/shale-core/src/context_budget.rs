@@ -203,17 +203,58 @@ pub fn calculate_context_budget_with_thresholds(
     limit_tokens: usize,
     thresholds: BudgetThresholds,
 ) -> ContextWindowBudget {
+    let mut history_tokens = 0usize;
+    for msg in history {
+        history_tokens = history_tokens.saturating_add(estimate_message_tokens(msg));
+    }
+
+    calculate_context_budget_from_history_tokens_with_thresholds(
+        system_prompt,
+        history_tokens,
+        draft_text,
+        draft_attachments,
+        limit_tokens,
+        thresholds,
+    )
+}
+
+/// Estimates the live next-turn [`ContextWindowBudget`] using a pre-cached active-branch
+/// `history_tokens` sum so per-keystroke updates stay `O(draft + attachments)` without
+/// re-scanning the conversation path.
+#[must_use]
+pub fn calculate_context_budget_from_history_tokens(
+    system_prompt: Option<&str>,
+    history_tokens: usize,
+    draft_text: &str,
+    draft_attachments: &[Attachment],
+    limit_tokens: usize,
+) -> ContextWindowBudget {
+    calculate_context_budget_from_history_tokens_with_thresholds(
+        system_prompt,
+        history_tokens,
+        draft_text,
+        draft_attachments,
+        limit_tokens,
+        BudgetThresholds::default(),
+    )
+}
+
+/// Same as [`calculate_context_budget_from_history_tokens`] with caller-supplied [`BudgetThresholds`].
+#[must_use]
+pub fn calculate_context_budget_from_history_tokens_with_thresholds(
+    system_prompt: Option<&str>,
+    history_tokens: usize,
+    draft_text: &str,
+    draft_attachments: &[Attachment],
+    limit_tokens: usize,
+    thresholds: BudgetThresholds,
+) -> ContextWindowBudget {
     let system_tokens = system_prompt
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or(0, |prompt| {
             MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(prompt))
         });
-
-    let mut history_tokens = 0usize;
-    for msg in history {
-        history_tokens = history_tokens.saturating_add(estimate_message_tokens(msg));
-    }
 
     let mut attachment_tokens = 0usize;
     for attachment in draft_attachments {

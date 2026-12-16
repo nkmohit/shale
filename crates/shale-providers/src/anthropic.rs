@@ -1383,3 +1383,43 @@ impl SseDecoder for AnthropicSseDecoder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shale_core::{ConversationId, ModelParams, ProviderConfig};
+
+    #[test]
+    fn compacted_system_summary_is_preserved_in_anthropic_request() {
+        let cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+        let provider = AnthropicProvider::new(&cfg, None).expect("build anthropic provider");
+        let conv_id = ConversationId::new();
+        let summary = Message::system(
+            conv_id,
+            None,
+            "### Compacted Branch Summary\n## Key Decisions\n- Keep O(1) cache",
+        );
+        let follow_up = Message::user(conv_id, Some(summary.id), "What should we do next?");
+        let params = ModelParams {
+            system_prompt: Some("You are a concise Rust architect.".into()),
+            ..ModelParams::default()
+        };
+        let req = ChatRequest::new("claude-sonnet-4-20250514", vec![summary, follow_up], params);
+
+        let built = provider
+            .build_request_body(&req, RequestOptions::default())
+            .expect("build request body");
+        let system = built.body["system"].as_str().expect("system string");
+        assert!(
+            system.contains("You are a concise Rust architect."),
+            "base system prompt missing: {system}"
+        );
+        assert!(
+            system.contains("Compacted Branch Summary") && system.contains("Keep O(1) cache"),
+            "compacted branch summary must be preserved in Anthropic system prompt: {system}"
+        );
+        let messages = built.body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+    }
+}
