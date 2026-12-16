@@ -849,3 +849,65 @@ fn chatgpt_import_preserves_voice_and_structured_parts() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].conversation_id, conv_id);
 }
+
+#[test]
+fn chatgpt_import_cancellable_stops_between_conversations_and_reports_partial_progress() {
+    use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = mem_store();
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut items = Vec::with_capacity(60);
+    for i in 0..60 {
+        let cid = format!("conv-cancel-{i:03}");
+        let uid = format!("u-{i:03}");
+        let aid = format!("a-{i:03}");
+        items.push(json!({
+            "id": cid,
+            "title": format!("Cancelable #{i}"),
+            "create_time": 1700000000.0 + i as f64,
+            "current_node": aid,
+            "mapping": {
+                uid.clone(): {
+                    "id": uid,
+                    "parent": null,
+                    "children": [aid],
+                    "message": chatgpt_msg(&uid, "user", &format!("Prompt {i}"), Some(1700000001.0), None)
+                },
+                aid.clone(): {
+                    "id": aid,
+                    "parent": uid,
+                    "children": [],
+                    "message": chatgpt_msg(&aid, "assistant", &format!("Reply {i}"), Some(1700000002.0), Some("gpt-4o"))
+                }
+            }
+        }));
+    }
+    let path = dir.path().join("conversations.json");
+    std::fs::write(&path, serde_json::to_vec(&items).unwrap()).unwrap();
+
+    // 1. Pre-cancelled flag imports zero conversations.
+    let already_cancelled = AtomicBool::new(true);
+    let pre_report =
+        import_chatgpt_export_with_progress_cancellable(&store, &path, &already_cancelled, |_| {})
+            .unwrap();
+    assert!(pre_report.cancelled);
+    assert_eq!(pre_report.imported_conversations, 0);
+    assert!(store.list_conversations().unwrap().is_empty());
+
+    // 2. Cancelling from the progress callback (fires after 25 conversations)
+    //    stops before importing all 60 and keeps committed transactions consistent.
+    let cancel = AtomicBool::new(false);
+    let report =
+        import_chatgpt_export_with_progress_cancellable(&store, &path, &cancel, |partial| {
+            if partial.imported_conversations >= 25 {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.imported_conversations, 25);
+    assert_eq!(report.imported_messages, 50);
+    assert_eq!(store.list_conversations().unwrap().len(), 25);
+}

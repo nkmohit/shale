@@ -36,7 +36,7 @@ use shale_providers::{
     detect_local_servers, discover_local_runtimes, discover_local_runtimes_at,
     find_provider_preset, find_provider_preset_by_url, read_api_key_from_env, sha256,
 };
-use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
+use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
     ImportOptions, MemorySecretStore, Store, default_secret_store, export_conversation_json,
     export_conversation_markdown, format_cited_context, write_private_file_atomic,
@@ -184,7 +184,9 @@ pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
+    active_background_task_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
+    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
 }
 
@@ -224,9 +226,30 @@ impl EngineHandle {
         self.active_arena_count.load(Ordering::SeqCst)
     }
 
+    /// Returns the number of currently tracked background tasks (import, export,
+    /// model refresh, cost summary) running in the engine.
+    #[must_use]
+    pub fn active_background_task_count(&self) -> usize {
+        self.active_background_task_count.load(Ordering::SeqCst)
+    }
+
     /// Cancels active work and shuts down background tasks cleanly.
     pub fn shutdown(mut self) {
         self.shutdown_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+
+    /// Cancels active work and awaits clean engine teardown (including tracked
+    /// background tasks, active streams, arenas, and MCP transports).
+    pub async fn shutdown_and_wait(mut self) {
+        self.shutdown_token.cancel();
+        if let Some(handle) = self.engine_loop_handle.take()
+            && let Err(err) = handle.await
+        {
+            tracing::warn!(error = %err, "engine loop task exited with join error during shutdown");
+        }
         if let Some(rt) = self.runtime.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -516,6 +539,94 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Deduplication key for tracked background engine tasks that must be
+/// single-flight per kind/target and cleanly cancelled on shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BackgroundTaskKey {
+    ImportChatGpt,
+    ImportAuto,
+    ExportConversation(ConversationId),
+    RefreshModels {
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    },
+    CostSummary,
+}
+
+/// Combined async + blocking cancellation handle for tracked background tasks.
+#[derive(Clone)]
+struct BackgroundTaskCancel {
+    token: CancellationToken,
+    flag: Arc<AtomicBool>,
+}
+
+impl BackgroundTaskCancel {
+    fn new(parent: &CancellationToken) -> Self {
+        Self {
+            token: parent.child_token(),
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.token.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire) || self.token.is_cancelled()
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    async fn cancelled(&self) {
+        self.token.cancelled().await;
+        self.flag.store(true, Ordering::SeqCst);
+    }
+}
+
+struct TrackedBackgroundTask {
+    generation: u64,
+    cancel: BackgroundTaskCancel,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct BackgroundTaskRegistry {
+    next_generation: u64,
+    shutting_down: bool,
+    tasks: HashMap<BackgroundTaskKey, TrackedBackgroundTask>,
+    inflight_cost_period: Option<CostPeriod>,
+    pending_cost_period: Option<CostPeriod>,
+}
+
+impl BackgroundTaskRegistry {
+    fn new() -> Self {
+        Self {
+            next_generation: 0,
+            shutting_down: false,
+            tasks: HashMap::new(),
+            inflight_cost_period: None,
+            pending_cost_period: None,
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring a tracked background task removes its registry
+/// slot on normal completion, cancellation, or panic.
+struct BackgroundTaskGuard {
+    state: Arc<EngineState>,
+    key: BackgroundTaskKey,
+    generation: u64,
+}
+
+impl Drop for BackgroundTaskGuard {
+    fn drop(&mut self) {
+        self.state.finish_background_task(self.key, self.generation);
+    }
+}
+
 /// Shared internal state owned by the background Tokio engine loop.
 struct EngineState {
     store: Arc<Store>,
@@ -526,6 +637,8 @@ struct EngineState {
     shutdown: CancellationToken,
     streams: Mutex<StreamRegistry>,
     lanes: Arc<KeyedLaneMap>,
+    background_tasks: Mutex<BackgroundTaskRegistry>,
+    active_background_task_count: Arc<AtomicUsize>,
     search: SearchCoordinator,
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
@@ -630,6 +743,7 @@ impl ShaleEngine {
         let shutdown = CancellationToken::new();
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
+        let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
         let startup_max_seq = match store.max_message_seq() {
             Ok(seq) => Some(seq),
@@ -651,6 +765,8 @@ impl ShaleEngine {
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
             lanes: Arc::new(KeyedLaneMap::new()),
+            background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
+            active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
@@ -691,7 +807,7 @@ impl ShaleEngine {
 
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);
-        rt.spawn(async move {
+        let engine_loop_handle = rt.spawn(async move {
             run_engine_loop(loop_state, cmd_rx, startup_max_seq).await;
         });
 
@@ -699,7 +815,9 @@ impl ShaleEngine {
             cmd_tx,
             rss_bytes,
             active_arena_count,
+            active_background_task_count,
             shutdown_token: shutdown,
+            engine_loop_handle: Some(engine_loop_handle),
             runtime: None,
         };
         (handle, event_rx)
@@ -787,6 +905,196 @@ impl EngineState {
         F: Future<Output = ()> + Send + 'static,
     {
         self.enqueue_lane(LaneKey::Conversation(conversation_id), fut);
+    }
+
+    /// Spawns a tracked single-flight background task for `key`.
+    ///
+    /// Returns `false` without spawning if a task with the same `key` is
+    /// already in flight or if the engine is shutting down.
+    fn try_spawn_background_task<F, Fut>(
+        self: &Arc<Self>,
+        key: BackgroundTaskKey,
+        make_fut: F,
+    ) -> bool
+    where
+        F: FnOnce(BackgroundTaskCancel) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Ok(mut reg) = self.background_tasks.lock() else {
+            tracing::error!("background task registry mutex poisoned");
+            return false;
+        };
+        if reg.shutting_down || self.shutdown.is_cancelled() {
+            return false;
+        }
+        if reg.tasks.contains_key(&key) {
+            return false;
+        }
+
+        let generation = reg.next_generation;
+        reg.next_generation = reg.next_generation.wrapping_add(1);
+        let cancel = BackgroundTaskCancel::new(&self.shutdown);
+        let fut = make_fut(cancel.clone());
+        let guard_state = Arc::clone(self);
+
+        let handle = tokio::spawn(async move {
+            let _guard = BackgroundTaskGuard {
+                state: guard_state,
+                key,
+                generation,
+            };
+            fut.await;
+        });
+
+        reg.tasks.insert(
+            key,
+            TrackedBackgroundTask {
+                generation,
+                cancel,
+                handle: Some(handle),
+            },
+        );
+        self.active_background_task_count
+            .store(reg.tasks.len(), Ordering::SeqCst);
+        true
+    }
+
+    fn finish_background_task(&self, key: BackgroundTaskKey, generation: u64) {
+        if let Ok(mut reg) = self.background_tasks.lock() {
+            if reg
+                .tasks
+                .get(&key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                reg.tasks.remove(&key);
+                if key == BackgroundTaskKey::CostSummary {
+                    reg.inflight_cost_period = None;
+                }
+            }
+            self.active_background_task_count
+                .store(reg.tasks.len(), Ordering::SeqCst);
+        }
+    }
+
+    /// Dispatches a tracked single-flight cost summary computation, deduplicating
+    /// identical in-flight period requests and coalescing period switches to the
+    /// latest requested period.
+    fn dispatch_cost_summary(self: &Arc<Self>, period: CostPeriod) {
+        if let Ok(mut active) = self.active_cost_period.lock() {
+            *active = period;
+        }
+        let Ok(mut reg) = self.background_tasks.lock() else {
+            tracing::error!("background task registry mutex poisoned");
+            return;
+        };
+        if reg.shutting_down || self.shutdown.is_cancelled() {
+            return;
+        }
+        if reg.tasks.contains_key(&BackgroundTaskKey::CostSummary) {
+            if reg.inflight_cost_period != Some(period) {
+                reg.pending_cost_period = Some(period);
+            } else {
+                reg.pending_cost_period = None;
+            }
+            return;
+        }
+
+        let generation = reg.next_generation;
+        reg.next_generation = reg.next_generation.wrapping_add(1);
+        reg.inflight_cost_period = Some(period);
+        reg.pending_cost_period = None;
+
+        let cancel = BackgroundTaskCancel::new(&self.shutdown);
+        let task_cancel = cancel.clone();
+        let state = Arc::clone(self);
+
+        let handle = tokio::spawn(async move {
+            let _guard = BackgroundTaskGuard {
+                state: Arc::clone(&state),
+                key: BackgroundTaskKey::CostSummary,
+                generation,
+            };
+            let mut current_period = period;
+            loop {
+                state
+                    .emit_cost_summary_for_period_cancellable(current_period, &task_cancel)
+                    .await;
+
+                let next_period = {
+                    let Ok(mut reg) = state.background_tasks.lock() else {
+                        break;
+                    };
+                    if reg.shutting_down || task_cancel.is_cancelled() {
+                        reg.inflight_cost_period = None;
+                        reg.pending_cost_period = None;
+                        break;
+                    }
+                    match reg.pending_cost_period.take() {
+                        Some(next) => {
+                            reg.inflight_cost_period = Some(next);
+                            Some(next)
+                        }
+                        None => {
+                            reg.inflight_cost_period = None;
+                            if reg
+                                .tasks
+                                .get(&BackgroundTaskKey::CostSummary)
+                                .is_some_and(|entry| entry.generation == generation)
+                            {
+                                reg.tasks.remove(&BackgroundTaskKey::CostSummary);
+                                state
+                                    .active_background_task_count
+                                    .store(reg.tasks.len(), Ordering::SeqCst);
+                            }
+                            None
+                        }
+                    }
+                };
+
+                match next_period {
+                    Some(next) => current_period = next,
+                    None => break,
+                }
+            }
+        });
+
+        reg.tasks.insert(
+            BackgroundTaskKey::CostSummary,
+            TrackedBackgroundTask {
+                generation,
+                cancel,
+                handle: Some(handle),
+            },
+        );
+        self.active_background_task_count
+            .store(reg.tasks.len(), Ordering::SeqCst);
+    }
+
+    async fn cancel_and_drain_background_tasks(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let Ok(mut reg) = self.background_tasks.lock() else {
+                return;
+            };
+            reg.shutting_down = true;
+            reg.inflight_cost_period = None;
+            reg.pending_cost_period = None;
+            let drained: Vec<_> = reg
+                .tasks
+                .drain()
+                .filter_map(|(_, mut entry)| {
+                    entry.cancel.cancel();
+                    entry.handle.take()
+                })
+                .collect();
+            self.active_background_task_count.store(0, Ordering::SeqCst);
+            drained
+        };
+
+        for handle in handles {
+            if let Err(err) = handle.await {
+                tracing::warn!(error = %err, "background task exited with join error during shutdown");
+            }
+        }
     }
 
     fn enqueue_search(&self, query: String, limit: usize) {
@@ -1497,24 +1805,50 @@ impl EngineState {
             .lock()
             .map(|guard| *guard)
             .unwrap_or_default();
-        self.emit_cost_summary_for_period(period).await;
+        let cancel = BackgroundTaskCancel::new(&self.shutdown);
+        self.emit_cost_summary_for_period_cancellable(period, &cancel)
+            .await;
     }
 
-    async fn emit_cost_summary_for_period(self: &Arc<Self>, period: CostPeriod) {
+    async fn emit_cost_summary_for_period_cancellable(
+        self: &Arc<Self>,
+        period: CostPeriod,
+        cancel: &BackgroundTaskCancel,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let store = Arc::clone(&self.store);
+        let cancel_flag = cancel.flag();
+        let bridge_cancel = cancel.clone();
+        let bridge = tokio::spawn(async move {
+            bridge_cancel.cancelled().await;
+        });
         let now = Utc::now();
-        match tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let summary = store.compute_cost_summary_for_period(period, now)?;
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let monthly_summary = if period == CostPeriod::Last30Days {
                 summary.clone()
             } else {
                 store.compute_cost_summary_for_period(CostPeriod::Last30Days, now)?
             };
-            Ok::<_, shale_store::StoreError>((summary, monthly_summary))
+            Ok::<_, shale_store::StoreError>(Some((summary, monthly_summary)))
         })
-        .await
-        {
-            Ok(Ok((summary, monthly_summary))) => {
+        .await;
+
+        bridge.abort();
+
+        if cancel.is_cancelled() {
+            return;
+        }
+        match res {
+            Ok(Ok(Some((summary, monthly_summary)))) => {
                 if let Ok(mut guard) = self.cost_cache.lock() {
                     let mut summaries = HashMap::new();
                     summaries.insert(CostPeriod::Last30Days, monthly_summary.clone());
@@ -1524,12 +1858,20 @@ impl EngineState {
                         summaries,
                     });
                 }
-                self.emit(CoreEvent::CostSummaryUpdated {
-                    period,
-                    summary,
-                    monthly_summary: Some(monthly_summary),
-                });
+                let superseded = self
+                    .background_tasks
+                    .lock()
+                    .map(|reg| reg.pending_cost_period.is_some())
+                    .unwrap_or(false);
+                if !superseded {
+                    self.emit(CoreEvent::CostSummaryUpdated {
+                        period,
+                        summary,
+                        monthly_summary: Some(monthly_summary),
+                    });
+                }
             }
+            Ok(Ok(None)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "failed to compute cost summary");
             }
@@ -2002,7 +2344,7 @@ async fn run_engine_loop(
 }
 
 async fn shutdown_engine(state: &Arc<EngineState>) {
-    // Cancel all in-flight streams and shut down MCP child processes cleanly.
+    // Cancel all in-flight streams, arenas, tracked background tasks, and MCP child processes cleanly.
     if let Ok(mut reg) = state.streams.lock() {
         for (_, active) in reg.active.drain() {
             active.cancel.cancel();
@@ -2016,6 +2358,7 @@ async fn shutdown_engine(state: &Arc<EngineState>) {
         }
         state.sync_active_arena_count(0);
     }
+    state.cancel_and_drain_background_tasks().await;
     state.mcp.cancel_all_pending("application shutting down");
     state.mcp.shutdown().await;
 }
@@ -2729,42 +3072,20 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             provider_id,
             provider,
         } => {
+            let key = BackgroundTaskKey::RefreshModels {
+                provider_id,
+                provider,
+            };
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                match s.resolve_provider_client(provider_id, provider).await {
-                    Ok((cfg, client)) => match client.list_models().await {
-                        Ok(models) => {
-                            if let Ok(mut by_id) = s.model_catalog_by_provider.lock() {
-                                by_id.insert(cfg.id, models.clone());
-                            }
-                            if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
-                                && let Ok(mut cat) = s.model_catalog.lock()
-                            {
-                                cat.insert(cfg.kind, models.clone());
-                            }
-                            s.emit(CoreEvent::ModelsUpdated {
-                                provider_id: Some(cfg.id),
-                                provider: cfg.kind,
-                                models,
-                            });
-                        }
-                        Err(err) => {
-                            s.notify(
-                                NotificationLevel::Warning,
-                                format!("{} Model Refresh Failed", cfg.display_name),
-                                err.to_string(),
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        s.notify(
-                            NotificationLevel::Warning,
-                            format!("{} Configuration Error", provider.display_name()),
-                            err,
-                        );
-                    }
-                }
-            });
+            if !state.try_spawn_background_task(key, move |cancel| async move {
+                handle_refresh_models(&s, provider_id, provider, cancel).await;
+            }) {
+                tracing::debug!(
+                    ?provider_id,
+                    ?provider,
+                    "deduplicated in-flight RefreshModels request"
+                );
+            }
         }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);
@@ -2811,21 +3132,54 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             destination_path,
         } => {
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                handle_export_conversation(&s, conversation_id, format, destination_path).await;
-            });
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ExportConversation(conversation_id),
+                move |cancel| async move {
+                    handle_export_conversation(
+                        &s,
+                        conversation_id,
+                        format,
+                        destination_path,
+                        cancel,
+                    )
+                    .await;
+                },
+            ) {
+                tracing::debug!(
+                    %conversation_id,
+                    "deduplicated in-flight ExportConversation request"
+                );
+            }
         }
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                handle_import_chatgpt(&s, source_path).await;
-            });
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ImportChatGpt,
+                move |cancel| async move {
+                    handle_import_chatgpt(&s, source_path, cancel).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "ChatGPT Import In Progress",
+                    "A ChatGPT import is already running.",
+                );
+            }
         }
         AppCommand::ImportAuto { source_path } => {
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                handle_import_auto(&s, source_path).await;
-            });
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ImportAuto,
+                move |cancel| async move {
+                    handle_import_auto(&s, source_path, cancel).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Import In Progress",
+                    "An import is already running.",
+                );
+            }
         }
         AppCommand::ImportExternalConfig { source_path } => {
             let s = Arc::clone(state);
@@ -2918,13 +3272,7 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::RequestCostSummary { period } => {
-            if let Ok(mut active) = state.active_cost_period.lock() {
-                *active = period;
-            }
-            let s = Arc::clone(state);
-            tokio::spawn(async move {
-                s.emit_cost_summary_for_period(period).await;
-            });
+            state.dispatch_cost_summary(period);
         }
     }
 }
@@ -5770,17 +6118,95 @@ async fn handle_promote_quick_ask(
     }
 }
 
+async fn handle_refresh_models(
+    state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    cancel: BackgroundTaskCancel,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let resolved = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        res = state.resolve_provider_client(provider_id, provider) => res,
+    };
+
+    match resolved {
+        Ok((cfg, client)) => {
+            let listed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = client.list_models() => res,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            match listed {
+                Ok(models) => {
+                    if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                        by_id.insert(cfg.id, models.clone());
+                    }
+                    if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
+                        && let Ok(mut cat) = state.model_catalog.lock()
+                    {
+                        cat.insert(cfg.kind, models.clone());
+                    }
+                    state.emit(CoreEvent::ModelsUpdated {
+                        provider_id: Some(cfg.id),
+                        provider: cfg.kind,
+                        models,
+                    });
+                }
+                Err(err) => {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        format!("{} Model Refresh Failed", cfg.display_name),
+                        err.to_string(),
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            if !cancel.is_cancelled() {
+                state.notify(
+                    NotificationLevel::Warning,
+                    format!("{} Configuration Error", provider.display_name()),
+                    err,
+                );
+            }
+        }
+    }
+}
+
 async fn handle_export_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     format: ExportFormat,
     destination_path: String,
+    cancel: BackgroundTaskCancel,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
+    let cancel_flag = cancel.flag();
+    let bridge_cancel = cancel.clone();
+    let bridge = tokio::spawn(async move {
+        bridge_cancel.cancelled().await;
+    });
     let res = tokio::task::spawn_blocking(move || {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut tree = store.load_tree(conversation_id)?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let resolved = resolve_export_path(
             &destination_path,
@@ -5792,19 +6218,28 @@ async fn handle_export_conversation(
             ExportFormat::Markdown => export_conversation_markdown(&tree),
             ExportFormat::Json => export_conversation_json(&tree)?,
         };
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         write_private_file_atomic(&resolved, payload.as_bytes())?;
-        Ok::<_, shale_store::StoreError>(resolved)
+        Ok::<_, shale_store::StoreError>(Some(resolved))
     })
     .await;
 
+    bridge.abort();
+
+    if cancel.is_cancelled() {
+        return;
+    }
     match res {
-        Ok(Ok(resolved)) => {
+        Ok(Ok(Some(resolved))) => {
             state.notify(
                 NotificationLevel::Success,
                 "Export Complete",
                 format!("Exported conversation to {}", resolved.display()),
             );
         }
+        Ok(Ok(None)) => {}
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
         }
@@ -5897,14 +6332,26 @@ fn resolve_export_path(
     }
 }
 
-async fn handle_import_chatgpt(state: &Arc<EngineState>, source_path: String) {
+async fn handle_import_chatgpt(
+    state: &Arc<EngineState>,
+    source_path: String,
+    cancel: BackgroundTaskCancel,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let store = Arc::clone(&state.store);
     let event_tx = state.event_tx.clone();
     let path = PathBuf::from(&source_path);
+    let cancel_flag = cancel.flag();
+    let bridge_cancel = cancel.clone();
+    let bridge = tokio::spawn(async move {
+        bridge_cancel.cancelled().await;
+    });
     let mut last_reported = 0u64;
 
     let res = tokio::task::spawn_blocking(move || {
-        import_chatgpt_export_with_progress(&store, &path, |report| {
+        import_chatgpt_export_with_progress_cancellable(&store, &path, &cancel_flag, |report| {
             if report.imported_conversations >= last_reported + 25 {
                 last_reported = report.imported_conversations;
                 let _ = event_tx.send(CoreEvent::Notification {
@@ -5917,31 +6364,73 @@ async fn handle_import_chatgpt(state: &Arc<EngineState>, source_path: String) {
     })
     .await;
 
+    bridge.abort();
+
     match res {
-        Ok(Ok(report)) => {
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
-            state.notify(
-                NotificationLevel::Success,
-                "ChatGPT Import Complete",
-                report.summary(),
+        Ok(Ok(report)) if report.cancelled => {
+            tracing::info!(
+                imported_conversations = report.imported_conversations,
+                imported_messages = report.imported_messages,
+                skipped_existing = report.skipped_existing,
+                skipped_invalid = report.skipped_invalid,
+                "ChatGPT import cancelled before completion"
             );
+            state.notify(
+                NotificationLevel::Warning,
+                "ChatGPT Import Cancelled",
+                format!(
+                    "Import cancelled before completion (partially imported): {}",
+                    report.summary()
+                ),
+            );
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+        }
+        Ok(Ok(report)) => {
+            if !cancel.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+                state.notify(
+                    NotificationLevel::Success,
+                    "ChatGPT Import Complete",
+                    report.summary(),
+                );
+            }
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "ChatGPT Import Failed",
-                format!("{err}"),
-            );
+            if !cancel.is_cancelled() {
+                state.notify(
+                    NotificationLevel::Error,
+                    "ChatGPT Import Failed",
+                    format!("{err}"),
+                );
+            }
         }
         Err(err) => tracing::error!(error = %err, "import_chatgpt task panicked"),
     }
 }
 
-async fn handle_import_auto(state: &Arc<EngineState>, source_path: String) {
+async fn handle_import_auto(
+    state: &Arc<EngineState>,
+    source_path: String,
+    cancel: BackgroundTaskCancel,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let store = Arc::clone(&state.store);
     let path = PathBuf::from(&source_path);
+    let cancel_flag = cancel.flag();
+    let bridge_cancel = cancel.clone();
+    let bridge = tokio::spawn(async move {
+        bridge_cancel.cancelled().await;
+    });
     let res = tokio::task::spawn_blocking(move || {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(shale_store::StoreError::Io(std::io::Error::new(
@@ -5952,12 +6441,22 @@ async fn handle_import_auto(state: &Arc<EngineState>, source_path: String) {
             Ok(_) => {}
             Err(err) => return Err(shale_store::StoreError::Io(err)),
         }
-        store.import_auto_path(&path, ImportOptions::default())
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        store
+            .import_auto_path(&path, ImportOptions::default())
+            .map(Some)
     })
     .await;
 
+    bridge.abort();
+
+    if cancel.is_cancelled() {
+        return;
+    }
     match res {
-        Ok(Ok(report)) => {
+        Ok(Ok(Some(report))) => {
             let summary_text = report.summary();
             let summary = ImportSummary {
                 format: report.format.display_name().to_owned(),
@@ -5971,6 +6470,7 @@ async fn handle_import_auto(state: &Arc<EngineState>, source_path: String) {
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
         }
+        Ok(Ok(None)) => {}
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
         }
