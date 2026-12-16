@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -570,21 +570,21 @@ fn prepare_dataset(dataset: &CompareDataset, seed: u64) -> Result<PreparedDatase
                 );
             }
             if path.is_file() {
+                let (conversations, messages) = validate_seeded_sqlite_file(path)?;
                 let parent = path.parent();
                 let chatgpt_json_path =
                     parent.and_then(|dir| find_matching_file(dir, "chatgpt_", ".json"));
                 let portable_json_path = parent
                     .and_then(|dir| find_file_with_ext_excluding_prefix(dir, ".json", "chatgpt_"));
-                let (conversations, messages) = inspect_sqlite_counts(path);
-                let label = match (conversations, messages) {
-                    (Some(c), Some(m)) => format!("{} ({c} chats, {m} msgs)", path.display()),
-                    _ => path.display().to_string(),
-                };
+                let label = format!(
+                    "{} ({conversations} chats, {messages} msgs)",
+                    path.display()
+                );
                 Ok(PreparedDataset {
                     _temp_workspace: None,
                     label,
-                    conversations,
-                    messages,
+                    conversations: Some(conversations),
+                    messages: Some(messages),
                     sqlite_path: Some(path.clone()),
                     portable_json_path,
                     chatgpt_json_path,
@@ -598,19 +598,19 @@ fn prepare_dataset(dataset: &CompareDataset, seed: u64) -> Result<PreparedDatase
                         path.display()
                     );
                 };
+                let (conversations, messages) = validate_seeded_sqlite_file(&sqlite_path)?;
                 let chatgpt_json_path = find_matching_file(path, "chatgpt_", ".json");
                 let portable_json_path =
                     find_file_with_ext_excluding_prefix(path, ".json", "chatgpt_");
-                let (conversations, messages) = inspect_sqlite_counts(&sqlite_path);
-                let label = match (conversations, messages) {
-                    (Some(c), Some(m)) => format!("{} ({c} chats, {m} msgs)", path.display()),
-                    _ => path.display().to_string(),
-                };
+                let label = format!(
+                    "{} ({conversations} chats, {messages} msgs)",
+                    path.display()
+                );
                 Ok(PreparedDataset {
                     _temp_workspace: None,
                     label,
-                    conversations,
-                    messages,
+                    conversations: Some(conversations),
+                    messages: Some(messages),
                     sqlite_path: Some(sqlite_path),
                     portable_json_path,
                     chatgpt_json_path,
@@ -653,8 +653,46 @@ fn generate_prepared_dataset(cfg: SeedConfig, stem: &str) -> Result<PreparedData
     })
 }
 
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+fn has_sqlite_header(path: &Path) -> Result<bool> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to open comparison dataset '{}'", path.display()))?;
+    let mut header = [0u8; 16];
+    let bytes_read = file.read(&mut header).with_context(|| {
+        format!(
+            "failed to read SQLite header from comparison dataset '{}'",
+            path.display()
+        )
+    })?;
+    Ok(bytes_read == SQLITE_HEADER_MAGIC.len() && &header == SQLITE_HEADER_MAGIC)
+}
+
+fn validate_seeded_sqlite_file(path: &Path) -> Result<(usize, usize)> {
+    if !has_sqlite_header(path)? {
+        bail!(
+            "comparison dataset '{}' is not a valid SQLite 3 database (missing SQLite header); pass a seeded .sqlite/.db file or a seed output directory rather than a JSON export or arbitrary file",
+            path.display()
+        );
+    }
+    let (conversations, messages) = inspect_sqlite_counts(path);
+    match (conversations, messages) {
+        (Some(convs), Some(msgs)) => Ok((convs, msgs)),
+        _ => bail!(
+            "comparison dataset '{}' is not a valid seeded Shale SQLite database (missing required 'conversations' and/or 'messages' tables)",
+            path.display()
+        ),
+    }
+}
+
 fn inspect_sqlite_counts(path: &Path) -> (Option<usize>, Option<usize>) {
-    let Ok(conn) = open_configured_sqlite(path) else {
+    if !has_sqlite_header(path).unwrap_or(false) {
+        return (None, None);
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
         return (None, None);
     };
     let convs = conn
@@ -1817,12 +1855,22 @@ pub fn format_compare_markdown(report: &CompareReport) -> String {
     }
 
     if report.dataset_messages.is_some() || report.dataset_label != "none (empty profile)" {
+        let (preset_flag, chatgpt_export_file) = infer_seed_preset_and_export_file(report);
         md.push_str("\n### Seeded Dataset & Electron App Import Protocol\n\n");
         md.push_str("- **Shale**: Receives a fresh copy of the seeded SQLite WAL+FTS5 database automatically via `--db <profile>/data/shale.db`.\n");
         md.push_str("- **Cherry Studio / Chatbox (Electron)**: To benchmark on the identical imported dataset rather than staged JSON exports, run a one-time export & GUI import into reusable profile directories:\n");
-        md.push_str("  1. `shale-bench seed --preset 10k --out-dir ./bench-seed`\n");
-        md.push_str("  2. Launch Cherry Studio with `--user-data-dir=./profiles/cherry-studio` and import `./bench-seed/chatgpt_seed_10k.json`, then quit cleanly.\n");
-        md.push_str("  3. Launch Chatbox with `--user-data-dir=./profiles/chatbox` and import `./bench-seed/chatgpt_seed_10k.json`, then quit cleanly.\n");
+        let _ = writeln!(
+            md,
+            "  1. `shale-bench seed --preset {preset_flag} --out-dir ./bench-seed`"
+        );
+        let _ = writeln!(
+            md,
+            "  2. Launch Cherry Studio with `--user-data-dir=./profiles/cherry-studio` and import `./bench-seed/{chatgpt_export_file}`, then quit cleanly."
+        );
+        let _ = writeln!(
+            md,
+            "  3. Launch Chatbox with `--user-data-dir=./profiles/chatbox` and import `./bench-seed/{chatgpt_export_file}`, then quit cleanly."
+        );
         md.push_str("  4. Re-run `shale-bench compare --dataset ./bench-seed --profile cherry-studio=./profiles/cherry-studio --profile chatbox=./profiles/chatbox --mode both --runs 20`.\n");
     }
 
@@ -1834,6 +1882,23 @@ pub fn format_compare_markdown(report: &CompareReport) -> String {
     }
 
     md
+}
+
+fn infer_seed_preset_and_export_file(report: &CompareReport) -> (&'static str, &'static str) {
+    let label = report.dataset_label.as_str();
+    if label.starts_with("seed_1k ")
+        || label == "seed_1k"
+        || report.dataset_messages == Some(SeedPreset::OneK.total_messages())
+    {
+        ("1k", "chatgpt_seed_1k.json")
+    } else if label.starts_with("seed_100k ")
+        || label == "seed_100k"
+        || report.dataset_messages == Some(SeedPreset::HundredK.total_messages())
+    {
+        ("100k", "chatgpt_seed_100k.json")
+    } else {
+        ("10k", "chatgpt_seed_10k.json")
+    }
 }
 
 fn format_phase_startup_pair(phase: Option<&PhaseComparisonStats>) -> String {
@@ -2109,5 +2174,120 @@ mod tests {
         let outcome = attempt_drop_os_page_cache(CacheDropPolicy::Never).expect("never policy");
         assert_eq!(outcome, CacheDropOutcome::Disabled);
         assert!(!outcome.is_dropped());
+    }
+
+    #[test]
+    fn ready_file_expected_always_enabled_for_shale_and_opt_in_for_other_apps() {
+        assert!(ready_file_expected("shale", &[]));
+        assert!(ready_file_expected("Shale", &[]));
+        assert!(ready_file_expected("SHALE", &[]));
+        assert!(!ready_file_expected("cherry-studio", &[]));
+        assert!(!ready_file_expected(
+            "chatbox",
+            &["--disable-gpu".to_owned()]
+        ));
+        assert!(ready_file_expected(
+            "cherry-studio",
+            &["--use-SHALE_BENCH_READY_FILE".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn prepare_dataset_rejects_non_sqlite_and_invalid_schema_files() {
+        let dir = TempDir::new().expect("temp dir");
+
+        // 1. JSON export file must be rejected fast without mutating or creating WAL sidecars.
+        let json_path = dir.path().join("seed_10k.json");
+        fs::write(&json_path, r#"{"conversations": []}"#).expect("write json");
+        let err = prepare_dataset(
+            &CompareDataset::ExistingPath(json_path.clone()),
+            DEFAULT_SEED,
+        )
+        .err()
+        .expect("non-SQLite JSON file must fail validation");
+        assert!(
+            err.to_string().contains("not a valid SQLite 3 database"),
+            "unexpected error: {err}"
+        );
+        assert!(!append_path_suffix(&json_path, "-wal").exists());
+
+        // 2. Empty file must also be rejected without creating a SQLite database.
+        let empty_path = dir.path().join("empty.sqlite");
+        fs::write(&empty_path, b"").expect("write empty");
+        let err = prepare_dataset(&CompareDataset::ExistingPath(empty_path), DEFAULT_SEED)
+            .err()
+            .expect("empty file must fail validation");
+        assert!(
+            err.to_string().contains("not a valid SQLite 3 database"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Valid SQLite 3 DB missing Shale's conversations/messages tables must be rejected.
+        let wrong_schema_path = dir.path().join("other.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&wrong_schema_path).expect("open other sqlite");
+            conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY);", [])
+                .expect("create unrelated table");
+        }
+        let err = prepare_dataset(
+            &CompareDataset::ExistingPath(wrong_schema_path),
+            DEFAULT_SEED,
+        )
+        .err()
+        .expect("SQLite file without conversations/messages tables must fail validation");
+        assert!(
+            err.to_string()
+                .contains("missing required 'conversations' and/or 'messages' tables"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Genuine seeded SQLite database succeeds and reports exact counts.
+        let valid_dir = TempDir::new().expect("valid dir");
+        let valid_sqlite = valid_dir.path().join("seed_40.sqlite");
+        let cfg = SeedConfig::custom(DEFAULT_SEED, 40, 10);
+        seed_sqlite_database(cfg, &valid_sqlite).expect("seed valid sqlite");
+        let prepared = prepare_dataset(&CompareDataset::ExistingPath(valid_sqlite), DEFAULT_SEED)
+            .expect("valid seeded sqlite must load");
+        assert_eq!(prepared.conversations, Some(4));
+        assert_eq!(prepared.messages, Some(40));
+    }
+
+    #[test]
+    fn markdown_import_protocol_matches_selected_dataset_preset() {
+        let make_report = |label: &str, messages: Option<usize>| CompareReport {
+            hardware: HardwareInfo {
+                timestamp_utc: "2026-12-16T00:00:00Z".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.8".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "Test CPU".to_owned(),
+                logical_cores: 8,
+                total_ram_mb: 16_384,
+                gpu_and_display: "headless".to_owned(),
+                rustc_version: "rustc 1.85.0".to_owned(),
+                build_profile: "debug".to_owned(),
+            },
+            mode: CompareRunMode::Both,
+            dataset_label: label.to_owned(),
+            dataset_conversations: Some(50),
+            dataset_messages: messages,
+            cache_drop_policy: CacheDropPolicy::Auto,
+            cache_drop_note: "disabled".to_owned(),
+            summaries: Vec::new(),
+            rows: Vec::new(),
+            skipped_apps: Vec::new(),
+        };
+
+        let md_1k =
+            format_compare_markdown(&make_report("seed_1k (50 chats, 1000 msgs)", Some(1_000)));
+        assert!(md_1k.contains("shale-bench seed --preset 1k --out-dir ./bench-seed"));
+        assert!(md_1k.contains("./bench-seed/chatgpt_seed_1k.json"));
+
+        let md_100k = format_compare_markdown(&make_report(
+            "seed_100k (2000 chats, 100000 msgs)",
+            Some(100_000),
+        ));
+        assert!(md_100k.contains("shale-bench seed --preset 100k --out-dir ./bench-seed"));
+        assert!(md_100k.contains("./bench-seed/chatgpt_seed_100k.json"));
     }
 }

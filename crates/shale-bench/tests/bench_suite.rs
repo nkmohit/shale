@@ -1024,7 +1024,9 @@ fn compare_harness_loads_seeded_profiles_and_reports_cold_vs_warm_side_by_side()
     //    messages (not empty), verifies warm runs reuse the same DB path across runs while cold
     //    runs get distinct directories, and writes `SHALE_BENCH_READY_FILE`.
     let shale_mock = dir.path().join("mock_shale.py");
-    let shale_script = r#"#!/usr/bin/env python3
+    let launch_log = dir.path().join("shale_launch_log.txt");
+    let shale_script = format!(
+        r#"#!/usr/bin/env python3
 import os
 import sqlite3
 import sys
@@ -1051,14 +1053,18 @@ phase = os.environ.get("SHALE_BENCH_PHASE", "")
 if phase not in ("cold", "warm"):
     sys.exit(13)
 
-# Record a warm-run marker inside the DB directory so we can verify warm reuse.
+# Record a warm-run marker inside the DB directory so we can verify cold isolation vs warm reuse.
 marker = os.path.join(os.path.dirname(db_path), "launch_count.txt")
 count = 0
 if os.path.isfile(marker):
     with open(marker, "r", encoding="utf-8") as f:
         count = int(f.read().strip() or "0")
+if phase == "cold" and count != 0:
+    sys.exit(14)
 with open(marker, "w", encoding="utf-8") as f:
     f.write(str(count + 1))
+with open({launch_log:?}, "a", encoding="utf-8") as f:
+    f.write(f"{{phase}}:{{count}}\n")
 
 ready_file = os.environ.get("SHALE_BENCH_READY_FILE")
 if ready_file:
@@ -1067,7 +1073,9 @@ if ready_file:
 
 while True:
     time.sleep(0.1)
-"#;
+"#,
+        launch_log = launch_log.to_string_lossy()
+    );
     fs::write(&shale_mock, shale_script).expect("write mock shale");
     let mut perms = fs::metadata(&shale_mock).expect("metadata").permissions();
     perms.set_mode(0o755);
@@ -1128,7 +1136,7 @@ while True:
             AppTargetSpec {
                 name: "shale".to_owned(),
                 binary_override: Some(shale_mock),
-                extra_args: vec!["--use-SHALE_BENCH_READY_FILE".to_owned()],
+                extra_args: Vec::new(),
             },
             AppTargetSpec {
                 name: "cherry-studio".to_owned(),
@@ -1151,6 +1159,16 @@ while True:
     };
 
     let report = run_comparison(&cfg).expect("run seeded cold+warm comparison");
+    let observed_launches: Vec<String> = fs::read_to_string(&launch_log)
+        .expect("read shale launch log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        observed_launches,
+        vec!["cold:0", "cold:0", "warm:0", "warm:1"],
+        "cold runs must use fresh isolated profiles (count=0) and warm runs must reuse the profile (count increments)"
+    );
     assert_eq!(report.mode, CompareRunMode::Both);
     assert_eq!(report.dataset_conversations, Some(4));
     assert_eq!(report.dataset_messages, Some(60));
