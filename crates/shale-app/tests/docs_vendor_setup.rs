@@ -142,6 +142,14 @@ fn vendor_setup_script_matches_cargo_pins_and_gitignore() {
     let cargo_lock = read_normalized(&root.join("Cargo.lock"));
     let setup_script = read_normalized(&root.join("scripts/setup-vendor.sh"));
 
+    let gitattributes = read_normalized(&root.join(".gitattributes"));
+    assert!(
+        gitattributes
+            .lines()
+            .any(|line| line.trim() == "*.sh text eol=lf"),
+        ".gitattributes must enforce LF line endings for *.sh scripts"
+    );
+
     assert!(
         gitignore
             .lines()

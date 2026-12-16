@@ -24,6 +24,14 @@ GPUI_DIR="$VENDOR_DIR/gpui"
 
 CHECK_ONLY=0
 FORCE=0
+TMP_CRATE=""
+
+cleanup() {
+  if [[ -n "$TMP_CRATE" ]]; then
+    rm -f "$TMP_CRATE"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -247,21 +255,23 @@ setup_gpui() {
   command -v curl >/dev/null 2>&1 || die "curl is required to download gpui $EXPECTED_GPUI_VERSION"
   command -v tar >/dev/null 2>&1 || die "tar is required to extract gpui $EXPECTED_GPUI_VERSION"
 
-  local tmp_crate
-  tmp_crate="$(mktemp "${TMPDIR:-/tmp}/gpui-${EXPECTED_GPUI_VERSION}.XXXXXX.crate")"
-  trap 'rm -f "$tmp_crate"' RETURN
+  local tmp_dir="${TMPDIR:-/tmp}"
+  tmp_dir="${tmp_dir%/}"
+  TMP_CRATE="$(mktemp "${tmp_dir}/gpui-${EXPECTED_GPUI_VERSION}.XXXXXX")"
 
   local crate_url="https://static.crates.io/crates/gpui/gpui-${EXPECTED_GPUI_VERSION}.crate"
   echo "Downloading gpui $EXPECTED_GPUI_VERSION from crates.io..."
-  curl -fsSL "$crate_url" -o "$tmp_crate"
+  curl -fsSL "$crate_url" -o "$TMP_CRATE"
 
   local actual_chk
-  actual_chk="$(compute_sha256 "$tmp_crate")"
+  actual_chk="$(compute_sha256 "$TMP_CRATE")"
   if [[ "$actual_chk" != "$EXPECTED_GPUI_CHECKSUM" ]]; then
     die "downloaded gpui-${EXPECTED_GPUI_VERSION}.crate checksum ($actual_chk) does not match Cargo.lock ($EXPECTED_GPUI_CHECKSUM)"
   fi
 
-  tar -xzf "$tmp_crate" -C "$GPUI_DIR" --strip-components=1
+  tar -xzf "$TMP_CRATE" -C "$GPUI_DIR" --strip-components=1
+  rm -f "$TMP_CRATE"
+  TMP_CRATE=""
   printf '%s\n' "$expected_stamp" > "$stamp_file"
   echo "Populated vendor/gpui @ $EXPECTED_GPUI_VERSION (verified sha256)"
 }
