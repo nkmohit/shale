@@ -271,8 +271,12 @@ jobs:
           MAX_RAW_BYTES=60000000
           RAW_MB=$(awk "BEGIN { printf \"%.2f\", ${RAW_BYTES} / 1000000 }")
           COMPRESSED_MB=$(awk "BEGIN { printf \"%.2f\", ${COMPRESSED_BYTES} / 1000000 }")
-          echo "Stripped release binary: ${RAW_BYTES} bytes (${RAW_MB} MB raw, sanity cap < ${MAX_RAW_BYTES} bytes / 60.00 MB)"
-          echo "Compressed download size (gzip -9): ${COMPRESSED_BYTES} bytes (${COMPRESSED_MB} MB) — budget: < ${MAX_DOWNLOAD_BYTES} bytes (30.00 MB)"
+          COMP_HEADROOM_MB=$(awk "BEGIN { printf \"%+.2f\", (${MAX_DOWNLOAD_BYTES} - ${COMPRESSED_BYTES}) / 1000000 }")
+          COMP_HEADROOM_PCT=$(awk "BEGIN { printf \"%.1f\", ((${MAX_DOWNLOAD_BYTES} - ${COMPRESSED_BYTES}) / ${MAX_DOWNLOAD_BYTES}) * 100.0 }")
+          RAW_HEADROOM_MB=$(awk "BEGIN { printf \"%+.2f\", (${MAX_RAW_BYTES} - ${RAW_BYTES}) / 1000000 }")
+          RAW_HEADROOM_PCT=$(awk "BEGIN { printf \"%.1f\", ((${MAX_RAW_BYTES} - ${RAW_BYTES}) / ${MAX_RAW_BYTES}) * 100.0 }")
+          echo "Stripped release binary: ${RAW_BYTES} bytes (${RAW_MB} MB raw, headroom ${RAW_HEADROOM_MB} MB / ${RAW_HEADROOM_PCT}%, cap < 60.00 MB)"
+          echo "Compressed download size (gzip -9): ${COMPRESSED_BYTES} bytes (${COMPRESSED_MB} MB, headroom ${COMP_HEADROOM_MB} MB / ${COMP_HEADROOM_PCT}%) — budget: < 30.00 MB"
           if [ "$COMPRESSED_BYTES" -ge "$MAX_DOWNLOAD_BYTES" ]; then
             echo "::error::Compressed download size ${COMPRESSED_BYTES} bytes (${COMPRESSED_MB} MB) exceeds 30 MB (${MAX_DOWNLOAD_BYTES} bytes) budget"
             exit 1
@@ -281,14 +285,67 @@ jobs:
             echo "::error::Raw stripped binary size ${RAW_BYTES} bytes (${RAW_MB} MB) exceeds 60 MB (${MAX_RAW_BYTES} bytes) sanity cap"
             exit 1
           fi
+          LOW_HEADROOM_BYTES=$((MAX_DOWNLOAD_BYTES * 90 / 100))
+          if [ "$COMPRESSED_BYTES" -ge "$LOW_HEADROOM_BYTES" ]; then
+            echo "::warning::Compressed download size (${COMPRESSED_MB} MB) is within 10% of the 30 MB budget (headroom ${COMP_HEADROOM_MB} MB / ${COMP_HEADROOM_PCT}%)"
+          fi
 
-      - name: Run deterministic CI benchmark gates
+      - name: Run deterministic CI & headline app benchmark gates
         run: |
           set -euo pipefail
-          if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
-            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            for icd in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json
+            do
+              if [ -f "$icd" ]; then
+                export VK_ICD_FILENAMES="$icd"
+                break
+              fi
+            done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci --fail-on-budget
+          xvfb-run -a cargo run --release -p shale-bench --locked -- ci \
+            --binary target/release/shale \
+            --require-binary \
+            --app-gates \
+            --require-app-gates \
+            --fail-on-budget
+
+  pr-budget-gates:
+    name: PR Budget Gates (Fast)
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+      - name: Install Linux build & GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libzstd-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-ubuntu-latest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run scaled deterministic & headless GPUI budget gates
+        run: cargo run -p shale-bench --locked -- ci --messages 10000 --fail-on-budget
 
   render-screenshots:
     name: Headless render_screenshots (xvfb/lavapipe)

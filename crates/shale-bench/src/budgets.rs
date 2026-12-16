@@ -17,6 +17,9 @@ pub struct CiBudgets {
     pub tree_switch_d1000_p50_ms: f64,
     /// Maximum median (`p50`) SQLite FTS5 query time in ms over 100,000 messages.
     pub fts5_100k_p50_ms: f64,
+    /// Maximum `p95` SQLite FTS5 query time in ms over 100,000 messages.
+    #[serde(default = "default_fts5_100k_p95_ms")]
+    pub fts5_100k_p95_ms: f64,
     /// Maximum process `VmRSS` in MiB (`1 MiB = 1,024 KiB`) with 50 chats × 500 messages (25,000 messages) loaded.
     #[serde(alias = "working_set_rss_max_mb")]
     pub working_set_rss_max_mib: f64,
@@ -29,10 +32,101 @@ pub struct CiBudgets {
     pub release_binary_raw_max_bytes: u64,
     /// Maximum median (`p50`) hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
     pub knowledge_1k_p50_ms: f64,
+    /// Maximum `p95` hybrid BM25+vector query latency in ms over 1,000 local knowledge documents.
+    #[serde(default = "default_knowledge_1k_p95_ms")]
+    pub knowledge_1k_p95_ms: f64,
+    /// Maximum headless GPUI 10k-message scroll CPU frame time `p50` in ms (`< 8.3 ms` = 120 FPS).
+    #[serde(default = "default_scroll_10k_headless_p50_ms")]
+    pub scroll_10k_headless_p50_ms: f64,
+    /// Maximum headless GPUI 10k-message scroll CPU frame time `p95` in ms (`< 12.0 ms`).
+    #[serde(default = "default_scroll_10k_headless_p95_ms")]
+    pub scroll_10k_headless_p95_ms: f64,
+    /// Maximum headless GPUI token-arrival-to-frame-commit `p50` in ms (`< 8.3 ms` = < 1 frame at 120 Hz).
+    #[serde(default = "default_token_to_pixels_p50_ms")]
+    pub token_to_pixels_p50_ms: f64,
+    /// Maximum headless GPUI token-arrival-to-frame-commit `p95` in ms.
+    #[serde(default = "default_token_to_pixels_p95_ms")]
+    pub token_to_pixels_p95_ms: f64,
+    /// Maximum headless GPUI keystroke-to-glyph frame commit `p50` in ms (`< 10.0 ms`).
+    #[serde(default = "default_keystroke_to_glyph_p50_ms")]
+    pub keystroke_to_glyph_p50_ms: f64,
+    /// Maximum headless GPUI keystroke-to-glyph frame commit `p95` in ms.
+    #[serde(default = "default_keystroke_to_glyph_p95_ms")]
+    pub keystroke_to_glyph_p95_ms: f64,
+    /// Maximum cold start to first frame `p50` in ms under headless Xvfb/Lavapipe software Vulkan.
+    /// (Hardware desktop target is `DesktopBudgets::cold_start_p50_ms` = `150.0 ms`.)
+    #[serde(default = "default_cold_start_headless_p50_ms")]
+    pub cold_start_headless_p50_ms: f64,
+    /// Maximum idle full process-tree RSS `p50` in MiB under headless Xvfb/Lavapipe software Vulkan.
+    /// (Hardware desktop target is `DesktopBudgets::idle_tree_rss_p50_mib` = `50.0 MiB`.)
+    #[serde(default = "default_idle_rss_headless_p50_mib")]
+    pub idle_rss_headless_p50_mib: f64,
+    /// Maximum background idle CPU utilization `p50` in percent (`%`).
+    #[serde(default = "default_idle_cpu_p50_pct")]
+    pub idle_cpu_p50_pct: f64,
+    /// Maximum background idle CPU utilization `p95` in percent (`%`).
+    #[serde(default = "default_idle_cpu_p95_pct")]
+    pub idle_cpu_p95_pct: f64,
+}
+
+const fn default_fts5_100k_p95_ms() -> f64 {
+    100.0
 }
 
 const fn default_release_binary_raw_max_bytes() -> u64 {
     60_000_000
+}
+
+const fn default_knowledge_1k_p95_ms() -> f64 {
+    250.0
+}
+
+const fn default_scroll_10k_headless_p50_ms() -> f64 {
+    if cfg!(debug_assertions) {
+        1_500.0
+    } else {
+        12.0
+    }
+}
+
+const fn default_scroll_10k_headless_p95_ms() -> f64 {
+    if cfg!(debug_assertions) {
+        2_500.0
+    } else {
+        25.0
+    }
+}
+
+const fn default_token_to_pixels_p50_ms() -> f64 {
+    if cfg!(debug_assertions) { 500.0 } else { 8.3 }
+}
+
+const fn default_token_to_pixels_p95_ms() -> f64 {
+    if cfg!(debug_assertions) { 800.0 } else { 16.6 }
+}
+
+const fn default_keystroke_to_glyph_p50_ms() -> f64 {
+    if cfg!(debug_assertions) { 500.0 } else { 10.0 }
+}
+
+const fn default_keystroke_to_glyph_p95_ms() -> f64 {
+    if cfg!(debug_assertions) { 800.0 } else { 16.6 }
+}
+
+const fn default_cold_start_headless_p50_ms() -> f64 {
+    2_000.0
+}
+
+const fn default_idle_rss_headless_p50_mib() -> f64 {
+    250.0
+}
+
+const fn default_idle_cpu_p50_pct() -> f64 {
+    2.0
+}
+
+const fn default_idle_cpu_p95_pct() -> f64 {
+    5.0
 }
 
 impl Default for CiBudgets {
@@ -42,16 +136,31 @@ impl Default for CiBudgets {
             tree_load_10k_target_ms: 10.0,
             tree_switch_d1000_p50_ms: 1.0,
             fts5_100k_p50_ms: 50.0,
+            fts5_100k_p95_ms: default_fts5_100k_p95_ms(),
             working_set_rss_max_mib: 250.0,
             arena_flush_cpu_p95_ms: 2.0,
             release_binary_max_bytes: 30_000_000,
             release_binary_raw_max_bytes: default_release_binary_raw_max_bytes(),
             knowledge_1k_p50_ms: 200.0,
+            knowledge_1k_p95_ms: default_knowledge_1k_p95_ms(),
+            scroll_10k_headless_p50_ms: default_scroll_10k_headless_p50_ms(),
+            scroll_10k_headless_p95_ms: default_scroll_10k_headless_p95_ms(),
+            token_to_pixels_p50_ms: default_token_to_pixels_p50_ms(),
+            token_to_pixels_p95_ms: default_token_to_pixels_p95_ms(),
+            keystroke_to_glyph_p50_ms: default_keystroke_to_glyph_p50_ms(),
+            keystroke_to_glyph_p95_ms: default_keystroke_to_glyph_p95_ms(),
+            cold_start_headless_p50_ms: default_cold_start_headless_p50_ms(),
+            idle_rss_headless_p50_mib: default_idle_rss_headless_p50_mib(),
+            idle_cpu_p50_pct: default_idle_cpu_p50_pct(),
+            idle_cpu_p95_pct: default_idle_cpu_p95_pct(),
         }
     }
 }
 
-/// Hardware-dependent desktop targets evaluated via `shale-bench compare` on real GPU hosts.
+/// Hardware-dependent desktop targets evaluated via `shale-bench compare` / `ci --app-gates` on real GPU hosts.
+///
+/// This struct is the single source of truth for Shale's headline desktop performance budgets
+/// (referenced by `AGENTS.md`, `docs/ARCHITECTURE.md`, `README.md`, and `BENCHMARKS.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DesktopBudgets {
     /// Cold launch to first mapped window (`p50 < 150 ms`).
@@ -63,6 +172,27 @@ pub struct DesktopBudgets {
     pub scroll_frame_p50_ms: f64,
     /// 10,000-message virtualized GPU scroll p95 frame time (`p95 < 12.0 ms`).
     pub scroll_frame_p95_ms: f64,
+    /// Token arrival to rendered pixels (`p95 < 8.3 ms` / < 1 frame at 120 Hz).
+    #[serde(default = "default_desktop_token_to_pixels_p95_ms")]
+    pub token_to_pixels_p95_ms: f64,
+    /// Keystroke to rendered glyph (`p95 < 10.0 ms`).
+    #[serde(default = "default_desktop_keystroke_to_glyph_p95_ms")]
+    pub keystroke_to_glyph_p95_ms: f64,
+    /// Idle CPU utilization in background (`< 1.0%` / ~0%).
+    #[serde(default = "default_desktop_idle_cpu_max_pct")]
+    pub idle_cpu_max_pct: f64,
+}
+
+const fn default_desktop_token_to_pixels_p95_ms() -> f64 {
+    8.3
+}
+
+const fn default_desktop_keystroke_to_glyph_p95_ms() -> f64 {
+    10.0
+}
+
+const fn default_desktop_idle_cpu_max_pct() -> f64 {
+    1.0
 }
 
 impl Default for DesktopBudgets {
@@ -72,6 +202,9 @@ impl Default for DesktopBudgets {
             idle_tree_rss_p50_mib: 50.0,
             scroll_frame_p50_ms: 8.3,
             scroll_frame_p95_ms: 12.0,
+            token_to_pixels_p95_ms: default_desktop_token_to_pixels_p95_ms(),
+            keystroke_to_glyph_p95_ms: default_desktop_keystroke_to_glyph_p95_ms(),
+            idle_cpu_max_pct: default_desktop_idle_cpu_max_pct(),
         }
     }
 }
@@ -122,6 +255,16 @@ impl GateMeasurement {
     #[must_use]
     pub fn evaluate_upper_bound(observed: f64, limit: f64) -> GateStatus {
         if observed.is_finite() && observed <= limit {
+            GateStatus::Pass
+        } else {
+            GateStatus::Fail
+        }
+    }
+
+    /// Evaluates both median (`p50`) and tail (`p95`) upper bounds together.
+    #[must_use]
+    pub fn evaluate_p50_and_p95(p50: f64, p50_limit: f64, p95: f64, p95_limit: f64) -> GateStatus {
+        if p50.is_finite() && p95.is_finite() && p50 <= p50_limit && p95 <= p95_limit {
             GateStatus::Pass
         } else {
             GateStatus::Fail

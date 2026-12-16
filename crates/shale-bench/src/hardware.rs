@@ -222,6 +222,121 @@ pub fn parse_proc_stat_ppid(stat_contents: &str) -> Option<(u32, u32)> {
     Some((pid, ppid))
 }
 
+/// Parses cumulative `utime + stime` CPU clock ticks from Linux `/proc/<pid>/stat`.
+///
+/// Fields after `(comm)` are 0-indexed as: `state` (0), `ppid` (1), ..., `utime` (11), `stime` (12).
+#[must_use]
+pub fn parse_proc_stat_cpu_ticks(stat_contents: &str) -> Option<u64> {
+    let close = stat_contents.rfind(')')?;
+    let after_comm = stat_contents.get(close + 1..)?.trim_start();
+    let mut fields = after_comm.split_whitespace();
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Parses `ps` CPU time strings (`MM:SS`, `MM:SS.ff`, `HH:MM:SS`, `DD-HH:MM:SS`) into seconds.
+#[must_use]
+pub fn parse_ps_cputime_secs(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((d, r)) => (d.parse::<f64>().ok()?, r),
+        None => (0.0, trimmed),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (hours, mins, secs) = match parts.as_slice() {
+        [m, s] => (0.0, m.parse::<f64>().ok()?, s.parse::<f64>().ok()?),
+        [h, m, s] => (
+            h.parse::<f64>().ok()?,
+            m.parse::<f64>().ok()?,
+            s.parse::<f64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if !days.is_finite() || !hours.is_finite() || !mins.is_finite() || !secs.is_finite() {
+        return None;
+    }
+    Some(days * 86_400.0 + hours * 3_600.0 + mins * 60.0 + secs)
+}
+
+/// Parses Windows CIM `Win32_Process` rows (`ProcessId ParentProcessId KernelModeTime UserModeTime`,
+/// where times are in 100-nanosecond ticks) into `(pid, ppid, total_cpu_secs)`.
+#[must_use]
+pub fn parse_windows_process_cpu_table(cim_output: &str) -> Vec<(u32, u32, f64)> {
+    let mut rows = Vec::new();
+    for line in cim_output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(kernel_s), Some(user_s)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(kernel_100ns), Ok(user_100ns)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            kernel_s.parse::<u64>(),
+            user_s.parse::<u64>(),
+        ) {
+            let total_secs = (kernel_100ns.saturating_add(user_100ns) as f64) / 10_000_000.0;
+            rows.push((pid, ppid, total_secs));
+        }
+    }
+    rows
+}
+
+/// Samples cumulative CPU time in seconds (user + kernel) across the entire process tree
+/// rooted at `root_pid`.
+#[must_use]
+pub fn sample_process_tree_cpu_secs(root_pid: u32) -> Option<f64> {
+    #[cfg(target_os = "windows")]
+    {
+        sample_windows_cim_tree_cpu_secs(root_pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if Path::new("/proc").is_dir()
+            && let Some(secs) = sample_linux_proc_tree_cpu_secs(root_pid)
+        {
+            return Some(secs);
+        }
+        sample_ps_fallback_tree_cpu_secs(root_pid)
+    }
+}
+
+/// Returns `true` when the environment uses a software Vulkan/OpenGL rasterizer (e.g., Lavapipe
+/// under Xvfb) rather than a hardware GPU.
+#[must_use]
+pub fn is_software_rasterizer_env(gpu_and_display: &str) -> bool {
+    if let Ok(vk_icd) = std::env::var("VK_ICD_FILENAMES") {
+        let lower = vk_icd.to_ascii_lowercase();
+        if lower.contains("lvp_icd") || lower.contains("lavapipe") {
+            return true;
+        }
+    }
+    let lower = gpu_and_display.to_ascii_lowercase();
+    lower.contains("lavapipe")
+        || lower.contains("llvmpipe")
+        || lower.contains("software vulkan")
+        || lower.contains("swiftshader")
+}
+
+/// Returns `true` when a GUI display server is available to map windows on the current host.
+#[must_use]
+pub fn has_display_server() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
 /// Parses `VmRSS` in KiB from Linux `/proc/<pid>/status` contents.
 #[must_use]
 pub fn parse_status_vm_rss_kb(status_contents: &str) -> Option<u64> {
@@ -476,6 +591,33 @@ fn sample_windows_cim_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
 }
 
 #[cfg(target_os = "windows")]
+fn sample_windows_cim_tree_cpu_secs(root_pid: u32) -> Option<f64> {
+    let script = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.KernelModeTime) $($_.UserModeTime)\" }";
+    let output = run_windows_powershell(script)?;
+    let rows = parse_windows_process_cpu_table(&output);
+
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut cpu_by_pid: HashMap<u32, f64> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
+    for (pid, ppid, cpu_secs) in rows {
+        live_pids.insert(pid);
+        cpu_by_pid.insert(pid, cpu_secs);
+        children_map.entry(ppid).or_default().push(pid);
+    }
+
+    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    if pids.is_empty() {
+        return None;
+    }
+    let total: f64 = pids
+        .iter()
+        .filter_map(|pid| cpu_by_pid.get(pid).copied())
+        .sum();
+    Some(total)
+}
+
+#[cfg(target_os = "windows")]
 fn detect_windows_hardware() -> WindowsHardwareFields {
     let script = concat!(
         "$os = Get-CimInstance Win32_OperatingSystem; ",
@@ -592,6 +734,73 @@ fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
         process_count: pids.len(),
         pids,
     })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn linux_clock_ticks_per_sec() -> f64 {
+    static CLK_TCK: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CLK_TCK.get_or_init(|| {
+        run_command_trimmed("getconf", &["CLK_TCK"])
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(100.0)
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sample_linux_proc_tree_cpu_secs(root_pid: u32) -> Option<f64> {
+    let pids = collect_linux_proc_tree_pids(root_pid)?;
+    if pids.is_empty() {
+        return None;
+    }
+    let mut total_ticks = 0u64;
+    let mut sampled = 0usize;
+    for pid in pids {
+        let stat_path = format!("/proc/{pid}/stat");
+        let Ok(stat_text) = fs::read_to_string(&stat_path) else {
+            continue;
+        };
+        if let Some(ticks) = parse_proc_stat_cpu_ticks(&stat_text) {
+            total_ticks = total_ticks.saturating_add(ticks);
+            sampled += 1;
+        }
+    }
+    (sampled > 0).then(|| (total_ticks as f64) / linux_clock_ticks_per_sec())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sample_ps_fallback_tree_cpu_secs(root_pid: u32) -> Option<f64> {
+    let output = run_command_trimmed("ps", &["-eo", "pid=,ppid=,time="])?;
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut cpu_by_pid: HashMap<u32, f64> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(time_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Some(secs)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            parse_ps_cputime_secs(time_s),
+        ) {
+            live_pids.insert(pid);
+            cpu_by_pid.insert(pid, secs);
+            children_map.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let pids = collect_descendant_pids(root_pid, &children_map, &live_pids);
+    if pids.is_empty() {
+        return None;
+    }
+    let total: f64 = pids
+        .iter()
+        .filter_map(|pid| cpu_by_pid.get(pid).copied())
+        .sum();
+    Some(total)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -800,5 +1009,32 @@ GPU=Microsoft Hyper-V Video\r\n";
             hw.gpu_and_display.as_deref(),
             Some("Microsoft Hyper-V Video (DirectX / DWM)")
         );
+    }
+
+    #[test]
+    fn parses_proc_stat_cpu_ticks_and_ps_cputime() {
+        // After `(comm)`: state(0) ppid(1) pgrp(2) session(3) tty(4) tpgid(5) flags(6)
+        // minflt(7) cminflt(8) majflt(9) cmajflt(10) utime(11)=42 stime(12)=8
+        let stat = "1234 (shale (main)) S 1000 1234 1234 0 -1 4194304 120 0 0 0 42 8 0 0 20 0";
+        assert_eq!(parse_proc_stat_cpu_ticks(stat), Some(50));
+
+        assert_eq!(parse_ps_cputime_secs("00:01.25"), Some(1.25));
+        assert_eq!(parse_ps_cputime_secs("01:02:03"), Some(3_723.0));
+        assert_eq!(parse_ps_cputime_secs("2-01:00:05"), Some(176_405.0));
+        assert_eq!(parse_ps_cputime_secs(""), None);
+    }
+
+    #[test]
+    fn parses_windows_process_cpu_table_and_software_rasterizer_detection() {
+        let cim = "400 100 15000000 5000000\r\n401 400 2500000 2500000\r\n";
+        let rows = parse_windows_process_cpu_table(cim);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, 400);
+        assert!((rows[0].2 - 2.0).abs() < 1e-6);
+        assert!((rows[1].2 - 0.5).abs() < 1e-6);
+
+        assert!(is_software_rasterizer_env(
+            "Lavapipe Software Vulkan (no hardware /dev/dri); X11 (:99)"
+        ));
     }
 }

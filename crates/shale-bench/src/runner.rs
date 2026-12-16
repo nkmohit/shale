@@ -28,6 +28,7 @@ use crate::seed::{
     open_shale_store, seed_sqlite_database,
 };
 use crate::stats::{SummaryStats, csv_escape};
+use crate::ui_gates::{bench_app_runtime_gates, bench_headless_ui_gates};
 
 /// Configuration for `shale-bench ci`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +52,7 @@ pub struct CiRunConfig {
     pub arena_ttft_ms: u64,
     /// Streamed tokens per Arena column in Gate 4. Default: `200` (`4 × 200 = 800` tokens).
     pub arena_tokens_per_column: usize,
-    /// Optional explicit path to the stripped release binary for Gate 5.
+    /// Optional explicit path to the stripped release binary for Gate 5 and Gate 9.
     pub binary_path: Option<PathBuf>,
     /// Optional explicit path to the `shale-bench` binary for Gate 3's isolated working-set probe.
     #[serde(default)]
@@ -62,8 +63,55 @@ pub struct CiRunConfig {
     pub knowledge_docs: usize,
     /// Number of top passages requested per Gate 7 hybrid query. Default: `8`.
     pub knowledge_top_k: usize,
+    /// Scroll step samples for Gate 8a (`10k Scroll Frame Pacing`). Default: `30`.
+    #[serde(default = "default_ui_samples")]
+    pub ui_scroll_steps: usize,
+    /// Streaming token samples for Gate 8b (`Token Arrival to Pixels`). Default: `30`.
+    #[serde(default = "default_ui_samples")]
+    pub ui_token_samples: usize,
+    /// Composer keystroke samples for Gate 8c (`Keystroke to Glyph`). Default: `30`.
+    #[serde(default = "default_ui_samples")]
+    pub ui_keystroke_samples: usize,
+    /// Enable Gate 9a/9b/9c real-binary cold start, idle RSS, and idle CPU checks.
+    #[serde(default)]
+    pub enable_app_gates: bool,
+    /// Fail Gate 9a/9b/9c if the display server or release binary is unavailable.
+    #[serde(default)]
+    pub require_app_gates: bool,
+    /// Number of isolated cold launches for Gate 9a/9b/9c. Default: `5`.
+    #[serde(default = "default_app_runs")]
+    pub app_runs: usize,
+    /// Settle wait in ms before sampling idle RSS and idle CPU. Default: `5,000`.
+    #[serde(default = "default_app_settle_ms")]
+    pub app_settle_ms: u64,
+    /// Idle CPU measurement window in ms after settle. Default: `2,000`.
+    #[serde(default = "default_app_idle_cpu_ms")]
+    pub app_idle_cpu_ms: u64,
+    /// Maximum startup timeout in ms waiting for `SHALE_BENCH_READY_FILE`. Default: `15,000`.
+    #[serde(default = "default_app_startup_timeout_ms")]
+    pub app_startup_timeout_ms: u64,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
+}
+
+const fn default_ui_samples() -> usize {
+    30
+}
+
+const fn default_app_runs() -> usize {
+    5
+}
+
+const fn default_app_settle_ms() -> u64 {
+    5_000
+}
+
+const fn default_app_idle_cpu_ms() -> u64 {
+    2_000
+}
+
+const fn default_app_startup_timeout_ms() -> u64 {
+    15_000
 }
 
 impl Default for CiRunConfig {
@@ -84,6 +132,15 @@ impl Default for CiRunConfig {
             require_binary: false,
             knowledge_docs: DEFAULT_KNOWLEDGE_DOC_COUNT,
             knowledge_top_k: DEFAULT_KNOWLEDGE_TOP_K,
+            ui_scroll_steps: default_ui_samples(),
+            ui_token_samples: default_ui_samples(),
+            ui_keystroke_samples: default_ui_samples(),
+            enable_app_gates: false,
+            require_app_gates: false,
+            app_runs: default_app_runs(),
+            app_settle_ms: default_app_settle_ms(),
+            app_idle_cpu_ms: default_app_idle_cpu_ms(),
+            app_startup_timeout_ms: default_app_startup_timeout_ms(),
             budgets: CiBudgets::default(),
             desktop_budgets: DesktopBudgets::default(),
         }
@@ -104,6 +161,9 @@ impl CiRunConfig {
             self.working_set_chats = scaled_chats;
             self.working_set_messages_per_chat = (clamped / scaled_chats).max(20);
             self.knowledge_docs = (clamped / 5).clamp(50, DEFAULT_KNOWLEDGE_DOC_COUNT);
+            self.ui_scroll_steps = 15;
+            self.ui_token_samples = 15;
+            self.ui_keystroke_samples = 15;
         }
         self
     }
@@ -142,7 +202,7 @@ impl CiSuiteReport {
 /// Executes all deterministic CI performance gates and returns a [`CiSuiteReport`].
 pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     let hardware = HardwareInfo::detect();
-    let mut gates = Vec::with_capacity(7);
+    let mut gates = Vec::with_capacity(13);
 
     // Gate 1a & 1b: ConversationTree 10k reconstruction & depth-1000 sibling branch switch.
     let (gate_load, gate_switch) = bench_conversation_tree(config)?;
@@ -161,18 +221,40 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     let (gate_arena, arena_detail) = bench_arena_parallel_sse(config).await?;
     gates.push(gate_arena);
 
-    // Gate 5: Stripped release binary size (< 30 MB / < 30,000,000 bytes).
+    // Gate 5: Stripped release binary size (< 30 MB gzip-9 / < 60 MB raw) with headroom tracking.
     let gate_binary = bench_release_binary_size(config);
     gates.push(gate_binary);
 
-    // Gate 7: Local knowledge base 1,000-document indexing & hybrid BM25+vector search (p50 < 200 ms).
-    let (gate_knowledge, knowledge_detail) = run_knowledge_gate(&KnowledgeBenchConfig {
+    // Gate 7: Local knowledge base 1,000-document indexing & hybrid BM25+vector search.
+    let (mut gate_knowledge, knowledge_detail) = run_knowledge_gate(&KnowledgeBenchConfig {
         seed: config.seed,
         doc_count: config.knowledge_docs,
         top_k: config.knowledge_top_k,
         budget_p50_ms: config.budgets.knowledge_1k_p50_ms,
     })?;
+    if gate_knowledge.status == GateStatus::Pass
+        && let Some(stats) = gate_knowledge.stats
+    {
+        gate_knowledge.status = GateMeasurement::evaluate_p50_and_p95(
+            stats.p50,
+            config.budgets.knowledge_1k_p50_ms,
+            stats.p95,
+            config.budgets.knowledge_1k_p95_ms,
+        );
+        gate_knowledge.budget_label = format!(
+            "p50 < {:.1} ms & p95 < {:.1} ms",
+            config.budgets.knowledge_1k_p50_ms, config.budgets.knowledge_1k_p95_ms
+        );
+    }
     gates.push(gate_knowledge);
+
+    // Gates 8a, 8b, 8c: Headless GPUI 10k scroll frame pacing, token-to-pixels, keystroke-to-glyph.
+    let ui_gates = bench_headless_ui_gates(config)?;
+    gates.extend(ui_gates);
+
+    // Gates 9a, 9b, 9c: Real-binary cold start, idle RSS, and background idle CPU (when enabled).
+    let app_gates = bench_app_runtime_gates(config, &hardware)?;
+    gates.extend(app_gates);
 
     Ok(CiSuiteReport {
         hardware,
@@ -404,7 +486,12 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
 
     let stats = SummaryStats::from_samples(&query_samples_ms);
     let status = if total_hits > 0 {
-        GateMeasurement::evaluate_upper_bound(stats.p50, config.budgets.fts5_100k_p50_ms)
+        GateMeasurement::evaluate_p50_and_p95(
+            stats.p50,
+            config.budgets.fts5_100k_p50_ms,
+            stats.p95,
+            config.budgets.fts5_100k_p95_ms,
+        )
     } else {
         GateStatus::Fail
     };
@@ -417,8 +504,11 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
             config.fts_messages_per_chat
         ),
         unit: "ms".to_owned(),
-        budget_label: format!("p50 < {:.1} ms", config.budgets.fts5_100k_p50_ms),
-        budget_limit: config.budgets.fts5_100k_p50_ms,
+        budget_label: format!(
+            "p50 < {:.1} ms & p95 < {:.1} ms",
+            config.budgets.fts5_100k_p50_ms, config.budgets.fts5_100k_p95_ms
+        ),
+        budget_limit: config.budgets.fts5_100k_p95_ms,
         stats: Some(stats),
         status,
         notes: format!(
@@ -778,6 +868,18 @@ fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
         let compressed_mib = (compressed_bytes as f64) / (1_024.0 * 1_024.0);
         let raw_mb = (raw_bytes as f64) / 1_000_000.0;
         let raw_mib = (raw_bytes as f64) / (1_024.0 * 1_024.0);
+        let compressed_headroom_mb = limit_mb - compressed_mb;
+        let compressed_headroom_pct = if limit_mb > 0.0 {
+            (compressed_headroom_mb / limit_mb) * 100.0
+        } else {
+            0.0
+        };
+        let raw_headroom_mb = raw_limit_mb - raw_mb;
+        let raw_headroom_pct = if raw_limit_mb > 0.0 {
+            (raw_headroom_mb / raw_limit_mb) * 100.0
+        } else {
+            0.0
+        };
         let status = if compressed_bytes < config.budgets.release_binary_max_bytes
             && raw_bytes < config.budgets.release_binary_raw_max_bytes
         {
@@ -795,7 +897,7 @@ fn bench_release_binary_size(config: &CiRunConfig) -> GateMeasurement {
             stats: Some(SummaryStats::single(compressed_mb)),
             status,
             notes: format!(
-                "{compressed_bytes} B compressed ({compressed_mb:.2} MB / {compressed_mib:.2} MiB); {raw_bytes} B raw ({raw_mb:.2} MB / {raw_mib:.2} MiB)"
+                "{compressed_bytes} B compressed ({compressed_mb:.2} MB / {compressed_mib:.2} MiB, headroom {compressed_headroom_mb:+.2} MB / {compressed_headroom_pct:.1}%); {raw_bytes} B raw ({raw_mb:.2} MB / {raw_mib:.2} MiB, headroom {raw_headroom_mb:+.2} MB / {raw_headroom_pct:.1}%)"
             ),
         };
     }
@@ -835,7 +937,7 @@ pub fn release_binary_candidates(cargo_target_dir: Option<&str>, exe_suffix: &st
     candidates
 }
 
-fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
@@ -1022,8 +1124,23 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |\n",
+        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |",
         report.desktop_budgets.scroll_frame_p50_ms, report.desktop_budgets.scroll_frame_p95_ms
+    );
+    let _ = writeln!(
+        md,
+        "| Token arrival to pixels | `p95 < {:.1} ms` (< 1 frame @ 120 Hz) | Headless GPUI CPU proxy gated in CI (`gate8b_token_to_pixels`) | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
+        report.desktop_budgets.token_to_pixels_p95_ms
+    );
+    let _ = writeln!(
+        md,
+        "| Keystroke to glyph | `p95 < {:.1} ms` | Headless GPUI CPU proxy gated in CI (`gate8c_keystroke_to_glyph`) | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
+        report.desktop_budgets.keystroke_to_glyph_p95_ms
+    );
+    let _ = writeln!(
+        md,
+        "| Idle CPU (background) | `< {:.1}%` (~0%) | Gated in CI via `shale-bench ci --app-gates` (`gate9c_idle_cpu`) | `xvfb-run -a cargo run --release -p shale-bench -- ci --app-gates --fail-on-budget` |\n",
+        report.desktop_budgets.idle_cpu_max_pct
     );
 
     md.push_str("### Reproducing Benchmarks Locally\n\n");

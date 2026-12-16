@@ -10,6 +10,7 @@ pub mod mock_server;
 pub mod runner;
 pub mod seed;
 pub mod stats;
+pub mod ui_gates;
 
 pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 pub use compare::{
@@ -21,8 +22,10 @@ pub use compare::{
 };
 pub use hardware::{
     HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, collect_process_tree_pids,
-    parse_windows_hardware_kv, parse_windows_process_table, parse_windows_working_set_kb,
-    read_self_pss_kb, read_self_rss_kb, sample_process_tree_memory, terminate_process_tree,
+    has_display_server, is_software_rasterizer_env, parse_proc_stat_cpu_ticks,
+    parse_ps_cputime_secs, parse_windows_hardware_kv, parse_windows_process_cpu_table,
+    parse_windows_process_table, parse_windows_working_set_kb, read_self_pss_kb, read_self_rss_kb,
+    sample_process_tree_cpu_secs, sample_process_tree_memory, terminate_process_tree,
 };
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
@@ -47,3 +50,7 @@ pub use seed::{
     seed_sqlite_database,
 };
 pub use stats::{SummaryStats, csv_escape, percentile_sorted};
+pub use ui_gates::{
+    AppRuntimeGateOptions, bench_app_runtime_gates, bench_app_runtime_gates_with_binary,
+    bench_headless_ui_gates,
+};
