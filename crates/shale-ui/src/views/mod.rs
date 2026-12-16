@@ -27,12 +27,12 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListOffset, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _, Subscription, Task,
-    Window, div, point, prelude::*, px,
+    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
+    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, ConversationId, CoreEvent,
-    DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
+    DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
     MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, Message, MessageId,
     NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, ShaleThemeTokens,
     ThemeAppearance, ToolApprovalState, ToolCallId,
@@ -94,6 +94,18 @@ pub(crate) struct McpSecretRowInput {
     pub(crate) value_input: Entity<InputState>,
 }
 
+/// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SidebarListSyncKey {
+    pub(crate) cache_rebuilds: u64,
+    pub(crate) row_count: usize,
+    pub(crate) search_query: String,
+    pub(crate) compact_density: bool,
+    pub(crate) active_thread_menu_id: Option<ConversationId>,
+    pub(crate) renaming_conversation_id: Option<ConversationId>,
+    pub(crate) renaming_folder_id: Option<FolderId>,
+}
+
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -101,6 +113,8 @@ pub struct ShaleRootView {
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
     pub(crate) sidebar_list_focus: FocusHandle,
+    pub(crate) sidebar_list_state: ListState,
+    pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
@@ -371,6 +385,7 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.state.sidebar_search_query = state.read(cx).value().to_string();
+                    this.state.bump_sidebar_generation();
                     let visible = this.state.visible_sidebar_conversation_ids();
                     if let Some(idx) = this.state.sidebar_focused_index {
                         this.state.sidebar_focused_index = if visible.is_empty() {
@@ -705,12 +720,15 @@ impl ShaleRootView {
 
         focus_handle.focus(window, cx);
 
+        let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
         let mut view = Self {
             state,
             on_command,
             focus_handle,
             quick_ask_previous_focus: None,
             sidebar_list_focus,
+            sidebar_list_state,
+            sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
             arena_last_offsets,
@@ -1325,6 +1343,7 @@ impl ShaleRootView {
         self.state
             .folders
             .push(Folder::new(name.clone(), next_order));
+        self.state.bump_sidebar_generation();
         self.emit_command(AppCommand::CreateFolder { name });
         cx.notify();
     }
@@ -1344,6 +1363,7 @@ impl ShaleRootView {
             if let Some(folder) = self.state.folders.iter_mut().find(|f| f.id == folder_id) {
                 folder.name = new_title.clone();
             }
+            self.state.bump_sidebar_generation();
             self.emit_command(AppCommand::RenameFolder {
                 folder_id,
                 name: new_title,
@@ -1363,6 +1383,7 @@ impl ShaleRootView {
                 tree.conversation_mut().title = new_title.clone();
             }
             self.state.active_thread_menu_id = None;
+            self.state.bump_sidebar_generation();
             self.emit_command(AppCommand::RenameConversation {
                 conversation_id,
                 title: new_title,
@@ -2664,6 +2685,11 @@ impl ShaleRootView {
     }
 
     fn sync_live_input_values(&mut self, cx: &mut Context<Self>) {
+        let live_sidebar = self.sidebar_search_input.read(cx).value();
+        if live_sidebar.as_ref() != self.state.sidebar_search_query.as_str() {
+            self.state.sidebar_search_query = live_sidebar.to_string();
+            self.state.bump_sidebar_generation();
+        }
         if self.state.in_chat_find_open {
             let live = self.in_chat_find_input.read(cx).value().to_string();
             if live != self.state.in_chat_find_query {
@@ -2721,6 +2747,22 @@ impl ShaleRootView {
             }
         };
         self.state.sidebar_focused_index = Some(next);
+        let row_count = self.state.sidebar_display_rows().len();
+        self.sync_sidebar_list_state(row_count);
+        if let Some(display_ix) = self.state.sidebar_display_row_for_flat_index(next) {
+            if self
+                .sidebar_list_state
+                .bounds_for_item(display_ix)
+                .is_some()
+            {
+                self.sidebar_list_state.scroll_to_reveal_item(display_ix);
+            } else {
+                self.sidebar_list_state.scroll_to(ListOffset {
+                    item_ix: display_ix,
+                    offset_in_item: px(0.),
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -2895,10 +2937,14 @@ impl ShaleRootView {
                 || self.state.renaming_folder_id.is_some()
                 || self.state.renaming_conversation_id.is_some()
             {
+                let was_creating_folder = self.state.creating_folder;
                 self.state.active_thread_menu_id = None;
                 self.state.creating_folder = false;
                 self.state.renaming_folder_id = None;
                 self.state.renaming_conversation_id = None;
+                if was_creating_folder {
+                    self.state.bump_sidebar_generation();
+                }
                 self.sidebar_list_focus.focus(window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3003,6 +3049,18 @@ impl ShaleRootView {
     #[must_use]
     pub fn provider_url_input_by_id(&self, id: ProviderId) -> Option<&Entity<InputState>> {
         self.provider_url_inputs.get(&id)
+    }
+
+    /// Returns the Sidebar filter [`InputState`] entity.
+    #[must_use]
+    pub fn sidebar_search_input(&self) -> &Entity<InputState> {
+        &self.sidebar_search_input
+    }
+
+    /// Returns the virtualized sidebar [`ListState`].
+    #[must_use]
+    pub fn sidebar_list_state(&self) -> &ListState {
+        &self.sidebar_list_state
     }
 
     /// Returns the Sidebar `+ Folder` [`InputState`] entity.
@@ -3721,7 +3779,11 @@ impl Render for ShaleRootView {
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
                 this.state.slash_menu_open = false;
+                let was_creating_folder = this.state.creating_folder;
                 this.state.creating_folder = false;
+                if was_creating_folder {
+                    this.state.bump_sidebar_generation();
+                }
                 this.state.renaming_folder_id = None;
                 this.state.renaming_conversation_id = None;
                 this.state.active_thread_menu_id = None;

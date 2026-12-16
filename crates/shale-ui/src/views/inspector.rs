@@ -279,12 +279,7 @@ impl ShaleRootView {
             );
 
         // 2. Session Usage
-        let (usage, session_cost) = self
-            .state
-            .active_tree
-            .as_ref()
-            .map(shale_core::ConversationTree::active_path_usage_and_cost)
-            .unwrap_or_default();
+        let (usage, session_cost) = self.state.active_path_usage_and_cost();
         let cached_in = usage.cached_tokens.min(usage.input_tokens);
         let uncached_in = usage.input_tokens.saturating_sub(cached_in);
         let output_tok = usage.output_tokens;
@@ -586,12 +581,7 @@ impl ShaleRootView {
         }
 
         // 5. Branch Tree Map
-        let (subtree_nodes, fork_count) = self
-            .state
-            .active_tree
-            .as_ref()
-            .map(|tree| bounded_branch_map(&self.state, tree, 40))
-            .unwrap_or_default();
+        let (subtree_nodes, fork_count) = self.state.cached_branch_map(40);
         let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
 
         let mut branch_section = v_flex()
@@ -617,7 +607,7 @@ impl ShaleRootView {
                     .child("No messages yet."),
             );
         } else {
-            for (idx, node) in subtree_nodes.into_iter().take(40).enumerate() {
+            for (idx, node) in subtree_nodes.iter().take(40).enumerate() {
                 let node_id = node.message_id;
                 let indent = (node.depth.min(6) as f32) * 14.0;
                 let is_active = node.is_on_active_path;
@@ -805,56 +795,6 @@ impl ShaleRootView {
             .child(panel)
             .into_any_element()
     }
-}
-
-fn bounded_branch_map(
-    state: &crate::state::ShaleUiState,
-    tree: &shale_core::ConversationTree,
-    limit: usize,
-) -> (Vec<shale_core::SubtreeNode>, usize) {
-    if tree.len() <= 200 {
-        let nodes = tree.subtree_map();
-        let forks = nodes
-            .iter()
-            .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
-            .count();
-        return (nodes, forks);
-    }
-
-    let active_leaf = tree.conversation().active_leaf;
-    let total = state.active_message_count();
-    let start = total.saturating_sub(limit);
-    let mut nodes = Vec::with_capacity(limit.min(total));
-    let mut forks = 0usize;
-    for (offset, row_ix) in (start..total).enumerate() {
-        let Some(cached) = state.active_path_node(row_ix) else {
-            continue;
-        };
-        let Some(msg) = tree.get(cached.message_id) else {
-            continue;
-        };
-        let sib_idx = cached.sibling_index;
-        let sib_total = cached.sibling_count;
-        if sib_total > 1 {
-            forks += sib_total - 1;
-        }
-        let preview = format_branch_preview(&msg.content, 56);
-        nodes.push(shale_core::SubtreeNode {
-            message_id: msg.id,
-            parent_id: msg.parent_id,
-            role: msg.role,
-            preview,
-            depth: offset.min(6),
-            sibling_index: sib_idx,
-            sibling_count: sib_total,
-            is_on_active_path: true,
-            is_active_leaf: active_leaf == Some(msg.id),
-            model_id: msg.model_id.clone(),
-            status: msg.status.clone(),
-            children: tree.children_of(Some(msg.id)).to_vec(),
-        });
-    }
-    (nodes, forks)
 }
 
 fn usage_legend_row(
