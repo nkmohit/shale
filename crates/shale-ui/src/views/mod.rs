@@ -17,6 +17,7 @@ mod toast;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -25,7 +26,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListOffset, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _, Subscription,
+    ListOffset, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _, Subscription, Task,
     Window, div, point, prelude::*, px,
 };
 use shale_core::{
@@ -128,6 +129,8 @@ pub struct ShaleRootView {
     frame_sampler_scheduled: bool,
     /// Monotonic generation token that invalidates stale in-flight `on_next_frame` callbacks.
     frame_sampler_generation: u64,
+    /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
+    toast_timer_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -701,9 +704,11 @@ impl ShaleRootView {
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
+            toast_timer_task: None,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);
+        view.ensure_toast_timer(cx);
         view
     }
 
@@ -818,6 +823,7 @@ impl ShaleRootView {
             });
         }
         self.sync_frame_sampler(window, cx);
+        self.ensure_toast_timer(cx);
         cx.notify();
     }
 
@@ -902,6 +908,42 @@ impl ShaleRootView {
                 cx.notify();
             }
         }
+    }
+
+    /// Ensures the single lightweight GPUI toast-expiry timer is running whenever any active
+    /// toast has a finite auto-dismiss countdown, and tears it down once none remain.
+    pub(crate) fn ensure_toast_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.state.has_expiring_notifications() {
+            self.toast_timer_task = None;
+            return;
+        }
+        if self.toast_timer_task.is_some() {
+            return;
+        }
+        const TICK_MS: u64 = 250;
+        self.toast_timer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(TICK_MS))
+                    .await;
+                let keep_running = this
+                    .update(cx, |view, cx| {
+                        let dismissed = view.state.advance_notification_timers(TICK_MS);
+                        let still_expiring = view.state.has_expiring_notifications();
+                        if !still_expiring {
+                            view.toast_timer_task = None;
+                        }
+                        if dismissed {
+                            cx.notify();
+                        }
+                        still_expiring
+                    })
+                    .unwrap_or_default();
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
@@ -3431,6 +3473,7 @@ impl Render for ShaleRootView {
         }
 
         if !self.state.notifications.is_empty() {
+            self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
         }
 

@@ -5967,3 +5967,273 @@ fn quick_ask_overlay_preserves_settings_and_arena_views_and_restores_focus(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn toast_auto_dismisses_via_gpui_timer_and_coalesces_identical_toasts(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Synced".into(),
+                    message: "Catalog ready".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: "Rate limit".into(),
+                    message: "Retrying shortly".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 2);
+        assert!(window.try_find("shale-toast-0").is_some());
+        assert!(window.try_find("shale-toast-1").is_some());
+    })
+    .unwrap();
+
+    // Advance virtual clock by 4s -> Info expires, Warning remains.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_INFO_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(view.read(cx).state().notifications[0].title, "Rate limit");
+        assert!(window.try_find("shale-toast-0").is_some());
+        assert!(window.try_find("shale-toast-1").is_none());
+    })
+    .unwrap();
+
+    // Advance another 4s (8s total) -> Warning expires too.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(
+            shale_ui::TOAST_WARNING_DURATION_MS - shale_ui::TOAST_INFO_DURATION_MS,
+        ));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+        assert!(window.try_find("shale-toast-stack").is_none());
+
+        // Push 4 identical errors (simulating a 4-column Arena failure) -> coalesced to 1 toast with ×4 badge.
+        view.update(cx, |v, cx| {
+            for _ in 0..4 {
+                v.apply_core_event(
+                    CoreEvent::Notification {
+                        level: NotificationLevel::Error,
+                        title: "Stream error".into(),
+                        message: "Upstream HTTP 503".into(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(view.read(cx).state().notifications[0].count, 4);
+        assert!(window.try_find("shale-toast-0").is_some());
+        assert!(window.try_find("shale-toast-1").is_none());
+        let badge = window
+            .try_find("shale-toast-count-0")
+            .expect("coalesced toast should render count badge");
+        assert_eq!(badge.label(), Some("4 occurrences"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_refresh_models_toast_resolves_on_models_updated_and_on_error(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = shale_ui::SettingsTab::Providers;
+    let openai_cfg = state
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::OpenAi)
+        .cloned()
+        .expect("demo state includes OpenAI provider");
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Click "Models" on the OpenAI provider card.
+        window.click("provider-refresh-OpenAI", cx);
+        window.render_frame(cx);
+        assert!(
+            commands.lock().unwrap().iter().any(|cmd| matches!(
+                cmd,
+                AppCommand::RefreshModels {
+                    provider_id: Some(pid),
+                    provider: ProviderKind::OpenAi,
+                } if *pid == openai_cfg.id
+            )),
+            "clicking Models must emit AppCommand::RefreshModels"
+        );
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            "Refreshing models"
+        );
+
+        // ModelsUpdated arrives -> replaces "Refreshing models" in place with "Models refreshed".
+        let refreshed_models: Vec<shale_core::ModelInfo> = (0..4)
+            .map(|idx| shale_core::ModelInfo {
+                id: format!("gpt-test-{idx}"),
+                display_name: format!("GPT Test {idx}"),
+                provider_kind: ProviderKind::OpenAi,
+                context_window: 128_000,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            })
+            .collect();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ModelsUpdated {
+                    provider_id: Some(openai_cfg.id),
+                    provider: ProviderKind::OpenAi,
+                    models: refreshed_models,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            "Models refreshed"
+        );
+        assert_eq!(
+            view.read(cx).state().notifications[0].level,
+            NotificationLevel::Success
+        );
+        assert!(
+            view.read(cx).state().notifications[0]
+                .message
+                .contains("4 models")
+        );
+
+        // Dismiss and click Models again, then simulate a refresh error -> replaces progress toast cleanly.
+        window.click("toast-dismiss-0", cx);
+        window.click("provider-refresh-OpenAI", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            "Refreshing models"
+        );
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: format!("{} Model Refresh Failed", openai_cfg.display_name),
+                    message: "Connection refused".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            format!("{} Model Refresh Failed", openai_cfg.display_name)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn toast_stack_in_arena_mode_does_not_cover_arena_controls(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Notice 1".into(),
+                    message: "First toast".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: "Notice 2".into(),
+                    message: "Second toast".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title: "Notice 3".into(),
+                    message: "Third toast".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let toast_stack = window
+            .try_find("shale-toast-stack")
+            .expect("toast stack should be visible");
+        let pick_winner_3 = window
+            .try_find("arena-pick-winner-3")
+            .expect("4th Arena column Pick winner button should be visible");
+        let continue_3 = window
+            .try_find("arena-continue-chat-3")
+            .expect("4th Arena column Continue button should be visible");
+        let run_btn = window
+            .try_find("arena-run-btn")
+            .expect("Arena Run button should be visible");
+
+        let toast_bounds = toast_stack.bounds();
+        assert!(
+            toast_bounds.bottom() <= pick_winner_3.bounds().top(),
+            "toast stack bottom ({:?}) must sit above Arena column 4 Pick winner ({:?})",
+            toast_bounds.bottom(),
+            pick_winner_3.bounds().top()
+        );
+        assert!(
+            toast_bounds.bottom() <= continue_3.bounds().top(),
+            "toast stack bottom ({:?}) must sit above Arena column 4 Continue ({:?})",
+            toast_bounds.bottom(),
+            continue_3.bounds().top()
+        );
+        assert!(
+            toast_bounds.bottom() <= run_btn.bounds().top(),
+            "toast stack bottom ({:?}) must sit above Arena Run button ({:?})",
+            toast_bounds.bottom(),
+            run_btn.bounds().top()
+        );
+    })
+    .unwrap();
+}
