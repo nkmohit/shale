@@ -48,7 +48,7 @@ pub use diff::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, AppPreferences, ArenaTarget, ConversationSummary, CoreEvent,
+    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
     GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
     KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
@@ -102,7 +102,7 @@ pub use theme::{
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_tokens,
+    estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,

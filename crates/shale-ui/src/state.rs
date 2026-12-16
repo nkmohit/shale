@@ -14,16 +14,18 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
+    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
+    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    estimate_attachment_tokens, estimate_cost_for_model, extract_tree_artifacts,
+    ReasoningEffort, ResponseLatency, Role, SearchHit, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
+    builtin_model_catalog, builtin_presets, calculate_context_budget, estimate_attachment_tokens,
+    estimate_cost_for_model, estimate_turn_cost_usd, extract_tree_artifacts,
 };
 
 pub use shale_core::SendMode;
@@ -1388,6 +1390,7 @@ pub struct ShaleUiState {
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
+    pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
@@ -1451,6 +1454,11 @@ pub struct ShaleUiState {
     pub monthly_cost_summary: CostSummary,
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
+    pub budget_warning_pct: f64,
+    pub confirm_over_budget_send: bool,
+    pub context_budget_popover_open: bool,
+    pub pending_over_budget_confirm: bool,
+    pub compaction_in_progress: bool,
     pub perf: PerfMetrics,
     pub token_rate_samples: Vec<f32>,
     pub notifications: Vec<ToastMessage>,
@@ -1529,6 +1537,7 @@ impl Default for ShaleUiState {
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
+            auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
             update_check_status: None,
             update_check_result: None,
@@ -1591,6 +1600,11 @@ impl Default for ShaleUiState {
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
+            budget_warning_pct: 80.0,
+            confirm_over_budget_send: false,
+            context_budget_popover_open: false,
+            pending_over_budget_confirm: false,
+            compaction_in_progress: false,
             perf: PerfMetrics::default(),
             token_rate_samples: Vec::new(),
             notifications: Vec::new(),
@@ -2774,6 +2788,10 @@ impl ShaleUiState {
                 self.reduced_motion = preferences.reduced_motion;
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
+                self.budget_warning_pct = preferences.budget_warning_pct;
+                self.confirm_over_budget_send = preferences.confirm_over_budget_send;
+                self.auto_title_mode = preferences.auto_title_mode;
+                self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
@@ -2960,6 +2978,19 @@ impl ShaleUiState {
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
                 self.secret_store_volatile = volatile;
+            }
+            CoreEvent::BudgetThresholdCrossed {
+                scope: _,
+                threshold_pct: _,
+                current_spend_usd: _,
+                budget_usd: _,
+            } => {
+                // Engine already emits a corresponding Notification toast; UI
+                // spend meter derives live status directly from monthly_cost_summary.
+            }
+            CoreEvent::BranchCompacted { .. } => {
+                self.compaction_in_progress = false;
+                self.context_budget_popover_open = false;
             }
             CoreEvent::Notification {
                 level,
@@ -3587,6 +3618,9 @@ impl ShaleUiState {
             reduced_motion: self.reduced_motion,
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
+            budget_warning_pct: self.budget_warning_pct,
+            confirm_over_budget_send: self.confirm_over_budget_send,
+            auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
@@ -3599,6 +3633,82 @@ impl ShaleUiState {
         };
         prefs.sanitize();
         prefs
+    }
+
+    /// Computes the live next-turn [`ContextWindowBudget`] across the active preset's
+    /// system prompt, the active conversation path (without double-counting historical
+    /// turns), staged draft attachments, and current composer `draft_text`.
+    #[must_use]
+    pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
+        let system_prompt = self
+            .active_preset()
+            .map(|p| p.system_prompt.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let ctx_window = self
+            .active_model_info()
+            .map_or(200_000usize, |m| m.context_window as usize);
+
+        if let Some(tree) = &self.active_tree
+            && let Some(leaf) = tree.conversation().active_leaf
+        {
+            let path = tree.active_path(leaf);
+            calculate_context_budget(
+                system_prompt,
+                &path,
+                draft_text,
+                &self.composer_attachments,
+                ctx_window,
+            )
+        } else {
+            calculate_context_budget(
+                system_prompt,
+                &[],
+                draft_text,
+                &self.composer_attachments,
+                ctx_window,
+            )
+        }
+    }
+
+    /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
+    /// active model's configured `max_tokens` (falling back to 1024 output tokens).
+    #[must_use]
+    pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
+        let max_out = self.model_params.max_tokens.unwrap_or(1024);
+        estimate_turn_cost_usd(
+            self.active_provider,
+            &self.active_model_id,
+            estimated_input_tokens,
+            max_out,
+        )
+    }
+
+    /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
+    /// and `budget_warning_pct`.
+    #[must_use]
+    pub fn monthly_spend_status(&self) -> SpendStatus {
+        if self.monthly_budget_usd <= 0.0 || !self.monthly_budget_usd.is_finite() {
+            return SpendStatus::Ok;
+        }
+        let warning_ratio = (self.budget_warning_pct / 100.0).clamp(0.01, 1.0);
+        let guardrail = SpendGuardrail::from_budget_ratio(self.monthly_budget_usd, warning_ratio);
+        guardrail
+            .evaluate(
+                SpendScope::Monthly,
+                self.monthly_cost_summary().total_cost_usd,
+                0.0,
+            )
+            .status
+    }
+
+    /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
+    #[must_use]
+    pub const fn budget_status_label(status: BudgetStatus) -> &'static str {
+        match status {
+            BudgetStatus::Healthy => "healthy",
+            BudgetStatus::Warning => "warning",
+            BudgetStatus::Critical => "critical",
+        }
     }
 
     /// Returns `true` when `cfg` is ready for requests (local or has an API key configured).

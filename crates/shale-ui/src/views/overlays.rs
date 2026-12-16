@@ -44,10 +44,16 @@ pub(crate) enum PaletteAction {
     OpenSettings(SettingsTab),
     ToggleSidebar,
     TogglePerfChip,
+<<<<<<< HEAD
     ToggleReducedMotion,
     ToggleSendMode,
     NewWindow,
     OpenInNewWindow(shale_core::ConversationId),
+=======
+    CompactBranch,
+    RegenerateTitle,
+    ToggleContextBudget,
+>>>>>>> f98f65f (feat(core,app,ui): live context-window budget gauge, branch compaction, smart auto-titling, and spend guardrails (#56))
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -284,6 +290,30 @@ impl ShaleRootView {
                 Some("Per-model token breakdown & spend"),
                 Some(platform_shortcut("⌘,", "Ctrl+,")),
                 PaletteAction::OpenSettings(SettingsTab::UsageCost),
+            ),
+            (
+                "ACTIONS",
+                IconName::Undo2,
+                "Compact & Summarize Branch",
+                Some("Summarize active branch into a clean continuation branch"),
+                Some(platform_shortcut("⌘⇧M", "Ctrl+Shift+M")),
+                PaletteAction::CompactBranch,
+            ),
+            (
+                "ACTIONS",
+                IconName::RefreshCw,
+                "Regenerate Title",
+                Some("Generate a concise semantic title for this conversation"),
+                Some(platform_shortcut("⌘⇧R", "Ctrl+Shift+R")),
+                PaletteAction::RegenerateTitle,
+            ),
+            (
+                "ACTIONS",
+                IconName::Info,
+                "Toggle Context Budget Breakdown",
+                Some("Inspect system, history, attachment, and draft token usage"),
+                Some(platform_shortcut("⌘⇧B", "Ctrl+Shift+B")),
+                PaletteAction::ToggleContextBudget,
             ),
         ];
 
@@ -1710,6 +1740,15 @@ impl ShaleRootView {
         ];
         let arena_rows = [
             ("Edit & Branch", platform_shortcut("⌘E", "Ctrl+E")),
+            (
+                "Compact & Summarize Branch",
+                platform_shortcut("⌘⇧M", "Ctrl+Shift+M"),
+            ),
+            ("Regenerate Title", platform_shortcut("⌘⇧R", "Ctrl+Shift+R")),
+            (
+                "Context Budget Breakdown",
+                platform_shortcut("⌘⇧B", "Ctrl+Shift+B"),
+            ),
             ("4-Model Arena", platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
             (
                 "Quick Ask Spotlight",
@@ -1909,6 +1948,9 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
+            PaletteAction::CompactBranch => self.compact_active_branch(cx),
+            PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
+            PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
