@@ -92,10 +92,7 @@ impl KeepAliveMockServer {
         let auth_srv = Arc::clone(&auth_headers);
 
         let task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
+            while let Ok((mut stream, _)) = listener.accept().await {
                 accepts_srv.fetch_add(1, Ordering::SeqCst);
                 let requests_conn = Arc::clone(&requests_srv);
                 let auth_conn = Arc::clone(&auth_srv);
@@ -626,6 +623,79 @@ async fn reuses_cached_provider_across_refresh_models_and_chat_turn() -> Result<
         "RefreshModels and subsequent SendMessage must share the cached provider without re-reading keychain"
     );
     assert_eq!(mock.requests(), 2);
+
+    handle.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuses_cached_default_kind_provider_after_deleting_persisted_configs()
+-> Result<(), CoreError> {
+    let secrets = Arc::new(CountingSecretStore::new());
+    let store = Arc::new(
+        Store::open_in_memory(Arc::clone(&secrets) as Arc<dyn SecretStore>).expect("open store"),
+    );
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Delete every persisted OpenAI provider config so subsequent lookups with
+    // `provider_id: None` fall back to `ProviderCacheKey::DefaultKind(ProviderKind::OpenAi)`.
+    let openai_ids: Vec<_> = store
+        .list_provider_configs()
+        .expect("list_provider_configs")
+        .into_iter()
+        .filter(|c| c.kind == ProviderKind::OpenAi)
+        .map(|c| c.id)
+        .collect();
+    assert!(
+        !openai_ids.is_empty(),
+        "expected seeded OpenAI provider config before deletion"
+    );
+    for provider_id in openai_ids {
+        handle
+            .send(AppCommand::DeleteProviderConfig { provider_id })
+            .expect("send DeleteProviderConfig");
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ProvidersUpdated { .. } => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert!(
+        store
+            .list_provider_configs()
+            .expect("list_provider_configs")
+            .iter()
+            .all(|c| c.kind != ProviderKind::OpenAi),
+        "all persisted OpenAI configs should be deleted"
+    );
+
+    secrets.reset_get_calls();
+    let conv_id = shale_core::ConversationId::new();
+
+    // Send 3 consecutive turns with `provider_id: None` so each resolves via
+    // `ProviderCacheKey::DefaultKind(ProviderKind::OpenAi)`. Without a key
+    // configured, chat fails locally with an auth error, after resolving and
+    // caching the fallback provider client on the first turn.
+    for prompt in ["default turn 1", "default turn 2", "default turn 3"] {
+        let status = send_turn_and_wait_status(&handle, &mut rx, conv_id, None, prompt).await;
+        assert!(
+            matches!(status, MessageStatus::Error(_)),
+            "expected auth error for keyless DefaultKind turn, got {status:?}"
+        );
+    }
+
+    assert_eq!(
+        secrets.get_calls(),
+        1,
+        "DefaultKind fallback provider must hit the cache and read keychain only once across 3 turns"
+    );
 
     handle.shutdown();
     Ok(())

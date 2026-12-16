@@ -1696,10 +1696,13 @@ fn select_provider_config(
             .cloned();
         match chosen {
             Some(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg)),
-            None => Ok((
-                ProviderCacheKey::DefaultKind(provider_kind),
-                ProviderConfig::for_kind(provider_kind),
-            )),
+            None => {
+                let fallback = ProviderConfig::default_configs()
+                    .into_iter()
+                    .find(|c| c.kind == provider_kind)
+                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+                Ok((ProviderCacheKey::DefaultKind(provider_kind), fallback))
+            }
         }
     }
 }
@@ -5970,13 +5973,17 @@ async fn handle_import_external_config(state: &Arc<EngineState>, source_path: St
             );
         }
         Ok(Err(err)) => {
+            state.invalidate_provider_cache();
             state.notify(
                 NotificationLevel::Error,
                 "External Config Import Failed",
                 format!("{err}"),
             );
         }
-        Err(err) => tracing::error!(error = %err, "import_external_config task panicked"),
+        Err(err) => {
+            state.invalidate_provider_cache();
+            tracing::error!(error = %err, "import_external_config task panicked");
+        }
     }
 }
 
@@ -6807,5 +6814,21 @@ mod tests {
             MessageStatus::Cancelled,
         );
         assert_eq!(resolve_cancelled_usage(None, &empty), None);
+    }
+
+    #[test]
+    fn select_provider_config_default_kind_is_deterministic() {
+        for &kind in ProviderKind::ALL {
+            let (k1, cfg1) =
+                select_provider_config(&[], None, kind).expect("default fallback config");
+            let (k2, cfg2) =
+                select_provider_config(&[], None, kind).expect("default fallback config");
+            assert_eq!(k1, ProviderCacheKey::DefaultKind(kind));
+            assert_eq!(k1, k2);
+            assert_eq!(
+                cfg1, cfg2,
+                "DefaultKind fallback config must be deterministic so cache lookups hit"
+            );
+        }
     }
 }

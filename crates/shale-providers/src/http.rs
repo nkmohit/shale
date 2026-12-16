@@ -648,12 +648,12 @@ fn proxy_env_fingerprint() -> [u8; 32] {
     for name in VARS {
         buf.extend_from_slice(name.as_bytes());
         buf.push(b'=');
-        match std::env::var(name) {
-            Ok(val) => {
+        match std::env::var_os(name) {
+            Some(val) => {
                 buf.push(1);
-                buf.extend_from_slice(val.as_bytes());
+                buf.extend_from_slice(val.as_encoded_bytes());
             }
-            Err(_) => {
+            None => {
                 buf.push(0);
             }
         }
@@ -2070,19 +2070,13 @@ mod tests {
         let auth_srv = Arc::clone(&auth_headers);
 
         let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
+            while let Ok((mut stream, _)) = listener.accept().await {
                 accepts_srv.fetch_add(1, Ordering::SeqCst);
                 let requests_conn = Arc::clone(&requests_srv);
                 let auth_conn = Arc::clone(&auth_srv);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(n) = stream.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = stream.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }
