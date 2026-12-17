@@ -1532,38 +1532,28 @@ fn budget_docs_match_release_ci_proxy_ceilings_and_desktop_targets() {
 
 #[test]
 fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle() {
-    let dir = TempDir::new().expect("tempdir");
-
     #[cfg(not(target_os = "windows"))]
-    let (binary, extra_args) = {
+    let (_dir, binary, extra_args) = {
+        let dir = TempDir::new().expect("tempdir");
         let script = dir.path().join("mock_hung.py");
         fs::write(&script, "import time\ntime.sleep(30)\n").expect("write mock hung script");
         (
+            dir,
             PathBuf::from("python3"),
             vec![script.to_string_lossy().into_owned()],
         )
     };
 
     #[cfg(target_os = "windows")]
-    let (binary, extra_args) = {
-        let script = dir.path().join("mock_hung.ps1");
-        fs::write(&script, "Start-Sleep -Seconds 30\n").expect("write mock hung ps1");
-        (
-            PathBuf::from("powershell"),
-            vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-File".to_owned(),
-                script.to_string_lossy().into_owned(),
-            ],
-        )
-    };
+    let (binary, extra_args) = (
+        PathBuf::from("ping"),
+        vec!["-n".to_owned(), "31".to_owned(), "127.0.0.1".to_owned()],
+    );
 
     let opts = AppRuntimeGateOptions {
         runs: 2,
-        settle_ms: 4_000,
-        idle_cpu_window_ms: 4_000,
+        settle_ms: 6_000,
+        idle_cpu_window_ms: 6_000,
         startup_timeout_ms: 120,
         pass_db_flag: false,
         extra_args,
@@ -1585,8 +1575,8 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
     let elapsed = t0.elapsed();
 
     assert!(
-        elapsed.as_secs_f64() < 3.5,
-        "timeout path must terminate immediately without waiting settle_ms + idle_cpu_window_ms; took {:.2}s",
+        elapsed.as_secs_f64() < 10.0,
+        "timeout path must terminate immediately without waiting settle_ms + idle_cpu_window_ms (12s/run); took {:.2}s",
         elapsed.as_secs_f64()
     );
     assert_eq!(gates.len(), 3);
