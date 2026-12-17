@@ -13,6 +13,9 @@ use shale_app::hotkey::{
     parse_xdg_trigger, select_linux_backend,
 };
 
+#[cfg(target_os = "windows")]
+static WINDOWS_HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn parses_standard_aliases_and_round_trips_canonically() {
     let default_qa = parse_shortcut("CmdOrCtrl+Shift+Space").expect("valid default shortcut");
@@ -1037,6 +1040,9 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
     let (win_sink, mut win_rx) = shale_app::hotkey::HotkeyEventSink::channel();
     #[cfg(target_os = "windows")]
     {
+        let _guard = WINDOWS_HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(win_backend.availability(), BackendAvailability::Available);
         win_backend.start(win_sink).expect("win start");
         win_backend
@@ -1183,6 +1189,9 @@ fn x11_backend_reports_unavailable_when_display_missing() {
 fn windows_backend_rejects_duplicate_registration_and_degrades_when_station_missing() {
     #[cfg(target_os = "windows")]
     {
+        let _guard = WINDOWS_HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut win_backend = WindowsBackend::with_availability(true);
         let (sink, _rx) = shale_app::hotkey::HotkeyEventSink::channel();
         win_backend.start(sink).expect("win start");

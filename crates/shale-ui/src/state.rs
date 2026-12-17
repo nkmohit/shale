@@ -8367,10 +8367,21 @@ mod tests {
             validate_global_shortcut_input("Ctrl+Super+K"),
             Ok("Ctrl+Super+K".to_owned())
         );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             validate_global_shortcut_input("CmdOrCtrl+Super+K"),
             Ok("CmdOrCtrl+Super+K".to_owned())
         );
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS, CmdOrCtrl resolves to Super/Cmd, so CmdOrCtrl+Super+K collapses to ⌘K (Command Palette).
+            let dup_cmd_err = validate_global_shortcut_input("CmdOrCtrl+Super+K").unwrap_err();
+            assert!(dup_cmd_err.contains("Command Palette"));
+            assert_eq!(
+                validate_global_shortcut_input("CmdOrCtrl+Ctrl+K"),
+                Ok("CmdOrCtrl+Ctrl+K".to_owned())
+            );
+        }
 
         // Bare function keys pass UI validation (matching backend parse_shortcut).
         assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
