@@ -417,8 +417,7 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        env:
-          RUSTFLAGS: "-C force-unwind-tables=no"
+        # x86_64-pc-windows-msvc requires SEH unwind tables; do not pass -C force-unwind-tables=no.
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
 
       - name: Generate Windows application icon
