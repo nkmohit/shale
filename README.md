@@ -20,7 +20,7 @@
   </picture>
 </p>
 
-Shale is an open-source desktop workspace for working with cloud and local LLMs without an Electron runtime. It renders directly on Metal, Vulkan, and DirectX via official `gpui 0.3.0` (`gpui-kit`)—including native GPUI LaTeX math, Mermaid diagrams, and Myers Arena diffs with zero WebView—stores your full branching conversation history and on-device Folder Knowledge Base in a single local SQLite WAL + FTS5 database, imports chat history from 8 formats and MCP/provider configs from 5 desktop apps and IDEs, and keeps every API key and MCP credential exclusively in the OS keychain.
+Shale is an open-source desktop workspace for working with cloud and local LLMs without an Electron runtime. It renders directly on Metal, Vulkan, and DirectX via official `gpui 0.3.0` (`gpui-kit`)—including native GPUI LaTeX math, Mermaid diagrams, and Myers Arena diffs with zero WebView—stores your full branching conversation history and on-device Folder Knowledge Base in a single local SQLite WAL + FTS5 database, imports chat history from 8 formats and MCP/provider configs from 5 desktop apps and IDEs, and keeps API keys and MCP credentials in the OS keychain (falling back to a volatile, session-only in-memory store on headless Linux without a D-Bus Secret Service daemon).
 
 ---
 

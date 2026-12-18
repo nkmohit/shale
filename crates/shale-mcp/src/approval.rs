@@ -197,10 +197,12 @@ impl ApprovalGate {
 
     // ---- server-scoped always-allow policy --------------------------------
 
-    /// Grants `Always allow` strictly for `(server_id, tool_name)`, optionally
-    /// bound to the tool's `expected_schema`.
+    /// Grants `Always allow` strictly for `(server_id, tool_name)`, bound to the
+    /// tool's `expected_schema`.
     ///
-    /// Returns `false` if either `server_id` or `tool_name` is empty.
+    /// Returns `false` if `server_id` or `tool_name` is empty, or if
+    /// `expected_schema` is `None` (schemaless persistent grants are rejected so
+    /// schema drift always revokes auto-approval).
     pub fn allow_tool_always(
         &self,
         server_id: impl Into<String>,
@@ -210,16 +212,22 @@ impl ApprovalGate {
         let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
             return false;
         };
-        self.state()
-            .always_allow
-            .insert(key, AlwaysAllowEntry { expected_schema });
+        let Some(schema) = expected_schema else {
+            return false;
+        };
+        self.state().always_allow.insert(
+            key,
+            AlwaysAllowEntry {
+                expected_schema: Some(schema),
+            },
+        );
         true
     }
 
     /// Grants `Always allow` from a canonical `"{server_id}::{tool_name}"` key.
     ///
-    /// Bare tool names (without `::`), empty segments, and ambiguous multi-`::`
-    /// keys are rejected (`false`).
+    /// Bare tool names (without `::`), empty segments, ambiguous multi-`::`
+    /// keys, and schemaless (`None`) grants are rejected (`false`).
     pub fn allow_tool_always_canonical(
         &self,
         canonical_key: &str,
@@ -228,9 +236,15 @@ impl ApprovalGate {
         let Some(key) = ToolAllowKey::parse_canonical(canonical_key) else {
             return false;
         };
-        self.state()
-            .always_allow
-            .insert(key, AlwaysAllowEntry { expected_schema });
+        let Some(schema) = expected_schema else {
+            return false;
+        };
+        self.state().always_allow.insert(
+            key,
+            AlwaysAllowEntry {
+                expected_schema: Some(schema),
+            },
+        );
         true
     }
 
@@ -910,10 +924,14 @@ mod tests {
         assert!(!gate.is_always_allowed_canonical("read_file", Some(&schema_v1)));
         assert!(!gate.is_always_allowed("server_a", "read_file", None));
 
+        // Schemaless persistent grants must be rejected.
+        assert!(!gate.allow_tool_always("a", "b::read_file", None));
+        assert!(!gate.allow_tool_always_canonical("server_a::read_file", None));
+
         // Delimiter injection: ("a", "b::read_file") must never collide with ("a::b", "read_file").
-        assert!(gate.allow_tool_always("a", "b::read_file", None));
-        assert!(gate.is_always_allowed("a", "b::read_file", None));
-        assert!(!gate.is_always_allowed("a::b", "read_file", None));
+        assert!(gate.allow_tool_always("a", "b::read_file", Some(schema_v1.clone())));
+        assert!(gate.is_always_allowed("a", "b::read_file", Some(&schema_v1)));
+        assert!(!gate.is_always_allowed("a::b", "read_file", Some(&schema_v1)));
 
         // Policy evaluation on registration only auto-approves server_a, never server_b.
         let rec_a = ToolCallRecord::pending("server_a", "read_file", json!({"path": "a.txt"}));
