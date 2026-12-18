@@ -24,14 +24,14 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → OpenAI**, paste your API key (saved to the OS keychain), or set `OPENAI_API_KEY` in your shell environment.
 - **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs).
-- **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
+- **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
 
 ### Anthropic
 
 - **Configuration**: Open **Settings → Providers → Anthropic** and add your key, or set `ANTHROPIC_API_KEY`.
 - **Endpoints & Headers**: Streams `POST {base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. System prompts are sent in the top-level `system` field, and consecutive same-role messages are normalized automatically.
-- **Extended Thinking**: When `ReasoningEffort` is enabled on Claude 3.7 / 4 models, Shale sets `thinking: { "type": "enabled", "budget_tokens": ... }` (mapped from `low` = 2,048 / `medium` = 8,192 / `high` = 16,384, clamped against `max_tokens`), omits `temperature`/`top_p`, streams `thinking_delta` blocks into collapsible reasoning disclosures, and retains block `signature` values across tool-call turns.
+- **Extended Thinking**: When `ReasoningEffort` is enabled on Claude 3.7 / 4 / 5 models, Shale sets `thinking: { "type": "enabled", "budget_tokens": ... }` (mapped from `low` = 2,048 / `medium` = 8,192 / `high` = 16,384, clamped against `max_tokens`), omits `temperature`/`top_p`, streams `thinking_delta` blocks into collapsible reasoning disclosures, and retains block `signature` values across tool-call turns.
 - **Cache accounting**: Because Anthropic excludes cached reads/creations from `usage.input_tokens`, Shale normalizes `TokenUsage.input_tokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens` with `cached_tokens = cache_read_input_tokens` so cost estimates match billed usage.
 - **Model catalog**: Paginates `GET /v1/models?limit=1000` (`after_id`), falling back gracefully to Shale's built-in Claude catalog when offline or unauthenticated.
 
@@ -40,8 +40,8 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Configuration**: Open **Settings → Providers → Google Gemini** and add your AI Studio API key, or set `GEMINI_API_KEY`.
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
-- **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
-- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`).
+- **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
+- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
 
 ### OpenRouter
 
