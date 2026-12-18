@@ -6326,7 +6326,7 @@ flowchart LR
         conv_id,
         Some(u1_id),
         ProviderKind::Anthropic,
-        "claude-sonnet-4-20250514",
+        "claude-sonnet-5-5",
         rich_reply,
         MessageStatus::Complete,
     );

@@ -46,7 +46,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    - Export your Claude data archive from **claude.ai → Settings → Privacy → Export Data** and unzip `conversations.json`.
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**), paste the path to your Claude `conversations.json` (or Markdown export) into **Universal Chat Import (8 Formats)**, and click **Import** (`AppCommand::ImportAuto`).
 3. **Move Claude Projects to Shale**:
-   - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-4-20250514`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+   - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
    - **Project Knowledge Files** → Open **Settings → Data → Local Knowledge Base (RAG)**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
 
 ---
