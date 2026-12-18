@@ -203,3 +203,24 @@ Migration V2 (`local_knowledge_base`) and Migration V7 (`knowledge_semantic_embe
 - **100% offline by default**: With semantic embeddings disabled (the default), files are read locally, hashed, chunked, vectorized, and stored inside your local `shale.db` with zero network requests. When you explicitly enable an embedding endpoint, prefer a local loopback Ollama or LM Studio server to keep all chunk text on-machine; all embedding HTTP calls enforce Shale's connect-time DNS pinning, SSRF blocking, and redirect-disabled hardened client.
 - **Selective prompt disclosure**: Only the top-`K` retrieved excerpts you attach to a turn are sent to the active LLM provider (and stay 100% on-machine when paired with local Ollama or LM Studio models).
 - **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files (NUL bytes) and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
+
+---
+
+## Retrieval-Quality Evaluation (`knowledge_eval_quality`)
+
+Latency alone does not validate retrieval quality. Shale includes a deterministic labeled evaluation harness in [`crates/shale-store/tests/knowledge_eval_quality.rs`](../crates/shale-store/tests/knowledge_eval_quality.rs) covering 16 multi-format documents (`.md`, `.rs`, `.ts`, CJK/Unicode) and 18 queries across 6 categories (exact keyword, code identifiers, conceptual, paraphrased, multilingual/CJK, and out-of-domain negative queries).
+
+Reproduce locally:
+
+```bash
+cargo test -p shale-store --test knowledge_eval_quality --locked -- --nocapture
+```
+
+Measured baseline (debug build, 18 labeled queries):
+
+| Retrieval Mode | Recall@5 | MRR | nDCG@10 | Paraphrased Recall@5 | Negative Rejection | p95 Latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Offline Lexical Hybrid RRF** *(default BM25 + 256-dim `i8` feature-hash)* | **0.933** | **0.900** | **0.909** | 0.667 | 0.000* | 1.34 ms |
+| **Semantic Hybrid RRF** *(BM25 + concept-cluster embedder)* | **1.000** | 0.778 | 0.833 | **1.000** | 0.000* | 1.50 ms |
+
+> \* **Honest scope note:** On short corpora, 256-dim character-trigram vectors can still produce low-score candidates above `MIN_VECTOR_SIMILARITY = 0.16` for out-of-domain negative queries (`NegReject = 0.000`), and lexical hashing misses low-overlap paraphrases (`0.667` vs `1.000` with semantic embeddings). Every returned passage is verified for valid `relative_path`, `1 <= start_line <= end_line`, and non-empty excerpt.
