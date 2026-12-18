@@ -29,3 +29,4 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+proptest = "1.12.0"
