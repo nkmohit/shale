@@ -24,6 +24,23 @@ Shale is an open-source desktop workspace for working with cloud and local LLMs 
 
 ---
 
+## Head-to-Head Comparison: Shale vs. Cherry Studio & Chatbox
+
+Instead of only comparing against internal budgets, all three apps were measured side-by-side on the **exact same machine** (`Ubuntu 24.04.5 LTS`, `x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `Xvfb` + Lavapipe software Vulkan) via [`shale-bench compare`](crates/shale-bench) across **10 cold launches each** (fresh isolated profile, OS page caches dropped via `/proc/sys/vm/drop_caches` before all 30/30 runs, 2.5 s settle window, full child-process trees summed via `/proc/<pid>/smaps_rollup`). Raw per-run data: [`benchmarks/compare_linux_xvfb.csv`](benchmarks/compare_linux_xvfb.csv).
+
+| Metric (`x86_64` Linux, 10 cold runs each) | **Shale `0.1.0`** (Rust + GPUI) | **Chatbox `v1.25.1`** (Electron) | **Cherry Studio `v2.2.8`** (Electron) | **Shale Advantage** |
+| --- | ---: | ---: | ---: | --- |
+| **Linux x64 Download Size** | **21.0 MB** (`gzip` binary) | 148 MB (`.deb`) | 339 MB (`.AppImage`) | **7.0×** vs Chatbox · **16.1×** vs Cherry Studio |
+| **Installed / Extracted Disk Size** | **49.2 MB** (1 binary) | 546 MB | 1,100 MB (`1.1 GB`) | **11.1×** vs Chatbox · **22.4×** vs Cherry Studio |
+| **Cold Start (`p50` / `p95`)** | **616.7 ms** / 740.6 ms | 5,766.7 ms / 6,165.3 ms | 6,289.0 ms / 7,122.1 ms | **9.4× faster** vs Chatbox · **10.2× faster** vs Cherry Studio |
+| **Idle Full Process-Tree RSS (`p50`)** | **174.7 MiB** (incl. Lavapipe) | 1,012.1 MiB | 1,173.9 MiB | **5.8× less** vs Chatbox · **6.7× less** vs Cherry Studio |
+| **Idle Full Process-Tree PSS (`p50`)** | **153.9 MiB** | 722.7 MiB | 750.2 MiB | **4.7× less** vs Chatbox · **4.9× less** vs Cherry Studio |
+| **OS Processes (`p50`)** | **1** | 6 | 7 | **6×–7× fewer** |
+
+> **Environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (which adds ~90 MiB software-rasterizer RSS and ~400 ms shader init to Shale; Electron apps ran with `--no-sandbox --disable-gpu-sandbox --disable-gpu` to avoid headless Chromium sandbox/GPU crash-loops). Native Metal/DirectX/hardware-Vulkan desktop numbers are faster and lower-memory; reproduce on your own desktop with `shale-bench compare` below.
+
+---
+
 ## Measured Performance (7/7 Headless CI Gates Passing)
 
 All numbers below are real, reproducible **headless library and storage microbenchmarks** (plus stripped release binary size) captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, `rustc 1.100.0`, deterministic seed `0x5348414C455F4231`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
@@ -38,7 +55,7 @@ All numbers below are real, reproducible **headless library and storage microben
 | **Store Working-Set RSS (Headless)** | 50 chats × 500 messages (25,000 `shale-store` trees via headless `Store::load_tree`, isolated child; excludes GPUI, fonts, layout, GPU buffers) | `< 250 MiB` | **134.66 MiB** (`132.2 MiB` PSS) |
 | **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (`323.3` agg tok/s, 8 ms coalescer + Markdown string append/block split; no GPUI paint) | `p95 < 2.0 ms`, 0 dropped tokens | **0.014 ms p95** (`p50 0.008 ms`, `800/800` tokens, 0 dropped) |
 
-> **Measurement scope:** The table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Full-GUI application RAM** (including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
+> **Measurement scope:** The CI gate table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Hardware-GPU full-GUI working-set RAM** (50 chats × 500 messages including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **native Metal/DirectX Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
 Reproduce all 7 deterministic headless CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 

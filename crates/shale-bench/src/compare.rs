@@ -1351,6 +1351,12 @@ fn execute_single_app_run(
     let _ = child.kill();
     let _ = child.wait();
 
+    // Chromium/Electron leaves Singleton* symlinks behind after SIGKILL; clear them
+    // so subsequent warm-cache runs reusing `--user-data-dir` do not abort on startup.
+    for lock_name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+        let _ = fs::remove_file(launch.user_data_dir.join(lock_name));
+    }
+
     let notes = format!(
         "phase={}; cache_drop={}; dataset={}; signal={readiness_signal}; bin={}",
         phase.as_str(),
@@ -1417,44 +1423,71 @@ fn check_x11_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
     if std::env::var_os("DISPLAY").is_none() || pids.is_empty() {
         return WindowProbeOutcome::Unavailable;
     }
-    let out = match Command::new("xprop")
+    let xprop_available = match Command::new("xprop")
         .args(["-root", "_NET_CLIENT_LIST"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
     {
-        Ok(o) => o,
-        Err(err) if err.kind() == ErrorKind::NotFound => return WindowProbeOutcome::Unavailable,
-        Err(_) => return WindowProbeOutcome::NotMapped,
+        Ok(out) if out.status.success() => {
+            let listing = String::from_utf8_lossy(&out.stdout);
+            if let Some((_, ids_part)) = listing.split_once('#') {
+                for win_id in ids_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Ok(win_out) = Command::new("xprop")
+                        .args(["-id", win_id, "_NET_WM_PID"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    else {
+                        continue;
+                    };
+                    if !win_out.status.success() {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&win_out.stdout);
+                    if let Some((_, pid_str)) = text.split_once('=')
+                        && let Ok(win_pid) = pid_str.trim().parse::<u32>()
+                        && pids.contains(&win_pid)
+                    {
+                        return WindowProbeOutcome::Mapped("x11-window-mapped");
+                    }
+                }
+            }
+            true
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
     };
-    if !out.status.success() {
-        return WindowProbeOutcome::NotMapped;
-    }
-    let listing = String::from_utf8_lossy(&out.stdout);
-    let Some((_, ids_part)) = listing.split_once('#') else {
-        return WindowProbeOutcome::NotMapped;
-    };
-    for win_id in ids_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Ok(win_out) = Command::new("xprop")
-            .args(["-id", win_id, "_NET_WM_PID"])
+
+    // Fallback for bare Xvfb sessions (no EWMH window manager populating _NET_CLIENT_LIST)
+    // or environments without x11-utils (`xprop`): probe visible windows via `xdotool`.
+    let mut xdotool_available = false;
+    for &pid in pids {
+        match Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-        else {
-            continue;
-        };
-        if !win_out.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&win_out.stdout);
-        if let Some((_, pid_str)) = text.split_once('=')
-            && let Ok(win_pid) = pid_str.trim().parse::<u32>()
-            && pids.contains(&win_pid)
         {
-            return WindowProbeOutcome::Mapped("x11-window-mapped");
+            Ok(out) => {
+                xdotool_available = true;
+                if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                    return WindowProbeOutcome::Mapped("x11-window-mapped");
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(_) => {
+                xdotool_available = true;
+            }
         }
     }
-    WindowProbeOutcome::NotMapped
+
+    if xprop_available || xdotool_available {
+        WindowProbeOutcome::NotMapped
+    } else {
+        WindowProbeOutcome::Unavailable
+    }
 }
 
 #[cfg(target_os = "macos")]
