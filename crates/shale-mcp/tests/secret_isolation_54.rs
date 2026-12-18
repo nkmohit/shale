@@ -455,8 +455,10 @@ async fn always_allow_is_strictly_scoped_per_server_and_blocks_cross_server_conf
     assert_eq!(parse_scoped_tool_key("read_file"), None);
     assert_eq!(parse_scoped_tool_key("a::b::read_file"), None);
     let gate = ApprovalGate::new();
-    assert!(gate.allow_tool_always("a", "b::read_file", None));
-    assert!(!gate.is_always_allowed("a::b", "read_file", None));
+    let test_schema = json!({"type": "object"});
+    assert!(!gate.allow_tool_always("a", "b::read_file", None));
+    assert!(gate.allow_tool_always("a", "b::read_file", Some(test_schema.clone())));
+    assert!(!gate.is_always_allowed("a::b", "read_file", Some(&test_schema)));
 
     manager.shutdown().await;
 }
