@@ -2,8 +2,8 @@
 //!
 //! Messages inside a conversation form a rooted forest/tree connected by
 //! `parent_id` links. Editing or regenerating any message creates a new sibling
-//! branch without destroying earlier branches, and switching branches is
-//! `O(depth)`.
+//! branch without destroying earlier branches; activating a known node is
+//! `O(depth)` and switching by sibling offset is `O(siblings + depth)`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -18,10 +18,12 @@ use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
 
-/// Per-map randomly-seeded fast hasher optimized for 16-byte UUID keys (`MessageId`).
+/// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
-/// Seeds each map instance from [`RandomState`] to preserve hash-collision resistance
-/// while avoiding multi-round SipHash overhead on deep (10,000+ node) tree traversals.
+/// Avoids SipHash overhead on deep (10,000+ node) traversals while keeping `shale-core`
+/// dependency-free (verified by `stress_and_opt::linear_10k_tree_traversal_subtree_map_search_and_branch_switch`).
+/// This is **not** a cryptographic HashDoS-resistant hasher and is only used for
+/// internally indexed `MessageId` maps.
 #[derive(Clone, Debug)]
 struct FastIdBuildHasher {
     seed: u64,
@@ -428,8 +430,9 @@ pub struct InChatMatch {
 
 /// In-memory indexed tree of all messages belonging to a [`Conversation`].
 ///
-/// Supports `O(depth)` active path resolution, sibling lookup, non-destructive
-/// edit-and-branch, full conversation forking, and branch map generation.
+/// Supports `O(depth)` active path resolution and branch activation, `O(siblings)`
+/// sibling lookup, non-destructive edit-and-branch, full conversation forking, and
+/// branch map generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationTree {
     conversation: Conversation,
@@ -450,7 +453,8 @@ impl ConversationTree {
         }
     }
 
-    /// Reconstructs a validated [`ConversationTree`] from a flat message list in `O(N)` time.
+    /// Reconstructs a validated [`ConversationTree`] from a flat message list in
+    /// `O(N + sum(k_i log k_i))` time (`O(N log N)` worst-case when sorting sibling groups).
     pub fn from_messages(conversation: Conversation, messages: Vec<Message>) -> CoreResult<Self> {
         let count = messages.len();
         let mut msg_map: IdMap<MessageId, Message> =
@@ -837,8 +841,8 @@ impl ConversationTree {
     }
 
     /// Switches from `msg_id` to a sibling offset by `delta` (e.g. `-1` for previous,
-    /// `+1` for next) in `O(depth)` time, descending along preferred descendants to
-    /// update `active_leaf`.
+    /// `+1` for next) in `O(siblings + depth)` time, scanning `msg_id`'s sibling group
+    /// and descending along preferred descendants to update `active_leaf`.
     pub fn switch_sibling(&mut self, msg_id: MessageId, delta: isize) -> CoreResult<MessageId> {
         if !self.messages.contains_key(&msg_id) {
             return Err(CoreError::MessageNotFound(msg_id));
