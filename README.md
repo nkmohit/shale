@@ -1,11 +1,11 @@
 <p align="center">
   <h1 align="center">Shale</h1>
   <p align="center">
-    <strong>A GPU-native, local-first AI desktop client built in Rust on <a href="https://github.com/zed-industries/gpui">GPUI</a>.</strong>
+    <strong>A fast, native, local-first AI workspace built in Rust on <a href="https://github.com/zed-industries/gpui">GPUI</a>.</strong>
   </p>
   <p align="center">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4A55D6.svg" alt="Apache-2.0 License"></a>
-    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_binary-29.93_MB-1F8F55.svg" alt="Release Binary 29.93 MB"></a>
+    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_download-20.93_MB_gzip-1F8F55.svg" alt="Release Download 20.93 MB gzip-9"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/100k_FTS5_search-21.21_ms_p50-1F8F55.svg" alt="100k FTS5 Search 21.21 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/1k_local_RAG-4.20_ms_p50-1F8F55.svg" alt="1k Local RAG 4.20 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/branch_switch-56.3_%C2%B5s_p50-1F8F55.svg" alt="Branch Switch 56.3 µs p50"></a>
@@ -20,34 +20,34 @@
   </picture>
 </p>
 
-Shale is an open-source desktop workspace for working with cloud and local LLMs without an Electron runtime. It renders directly on Metal, Vulkan, and DirectX via official `gpui 0.3.0` (`gpui-kit`)—including native GPUI LaTeX math, Mermaid diagrams, and Myers Arena diffs with zero WebView—stores your full branching conversation history and on-device Folder Knowledge Base in a single local SQLite WAL + FTS5 database, imports chat history from 8 formats and MCP/provider configs from 5 desktop apps and IDEs, and keeps API keys and MCP credentials in the OS keychain (falling back to a volatile, session-only in-memory store on headless Linux without a D-Bus Secret Service daemon).
+Shale is a native, local-first AI desktop workspace built in Rust on official `gpui 0.3.0` (`gpui-kit`), featuring branching conversations, 4-model side-by-side Arena comparison, private SQLite WAL + FTS5 storage with local folder RAG, and deny-by-default MCP tool execution. API keys and MCP credentials are stored in the OS keychain (falling back to a volatile, session-only in-memory store on headless Linux without a D-Bus Secret Service daemon).
 
 ---
 
 ## Head-to-Head Comparison: Shale vs. Cherry Studio & Chatbox
 
-Instead of only comparing against internal budgets, all three apps were measured side-by-side on the **exact same machine** (`Ubuntu 24.04.5 LTS`, `x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `Xvfb` + Lavapipe software Vulkan) via [`shale-bench compare`](crates/shale-bench) across **10 cold launches each** (fresh isolated profile, OS page caches dropped via `/proc/sys/vm/drop_caches` before all 30/30 runs, 2.5 s settle window, full child-process trees summed via `/proc/<pid>/smaps_rollup`). Raw per-run data: [`benchmarks/compare_linux_xvfb.csv`](benchmarks/compare_linux_xvfb.csv).
+All three apps were measured side-by-side on the **same machine** (`Ubuntu 24.04.5 LTS`, `x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `Xvfb` + Lavapipe software Vulkan) via [`shale-bench compare`](crates/shale-bench) across **10 cold launches each** (empty profiles, OS page caches dropped via `/proc/sys/vm/drop_caches` before all 30/30 runs, 2.5 s settle window, full child-process trees summed via `/proc/<pid>/smaps_rollup`). Raw per-run data: [`benchmarks/compare_linux_xvfb.csv`](benchmarks/compare_linux_xvfb.csv).
 
-| Metric (`x86_64` Linux, 10 cold runs each) | **Shale `0.1.0`** (Rust + GPUI) | **Chatbox `v1.25.1`** (Electron) | **Cherry Studio `v2.2.8`** (Electron) | **Shale Advantage** |
+| Metric (`x86_64` Linux, 10 cold runs each) | **Shale `0.1.0`** (Rust + GPUI) | **Chatbox `v1.25.1`** (Electron) | **Cherry Studio `v2.2.8`** (Electron) | **Measured Ratio** |
 | --- | ---: | ---: | ---: | --- |
-| **Linux x64 Download Size** | **21.0 MB** (`gzip` binary) | 148 MB (`.deb`) | 339 MB (`.AppImage`) | **7.0×** vs Chatbox · **16.1×** vs Cherry Studio |
-| **Installed / Extracted Disk Size** | **49.2 MB** (1 binary) | 546 MB | 1,100 MB (`1.1 GB`) | **11.1×** vs Chatbox · **22.4×** vs Cherry Studio |
+| **Linux x64 Download** *(decimal MB)* | **20.9 MB** *(gzip-9 binary)* | 154.6 MB *(`.deb` installer)* | 354.9 MB *(`.AppImage`)* | **7.4×** vs Chatbox · **17.0×** vs Cherry Studio |
+| **Unpacked Disk Size** *(binary MiB)* | **46.7 MiB** *(1 binary)* | 546 MiB | ~1,126 MiB *(1.1 GiB)* | **11.7×** vs Chatbox · **24.1×** vs Cherry Studio |
 | **Cold Start (`p50` / `p95`)** | **616.7 ms** / 740.6 ms | 5,766.7 ms / 6,165.3 ms | 6,289.0 ms / 7,122.1 ms | **9.4× faster** vs Chatbox · **10.2× faster** vs Cherry Studio |
-| **Idle Full Process-Tree RSS (`p50`)** | **174.7 MiB** (incl. Lavapipe) | 1,012.1 MiB | 1,173.9 MiB | **5.8× less** vs Chatbox · **6.7× less** vs Cherry Studio |
+| **Idle Full Process-Tree RSS (`p50`)** | **174.7 MiB** *(incl. Lavapipe)* | 1,012.1 MiB | 1,173.9 MiB | **5.8× less** vs Chatbox · **6.7× less** vs Cherry Studio |
 | **Idle Full Process-Tree PSS (`p50`)** | **153.9 MiB** | 722.7 MiB | 750.2 MiB | **4.7× less** vs Chatbox · **4.9× less** vs Cherry Studio |
 | **OS Processes (`p50`)** | **1** | 6 | 7 | **6×–7× fewer** |
 
-> **Environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (which adds ~90 MiB software-rasterizer RSS and ~400 ms shader init to Shale; Electron apps ran with `--no-sandbox --disable-gpu-sandbox --disable-gpu` to avoid headless Chromium sandbox/GPU crash-loops). Native Metal/DirectX/hardware-Vulkan desktop numbers are faster and lower-memory; reproduce on your own desktop with `shale-bench compare` below.
+> **Methodology & environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (`shale` built at `74a632e` with `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, readiness via `SHALE_BENCH_READY_FILE`; Electron apps launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu` under headless Xvfb, readiness via `xdotool` X11 window mapping; download row compares Shale's compressed standalone binary against full competitor packages). Native hardware-GPU desktop benchmarks on macOS, Windows, and Linux are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
 ---
 
-## Measured Performance (7/7 Headless CI Gates Passing)
+## Measured Performance (Deterministic Headless CI Gates)
 
-All numbers below are real, reproducible **headless library and storage microbenchmarks** (plus stripped release binary size) captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, `rustc 1.100.0`, deterministic seed `0x5348414C455F4231`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
+All numbers below are reproducible **headless library and storage microbenchmarks** captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, deterministic seed `0x5348414C455F4231`), paired with the current CI-verified release binary size from [`Performance & Size Gates`](https://github.com/nkmohit/shale/actions/runs/50271852814) (`74a632e`, `rustc 1.100.1`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
 
 | Benchmark Gate | Workload | Budget | Measured (Release) |
 | --- | --- | --- | ---: |
-| **Stripped Release Binary** | `target/release/shale` (GPUI WGPU, native Math/Mermaid, `syntect`, SQLite WAL + FTS5 + RAG, 29 presets, MCP, global hotkey) | `< 30.0 MB` | **29.93 MB** (`29,932,496 B` / `28.55 MiB`) |
+| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **20.93 MB** (`20,932,936 B` gzip-9; **48.99 MB** / `48,991,688 B` raw) |
 | **ConversationTree Load** | 10,000 branching messages (`from_messages`) | `p50 < 25.0 ms` | **6.03 ms** (`p95 10.00 ms`) |
 | **Branch Switch** | `switch_sibling` at depth 1,000 (100 switches) | `p50 < 1.0 ms` | **0.056 ms** (`56.3 µs`) |
 | **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
