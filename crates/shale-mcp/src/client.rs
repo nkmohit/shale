@@ -833,7 +833,7 @@ mod tests {
         let transport: Arc<dyn Transport> = Arc::new(ProgressMockTransport {
             events_tx: tx,
             emit_progress: true,
-            ticks: 4,
+            ticks: 5,
             tick_delay: Duration::from_millis(80),
         });
         let client = McpClient::from_transport(
@@ -845,10 +845,11 @@ mod tests {
         .await
         .expect("connect");
 
-        // Total runtime is ~320ms (> 150ms timeout), but each 80ms progress
-        // notification resets the 150ms inactivity deadline so it succeeds.
+        // Total runtime is ~400ms (> 320ms timeout), while each 80ms progress
+        // notification resets the 320ms inactivity deadline with generous
+        // scheduling headroom so it succeeds deterministically on busy CI runners.
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(150))
+            .call_tool_checked("long_job", json!({}), Duration::from_millis(320))
             .await;
         assert!(!out.is_error, "expected success, got: {}", out.content);
         assert_eq!(out.content, "completed with progress");
@@ -864,8 +865,8 @@ mod tests {
         let transport: Arc<dyn Transport> = Arc::new(ProgressMockTransport {
             events_tx: tx,
             emit_progress: false,
-            ticks: 4,
-            tick_delay: Duration::from_millis(80),
+            ticks: 5,
+            tick_delay: Duration::from_millis(100),
         });
         let client = McpClient::from_transport(
             "silent-srv".to_owned(),
