@@ -61,9 +61,25 @@ Headless `shale-providers` + `shale-core::markdown` telemetry against the local 
 | Hybrid Queries (BM25 + Vector RRF) | 30/30 with hits (240 cited passages) |
 | Hybrid Query Latency (p50 / p95 / p99 / max) | 4.197 / 5.505 / 5.926 / 6.037 ms |
 
+## 3.5 Head-to-Head Linux Xvfb Comparison (Shale vs. Cherry Studio & Chatbox)
+
+Captured on `2026-12-18` on the exact same Ubuntu 24.04.5 LTS (`x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `Xvfb` + Lavapipe software Vulkan) host using `shale-bench compare --mode cold --runs 10 --settle-ms 2500 --dataset none` with OS page caches dropped (`sudo /proc/sys/vm/drop_caches`) before all 30/30 cold launches. Raw per-run data: [`benchmarks/compare_linux_xvfb.csv`](benchmarks/compare_linux_xvfb.csv).
+
+- **Shale `0.1.0`**: stripped release binary (`49.19 MB` raw, `21.00 MB` gzip), `SHALE_BENCH_READY_FILE` first-frame signal.
+- **Cherry Studio `v2.2.8`** (`Cherry-Studio-2.2.8-linux-x64.AppImage`, `354.93 MB` download / `1.1 GB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
+- **Chatbox `v1.25.1`** (`Chatbox-1.25.1-amd64.deb`, `154.6 MB` / `148 MiB` download / `546 MB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
+
+| Application | Linux x64 Download | Disk Footprint | Cold Start p50 / p95 (ms) | Idle Tree RSS p50 / p95 (MiB) | Idle Tree PSS p50 (MiB) | Processes (p50) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Shale `0.1.0`** | **21.0 MB** (`gzip`) | **49.2 MB** | **616.74 / 740.64** | **174.70 / 174.83** | **153.85** | **1** |
+| **Chatbox `v1.25.1`** | 148 MB (`.deb`) | 546 MB | 5,766.65 / 6,165.28 | 1,012.06 / 1,027.51 | 722.69 | 6 |
+| **Cherry Studio `v2.2.8`** | 339 MB (`.AppImage`) | 1,100 MB | 6,288.95 / 7,122.08 | 1,173.94 / 1,201.25 | 750.16 | 7 |
+
+> **Note:** On native desktop hardware (Apple Silicon Metal / Linux hardware Vulkan / Windows DirectX), Shale avoids Lavapipe's ~90 MiB software-Vulkan RSS and ~400 ms CPU shader initialization overhead. Hardware-GPU desktop baselines remain tracked in Section 4 below.
+
 ## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets
 
-Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have third-party desktop clients installed. **None of the full-GUI metrics or Electron competitor baselines below have been measured yet**, and no claims are made for them until captured on real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:
+Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have third-party desktop clients installed. **None of the hardware-GPU full-GUI metrics or native Metal/DirectX Electron competitor baselines below have been measured yet**, and no claims are made for them until captured on real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:
 
 | Metric | Design Target | Status | Competitor Baseline | Measurement Command |
 | --- | --- | :---: | --- | --- |
