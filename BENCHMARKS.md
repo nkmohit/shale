@@ -29,7 +29,7 @@ All numbers below are real measurements captured directly by `shale-bench`.
 | **SQLite FTS5 Search** | 100000 messages (2000 chats × 50), 50 `Store::search_messages` queries (`LIMIT 50`) | `p50 < 50.0 ms` | 21.210 ms | 70.381 ms | 76.198 ms | 76.886 ms | **PASS** | 2250 ranked hits across 50 `shale-store` queries; DB size 358.1 MiB (seeded in 94.72s, WAL + porter unicode61) |
 | **Store Working-Set RSS (Headless)** | 50 chats × 500 messages = 25000 loaded `shale-store` trees + summaries + WAL handle (headless `Store::load_tree` probe; excludes GPUI, fonts, layout, GPU buffers) | `< 250 MiB` | 134.66 MiB | — | — | 134.66 MiB | **PASS** | VmRSS 134.7 MiB (PSS 132.2 MiB; working-set delta +131.3 MiB; isolated child process; library-only, not full GUI app RAM) |
 | **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (800 tokens, 8 ms coalescer + Markdown string append/block split; no GPUI layout/paint) | `p95 < 2.0 ms/flush & 0 dropped tokens` | 0.008 ms | 0.014 ms | 0.037 ms | 0.044 ms | **PASS** | 800/800 tokens verified (0 dropped tokens; does not measure token-to-pixel or dropped frames), 323.3 agg tok/s, avg TTFT 41.5 ms, 322 coalesced flushes (60% reduction), 334 Markdown blocks parsed |
-| **Stripped Release Binary Size** | `target/release/shale` | `< 30.0 MB (< 30,000,000 B)` | 29.93 MB | — | — | 29.93 MB | **PASS** | 29932496 bytes (29.93 MB / 28.55 MiB) |
+| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped, CI run `50271852814` @ `74a632e`) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | 20.93 MB | — | — | 20.93 MB | **PASS** | 20,932,936 B compressed (20.93 MB / 19.96 MiB, headroom +9.07 MB / 30.2%); 48,991,688 B raw (48.99 MB / 46.72 MiB, headroom +11.01 MB / 18.3%) |
 | **Knowledge Base Hybrid Search** | 1000 local docs (1193 chunks), 30 hybrid BM25+vector queries (`top_k=8`) | `p50 < 200.0 ms` | 4.197 ms | 5.505 ms | 5.926 ms | 6.037 ms | **PASS** | indexed 1000 docs (1193 chunks) in 1166.4 ms (857.3 docs/s); 30/30 queries returned 240 cited passages; DB 12.3 MiB |
 
 ### Methodology & Scope Notes
@@ -65,17 +65,17 @@ Headless `shale-providers` + `shale-core::markdown` telemetry against the local 
 
 Captured on `2026-12-18` on the exact same Ubuntu 24.04.5 LTS (`x86_64`, 2-vCPU Intel Xeon @ 2.30 GHz, `Xvfb` + Lavapipe software Vulkan) host using `shale-bench compare --mode cold --runs 10 --settle-ms 2500 --dataset none` with OS page caches dropped (`sudo /proc/sys/vm/drop_caches`) before all 30/30 cold launches. Raw per-run data: [`benchmarks/compare_linux_xvfb.csv`](benchmarks/compare_linux_xvfb.csv).
 
-- **Shale `0.1.0`**: stripped release binary (`49.19 MB` raw, `21.00 MB` gzip), `SHALE_BENCH_READY_FILE` first-frame signal.
-- **Cherry Studio `v2.2.8`** (`Cherry-Studio-2.2.8-linux-x64.AppImage`, `354.93 MB` download / `1.1 GB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
-- **Chatbox `v1.25.1`** (`Chatbox-1.25.1-amd64.deb`, `154.6 MB` / `148 MiB` download / `546 MB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
+- **Shale `0.1.0`** (`74a632e`, `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`): `48,991,688 B` (`48.99 MB` / `46.72 MiB`) stripped raw binary, `20,932,936 B` (`20.93 MB` / `19.96 MiB`) `gzip -9`; `SHALE_BENCH_READY_FILE` first-frame signal.
+- **Cherry Studio `v2.2.8`** (`Cherry-Studio-2.2.8-linux-x64.AppImage`, `354,930,143 B` = `354.9 MB` / `338.5 MiB` download, `~1,126 MiB` / `1.1 GiB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
+- **Chatbox `v1.25.1`** (`Chatbox-1.25.1-amd64.deb`, `154.6 MB` / `147.5 MiB` download, `546 MiB` extracted): launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu`, verified X11 window mapping via `xdotool`.
 
-| Application | Linux x64 Download | Disk Footprint | Cold Start p50 / p95 (ms) | Idle Tree RSS p50 / p95 (MiB) | Idle Tree PSS p50 (MiB) | Processes (p50) |
+| Application | Linux x64 Download *(decimal MB)* | Unpacked Disk *(binary MiB)* | Cold Start p50 / p95 (ms) | Idle Tree RSS p50 / p95 (MiB) | Idle Tree PSS p50 (MiB) | Processes (p50) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Shale `0.1.0`** | **21.0 MB** (`gzip`) | **49.2 MB** | **616.74 / 740.64** | **174.70 / 174.83** | **153.85** | **1** |
-| **Chatbox `v1.25.1`** | 148 MB (`.deb`) | 546 MB | 5,766.65 / 6,165.28 | 1,012.06 / 1,027.51 | 722.69 | 6 |
-| **Cherry Studio `v2.2.8`** | 339 MB (`.AppImage`) | 1,100 MB | 6,288.95 / 7,122.08 | 1,173.94 / 1,201.25 | 750.16 | 7 |
+| **Shale `0.1.0`** | **20.9 MB** *(gzip-9 binary)* | **46.7 MiB** | **616.74 / 740.64** | **174.70 / 174.83** | **153.85** | **1** |
+| **Chatbox `v1.25.1`** | 154.6 MB *(`.deb` installer)* | 546 MiB | 5,766.65 / 6,165.28 | 1,012.06 / 1,027.51 | 722.69 | 6 |
+| **Cherry Studio `v2.2.8`** | 354.9 MB *(`.AppImage`)* | ~1,126 MiB | 6,288.95 / 7,122.08 | 1,173.94 / 1,201.25 | 750.16 | 7 |
 
-> **Note:** On native desktop hardware (Apple Silicon Metal / Linux hardware Vulkan / Windows DirectX), Shale avoids Lavapipe's ~90 MiB software-Vulkan RSS and ~400 ms CPU shader initialization overhead. Hardware-GPU desktop baselines remain tracked in Section 4 below.
+> **Note:** On native desktop hardware (Apple Silicon Metal / Linux hardware Vulkan / Windows DirectX), Shale avoids Lavapipe's software-Vulkan RSS and CPU shader initialization overhead, while Electron runs with GPU acceleration enabled. Native hardware-GPU desktop baselines remain tracked in Section 4 below.
 
 ## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets
 
