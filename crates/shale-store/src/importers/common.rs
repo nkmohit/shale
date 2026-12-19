@@ -1,7 +1,6 @@
 //! Shared intermediate representation, input safety guards, and normalization helpers.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use serde_json::Value;
 use shale_core::{
     Attachment, ConversationId, ConversationTree, Message, MessageId, ProviderKind, Role,
 };
@@ -272,24 +271,6 @@ pub(super) fn infer_provider(
     default_provider
 }
 
-pub(super) fn parse_timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    let val = value?;
-    match val {
-        Value::Null => None,
-        Value::String(s) => parse_timestamp_str(s),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                parse_unix_number(i as f64)
-            } else if let Some(u) = n.as_u64() {
-                parse_unix_number(u as f64)
-            } else {
-                n.as_f64().and_then(parse_unix_number)
-            }
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn parse_timestamp_str(raw: &str) -> Option<DateTime<Utc>> {
     let s = raw.trim();
     if s.is_empty() {
@@ -317,7 +298,7 @@ pub(super) fn parse_timestamp_str(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn parse_unix_number(num: f64) -> Option<DateTime<Utc>> {
+pub(super) fn parse_unix_number(num: f64) -> Option<DateTime<Utc>> {
     if !num.is_finite() || num < 0.0 {
         return None;
     }
@@ -336,96 +317,14 @@ fn parse_unix_number(num: f64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_micros(micros)
 }
 
-pub(super) fn extract_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
-    for &key in keys {
-        if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+pub(super) fn first_trimmed_non_empty<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
-}
-
-pub(super) fn extract_model_name(val: Option<&Value>) -> Option<String> {
-    match val? {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Value::Object(o) => extract_str(o, &["id", "model", "name", "slug"]),
-        _ => None,
-    }
-}
-
-/// Extracts text and optional reasoning from either a plain string or an array
-/// of structured content blocks (`text`, `main_text`, `thinking`, `reasoning`).
-pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, Option<String>) {
-    let Some(val) = value else {
-        return (String::new(), None);
-    };
-    match val {
-        Value::String(s) => (s.clone(), None),
-        Value::Array(parts) => {
-            let mut text_parts: Vec<String> = Vec::new();
-            let mut reasoning_parts: Vec<String> = Vec::new();
-            for part in parts {
-                match part {
-                    Value::String(s) if !s.is_empty() => text_parts.push(s.clone()),
-                    Value::Object(obj) => {
-                        let ptype = obj
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("text")
-                            .to_ascii_lowercase();
-                        match ptype.as_str() {
-                            "thinking" | "reasoning" | "thought" => {
-                                if let Some(t) = obj
-                                    .get("thinking")
-                                    .or_else(|| obj.get("text"))
-                                    .or_else(|| obj.get("content"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    reasoning_parts.push(t.to_owned());
-                                }
-                            }
-                            "text" | "main_text" | "output_text" | "input_text" | "markdown" => {
-                                if let Some(t) = obj
-                                    .get("text")
-                                    .or_else(|| obj.get("content"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    text_parts.push(t.to_owned());
-                                }
-                            }
-                            "image" | "image_url" => {
-                                text_parts.push("*[image omitted]*".to_owned());
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let reasoning = if reasoning_parts.is_empty() {
-                None
-            } else {
-                Some(reasoning_parts.join("\n\n"))
-            };
-            (text_parts.join("\n"), reasoning)
-        }
-        Value::Object(obj) => {
-            let text = obj
-                .get("text")
-                .or_else(|| obj.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            (text, None)
-        }
-        _ => (String::new(), None),
-    }
 }

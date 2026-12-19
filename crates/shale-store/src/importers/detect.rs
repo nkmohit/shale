@@ -17,17 +17,30 @@ use super::types::{FORMAT_SNIFF_PREFIX_BYTES, ImportSourceFormat};
 pub fn detect_import_format(bytes: &[u8]) -> StoreResult<ImportSourceFormat> {
     let bytes = strip_utf8_bom(bytes);
     let trimmed = trim_leading_ws(bytes);
+    detect_import_format_trimmed(trimmed, false)
+}
+
+/// Classifies an already BOM-stripped, leading-whitespace-trimmed prefix buffer.
+///
+/// `has_more_bytes` indicates whether additional unread bytes remain in the
+/// underlying stream beyond `trimmed`.
+pub(super) fn detect_import_format_trimmed(
+    trimmed: &[u8],
+    has_more_bytes: bool,
+) -> StoreResult<ImportSourceFormat> {
     if trimmed.is_empty() {
         return Err(StoreError::Import("import input is empty".to_owned()));
     }
 
     let prefix_len = trimmed.len().min(FORMAT_SNIFF_PREFIX_BYTES);
     let prefix_bytes = &trimmed[..prefix_len];
-    let prefix = decode_utf8_prefix(prefix_bytes, prefix_len < trimmed.len())?;
+    let truncated = has_more_bytes || prefix_len < trimmed.len();
+    let prefix = decode_utf8_prefix(prefix_bytes, truncated)?;
+    let is_complete = !truncated;
 
     match trimmed.first().copied() {
-        Some(b'{') => detect_object_or_jsonl(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
-        Some(b'[') => detect_array(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
+        Some(b'{') => detect_object_or_jsonl(prefix, is_complete),
+        Some(b'[') => detect_array(prefix, is_complete),
         Some(_) => detect_markdown(prefix),
         None => Err(StoreError::Import("import input is empty".to_owned())),
     }

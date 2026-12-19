@@ -1,7 +1,7 @@
 //! Universal chat history migration and import suite for Shale.
 //!
-//! Supports automatic format detection and clean-room parsing for user-exported
-//! archives from:
+//! Supports automatic format detection and clean-room streaming parsing for
+//! user-exported archives from:
 //! * **ChatGPT** (`conversations.json` and sharded `conversations-NNN.json` directories)
 //! * **Claude** (`conversations.json` with `chat_messages` arrays)
 //! * **Cherry Studio** (`indexedDB` backup JSON and flat `topics`/`conversations` exports)
@@ -13,8 +13,8 @@
 //!
 //! All imports enforce strict input byte size, JSON nesting depth, and total
 //! message count bounds, validate timestamps and roles, deduplicate existing
-//! conversations, and persist atomically inside SQLite WAL transactions with
-//! automatic FTS5 full-text indexing.
+//! conversations, and persist atomically inside a single SQLite WAL transaction
+//! with automatic FTS5 full-text indexing.
 
 mod chatbox;
 mod cherry;
@@ -26,29 +26,30 @@ mod markdown;
 mod materialize;
 mod openwebui;
 mod persist;
+mod serde_helpers;
 mod shale;
+mod stream;
 mod types;
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-
-use shale_core::ConversationTree;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::import_chatgpt::import_chatgpt_in_tx;
+use crate::import_chatgpt::{import_chatgpt_in_tx, import_chatgpt_reader_in_tx};
 
-use chatbox::parse_chatbox;
-use cherry::parse_cherry_studio;
-use claude::parse_claude;
+use chatbox::stream_chatbox;
+use cherry::stream_cherry_studio;
+use claude::stream_claude;
 use common::{check_json_depth, strip_utf8_bom, trim_leading_ws};
-use jsonl::parse_jsonl;
+use detect::detect_import_format_trimmed;
+use jsonl::stream_jsonl;
 use markdown::parse_markdown;
-use materialize::materialize_conversation;
-use openwebui::parse_open_webui;
-use persist::persist_tree_tx;
-use shale::parse_shale_json;
+use openwebui::stream_open_webui;
+use persist::TxPersister;
+use shale::stream_shale_json;
+use stream::{BoundedJsonReader, read_append_up_to, read_prefix_up_to};
 
 pub use detect::detect_import_format;
 pub use types::{
@@ -62,7 +63,7 @@ pub use types::{
 
 impl Store {
     /// Auto-detects the source format (unless overridden in `options`), validates
-    /// size/depth/message-count bounds, parses the export, and persists all
+    /// size/depth/message-count bounds, streams the export, and persists all
     /// conversations atomically in a SQLite WAL transaction with FTS5 indexing.
     pub fn import_auto<'a>(
         &self,
@@ -133,8 +134,7 @@ pub fn import_auto<'a>(
                 }
             }
             let file = File::open(path)?;
-            let bytes = read_bounded(file, max_bytes)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_stream(store, file, &options, max_bytes, max_depth, max_messages)
         }
         ImportInput::Bytes(bytes) => {
             if bytes.len() > max_bytes {
@@ -146,8 +146,7 @@ pub fn import_auto<'a>(
             import_bytes(store, bytes, &options, max_depth, max_messages)
         }
         ImportInput::Reader(reader) => {
-            let bytes = read_bounded(reader, max_bytes)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_stream(store, reader, &options, max_bytes, max_depth, max_messages)
         }
     }
 }
@@ -181,6 +180,21 @@ fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> StoreResult<Vec<u8>> {
         )));
     }
     Ok(buf)
+}
+
+fn stream_json_format<'de, R: serde_json::de::Read<'de>>(
+    format: ImportSourceFormat,
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut TxPersister<'_, '_>,
+) -> StoreResult<()> {
+    match format {
+        ImportSourceFormat::Claude => stream_claude(de, persister),
+        ImportSourceFormat::CherryStudio => stream_cherry_studio(de, persister),
+        ImportSourceFormat::Chatbox => stream_chatbox(de, persister),
+        ImportSourceFormat::OpenWebUi => stream_open_webui(de, persister),
+        ImportSourceFormat::ShaleJson => stream_shale_json(de, persister),
+        _ => unreachable!("non-JSON format dispatched to stream_json_format"),
+    }
 }
 
 fn import_directory(
@@ -265,6 +279,202 @@ fn import_directory(
     Ok(report)
 }
 
+fn import_stream<R: Read>(
+    store: &Store,
+    mut reader: R,
+    options: &ImportOptions,
+    max_bytes: usize,
+    max_depth: usize,
+    max_messages: usize,
+) -> StoreResult<ImportReport> {
+    let sniff_target = FORMAT_SNIFF_PREFIX_BYTES.saturating_add(1);
+    let initial_cap = sniff_target.min(max_bytes.saturating_add(1));
+    let mut prefix = read_prefix_up_to(&mut reader, initial_cap)?;
+    if prefix.len() > max_bytes {
+        return Err(StoreError::Import(format!(
+            "input stream exceeds maximum allowed limit of {max_bytes} bytes"
+        )));
+    }
+
+    let mut skipped_bytes = 0usize;
+    if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        prefix.drain(..3);
+        skipped_bytes = 3;
+    }
+
+    // Drain any leading ASCII whitespace while enforcing the global `max_bytes`
+    // cap so `prefix[0]` starts on the first non-whitespace byte.
+    loop {
+        let ws_len = prefix.len() - trim_leading_ws(&prefix).len();
+        if ws_len > 0 {
+            prefix.drain(..ws_len);
+            skipped_bytes = skipped_bytes.saturating_add(ws_len);
+        }
+        if !prefix.is_empty() {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(skipped_bytes);
+        let chunk_cap = sniff_target.min(remaining.saturating_add(1));
+        prefix = read_prefix_up_to(&mut reader, chunk_cap)?;
+        if skipped_bytes.saturating_add(prefix.len()) > max_bytes {
+            return Err(StoreError::Import(format!(
+                "input stream exceeds maximum allowed limit of {max_bytes} bytes"
+            )));
+        }
+        if prefix.is_empty() {
+            return Err(StoreError::Import("import input is empty".to_owned()));
+        }
+    }
+
+    // Refill after trimming leading whitespace so format detection inspects the
+    // full `FORMAT_SNIFF_PREFIX_BYTES` content window with exact parity against
+    // slice-based detection, while still retaining the global `max_bytes` limit.
+    let remaining = max_bytes.saturating_sub(skipped_bytes);
+    let target_cap = sniff_target.min(remaining.saturating_add(1));
+    if prefix.len() < target_cap {
+        let needed = target_cap - prefix.len();
+        read_append_up_to(&mut reader, &mut prefix, needed)?;
+        if skipped_bytes.saturating_add(prefix.len()) > max_bytes {
+            return Err(StoreError::Import(format!(
+                "input stream exceeds maximum allowed limit of {max_bytes} bytes"
+            )));
+        }
+    }
+
+    let has_more = prefix.len() > FORMAT_SNIFF_PREFIX_BYTES;
+    let format = match options.format_override {
+        Some(fmt) => fmt,
+        None => detect_import_format_trimmed(&prefix, has_more)?,
+    };
+
+    let depth_limit = if matches!(
+        format,
+        ImportSourceFormat::ChatGpt
+            | ImportSourceFormat::Claude
+            | ImportSourceFormat::CherryStudio
+            | ImportSourceFormat::Chatbox
+            | ImportSourceFormat::OpenWebUi
+            | ImportSourceFormat::ShaleJson
+            | ImportSourceFormat::Jsonl
+    ) {
+        Some(max_depth)
+    } else {
+        None
+    };
+
+    let first_non_ws = prefix.first().copied();
+    let chained = Cursor::new(prefix).chain(reader);
+    let mut guarded = BoundedJsonReader::new(
+        chained,
+        skipped_bytes,
+        max_bytes,
+        depth_limit,
+        format != ImportSourceFormat::ChatGpt,
+    );
+
+    let report = store.with_tx(|tx| {
+        if format == ImportSourceFormat::ChatGpt {
+            let is_single_object = first_non_ws == Some(b'{');
+            let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+            let res = import_chatgpt_reader_in_tx(
+                tx,
+                buf_reader,
+                is_single_object,
+                options.skip_existing,
+                max_messages,
+                0,
+            );
+            let part = match res {
+                Ok(part) => {
+                    if let Some(guard_err) = guarded.take_error() {
+                        return Err(guard_err);
+                    }
+                    part
+                }
+                Err(err) => {
+                    if let Some(guard_err) = guarded.take_error() {
+                        return Err(guard_err);
+                    }
+                    return Err(err);
+                }
+            };
+            let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+            report.conversations_imported = part.imported_conversations;
+            report.messages_imported = part.imported_messages;
+            report.skipped = part.skipped;
+            for w in part.warnings {
+                report.push_warning(w);
+            }
+            return Ok(report);
+        }
+
+        let mut persister = TxPersister::new(tx, format, options.skip_existing, max_messages);
+
+        let parse_result = match format {
+            ImportSourceFormat::Claude
+            | ImportSourceFormat::CherryStudio
+            | ImportSourceFormat::Chatbox
+            | ImportSourceFormat::OpenWebUi
+            | ImportSourceFormat::ShaleJson => {
+                let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+                let mut de = serde_json::Deserializer::from_reader(buf_reader);
+                stream_json_format(format, &mut de, &mut persister)
+            }
+            ImportSourceFormat::Jsonl => {
+                let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+                stream_jsonl(buf_reader, options.default_title.as_deref(), &mut persister)
+            }
+            ImportSourceFormat::Markdown => {
+                let mut full = Vec::new();
+                match guarded.read_to_end(&mut full) {
+                    Ok(_) => match std::str::from_utf8(&full) {
+                        Ok(text) => match parse_markdown(
+                            text,
+                            options.default_title.as_deref(),
+                            persister.report_mut(),
+                        ) {
+                            Ok(convs) => {
+                                let mut res = Ok(());
+                                for conv in convs {
+                                    if let Err(e) = persister.push_parsed(conv) {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                }
+                                res
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(StoreError::Import(format!(
+                            "import input is not valid UTF-8: {e}"
+                        ))),
+                    },
+                    Err(io_err) => Err(StoreError::Io(io_err)),
+                }
+            }
+            ImportSourceFormat::ChatGpt => unreachable!(),
+        };
+
+        if let Err(err) = parse_result {
+            if let Some(guard_err) = guarded.take_error() {
+                return Err(guard_err);
+            }
+            return Err(err);
+        }
+        if let Some(guard_err) = guarded.take_error() {
+            return Err(guard_err);
+        }
+
+        Ok(persister.into_report())
+    })?;
+
+    if report.messages_imported > 0 && options.optimize_fts {
+        store.optimize_fts()?;
+    }
+
+    Ok(report)
+}
+
 fn import_bytes(
     store: &Store,
     raw_bytes: &[u8],
@@ -316,65 +526,40 @@ fn import_bytes(
     let text = std::str::from_utf8(bytes)
         .map_err(|e| StoreError::Import(format!("import input is not valid UTF-8: {e}")))?;
 
-    let mut report = ImportReport::new(format);
-    let parsed_conversations = match format {
-        ImportSourceFormat::Claude => parse_claude(text, &mut report)?,
-        ImportSourceFormat::CherryStudio => parse_cherry_studio(text, &mut report)?,
-        ImportSourceFormat::Chatbox => parse_chatbox(text, &mut report)?,
-        ImportSourceFormat::OpenWebUi => parse_open_webui(text, &mut report)?,
-        ImportSourceFormat::ShaleJson => parse_shale_json(text, &mut report)?,
-        ImportSourceFormat::Markdown => {
-            parse_markdown(text, options.default_title.as_deref(), &mut report)?
-        }
-        ImportSourceFormat::Jsonl => {
-            parse_jsonl(text, options.default_title.as_deref(), &mut report)?
-        }
-        ImportSourceFormat::ChatGpt => Vec::new(),
-    };
+    let report = store.with_tx(|tx| {
+        let mut persister = TxPersister::new(tx, format, options.skip_existing, max_messages);
 
-    let mut trees: Vec<ConversationTree> = Vec::with_capacity(parsed_conversations.len());
-    let mut cumulative_messages: usize = 0;
-
-    for parsed in parsed_conversations {
-        let tree = match materialize_conversation(format, parsed, &mut report) {
-            Some(tree) => tree,
-            None => {
-                report.skipped += 1;
-                continue;
+        match format {
+            ImportSourceFormat::Claude
+            | ImportSourceFormat::CherryStudio
+            | ImportSourceFormat::Chatbox
+            | ImportSourceFormat::OpenWebUi
+            | ImportSourceFormat::ShaleJson => {
+                let mut de = serde_json::Deserializer::from_slice(bytes);
+                stream_json_format(format, &mut de, &mut persister)?;
             }
-        };
-        cumulative_messages = cumulative_messages.saturating_add(tree.len());
-        if cumulative_messages > max_messages {
-            return Err(StoreError::Import(format!(
-                "import exceeds maximum allowed message count of {max_messages}"
-            )));
-        }
-        trees.push(tree);
-    }
-
-    const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
-    const IMPORT_TX_BATCH_MESSAGES: usize = 500;
-
-    let mut iter = trees.into_iter().peekable();
-    while iter.peek().is_some() {
-        let mut batch = Vec::new();
-        let mut batch_messages = 0usize;
-        for tree in iter.by_ref() {
-            batch_messages = batch_messages.saturating_add(tree.len());
-            batch.push(tree);
-            if batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
-                || batch_messages >= IMPORT_TX_BATCH_MESSAGES
-            {
-                break;
+            ImportSourceFormat::Markdown => {
+                let convs = parse_markdown(
+                    text,
+                    options.default_title.as_deref(),
+                    persister.report_mut(),
+                )?;
+                for conv in convs {
+                    persister.push_parsed(conv)?;
+                }
             }
-        }
-        store.with_tx(|tx| {
-            for tree in batch {
-                persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
+            ImportSourceFormat::Jsonl => {
+                stream_jsonl(
+                    Cursor::new(bytes),
+                    options.default_title.as_deref(),
+                    &mut persister,
+                )?;
             }
-            Ok(())
-        })?;
-    }
+            ImportSourceFormat::ChatGpt => unreachable!(),
+        }
+
+        Ok(persister.into_report())
+    })?;
 
     if report.messages_imported > 0 && options.optimize_fts {
         store.optimize_fts()?;

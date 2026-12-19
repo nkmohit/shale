@@ -5,11 +5,97 @@ use std::collections::HashMap;
 use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
-use super::common::{derive_uuid, format_namespace};
+use super::common::{ParsedConversation, derive_uuid, format_namespace};
+use super::materialize::materialize_conversation;
 use super::types::{ImportReport, ImportSourceFormat};
+
+/// Atomic single-transaction streaming persister.
+///
+/// Conversations are materialized and written one-by-one into a single SQLite
+/// `BEGIN IMMEDIATE` WAL transaction and immediately dropped from RAM. Concurrent
+/// WAL readers observe the consistent pre-import snapshot until commit, and any
+/// mid-stream error (message limit exceeded, truncated JSON, depth violation,
+/// invalid UTF-8, or DB constraint error) rolls back the entire transaction
+/// natively without exposing partial state or relying on compensating deletes.
+pub(super) struct TxPersister<'tx, 'conn> {
+    tx: &'tx rusqlite::Transaction<'conn>,
+    format: ImportSourceFormat,
+    skip_existing: bool,
+    max_messages: usize,
+    cumulative_messages: usize,
+    report: ImportReport,
+}
+
+impl<'tx, 'conn> TxPersister<'tx, 'conn> {
+    pub(super) fn new(
+        tx: &'tx rusqlite::Transaction<'conn>,
+        format: ImportSourceFormat,
+        skip_existing: bool,
+        max_messages: usize,
+    ) -> Self {
+        Self {
+            tx,
+            format,
+            skip_existing,
+            max_messages,
+            cumulative_messages: 0,
+            report: ImportReport::new(format),
+        }
+    }
+
+    pub(super) fn record_skipped(&mut self, warning: Option<String>) {
+        self.report.skipped += 1;
+        if let Some(msg) = warning {
+            self.report.push_warning(msg);
+        }
+    }
+
+    pub(super) fn push_warning(&mut self, msg: impl Into<String>) {
+        self.report.push_warning(msg);
+    }
+
+    pub(super) fn report_mut(&mut self) -> &mut ImportReport {
+        &mut self.report
+    }
+
+    pub(super) fn check_additional_messages(&self, additional: usize) -> StoreResult<()> {
+        if self.cumulative_messages.saturating_add(additional) > self.max_messages {
+            return Err(StoreError::Import(format!(
+                "import exceeds maximum allowed message count of {}",
+                self.max_messages
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_parsed(&mut self, parsed: ParsedConversation) -> StoreResult<()> {
+        let Some(tree) = materialize_conversation(self.format, parsed, &mut self.report) else {
+            self.report.skipped += 1;
+            return Ok(());
+        };
+        self.cumulative_messages = self.cumulative_messages.saturating_add(tree.len());
+        if self.cumulative_messages > self.max_messages {
+            return Err(StoreError::Import(format!(
+                "import exceeds maximum allowed message count of {}",
+                self.max_messages
+            )));
+        }
+        persist_tree_tx(
+            self.tx,
+            self.format,
+            tree,
+            self.skip_existing,
+            &mut self.report,
+        )
+    }
+
+    pub(super) fn into_report(self) -> ImportReport {
+        self.report
+    }
+}
 
 pub(super) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,

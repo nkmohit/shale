@@ -23,6 +23,7 @@ use tempfile::tempdir;
 
 mod markdown_and_jsonl;
 mod provider_formats;
+mod streaming_and_regressions;
 mod validation_and_limits;
 
 fn mem_store() -> Store {
