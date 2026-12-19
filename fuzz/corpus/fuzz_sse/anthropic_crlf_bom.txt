@@ -1,0 +1,5 @@
+﻿event: content_block_delta
+id: evt-1
+data: {"type":"text_delta","text":"hi"}
+
+event: message_stopdata: trailing-without-eof-newline
