@@ -13,19 +13,19 @@ pub(crate) fn upsert_preset_tx(
     preset: &AssistantPreset,
     sort_order: i64,
 ) -> StoreResult<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO presets (id, name, hotkey_slot, sort_order, data_json)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              name = excluded.name, hotkey_slot = excluded.hotkey_slot, data_json = excluded.data_json",
-        params![
-            preset.id.to_string(),
-            preset.name,
-            preset.hotkey_slot,
-            sort_order,
-            serde_json::to_string(preset)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        preset.id.to_string(),
+        preset.name,
+        preset.hotkey_slot,
+        sort_order,
+        serde_json::to_string(preset)?
+    ])?;
     Ok(())
 }
 

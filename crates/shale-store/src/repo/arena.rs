@@ -35,11 +35,10 @@ impl Store {
     pub fn load_arena_session(&self, id: ArenaSessionId) -> StoreResult<ArenaSession> {
         self.with_read_conn(|conn| {
             let row = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions WHERE id = ?1",
-                    params![id.to_string()],
-                    arena_row,
-                )
+                )?
+                .query_row(params![id.to_string()], arena_row)
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("arena session", id))?;
             arena_from_row(row)
@@ -49,7 +48,7 @@ impl Store {
     /// Lists arena sessions, newest first, up to `limit`.
     pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;

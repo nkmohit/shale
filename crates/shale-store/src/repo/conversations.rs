@@ -60,11 +60,8 @@ impl ConversationRow {
 
 pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> StoreResult<bool> {
     Ok(conn
-        .query_row(
-            "SELECT 1 FROM conversations WHERE id = ?1",
-            params![id.to_string()],
-            |_| Ok(()),
-        )
+        .prepare_cached("SELECT 1 FROM conversations WHERE id = ?1")?
+        .query_row(params![id.to_string()], |_| Ok(()))
         .optional()?
         .is_some())
 }
@@ -133,7 +130,8 @@ fn build_conversation_summary(row: RawConversationSummaryRow) -> StoreResult<Con
 
 fn load_conversation(conn: &Connection, id: ConversationId) -> StoreResult<Conversation> {
     let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
-    conn.query_row(&sql, params![id.to_string()], ConversationRow::read)
+    conn.prepare_cached(&sql)?
+        .query_row(params![id.to_string()], ConversationRow::read)
         .optional()?
         .ok_or_else(|| StoreError::not_found("conversation", id))?
         .into_conversation()
@@ -250,7 +248,7 @@ impl Store {
                  FROM conversations c {filter}
                  ORDER BY c.pinned DESC, c.updated_at DESC, c.id"
             );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let rows = match folder {
                 Some(Some(f)) => stmt
                     .query_map(params![f.to_string()], read_conversation_summary_row)?

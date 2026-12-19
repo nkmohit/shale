@@ -73,6 +73,23 @@ const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
 const MAX_CACHED_TREES: usize = 8;
 
+/// Maximum number of deleted-conversation tombstones retained to suppress stale
+/// in-flight events without unbounded growth across multi-day sessions.
+const MAX_DELETED_CONVERSATION_TOMBSTONES: usize = 512;
+
+/// Maximum number of manually-renamed conversation IDs tracked to suppress
+/// auto-titling without unbounded growth across multi-day sessions.
+const MAX_MANUALLY_RENAMED_CONVERSATIONS: usize = 1024;
+
+/// Maximum retained bucket capacity for `KeyedLaneMap::queues` once idle/empty.
+const MAX_IDLE_LANE_CAPACITY: usize = 64;
+
+/// Maximum retained bucket capacity for `ProviderClientCache` maps once invalidated.
+const MAX_IDLE_PROVIDER_CACHE_CAPACITY: usize = 32;
+
+/// Maximum retained bucket capacity for `active_arenas` once idle/empty.
+const MAX_IDLE_ARENA_CAPACITY: usize = 16;
+
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 
@@ -375,6 +392,11 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Lightweight keyed FIFO task executor keeping `run_engine_loop` strictly non-blocking
 /// while preserving per-conversation and per-subsystem command ordering.
+///
+/// Each lane entry in `queues` is reclaimed immediately once its FIFO drains (or on
+/// cancellation/panic via `WorkerGuard::drop`), and excess backing table capacity is
+/// shrunk once idle so multi-day sessions cannot accumulate unbounded per-conversation
+/// state.
 struct KeyedLaneMap {
     queues: Mutex<HashMap<LaneKey, VecDeque<BoxedTask>>>,
 }
@@ -386,16 +408,40 @@ impl KeyedLaneMap {
         }
     }
 
+    fn reclaim_lane_locked(queues: &mut HashMap<LaneKey, VecDeque<BoxedTask>>, key: &LaneKey) {
+        queues.remove(key);
+        if queues.is_empty() && queues.capacity() > MAX_IDLE_LANE_CAPACITY {
+            queues.shrink_to(MAX_IDLE_LANE_CAPACITY);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_lane_count(&self) -> usize {
+        self.queues.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn queue_capacity(&self) -> usize {
+        self.queues.lock().map(|q| q.capacity()).unwrap_or(0)
+    }
+
     fn enqueue<F>(self: &Arc<Self>, key: LaneKey, shutdown: &CancellationToken, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        if shutdown.is_cancelled() {
+            return;
+        }
         let task: BoxedTask = Box::pin(fut);
         let should_spawn = {
             let Ok(mut queues) = self.queues.lock() else {
                 tracing::error!("command lane mutex poisoned");
                 return;
             };
+            if shutdown.is_cancelled() {
+                Self::reclaim_lane_locked(&mut queues, &key);
+                return;
+            }
             if let Some(queue) = queues.get_mut(&key) {
                 queue.push_back(task);
                 false
@@ -431,21 +477,25 @@ impl KeyedLaneMap {
                             return;
                         };
                         if self.shutdown.is_cancelled() {
-                            queues.remove(&self.key);
+                            KeyedLaneMap::reclaim_lane_locked(&mut queues, &self.key);
                             false
                         } else if queues.get(&self.key).is_some_and(|q| !q.is_empty()) {
                             true
                         } else {
-                            queues.remove(&self.key);
+                            KeyedLaneMap::reclaim_lane_locked(&mut queues, &self.key);
                             false
                         }
                     };
-                    if has_more && tokio::runtime::Handle::try_current().is_ok() {
-                        KeyedLaneMap::spawn_worker(
-                            Arc::clone(&self.lanes),
-                            self.key,
-                            self.shutdown.clone(),
-                        );
+                    if has_more {
+                        if tokio::runtime::Handle::try_current().is_ok() {
+                            KeyedLaneMap::spawn_worker(
+                                Arc::clone(&self.lanes),
+                                self.key,
+                                self.shutdown.clone(),
+                            );
+                        } else if let Ok(mut queues) = self.lanes.queues.lock() {
+                            KeyedLaneMap::reclaim_lane_locked(&mut queues, &self.key);
+                        }
                     }
                 }
             }
@@ -463,13 +513,13 @@ impl KeyedLaneMap {
                         break;
                     };
                     if shutdown.is_cancelled() {
-                        queues.remove(&key);
+                        KeyedLaneMap::reclaim_lane_locked(&mut queues, &key);
                         break;
                     }
                     match queues.get_mut(&key).and_then(VecDeque::pop_front) {
                         Some(task) => Some(task),
                         None => {
-                            queues.remove(&key);
+                            KeyedLaneMap::reclaim_lane_locked(&mut queues, &key);
                             None
                         }
                     }
@@ -482,6 +532,53 @@ impl KeyedLaneMap {
 
             guard.completed = true;
         });
+    }
+}
+
+/// Bounded FIFO-evicting set of [`ConversationId`] entries used for long-lived
+/// engine bookkeeping (`deleted_conversations`, `manually_renamed_conversations`)
+/// so multi-day sessions cannot grow memory monotonically.
+struct BoundedConversationSet {
+    entries: HashMap<ConversationId, u64>,
+    next_seq: u64,
+    capacity: usize,
+}
+
+impl BoundedConversationSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn insert(&mut self, id: ConversationId) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(id, seq);
+        if self.entries.len() > self.capacity
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(cid, _)| *cid)
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, id: &ConversationId) -> bool {
+        self.entries.remove(id).is_some()
+    }
+
+    fn contains(&self, id: &ConversationId) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -509,7 +606,7 @@ struct TerminalStreamSnapshot {
 struct StreamRegistry {
     active: HashMap<ConversationId, ActiveStream>,
     last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
-    deleted_conversations: HashSet<ConversationId>,
+    deleted_conversations: BoundedConversationSet,
     next_terminal_seq: u64,
 }
 
@@ -518,7 +615,7 @@ impl StreamRegistry {
         Self {
             active: HashMap::new(),
             last_terminal: HashMap::new(),
-            deleted_conversations: HashSet::new(),
+            deleted_conversations: BoundedConversationSet::new(MAX_DELETED_CONVERSATION_TOMBSTONES),
             next_terminal_seq: 0,
         }
     }
@@ -904,7 +1001,7 @@ struct EngineState {
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
     preferences: Mutex<AppPreferences>,
-    manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    manually_renamed_conversations: Mutex<BoundedConversationSet>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -1058,7 +1155,9 @@ impl ShaleEngine {
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
-            manually_renamed_conversations: Mutex::new(HashSet::new()),
+            manually_renamed_conversations: Mutex::new(BoundedConversationSet::new(
+                MAX_MANUALLY_RENAMED_CONVERSATIONS,
+            )),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
@@ -1452,6 +1551,9 @@ impl EngineState {
             };
             if remove {
                 arenas.remove(&session_id);
+                if arenas.is_empty() && arenas.capacity() > MAX_IDLE_ARENA_CAPACITY {
+                    arenas.shrink_to(MAX_IDLE_ARENA_CAPACITY);
+                }
             }
             self.sync_active_arena_count(arenas.len());
         }
@@ -2166,8 +2268,15 @@ impl EngineState {
                         .provider_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.generation == gen_before && cache.configs.is_none() {
-                        cache.configs = Some(providers.clone());
+                    if cache.generation == gen_before {
+                        if cache.configs.is_none() {
+                            cache.configs = Some(providers.clone());
+                        }
+                        let live_ids: HashSet<ProviderId> =
+                            providers.iter().map(|cfg| cfg.id).collect();
+                        if let Ok(mut by_id) = self.model_catalog_by_provider.lock() {
+                            by_id.retain(|id, _| live_ids.contains(id));
+                        }
                     }
                 }
                 self.emit(CoreEvent::ProvidersUpdated {
@@ -2474,6 +2583,12 @@ impl EngineState {
         }
     }
 
+    fn clear_manually_renamed(&self, conversation_id: ConversationId) {
+        if let Ok(mut set) = self.manually_renamed_conversations.lock() {
+            set.remove(&conversation_id);
+        }
+    }
+
     fn is_manually_renamed(&self, conversation_id: ConversationId) -> bool {
         self.manually_renamed_conversations
             .lock()
@@ -2629,7 +2744,14 @@ impl EngineState {
             cache.generation = cache.generation.wrapping_add(1);
             cache.configs = None;
             cache.entries.clear();
-            cache.in_flight.drain().map(|(_, tx)| tx).collect()
+            if cache.entries.capacity() > MAX_IDLE_PROVIDER_CACHE_CAPACITY {
+                cache.entries.shrink_to(MAX_IDLE_PROVIDER_CACHE_CAPACITY);
+            }
+            let waiters = cache.in_flight.drain().map(|(_, tx)| tx).collect();
+            if cache.in_flight.capacity() > MAX_IDLE_PROVIDER_CACHE_CAPACITY {
+                cache.in_flight.shrink_to(MAX_IDLE_PROVIDER_CACHE_CAPACITY);
+            }
+            waiters
         };
         for tx in waiters {
             let _ = tx.send(true);
@@ -4351,6 +4473,7 @@ async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: C
     {
         Ok(Ok((_deleted, removed_usage))) => {
             state.invalidate_cached_tree(conversation_id);
+            state.clear_manually_renamed(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.remove_incremental_cost(&removed_usage).await;
         }
@@ -6823,6 +6946,9 @@ async fn finish_arena_column(
                 };
                 if should_remove {
                     arenas.remove(&session_id);
+                    if arenas.is_empty() && arenas.capacity() > MAX_IDLE_ARENA_CAPACITY {
+                        arenas.shrink_to(MAX_IDLE_ARENA_CAPACITY);
+                    }
                 }
                 state.sync_active_arena_count(arenas.len());
                 (snap, should_remove)
@@ -7279,6 +7405,12 @@ async fn handle_refresh_models(
         return;
     }
 
+    let gen_before = state
+        .provider_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .generation;
+
     let resolved = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -7297,7 +7429,20 @@ async fn handle_refresh_models(
             }
             match listed {
                 Ok(models) => {
-                    if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                    let provider_still_live = {
+                        let cache = state
+                            .provider_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.generation == gen_before
+                            || cache
+                                .configs
+                                .as_ref()
+                                .is_some_and(|cfgs| cfgs.iter().any(|c| c.id == cfg.id))
+                    };
+                    if provider_still_live
+                        && let Ok(mut by_id) = state.model_catalog_by_provider.lock()
+                    {
                         by_id.insert(cfg.id, models.clone());
                     }
                     if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
@@ -9911,7 +10056,9 @@ mod tests {
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
-            manually_renamed_conversations: Mutex::new(HashSet::new()),
+            manually_renamed_conversations: Mutex::new(BoundedConversationSet::new(
+                MAX_MANUALLY_RENAMED_CONVERSATIONS,
+            )),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
@@ -10224,5 +10371,230 @@ mod tests {
             }
             other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn keyed_lane_map_reclaims_idle_conversation_queues_and_shrinks_after_burst() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+
+        // 1. Preserve FIFO ordering within a single conversation lane and reclaim once drained.
+        let ordered_conv = ConversationId::new();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        for step in 0..5usize {
+            let obs = Arc::clone(&observed);
+            lanes.enqueue(LaneKey::Conversation(ordered_conv), &shutdown, async move {
+                tokio::task::yield_now().await;
+                obs.lock().expect("lock observed").push(step);
+            });
+        }
+        lanes.enqueue(LaneKey::Conversation(ordered_conv), &shutdown, async move {
+            let _ = done_tx.send(());
+        });
+        done_rx.await.expect("ordered lane drained");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lanes.active_lane_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle conversation lane must be reclaimed");
+        assert_eq!(
+            *observed.lock().expect("lock observed"),
+            vec![0, 1, 2, 3, 4],
+            "FIFO ordering must be preserved per conversation"
+        );
+
+        // 2. Burst 200 distinct conversation lanes concurrently so the backing HashMap grows
+        //    past MAX_IDLE_LANE_CAPACITY, then verify all entries reclaim and capacity shrinks.
+        let (go_tx, go_rx) = watch::channel(false);
+        let completed = Arc::new(AtomicUsize::new(0));
+        let burst = 200usize;
+        for _ in 0..burst {
+            let cid = ConversationId::new();
+            let mut rx = go_rx.clone();
+            let done = Arc::clone(&completed);
+            lanes.enqueue(LaneKey::Conversation(cid), &shutdown, async move {
+                let _ = rx.wait_for(|&go| go).await;
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(lanes.active_lane_count(), burst);
+        let _ = go_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while completed.load(Ordering::Relaxed) < burst || lanes.active_lane_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all burst conversation lanes must drain and reclaim");
+
+        assert_eq!(lanes.active_lane_count(), 0);
+        // HashMap bucket sizing rounds up to a power-of-two load factor; shrinking to
+        // MAX_IDLE_LANE_CAPACITY (64) keeps idle capacity bounded well below the burst peak.
+        assert!(
+            lanes.queue_capacity() <= MAX_IDLE_LANE_CAPACITY * 2,
+            "expected idle lane map capacity to shrink after burst, got {}",
+            lanes.queue_capacity()
+        );
+
+        // 3. A panicking task in a lane must still reclaim the lane (or continue queued work).
+        let panic_conv = ConversationId::new();
+        let (after_panic_tx, after_panic_rx) = tokio::sync::oneshot::channel();
+        lanes.enqueue(LaneKey::Conversation(panic_conv), &shutdown, async {
+            panic!("intentional lane task panic");
+        });
+        lanes.enqueue(LaneKey::Conversation(panic_conv), &shutdown, async move {
+            let _ = after_panic_tx.send(());
+        });
+        after_panic_rx
+            .await
+            .expect("follow-up task must run after panic recovery");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lanes.active_lane_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicking lane must be reclaimed once follow-up drains");
+
+        // 4. Post-shutdown enqueues must be dropped immediately without creating map entries.
+        shutdown.cancel();
+        lanes.enqueue(
+            LaneKey::Conversation(ConversationId::new()),
+            &shutdown,
+            async {},
+        );
+        assert_eq!(lanes.active_lane_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn long_lived_engine_maps_stay_bounded_and_prune_deleted_entries() {
+        let (state, _event_rx) = test_engine_state();
+
+        // 1. Deleted tombstones and manually-renamed conversation sets stay strictly bounded.
+        let first_deleted = ConversationId::new();
+        {
+            let mut reg = state.streams.lock().expect("lock streams");
+            reg.deleted_conversations.insert(first_deleted);
+            for _ in 0..(MAX_DELETED_CONVERSATION_TOMBSTONES + 128) {
+                reg.deleted_conversations.insert(ConversationId::new());
+            }
+            assert_eq!(
+                reg.deleted_conversations.len(),
+                MAX_DELETED_CONVERSATION_TOMBSTONES
+            );
+            assert!(
+                !reg.deleted_conversations.contains(&first_deleted),
+                "oldest tombstone should be evicted once capacity is exceeded"
+            );
+        }
+
+        let first_renamed = ConversationId::new();
+        state.mark_manually_renamed(first_renamed);
+        for _ in 0..(MAX_MANUALLY_RENAMED_CONVERSATIONS + 128) {
+            state.mark_manually_renamed(ConversationId::new());
+        }
+        assert_eq!(
+            state
+                .manually_renamed_conversations
+                .lock()
+                .expect("lock renamed")
+                .len(),
+            MAX_MANUALLY_RENAMED_CONVERSATIONS
+        );
+        assert!(!state.is_manually_renamed(first_renamed));
+
+        // Deleting a conversation clears its manually_renamed entry immediately.
+        let conv = Conversation::new("Temp Chat");
+        let conv_id = conv.id;
+        state
+            .store
+            .create_conversation(&conv)
+            .expect("create conversation");
+        state.mark_manually_renamed(conv_id);
+        assert!(state.is_manually_renamed(conv_id));
+        handle_delete_conversation(&state, conv_id).await;
+        assert!(!state.is_manually_renamed(conv_id));
+
+        // 2. model_catalog_by_provider prunes deleted/orphaned provider IDs on reload.
+        let orphan_provider_id = ProviderId::new();
+        {
+            let mut by_id = state
+                .model_catalog_by_provider
+                .lock()
+                .expect("lock model_catalog_by_provider");
+            by_id.insert(orphan_provider_id, Vec::new());
+            assert!(by_id.contains_key(&orphan_provider_id));
+        }
+        state.emit_providers_updated().await;
+        assert!(
+            !state
+                .model_catalog_by_provider
+                .lock()
+                .expect("lock model_catalog_by_provider")
+                .contains_key(&orphan_provider_id),
+            "deleted/non-existent provider IDs must be pruned from model_catalog_by_provider"
+        );
+
+        // 3. ProviderClientCache clears entries and shrinks excess capacity on invalidation.
+        {
+            let mut cache = state.provider_cache.lock().expect("lock provider_cache");
+            cache.entries.reserve(256);
+            cache.in_flight.reserve(256);
+        }
+        state.invalidate_provider_cache();
+        {
+            let cache = state.provider_cache.lock().expect("lock provider_cache");
+            assert!(cache.entries.is_empty());
+            assert!(cache.in_flight.is_empty());
+            assert!(cache.entries.capacity() <= MAX_IDLE_PROVIDER_CACHE_CAPACITY * 2);
+            assert!(cache.in_flight.capacity() <= MAX_IDLE_PROVIDER_CACHE_CAPACITY * 2);
+        }
+
+        // 4. active_arenas reclaims completed/dropped sessions and resets active_arena_count.
+        let cols = vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Anthropic,
+                "claude-opus-4-7",
+                ModelParams::default(),
+            ),
+        ];
+        let arena_session = ArenaSession::new("Compare models", cols).expect("arena session");
+        let session_id = arena_session.id;
+        {
+            let mut arenas = state.active_arenas.lock().expect("lock active_arenas");
+            arenas.reserve(128);
+            arenas.insert(
+                session_id,
+                ArenaRun {
+                    session: arena_session,
+                    cancel: CancellationToken::new(),
+                    remaining_columns: 2,
+                    persist_lock: Arc::new(AsyncMutex::new(())),
+                },
+            );
+            state.sync_active_arena_count(arenas.len());
+        }
+        assert_eq!(state.active_arena_count.load(Ordering::Relaxed), 1);
+        {
+            let _g1 = ArenaColumnGuard {
+                state: Arc::clone(&state),
+                session_id,
+                finished: false,
+            };
+            let _g2 = ArenaColumnGuard {
+                state: Arc::clone(&state),
+                session_id,
+                finished: false,
+            };
+        }
+        assert_eq!(state.active_arena_count.load(Ordering::Relaxed), 0);
+        let arenas = state.active_arenas.lock().expect("lock active_arenas");
+        assert!(arenas.is_empty());
+        assert!(arenas.capacity() <= MAX_IDLE_ARENA_CAPACITY * 2);
     }
 }
