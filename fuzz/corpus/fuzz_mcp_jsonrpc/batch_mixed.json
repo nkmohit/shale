@@ -1,0 +1,1 @@
+[{"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}, {"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error", "data": {"offset": 3}}}]

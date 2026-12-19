@@ -1,0 +1,4 @@
+  <think>
+Step 1: analyze 🦀
+</think>
+Final answer mentioning <think> literally.

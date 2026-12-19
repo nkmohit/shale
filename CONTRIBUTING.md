@@ -89,6 +89,23 @@ cargo build --release -p shale-app
 cargo run --release -p shale-bench -- ci --fail-on-budget
 ```
 
+### Parser Fuzzing (`fuzz/`)
+
+Shale maintains a standalone `cargo-fuzz` harness in `fuzz/` (excluded from default workspace builds so stable Rust checks stay unaffected) covering all nine untrusted input parsers: SSE framing, Markdown, LaTeX math, Mermaid, PDF extraction, chat history importers, external config importers, Zed theme JSON, and MCP JSON-RPC framing.
+
+```bash
+# Replay all committed seed corpora + deterministic mutation smoke pass on stable Rust
+cargo test --manifest-path fuzz/Cargo.toml --no-default-features
+
+# Coverage-guided libFuzzer runs (requires nightly toolchain + cargo-fuzz)
+rustup toolchain install nightly
+cargo install cargo-fuzz
+cargo +nightly fuzz build
+cargo +nightly fuzz run fuzz_sse -- -max_total_time=60 -rss_limit_mb=2048
+```
+
+See [fuzz/README.md](fuzz/README.md) for the full target matrix, corpus layout, and crash minimization workflow.
+
 ## Commit Style (Conventional Commits)
 
 Shale uses [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles:
