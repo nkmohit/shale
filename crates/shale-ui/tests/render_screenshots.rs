@@ -1,23 +1,40 @@
-//! Offscreen Vulkan/Metal screenshot harness rendering 14 deterministic Shale PNGs
-//! (13 at 1440x900 plus 1 responsive 1024x700 compact layout proof).
+//! Offscreen Vulkan/Metal screenshot harness rendering deterministic Shale PNGs
+//! across wide (`1440x900`, `900x650`), compact (`1024x700`, `900x600`), and
+//! large-text (`140%`) layouts while enforcing geometry/overflow bounds checks
+//! in addition to pixel non-blankness checks.
 //!
 //! Run with:
 //! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
 
 extern crate gpui_kit as gpui;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "common/layout_audit.rs"]
+mod layout_audit;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::HashSet;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::assets::Assets;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::base::Root;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::test::TestWindowExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::{AppContext as _, HeadlessAppContext, px, size};
-use shale_core::{DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use shale_core::{
+    DiscoveredRuntimeSummary, MessageStatus, ModelInfo, ProviderConfig, ProviderId, ProviderKind,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_ui::{
-    AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_math_mermaid_state,
-    demo_showcase_state, register_keybindings,
+    AppMode, SettingsTab, ShaleRootView, ShaleUiState, benchmark_10k_state,
+    demo_math_mermaid_state, demo_showcase_state, register_keybindings,
 };
 
 fn main() {
@@ -29,6 +46,8 @@ fn main() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_screenshots() {
+    use layout_audit::*;
+
     let out_dir = std::env::var("SHALE_SCREENSHOT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp/shale-screenshots-v5"));
@@ -56,6 +75,18 @@ fn run_screenshots() {
             let scroller = view.read(cx).scroller().clone();
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "01_chat_dark", vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "01_chat_dark",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 2. Chat Light (Unified warm-stone Light ink & WCAG AA contrast)
@@ -73,6 +104,18 @@ fn run_screenshots() {
             let scroller = view.read(cx).scroller().clone();
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "02_chat_light", vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "02_chat_light",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 3. Arena Dark (4-column comparison with live Fastest TTFT / Lowest Cost / Highest tok/s badges)
@@ -87,6 +130,27 @@ fn run_screenshots() {
         900,
         arena_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "03_arena_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "03_arena_dark",
+                &[
+                    "shale-arena-view",
+                    "arena-col-model-0",
+                    "arena-col-model-1",
+                    "arena-col-model-2",
+                    "arena-col-model-3",
+                    "arena-pick-winner-0",
+                    "arena-pick-winner-1",
+                    "arena-pick-winner-2",
+                    "arena-pick-winner-3",
+                ],
+                vw,
+                vh,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 4. Empty State Dark (Indigo-glow strata mark + 3 1-click onboarding hero cards)
@@ -102,6 +166,25 @@ fn run_screenshots() {
         900,
         empty_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "04_empty_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "04_empty_dark",
+                &["shale-empty-state", "empty-state-header"],
+                vw,
+                vh,
+            ));
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "04_empty_dark",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 5. Quick Ask Dark
@@ -115,6 +198,10 @@ fn run_screenshots() {
         900,
         qa_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let v = audit_quick_ask_footer(window, "05_quick_ask_dark", vw, vh);
+            assert_no_violations(&v);
+        },
     );
 
     // 6. Settings Usage & Cost Dark (with Monthly Spend Guardrail editor)
@@ -129,6 +216,17 @@ fn run_screenshots() {
         900,
         cost_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "06_settings_cost_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "06_settings_cost_dark",
+                &["shale-settings-view", "settings-usage-cost"],
+                vw,
+                vh,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 7. Command Palette Dark
@@ -142,6 +240,16 @@ fn run_screenshots() {
         palette_state,
         |view, window, cx| {
             view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        },
+        |window, vw, vh| {
+            let v = check_within_viewport(
+                window,
+                "07_command_palette_dark",
+                &["shale-command-palette"],
+                vw,
+                vh,
+            );
+            assert_no_violations(&v);
         },
     );
 
@@ -157,6 +265,16 @@ fn run_screenshots() {
         |view, window, cx| {
             view.update(cx, |v, cx| v.open_global_search(window, cx));
         },
+        |window, vw, vh| {
+            let v = check_within_viewport(
+                window,
+                "08_global_search_dark",
+                &["shale-global-search"],
+                vw,
+                vh,
+            );
+            assert_no_violations(&v);
+        },
     );
 
     // 9. Settings -> Appearance 6-Theme Interactive Switcher Grid (3x2 live previews + Zed import)
@@ -171,6 +289,23 @@ fn run_screenshots() {
         900,
         appearance_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "09_settings_appearance_themes_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "09_settings_appearance_themes_dark",
+                &["shale-settings-view", "settings-nav-Appearance"],
+                vw,
+                vh,
+            ));
+            v.extend(check_horizontal_within_viewport(
+                window,
+                "09_settings_appearance_themes_dark",
+                &["settings-appearance-view"],
+                vw,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 10. Composer Slash Commands (`/`) + `[1]` Sources Drawer expanded
@@ -207,6 +342,17 @@ fn run_screenshots() {
                 cx.notify();
             });
         },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "10_slash_commands_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "10_slash_commands_dark",
+                &["shale-slash-menu", "shale-composer-card"],
+                vw,
+                vh,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 11. Responsive Compact Chat at 1024x700 (auto-collapsed Inspector, zero clipping)
@@ -221,6 +367,18 @@ fn run_screenshots() {
         |view, _window, cx| {
             let scroller = view.read(cx).scroller().clone();
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "11_chat_compact_1024x700", vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "11_chat_compact_1024x700",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
         },
     );
 
@@ -237,6 +395,25 @@ fn run_screenshots() {
         900,
         empty_hero_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "12_empty_state_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "12_empty_state_dark",
+                &["shale-empty-state", "empty-state-header"],
+                vw,
+                vh,
+            ));
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "12_empty_state_dark",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 13. Native GPUI LaTeX Math Display Cards + Native Mermaid Flowchart Diagram
@@ -253,6 +430,18 @@ fn run_screenshots() {
             let scroller = view.read(cx).scroller().clone();
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "13_math_mermaid_dark", vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "13_math_mermaid_dark",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
     // 14. Arena Mode with Myers "Diff vs Winner" toggled ON
@@ -268,9 +457,20 @@ fn run_screenshots() {
         900,
         arena_diff_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "14_arena_diff_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "14_arena_diff_dark",
+                &["shale-arena-view", "arena-col-model-0", "arena-col-model-3"],
+                vw,
+                vh,
+            ));
+            assert_no_violations(&v);
+        },
     );
 
-    // 14. Settings -> Providers with Local Runtime Auto-Discovery + 8 One-Click Presets + Multi-Instance Groq/DeepSeek
+    // 15. Settings -> Providers with Local Runtime Auto-Discovery + 8 One-Click Presets + Multi-Instance Groq/DeepSeek
     let mut providers_state = demo_showcase_state();
     providers_state.mode = AppMode::Settings;
     providers_state.settings_tab = SettingsTab::Providers;
@@ -374,15 +574,222 @@ fn run_screenshots() {
         900,
         providers_state,
         |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "15_settings_providers_migration_dark", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "15_settings_providers_migration_dark",
+                &["shale-settings-view", "settings-nav-Providers"],
+                vw,
+                vh,
+            ));
+            assert_no_violations(&v);
+        },
+    );
+
+    // 16. Compact Chat at 1024x700 with 140% large-text scale and sidebar visible
+    let mut compact_140_state = demo_showcase_state();
+    compact_140_state.ui_font_scale = 1.4;
+    compact_140_state.sidebar_collapsed = false;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "16_chat_compact_1024x700_140pct.png",
+        1024,
+        700,
+        compact_140_state,
+        |view, _window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "16_chat_compact_1024x700_140pct", vw, vh);
+            v.extend(audit_composer_toolbar_strict(
+                window,
+                "16_chat_compact_1024x700_140pct",
+                vw,
+                vh,
+                true,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
+    );
+
+    // 17. Minimum viewport Chat at 900x600 with 140% large-text scale and sidebar visible
+    let mut min_140_state = demo_showcase_state();
+    min_140_state.ui_font_scale = 1.4;
+    min_140_state.sidebar_collapsed = false;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "17_chat_min_900x600_140pct.png",
+        900,
+        600,
+        min_140_state,
+        |view, _window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "17_chat_min_900x600_140pct", vw, vh);
+            v.extend(check_within_viewport(
+                window,
+                "17_chat_min_900x600_140pct",
+                &["shale-sidebar", "shale-thread-pane"],
+                vw,
+                vh,
+            ));
+            v.extend(audit_composer_primary_bounds(
+                window,
+                "17_chat_min_900x600_140pct",
+                vw,
+                vh,
+                false,
+            ));
+            assert_no_violations(&v);
+        },
+    );
+
+    // 18. benchmark_10k_state() at 900x600 (100% scale, sidebar visible) verifying intact short table cells
+    let mut bench_900_state = benchmark_10k_state();
+    bench_900_state.ui_font_scale = 1.0;
+    bench_900_state.sidebar_collapsed = false;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "18_bench10k_table_900x600_100pct.png",
+        900,
+        600,
+        bench_900_state,
+        |view, _window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        },
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "18_bench10k_table_900x600_100pct", vw, vh);
+            v.extend(audit_composer_primary_bounds(
+                window,
+                "18_bench10k_table_900x600_100pct",
+                vw,
+                vh,
+                true,
+            ));
+            v.extend(check_short_table_cells_intact(
+                window,
+                "18_bench10k_table_900x600_100pct",
+                "Metric",
+                BENCH10K_SHORT_TABLE_CELLS,
+                SINGLE_LINE_HEIGHT_RATIO,
+            ));
+            assert_no_violations(&v);
+        },
+    );
+
+    // 19. Standalone Quick Ask at 900x650 (140% scale) with long response (wide control for footer visibility)
+    let mut standalone_qa_state = demo_showcase_state();
+    standalone_qa_state.ui_font_scale = 1.4;
+    standalone_qa_state.quick_ask.prompt = "Explain SQLite WAL checkpoint trade-offs".into();
+    standalone_qa_state.quick_ask.answered_prompt =
+        Some(standalone_qa_state.quick_ask.prompt.clone());
+    standalone_qa_state.quick_ask.response = long_quick_ask_response();
+    standalone_qa_state.quick_ask.is_streaming = false;
+    standalone_qa_state.quick_ask.response_status = Some(MessageStatus::Complete);
+    capture_standalone_quick_ask(
+        &mut cx,
+        &out_dir,
+        "19_quick_ask_standalone_900x650_140pct.png",
+        900,
+        650,
+        standalone_qa_state,
+        |window, vw, vh| {
+            let v =
+                audit_quick_ask_footer(window, "19_quick_ask_standalone_900x650_140pct", vw, vh);
+            assert_no_violations(&v);
+        },
+    );
+
+    // 20. Settings -> Presets at 1440x900 (140% scale, wide control for header & form containment)
+    let mut presets_140_state = demo_showcase_state();
+    presets_140_state.ui_font_scale = 1.4;
+    presets_140_state.mode = AppMode::Settings;
+    presets_140_state.settings_tab = SettingsTab::Presets;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "20_settings_presets_1440x900_140pct.png",
+        1440,
+        900,
+        presets_140_state,
+        |_, _, _| {},
+        |window, vw, vh| {
+            let mut v = audit_titlebar(window, "20_settings_presets_1440x900_140pct", vw, vh);
+            let actions = [
+                "settings-new-preset-btn",
+                "settings-reset-builtin-presets-btn",
+            ];
+            v.extend(check_within_viewport(
+                window,
+                "20_settings_presets_1440x900_140pct",
+                &actions,
+                vw,
+                vh,
+            ));
+            v.extend(check_within_container(
+                window,
+                "20_settings_presets_1440x900_140pct",
+                "shale-settings-view",
+                &actions,
+            ));
+            assert_no_violations(&v);
+        },
+    );
+
+    // 21. Compact Arena at 1024x700 (140% scale, sidebar visible) verifying 4-column headers & actions
+    let mut arena_compact_140 = demo_showcase_state();
+    arena_compact_140.ui_font_scale = 1.4;
+    arena_compact_140.sidebar_collapsed = false;
+    arena_compact_140.mode = AppMode::Arena;
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "21_arena_compact_1024x700_140pct.png",
+        1024,
+        700,
+        arena_compact_140,
+        |_, _, _| {},
+        |window, vw, vh| {
+            let surface = "21_arena_compact_1024x700_140pct";
+            let model_ids = [
+                "arena-col-model-0",
+                "arena-col-model-1",
+                "arena-col-model-2",
+                "arena-col-model-3",
+            ];
+            let winner_ids = [
+                "arena-pick-winner-0",
+                "arena-pick-winner-1",
+                "arena-pick-winner-2",
+                "arena-pick-winner-3",
+            ];
+            let mut v = audit_titlebar(window, surface, vw, vh);
+            v.extend(check_within_viewport(window, surface, &model_ids, vw, vh));
+            v.extend(check_within_viewport(window, surface, &winner_ids, vw, vh));
+            for id in model_ids {
+                v.extend(check_min_size(window, surface, id, 90.0, 20.0));
+            }
+            assert_no_violations(&v);
+        },
     );
 
     println!(
-        "All 15 Shale screenshots rendered cleanly into {}",
+        "All 21 Shale screenshots rendered and geometry-audited cleanly into {}",
         out_dir.display()
     );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn capture_state(
     cx: &mut HeadlessAppContext,
     out_dir: &std::path::Path,
@@ -395,6 +802,7 @@ fn capture_state(
         &mut gpui_kit::Window,
         &mut gpui_kit::App,
     ),
+    audit: impl FnOnce(&gpui_kit::Window, f32, f32),
 ) {
     let mut view_slot = None;
     let handle = cx
@@ -411,9 +819,67 @@ fn capture_state(
         .into();
 
     let view = view_slot.expect("view mounted");
+    settle_audit_and_save(
+        cx,
+        handle,
+        out_dir,
+        filename,
+        width_px,
+        height_px,
+        |window, cx| after_mount(&view, window, cx),
+        audit,
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn capture_standalone_quick_ask(
+    cx: &mut HeadlessAppContext,
+    out_dir: &std::path::Path,
+    filename: &str,
+    width_px: u32,
+    height_px: u32,
+    state: ShaleUiState,
+    audit: impl FnOnce(&gpui_kit::Window, f32, f32),
+) {
+    let handle = cx
+        .open_window(
+            size(px(width_px as f32), px(height_px as f32)),
+            |window, cx| {
+                let view = cx
+                    .new(|cx| ShaleRootView::quick_ask_window(state, Arc::new(|_| {}), window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .expect("open headless standalone quick ask window")
+        .into();
+
+    settle_audit_and_save(
+        cx,
+        handle,
+        out_dir,
+        filename,
+        width_px,
+        height_px,
+        |_, _| {},
+        audit,
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn settle_audit_and_save(
+    cx: &mut HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    out_dir: &std::path::Path,
+    filename: &str,
+    width_px: u32,
+    height_px: u32,
+    after_mount: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App),
+    audit: impl FnOnce(&gpui_kit::Window, f32, f32),
+) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        after_mount(&view, window, cx);
+        after_mount(window, cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -424,8 +890,12 @@ fn capture_state(
     })
     .unwrap();
     cx.run_until_parked();
+    let mut audit_opt = Some(audit);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        if let Some(check) = audit_opt.take() {
+            check(window, width_px as f32, height_px as f32);
+        }
     })
     .unwrap();
 
@@ -467,7 +937,7 @@ fn capture_state(
     let path = out_dir.join(filename);
     img.save(&path).expect("save screenshot PNG");
     println!(
-        "Captured {} ({}x{}, {} distinct sampled colors)",
+        "Captured {} ({}x{}, {} distinct sampled colors, geometry audit OK)",
         path.display(),
         img.width(),
         img.height(),

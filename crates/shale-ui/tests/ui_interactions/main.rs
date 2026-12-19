@@ -29,11 +29,15 @@ use shale_ui::{
     benchmark_10k_state, demo_showcase_state, register_keybindings,
 };
 
+#[path = "../common/layout_audit.rs"]
+mod layout_audit;
+
 mod approvals;
 mod arena;
 mod arena_controls;
 mod artifact_pane;
 mod chat;
+mod compact_and_large_text;
 mod composer;
 mod cost_and_inspector;
 mod helpers;

@@ -686,3 +686,60 @@ fn panel_transitions_and_reduced_motion_snap_cleanly(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn compact_and_large_text_chrome_and_composer_geometry_audit(cx: &mut TestAppContext) {
+    use super::layout_audit::*;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    for (w, h, scale, strict_toolbar) in [
+        (1440.0_f32, 900.0_f32, 1.0_f32, true),
+        (1440.0, 900.0, 1.4, true),
+        (1024.0, 700.0, 1.0, true),
+        (1024.0, 700.0, 1.4, true),
+        (900.0, 600.0, 1.0, false),
+        (900.0, 600.0, 1.4, false),
+    ] {
+        let mut state = demo_showcase_state();
+        state.ui_font_scale = scale;
+        state.sidebar_collapsed = false;
+
+        let mut content = None;
+        let handle = cx.open_window(size(px(w), px(h)), |window, cx| {
+            let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = content.expect("root view mounted");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let surface = format!("chrome-audit-{w:.0}x{h:.0}-{}%", (scale * 100.0) as u32);
+            let mut violations = audit_titlebar(window, &surface, w, h);
+            violations.extend(check_within_viewport(
+                window,
+                &surface,
+                &["shale-sidebar", "shale-thread-pane"],
+                w,
+                h,
+            ));
+            if strict_toolbar {
+                violations.extend(audit_composer_toolbar_strict(
+                    window, &surface, w, h, true, false,
+                ));
+            } else {
+                violations.extend(audit_composer_primary_bounds(window, &surface, w, h, false));
+            }
+            assert_no_violations(&violations);
+        })
+        .unwrap();
+    }
+}
