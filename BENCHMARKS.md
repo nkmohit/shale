@@ -77,6 +77,52 @@ Captured on `2026-12-18` on the exact same Ubuntu 24.04.5 LTS (`x86_64`, 2-vCPU 
 
 > **Note:** On native desktop hardware (Apple Silicon Metal / Linux hardware Vulkan / Windows DirectX), Shale avoids Lavapipe's software-Vulkan RSS and CPU shader initialization overhead, while Electron runs with GPU acceleration enabled. Native hardware-GPU desktop baselines remain tracked in Section 4 below.
 
+## 3.6 Release Binary Size & Dependency Audit
+
+Captured on `2026-12-19` on Ubuntu 24.04.5 LTS (`x86_64`, `rustc 1.100.1`, `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, `[profile.release]` `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`):
+
+- **Dependency deduplication & pruning**:
+  - Replaced Linux `keyring` (`async-secret-service` + `crypto-rust`, which pulled `secret-service v4.0.0`, `zbus v4.4.0`, `zvariant v4.2.0`, and an older RustCrypto stack `aes 0.8` / `cbc 0.1` / `cipher 0.4` / `digest 0.10` / `hkdf 0.12` / `hmac 0.12` / `sha1 0.10` / `sha2 0.10`) with the `oo7 v0.7.3` Secret Service crate already linked by `gpui_platform_linux`, while keeping `keyring` (`apple-native`, `windows-native`) on macOS and Windows.
+  - Aligned `dirs` to `6` (matching `zed-font-kit` / `shellexpand`), dropped the unused `charset` feature from `reqwest`, removed unused direct dependencies from `shale-mcp` (`serde`, `uuid`) and `shale-ui` (`tracing`), and moved test-only `reqwest` in `shale-bench` to `[dev-dependencies]`.
+- **Size-optimized release profile**:
+  - Switched global `[profile.release]` from `opt-level = 3` to `opt-level = "s"` while retaining `opt-level = 3` overrides for hot domain/storage/streaming crates (`shale-core`, `shale-store`, `shale-providers`, `rusqlite`, `libsqlite3-sys`). All deterministic and headless GPUI `shale-bench` budgets continue to pass with no regressions.
+
+| Metric | Before (`opt-level = 3`) | After (`opt-level = "s"` + dedup) | Delta |
+| --- | ---: | ---: | ---: |
+| Stripped release binary (raw) | 48,991,688 B (48.99 MB / 46.72 MiB) | **36,162,472 B (36.16 MB / 34.49 MiB)** | **-12.83 MB (-26.2%)** |
+| Compressed download (`gzip -9`) | 20,932,936 B (20.93 MB / 19.96 MiB) | **16,102,930 B (16.10 MB / 15.36 MiB)** | **-4.83 MB (-23.1%)** |
+| ELF `.text` section | 38,692,384 B (38.69 MB) | **25,952,697 B (25.95 MB)** | **-12.74 MB (-32.9%)** |
+| `cargo tree --duplicates --depth 0` lines | 288 | **208** | **-80 (-27.8%)** |
+| `shale-app` runtime duplicates (`--edges normal`) | 249 | **169** | **-80 (-32.1%)** |
+| `cargo deny check bans` duplicate crates (4-target) | 65 | **44** | **-21 (-32.3%)** |
+
+### Top 20 Post-LTO Crate-Level Contributors (`target/release/shale`)
+
+Measured via `nm --size-sort --radix=d -C` on an unstripped `-C strip=none` build of the optimized `shale` release binary (27.05 MB attributed across `.text` + `.rodata` + `.data`; 25.91 MB / 99.85% of `.text`):
+
+| Rank | Crate | Total Symbols | Share | `.text` |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | `gpui` | 2.15 MB | 7.9% | 2.15 MB |
+| 2 | `core` | 2.06 MB | 7.6% | 2.04 MB |
+| 3 | `zbus` (v5 + v6 via `ashpd`/`atspi`/`oo7`) | 1.38 MB | 5.1% | 1.34 MB |
+| 4 | `shale_ui` | 1.28 MB | 4.7% | 1.27 MB |
+| 5 | `gpui_base` | 1.27 MB | 4.7% | 1.26 MB |
+| 6 | `libsqlite3_sys` (bundled SQLite C) | 1.22 MB | 4.5% | 1.20 MB |
+| 7 | `naga` | 0.94 MB | 3.5% | 0.94 MB |
+| 8 | C / runtime / auxiliary SQLite symbols | 0.76 MB | 2.8% | 0.50 MB |
+| 9 | `alloc` | 0.72 MB | 2.7% | 0.72 MB |
+| 10 | `shale_store` | 0.72 MB | 2.7% | 0.72 MB |
+| 11 | `gpui_component` | 0.70 MB | 2.6% | 0.70 MB |
+| 12 | `shale_app` | 0.62 MB | 2.3% | 0.60 MB |
+| 13 | `hashbrown` | 0.58 MB | 2.1% | 0.58 MB |
+| 14 | `harfrust` (`0.5` + `0.12` via `cosmic-text`/`usvg`) | 0.54 MB | 2.0% | 0.46 MB |
+| 15 | `gpui_platform_linux` | 0.47 MB | 1.8% | 0.47 MB |
+| 16 | `shale_providers` | 0.47 MB | 1.7% | 0.47 MB |
+| 17 | `wgpu_core` | 0.44 MB | 1.6% | 0.44 MB |
+| 18 | `tokio` | 0.39 MB | 1.4% | 0.39 MB |
+| 19 | `std` | 0.36 MB | 1.3% | 0.36 MB |
+| 20 | `read_fonts` (`0.37` + `0.41`) | 0.36 MB | 1.3% | 0.36 MB |
+
 ## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets
 
 Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have third-party desktop clients installed. **None of the hardware-GPU full-GUI metrics or native Metal/DirectX Electron competitor baselines below have been measured yet**, and no claims are made for them until captured on real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:

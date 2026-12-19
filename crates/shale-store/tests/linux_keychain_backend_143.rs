@@ -1,7 +1,7 @@
-//! Regression for the Linux keychain contract: the compiled `keyring` backend
-//! is the D-Bus Secret Service, and user-facing docs must say so. When that
-//! daemon is unreachable, secrets fall back to a volatile in-memory store that
-//! does not survive a new process.
+//! Regression for the Linux keychain contract: the compiled Linux backend
+//! uses the D-Bus Secret Service (via `oo7`, shared with GPUI), and
+//! user-facing docs must say so. When that daemon is unreachable, secrets fall
+//! back to a volatile in-memory store that does not survive a new process.
 
 use std::time::Duration;
 
@@ -24,20 +24,24 @@ fn workspace_file(relative: &str) -> &'static str {
         "docs/ARCHITECTURE.md" => include_str!("../../../docs/ARCHITECTURE.md"),
         "docs/PROVIDERS.md" => include_str!("../../../docs/PROVIDERS.md"),
         "crates/shale-store/src/secrets.rs" => include_str!("../src/secrets.rs"),
+        "crates/shale-store/Cargo.toml" => include_str!("../Cargo.toml"),
         "Cargo.toml" => include_str!("../../../Cargo.toml"),
         other => panic!("unmapped workspace file {other}"),
     }
 }
 
-fn keyring_features(cargo_toml: &str) -> Vec<String> {
+fn dep_features(cargo_toml: &str, dep_name: &str) -> Vec<String> {
+    let prefix = format!("{dep_name} ");
     let line = cargo_toml
         .lines()
-        .find(|line| line.trim_start().starts_with("keyring "))
-        .expect("workspace Cargo.toml must declare keyring");
+        .find(|line| line.trim_start().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("workspace Cargo.toml must declare {dep_name}"));
     let start = line
         .find('[')
-        .expect("keyring dependency must list features");
-    let end = line.find(']').expect("keyring feature list must be closed");
+        .unwrap_or_else(|| panic!("{dep_name} dependency must list features"));
+    let end = line
+        .find(']')
+        .unwrap_or_else(|| panic!("{dep_name} feature list must be closed"));
     line[start + 1..end]
         .split(',')
         .map(|feature| feature.trim().trim_matches('"').to_owned())
@@ -47,29 +51,44 @@ fn keyring_features(cargo_toml: &str) -> Vec<String> {
 
 #[test]
 fn keyring_features_select_secret_service_not_kernel_keyutils() {
-    let features = keyring_features(workspace_file("Cargo.toml"));
-    for required in [
-        "apple-native",
-        "windows-native",
-        "async-secret-service",
-        "async-io",
-        "crypto-rust",
-    ] {
+    let workspace_toml = workspace_file("Cargo.toml");
+    let keyring_feats = dep_features(workspace_toml, "keyring");
+    for required in ["apple-native", "windows-native"] {
         assert!(
-            features.iter().any(|feature| feature == required),
-            "keyring is missing `{required}`; features were {features:?}"
+            keyring_feats.iter().any(|feature| feature == required),
+            "keyring is missing `{required}`; features were {keyring_feats:?}"
         );
     }
     for absent in [
         "linux-native",
         "linux-native-sync-persistent",
         "linux-native-async-persistent",
+        "async-secret-service",
+        "sync-secret-service",
     ] {
         assert!(
-            !features.iter().any(|feature| feature == absent),
-            "keyring must not enable `{absent}` (that selects kernel keyutils); features were {features:?}"
+            !keyring_feats.iter().any(|feature| feature == absent),
+            "keyring must not enable `{absent}` (Linux uses shared `oo7` Secret Service, never kernel keyutils or duplicate secret-service); features were {keyring_feats:?}"
         );
     }
+
+    let oo7_feats = dep_features(workspace_toml, "oo7");
+    for required in ["async-std", "native_crypto"] {
+        assert!(
+            oo7_feats.iter().any(|feature| feature == required),
+            "oo7 is missing `{required}` (must align with gpui_platform_linux); features were {oo7_feats:?}"
+        );
+    }
+    assert!(
+        !oo7_feats.iter().any(|feature| feature == "tokio"),
+        "oo7 must not enable `tokio` alongside `async-std`; features were {oo7_feats:?}"
+    );
+
+    let store_toml = workspace_file("crates/shale-store/Cargo.toml");
+    assert!(
+        store_toml.contains("oo7 = { workspace = true, optional = true }"),
+        "shale-store must use workspace oo7 on Linux"
+    );
 }
 
 #[test]
@@ -117,18 +136,43 @@ fn linux_keychain_docs_name_secret_service_and_memory_fallback() {
     );
 }
 
-/// The compiled Linux credential store must be Secret Service (persists until
-/// the user deletes the item). Kernel keyutils persists only until reboot.
+/// The compiled Linux credential store must connect directly to the persistent
+/// D-Bus Secret Service (`oo7::dbus::Service`), never ephemeral kernel keyutils
+/// and never `oo7::Keyring::new()` / portal-backed file auto-switching that
+/// would hide existing Secret Service accounts in sandboxed installations.
 #[cfg(all(feature = "system-keyring", target_os = "linux"))]
 #[test]
-fn compiled_linux_keyring_store_persists_until_delete() {
-    use keyring::credential::CredentialPersistence;
+fn compiled_linux_keyring_store_uses_persistent_secret_service() {
+    let store = shale_store::KeyringSecretStore::new();
+    // Constructing the store succeeds without touching a daemon; the actual
+    // D-Bus Secret Service connection is performed lazily on `get`/`set`/`delete`.
+    assert!(format!("{store:?}").contains("shale"));
 
-    let persistence = keyring::default::default_credential_builder().persistence();
+    let secrets_src = workspace_file("crates/shale-store/src/secrets.rs");
+    let prod_src = secrets_src
+        .split("mod oo7_tests")
+        .next()
+        .expect("secrets.rs must contain oo7_tests");
+    let prod_code: String = prod_src
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        matches!(persistence, CredentialPersistence::UntilDelete),
-        "Linux keyring default store must be D-Bus Secret Service"
+        prod_code.contains("oo7::dbus::Service::new()"),
+        "Linux KeyringSecretStore must open the session D-Bus Secret Service directly via oo7::dbus::Service::new()"
     );
+    for forbidden in [
+        "oo7::Keyring::new(",
+        "oo7::Keyring::new_unchecked(",
+        "oo7::Keyring::sandboxed(",
+        "oo7::Keyring::sandboxed_with_path(",
+    ] {
+        assert!(
+            !prod_code.contains(forbidden),
+            "Linux KeyringSecretStore production code must not call `{forbidden}` (must preserve D-Bus Secret Service backend across native and sandboxed installs)"
+        );
+    }
 }
 
 #[test]
