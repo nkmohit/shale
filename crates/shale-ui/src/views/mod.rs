@@ -201,6 +201,10 @@ pub struct ShaleRootView {
     /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
     /// avoiding multi-KB clones on collapsed or repeated expanded frames.
     tool_output_preview_cache: RefCell<tool_output_preview::ToolOutputPreviewCache>,
+    /// Bounded cache of memoized Arena Myers diffs and aligned row counts.
+    arena_diff_cache: RefCell<arena::ArenaDiffCache>,
+    /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
+    composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -996,6 +1000,8 @@ impl ShaleRootView {
             editing_mcp_server_id: None,
             approval_preview_cache: RefCell::default(),
             tool_output_preview_cache: RefCell::default(),
+            arena_diff_cache: RefCell::default(),
+            composer_attachment_preview_cache: RefCell::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
@@ -3701,6 +3707,9 @@ impl ShaleRootView {
             return;
         };
         self.state.composer_attachments.remove(idx);
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.remove(att_id);
+        }
         if self.state.preview_attachment_id == Some(att_id) {
             self.state.preview_attachment_id = None;
         }
@@ -5083,6 +5092,9 @@ impl ShaleRootView {
         self.state.mention_selected = 0;
         self.state.preview_attachment_id = None;
         self.state.context_budget_popover_open = false;
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));

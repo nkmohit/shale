@@ -1,5 +1,10 @@
 //! Side-by-side multi-model Arena comparison view (up to 4 hairline-separated columns).
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
@@ -15,7 +20,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     div, prelude::*, px,
 };
-use shale_core::diff::{DiffLine, build_side_by_side, compute_line_diff};
+use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
 
 use crate::motion::{
@@ -830,6 +835,7 @@ impl ShaleRootView {
                                                 .into_any_element()
                                         } else {
                                             render_arena_myers_diff(
+                                                &self.arena_diff_cache,
                                                 idx,
                                                 baseline_content,
                                                 &baseline_label,
@@ -1370,8 +1376,166 @@ impl ShaleRootView {
     }
 }
 
+/// Cached Myers diff result and its precomputed side-by-side aligned row count.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedArenaDiff {
+    pub(crate) diff: Arc<LineDiff>,
+    pub(crate) aligned_row_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArenaDiffKey {
+    baseline_len: usize,
+    baseline_hash: u64,
+    candidate_len: usize,
+    candidate_hash: u64,
+}
+
+impl ArenaDiffKey {
+    #[must_use]
+    fn new(baseline: &str, candidate: &str) -> Self {
+        Self {
+            baseline_len: baseline.len(),
+            baseline_hash: hash_diff_text(baseline),
+            candidate_len: candidate.len(),
+            candidate_hash: hash_diff_text(candidate),
+        }
+    }
+}
+
+#[must_use]
+fn hash_diff_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Computes the exact side-by-side aligned row count in a single zero-allocation pass,
+/// matching `shale_core::diff::build_side_by_side(lines).len()` without allocating row structs.
+#[must_use]
+pub(crate) fn count_aligned_rows(lines: &[DiffLine]) -> usize {
+    let mut rows = 0usize;
+    let mut removed_run = 0usize;
+    let mut added_run = 0usize;
+
+    for line in lines {
+        match line {
+            DiffLine::Equal { .. } => {
+                rows += removed_run.max(added_run);
+                removed_run = 0;
+                added_run = 0;
+                rows += 1;
+            }
+            DiffLine::Removed { .. } => {
+                if added_run > 0 {
+                    rows += removed_run.max(added_run);
+                    removed_run = 0;
+                    added_run = 0;
+                }
+                removed_run += 1;
+            }
+            DiffLine::Added { .. } => {
+                added_run += 1;
+            }
+        }
+    }
+
+    rows + removed_run.max(added_run)
+}
+
+#[derive(Debug)]
+struct ArenaDiffCacheEntry {
+    key: ArenaDiffKey,
+    baseline: Arc<str>,
+    candidate: Arc<str>,
+    result: CachedArenaDiff,
+}
+
+/// Bounded UI-thread cache of Arena Myers diffs keyed by `(baseline, candidate)` content.
+///
+/// Entries verify `(len, hash)` plus exact `Arc<str>` equality for collision safety and
+/// retain the precomputed `aligned_row_count` alongside `Arc<LineDiff>` so repeated paint
+/// frames over unchanged Arena columns never recompute `compute_line_diff`.
+#[derive(Debug, Default)]
+pub(crate) struct ArenaDiffCache {
+    entries: Vec<ArenaDiffCacheEntry>,
+    computations: u64,
+}
+
+impl ArenaDiffCache {
+    pub(crate) const CAP: usize = 16;
+
+    /// Returns a cached [`CachedArenaDiff`] or computes and inserts it on a miss.
+    #[must_use]
+    pub(crate) fn get_or_compute(&mut self, baseline: &str, candidate: &str) -> CachedArenaDiff {
+        let key = ArenaDiffKey::new(baseline, candidate);
+        if let Some(pos) = self.entries.iter().rposition(|entry| {
+            entry.key == key
+                && entry.baseline.as_ref() == baseline
+                && entry.candidate.as_ref() == candidate
+        }) {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return self.entries[last].result.clone();
+        }
+
+        let diff = Arc::new(compute_line_diff(baseline, candidate));
+        let aligned_row_count = count_aligned_rows(&diff.lines);
+        let result = CachedArenaDiff {
+            diff,
+            aligned_row_count,
+        };
+        self.computations = self.computations.saturating_add(1);
+
+        if self.entries.len() >= Self::CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(ArenaDiffCacheEntry {
+            key,
+            baseline: Arc::from(baseline),
+            candidate: Arc::from(candidate),
+            result: result.clone(),
+        });
+        result
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn computations(&self) -> u64 {
+        self.computations
+    }
+}
+
+/// Returns a memoized [`CachedArenaDiff`] backed by `cache`.
+#[must_use]
+pub(crate) fn cached_arena_diff(
+    cache: &RefCell<ArenaDiffCache>,
+    baseline: &str,
+    candidate: &str,
+) -> CachedArenaDiff {
+    if let Ok(mut cache) = cache.try_borrow_mut() {
+        return cache.get_or_compute(baseline, candidate);
+    }
+    let diff = Arc::new(compute_line_diff(baseline, candidate));
+    let aligned_row_count = count_aligned_rows(&diff.lines);
+    CachedArenaDiff {
+        diff,
+        aligned_row_count,
+    }
+}
+
 /// Renders a crisp Myers line diff comparing an Arena column against the winner baseline.
 fn render_arena_myers_diff(
+    cache: &RefCell<ArenaDiffCache>,
     col_idx: usize,
     baseline: &str,
     baseline_label: &str,
@@ -1379,8 +1543,9 @@ fn render_arena_myers_diff(
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
-    let diff = compute_line_diff(baseline, candidate);
-    let aligned_rows = build_side_by_side(&diff.lines);
+    let cached = cached_arena_diff(cache, baseline, candidate);
+    let diff = &cached.diff;
+    let aligned_row_count = cached.aligned_row_count;
     let added = diff.stats.added;
     let removed = diff.stats.removed;
     let unchanged = diff.stats.equal;
@@ -1469,8 +1634,7 @@ fn render_arena_myers_diff(
         .id(SharedString::from(format!("arena-diff-view-{col_idx}")))
         .test_support()
         .aria_label(format!(
-            "Myers diff vs {baseline_label}: +{added} -{removed} ({} aligned rows)",
-            aligned_rows.len()
+            "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"
         ))
         .w_full()
         .gap(px(8.))
@@ -1512,4 +1676,133 @@ fn render_arena_myers_diff(
                 ),
         )
         .child(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::diff::build_side_by_side;
+
+    use super::*;
+
+    #[test]
+    fn count_aligned_rows_matches_build_side_by_side_across_diff_shapes() {
+        let cases = [
+            ("", ""),
+            ("same\nlines\n", "same\nlines\n"),
+            ("", "a\nb\nc"),
+            ("x\ny\n", ""),
+            ("a\nb\nc\nd\n", "a\nB1\nB2\nB3\nc\nd\n"),
+            ("a\nold1\nold2\nold3\nz\n", "a\nnew1\nz\n"),
+            ("one\ntwo\nthree\nfour\n", "two\nTWO\nfour\nfive\n"),
+        ];
+
+        for (baseline, candidate) in cases {
+            let diff = compute_line_diff(baseline, candidate);
+            assert_eq!(
+                count_aligned_rows(&diff.lines),
+                build_side_by_side(&diff.lines).len(),
+                "aligned row count mismatch for ({baseline:?}, {candidate:?})"
+            );
+        }
+
+        // Explicitly verify non-canonical Added-before-Removed sequences match too.
+        let synthetic = vec![
+            DiffLine::Added {
+                new_line: 1,
+                content: "add".into(),
+            },
+            DiffLine::Removed {
+                old_line: 1,
+                content: "rem".into(),
+            },
+            DiffLine::Added {
+                new_line: 2,
+                content: "add2".into(),
+            },
+            DiffLine::Equal {
+                old_line: 2,
+                new_line: 3,
+                content: "eq".into(),
+            },
+        ];
+        assert_eq!(
+            count_aligned_rows(&synthetic),
+            build_side_by_side(&synthetic).len()
+        );
+    }
+
+    #[test]
+    fn arena_diff_cache_reuses_arc_diff_without_recomputing() {
+        let cache = RefCell::new(ArenaDiffCache::default());
+        let baseline = "fn main() {\n    println!(\"hello\");\n}\n";
+        let candidate = "fn main() {\n    println!(\"hello world\");\n    println!(\"!\");\n}\n";
+
+        let first = cached_arena_diff(&cache, baseline, candidate);
+        let second = cached_arena_diff(&cache, baseline, candidate);
+
+        assert!(Arc::ptr_eq(&first.diff, &second.diff));
+        assert_eq!(first.aligned_row_count, second.aligned_row_count);
+        assert_eq!(
+            first.aligned_row_count,
+            build_side_by_side(&first.diff.lines).len()
+        );
+        assert_eq!(cache.borrow().computations(), 1);
+        assert_eq!(cache.borrow().len(), 1);
+    }
+
+    #[test]
+    fn arena_diff_cache_invalidates_when_baseline_or_candidate_changes() {
+        let cache = RefCell::new(ArenaDiffCache::default());
+        let first = cached_arena_diff(&cache, "alpha\nbeta\n", "alpha\ngamma\n");
+        let changed_candidate = cached_arena_diff(&cache, "alpha\nbeta\n", "alpha\ngamma\ndelta\n");
+        let changed_baseline = cached_arena_diff(&cache, "alpha\nBETA\n", "alpha\ngamma\ndelta\n");
+
+        assert!(!Arc::ptr_eq(&first.diff, &changed_candidate.diff));
+        assert!(!Arc::ptr_eq(
+            &changed_candidate.diff,
+            &changed_baseline.diff
+        ));
+        assert_eq!(cache.borrow().computations(), 3);
+        assert_eq!(cache.borrow().len(), 3);
+
+        // Switching back to an earlier pair hits the cache with zero recomputation.
+        let hit_again = cached_arena_diff(&cache, "alpha\nbeta\n", "alpha\ngamma\n");
+        assert!(Arc::ptr_eq(&first.diff, &hit_again.diff));
+        assert_eq!(cache.borrow().computations(), 3);
+    }
+
+    #[test]
+    fn arena_diff_cache_evicts_lru_entries_past_capacity() {
+        let cache = RefCell::new(ArenaDiffCache::default());
+        let pinned = cached_arena_diff(&cache, "base-0", "cand-0");
+
+        for i in 1..ArenaDiffCache::CAP {
+            let _ = cached_arena_diff(&cache, &format!("base-{i}"), &format!("cand-{i}"));
+        }
+        assert_eq!(cache.borrow().len(), ArenaDiffCache::CAP);
+
+        // Touch the first pair so it becomes most-recently-used before inserting one more.
+        let touched = cached_arena_diff(&cache, "base-0", "cand-0");
+        assert!(Arc::ptr_eq(&pinned.diff, &touched.diff));
+        assert_eq!(cache.borrow().computations(), ArenaDiffCache::CAP as u64);
+
+        // Inserting one more pair evicts ("base-1", "cand-1"), keeping ("base-0", "cand-0").
+        let _ = cached_arena_diff(&cache, "base-extra", "cand-extra");
+        assert_eq!(cache.borrow().len(), ArenaDiffCache::CAP);
+
+        let still_cached = cached_arena_diff(&cache, "base-0", "cand-0");
+        assert!(Arc::ptr_eq(&pinned.diff, &still_cached.diff));
+        assert_eq!(
+            cache.borrow().computations(),
+            (ArenaDiffCache::CAP + 1) as u64
+        );
+
+        // Evicted entry recomputes on next lookup.
+        let recomputed = cached_arena_diff(&cache, "base-1", "cand-1");
+        assert_eq!(recomputed.diff.stats.added, 1);
+        assert_eq!(
+            cache.borrow().computations(),
+            (ArenaDiffCache::CAP + 2) as u64
+        );
+    }
 }
