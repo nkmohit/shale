@@ -1,0 +1,831 @@
+use super::helpers::*;
+use super::*;
+
+#[tokio::test]
+async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 32))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: None,
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    let model = MOCK_ARENA_MODELS[0].0.to_owned();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Explain Rust borrow checking in three sentences.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let mut streamed = String::new();
+    let mut delta_events = 0usize;
+    let (msg_id, usage, latency) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamDelta {
+            conversation_id,
+            text_delta,
+            ..
+        } if conversation_id == conv_id => {
+            delta_events += 1;
+            streamed.push_str(&text_delta);
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            usage,
+            latency,
+            status,
+        } if conversation_id == conv_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some((message_id, usage, latency))
+        }
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let expected: String = expected_response_tokens(&model, 32, DEFAULT_SEED).concat();
+    assert_eq!(streamed, expected, "zero tokens dropped");
+    assert!(delta_events >= 1, "expected at least one coalesced delta");
+    assert!(usage.is_some(), "expected token usage from mock server");
+    assert!(latency.is_some(), "expected latency metrics");
+
+    // Verify persistence + auto-titling in SQLite
+    let loaded = store.load_tree(conv_id).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(
+        loaded
+            .conversation()
+            .title
+            .starts_with("Explain Rust borrow checking"),
+        "expected auto-titled conversation, got {:?}",
+        loaded.conversation().title
+    );
+    let persisted_msg = loaded.get(msg_id).unwrap();
+    assert_eq!(persisted_msg.content, expected);
+    assert_eq!(persisted_msg.status, MessageStatus::Complete);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(800.0, 2, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Branching Test".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    // Turn 1
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Branch A prompt".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let first_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let tree_after_t1 = store.load_tree(conv_id).unwrap();
+    let u1_id = tree_after_t1.current_active_path()[0].id;
+
+    // Edit u1 non-destructively -> creates sibling Branch B
+    handle
+        .send(AppCommand::EditAndBranch {
+            conversation_id: conv_id,
+            target_message_id: u1_id,
+            new_content: "Branch B edited prompt".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[1].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let second_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id && message_id != first_assistant_id => Some(message_id),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let tree_after_edit = store.load_tree(conv_id).unwrap();
+    assert_eq!(tree_after_edit.len(), 4);
+    let u1_b_id = tree_after_edit.current_active_path()[0].id;
+    assert_ne!(u1_b_id, u1_id);
+    assert_eq!(tree_after_edit.siblings(u1_b_id).1, 2);
+    assert_eq!(
+        tree_after_edit.conversation().active_leaf,
+        Some(second_assistant_id)
+    );
+
+    // SwitchBranch -1 from u1_b back to Branch A
+    handle
+        .send(AppCommand::SwitchBranch {
+            conversation_id: conv_id,
+            message_id: u1_b_id,
+            delta: -1,
+        })
+        .unwrap();
+    let switched_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree }
+            if tree.conversation().id == conv_id
+                && tree.conversation().active_leaf == Some(first_assistant_id) =>
+        {
+            Some(tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        switched_tree.current_active_path()[0].content,
+        "Branch A prompt"
+    );
+
+    // Confirm active_leaf persisted in SQLite
+    let reloaded = store.load_tree(conv_id).unwrap();
+    assert_eq!(
+        reloaded.conversation().active_leaf,
+        Some(first_assistant_id)
+    );
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn search_conversations_returns_fts5_hits() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let seeded = seed_demo_data(&store).unwrap();
+    assert_eq!(seeded, 2);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::SearchConversations {
+            query: "Q4_K_M Qwen".into(),
+            limit: 10,
+        })
+        .unwrap();
+
+    let hits = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::SearchResults { query, hits, .. } if query == "Q4_K_M Qwen" => Some(hits),
+        _ => None,
+    })
+    .await;
+
+    assert!(!hits.is_empty(), "expected FTS5 hit for seeded message");
+    assert!(hits[0].conversation_title.contains("Ollama"));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("shale_secret_test.db");
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(800.0, 2, 8))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let raw_secret = "sk-shale-e2e-super-secret-token-9876543210";
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            account: ProviderKind::OpenAiCompatible
+                .default_keychain_account()
+                .to_owned(),
+            api_key: SecretKey::new(raw_secret),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::OpenAiCompatible) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Issue a real request using the stored key
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Secret Test".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Ping with saved key".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(()),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    handle.shutdown();
+    mock.shutdown().await;
+
+    // Inspect raw SQLite + WAL + SHM bytes on disk: secret MUST NOT appear anywhere.
+    for ext in ["", "-wal", "-shm"] {
+        let p = if ext.is_empty() {
+            db_path.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}{ext}", db_path.display()))
+        };
+        if let Ok(bytes) = std::fs::read(&p) {
+            let needle = raw_secret.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "SECRET LEAKED into {}",
+                p.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn import_chatgpt_and_export_markdown_json_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chatgpt_path = tmp.path().join("conversations.json");
+    let md_path = tmp.path().join("exported.md");
+    let json_path = tmp.path().join("exported.json");
+
+    // Generate deterministic ChatGPT archive (3 conversations × 6 messages) using shale-bench
+    let (exported_convs, _) = export_chatgpt_json(
+        SeedConfig {
+            seed: DEFAULT_SEED,
+            total_messages: 18,
+            messages_per_conversation: 6,
+            branch_conversation_pct: 50,
+        },
+        &chatgpt_path,
+    )
+    .unwrap();
+    assert_eq!(exported_convs, 3);
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::ImportChatGpt {
+            source_path: chatgpt_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            ..
+        } if title == "ChatGPT Import Complete" => Some(()),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("import failed: {message}"),
+        _ => None,
+    })
+    .await;
+
+    let convs = store.list_conversations().unwrap();
+    assert_eq!(convs.len(), 3, "expected 3 imported conversations");
+    let first_id = convs[0].id;
+
+    // Export Markdown
+    handle
+        .send(AppCommand::ExportConversation {
+            conversation_id: first_id,
+            format: ExportFormat::Markdown,
+            destination_path: md_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            ..
+        } if title == "Export Complete" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let md_body = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md_body.contains(&convs[0].title));
+
+    // Export JSON and verify roundtrip deserialization into ConversationTree
+    handle
+        .send(AppCommand::ExportConversation {
+            conversation_id: first_id,
+            format: ExportFormat::Json,
+            destination_path: json_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Success,
+            title,
+            ..
+        } if title == "Export Complete" => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let json_body = std::fs::read_to_string(&json_path).unwrap();
+    let parsed = shale_store::export::parse_conversation_json(&json_body).unwrap();
+    assert_eq!(parsed.conversation().id, first_id);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    // Issue SendMessage with a phantom ConversationId that was never created in SQLite.
+    let phantom_id = shale_core::ConversationId::new();
+    let model = MOCK_ARENA_MODELS[0].0.to_owned();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: phantom_id,
+            parent_id: None,
+            content: "First prompt on a brand new phantom conversation.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: model.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let mut saw_in_sidebar = false;
+    let msg_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == phantom_id => {
+            saw_in_sidebar = true;
+            None
+        }
+        CoreEvent::ConversationsLoaded { .. } => {
+            panic!("send_message must emit incremental ConversationSummaryUpdated, not full ConversationsLoaded");
+        }
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("unexpected error notification {title}: {message}"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            status,
+            ..
+        } if conversation_id == phantom_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(message_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    assert!(
+        saw_in_sidebar,
+        "auto-created conversation should appear in ConversationSummaryUpdated"
+    );
+    let persisted_tree = store
+        .load_tree(phantom_id)
+        .expect("phantom conversation must be persisted in SQLite");
+    assert_eq!(persisted_tree.len(), 2);
+    assert!(
+        persisted_tree
+            .conversation()
+            .title
+            .starts_with("First prompt on a brand new phantom"),
+        "expected derived title, got {:?}",
+        persisted_tree.conversation().title
+    );
+    let persisted_msg = persisted_tree.get(msg_id).unwrap();
+    assert_eq!(persisted_msg.status, MessageStatus::Complete);
+    let expected: String = expected_response_tokens(&model, 16, DEFAULT_SEED).concat();
+    assert_eq!(persisted_msg.content, expected);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn demo_seed_bootstrap_loads_real_sqlite_tree_and_accepts_send_and_branch_switch() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
+        .await
+        .expect("spawn mock server");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let seeded = seed_demo_data(&store).unwrap();
+    assert_eq!(seeded, 2);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+
+    // Bootstrap must emit ConversationLoaded for the real persisted flagship demo tree.
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    let mut initial_tree: Option<Box<shale_core::ConversationTree>> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_convs && got_providers && got_cost && initial_tree.is_some()) {
+            match rx.recv().await.expect("channel closed during bootstrap") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::ConversationLoaded { tree } => initial_tree = Some(tree),
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap did not emit initial demo ConversationLoaded");
+
+    let tree = initial_tree.expect("initial demo tree");
+    let conv_id = tree.conversation().id;
+    assert!(
+        tree.conversation().title.contains("Zero-Allocation SSE"),
+        "flagship branching demo conversation should load first, got {:?}",
+        tree.conversation().title
+    );
+    // Verify the loaded tree exists in SQLite with the exact same ConversationId.
+    assert!(store.conversation_exists(conv_id).unwrap());
+
+    // Find the branched message (siblings > 1) and test SwitchBranch immediately.
+    let active_path = tree.current_active_path();
+    let branched_msg_id = active_path
+        .iter()
+        .find(|m| tree.siblings(m.id).1 > 1)
+        .expect("demo flagship tree should contain a branched turn")
+        .id;
+    let original_leaf = tree.conversation().active_leaf;
+
+    handle
+        .send(AppCommand::SwitchBranch {
+            conversation_id: conv_id,
+            message_id: branched_msg_id,
+            delta: -1,
+        })
+        .unwrap();
+    let switched = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning | NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("branch switch failed ({title}): {message}"),
+        _ => None,
+    })
+    .await;
+    assert_ne!(
+        switched.conversation().active_leaf,
+        original_leaf,
+        "SwitchBranch should move active_leaf to sibling branch"
+    );
+
+    // Now send a follow-up message directly onto the hydrated demo conversation.
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: switched.conversation().active_leaf,
+            content: "Follow-up question on the seeded demo thread.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MOCK_ARENA_MODELS[0].0.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conv_id => Some(()),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            title,
+            message,
+        } => panic!("send on demo conversation failed ({title}): {message}"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let reloaded = store.load_tree(conv_id).unwrap();
+    assert_eq!(reloaded.len(), tree.len() + 2);
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+/// Issue #148: a failed generation must persist `MessageStatus::Error` (and the
+/// reason) instead of leaving a ghost `streaming` row that bootstrap then
+/// rewrites to `cancelled`.
+#[tokio::test]
+async fn failed_generation_persists_error_status_across_reload() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Missing key".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Hello without a key".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let (message_id, error) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("failed generation was not persisted: {message}");
+        }
+        CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error,
+        } if conversation_id == conv_id => Some((message_id, error)),
+        _ => None,
+    })
+    .await;
+    assert!(
+        error.contains("API key is not configured"),
+        "expected a missing-key failure, got {error}"
+    );
+
+    let persisted = store.get_message(message_id).unwrap();
+    assert_eq!(persisted.status, MessageStatus::Error(error.clone()));
+    assert!(persisted.content.is_empty());
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Arena column with no API key".into(),
+            targets: vec![ArenaTarget {
+                provider_id: None,
+                provider_kind: ProviderKind::Anthropic,
+                model_id: "claude-sonnet-4".into(),
+                params: ModelParams::default(),
+            }],
+        })
+        .unwrap();
+    let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("initial arena session was not persisted: {message}");
+        }
+        _ => None,
+    })
+    .await;
+    let arena_status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
+            panic!("failed arena column was not persisted: {message}");
+        }
+        CoreEvent::ArenaColumnFinished {
+            session_id: sid,
+            column_index: 0,
+            status,
+            ..
+        } if sid == session_id => Some(status),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(&arena_status, MessageStatus::Error(msg) if msg.contains("API key is not configured")),
+        "expected arena auth error, got {arena_status:?}"
+    );
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert_eq!(saved.columns[0].status, arena_status);
+
+    handle.shutdown();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: conv_id,
+        })
+        .unwrap();
+    let tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        tree.get(message_id)
+            .expect("failed message reloaded")
+            .status,
+        MessageStatus::Error(error)
+    );
+    assert_eq!(
+        store.load_arena_session(session_id).unwrap().columns[0].status,
+        arena_status
+    );
+
+    handle.shutdown();
+}

@@ -1,0 +1,449 @@
+use super::*;
+
+#[tokio::test]
+async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
+    let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_body_srv = Arc::clone(&captured_body);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, body: String| {
+            let captured_body = Arc::clone(&captured_body_srv);
+            async move {
+                assert_eq!(
+                    headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer sk-test-openai-key")
+                );
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                *captured_body.lock().await = Some(parsed);
+
+                // Deliberately split a 4-byte UTF-8 emoji (`🦀` = F0 9F A6 80) across chunks,
+                // interleave two parallel tool calls by index, include an OpenRouter-style
+                // comment keep-alive, and end with an empty-choices final usage chunk + [DONE].
+                let raw_sse = concat!(
+                    ": OPENROUTER PROCESSING\n\n",
+                    "data: {\"id\":\"cmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello 🦀🔥 world!\"}}],\"usage\":null}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"fs__read_file\",\"arguments\":\"\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"fs__list_dir\",\"arguments\":\"{\\\"dir\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\".\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":null}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165,\"prompt_tokens_details\":{\"cached_tokens\":20},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                // Slice into tiny 7-byte chunks so multi-byte UTF-8 emojis and JSON lines split mid-character.
+                let chunks: Vec<Bytes> = raw_sse
+                    .as_bytes()
+                    .chunks(7)
+                    .map(Bytes::copy_from_slice)
+                    .collect();
+                sse_response(chunks)
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-test-openai-key")),
+    )
+    .expect("build openai");
+
+    let tools = vec![
+        McpToolSpec {
+            server_id: "fs".into(),
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        },
+        McpToolSpec {
+            server_id: "fs".into(),
+            name: "list_dir".into(),
+            description: "List directory".into(),
+            input_schema: json!({"type": "object", "properties": {"dir": {"type": "string"}}}),
+        },
+    ];
+    let req = ChatRequest::new(
+        "gpt-4.1",
+        vec![sample_user_msg("inspect repo")],
+        ModelParams {
+            system_prompt: Some("You are Shale.".into()),
+            ..ModelParams::default()
+        },
+    )
+    .with_tools(tools);
+
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut usage = None;
+    let mut finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("stream part") {
+            StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::ToolCall {
+                provider_call_id,
+                name,
+                arguments,
+                ..
+            } => calls.push((provider_call_id, name, arguments)),
+            StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::Finish(f) => finish = Some(f),
+            StreamPart::Reasoning(_) => {}
+        }
+    }
+
+    assert_eq!(text, "Hello 🦀🔥 world!");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "call_a");
+    assert_eq!(calls[0].1, "fs__read_file");
+    assert_eq!(calls[0].2, json!({"path": "Cargo.toml"}));
+    assert_eq!(calls[1].0, "call_b");
+    assert_eq!(calls[1].1, "fs__list_dir");
+    assert_eq!(calls[1].2, json!({"dir": "."}));
+
+    let usage = usage.expect("usage present");
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(usage.output_tokens, 45);
+    assert_eq!(usage.cached_tokens, 20);
+    assert_eq!(usage.reasoning_tokens, 5);
+    assert_eq!(finish, Some(FinishReason::ToolCalls));
+
+    let sent = captured_body.lock().await.clone().expect("captured body");
+    assert_eq!(sent["stream_options"]["include_usage"], true);
+    assert_eq!(sent["messages"][0]["role"], "system");
+    assert_eq!(sent["messages"][0]["content"], "You are Shale.");
+}
+
+#[tokio::test]
+async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let last_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let last_body_srv = Arc::clone(&last_body);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let attempts = Arc::clone(&attempts_srv);
+            let last_body = Arc::clone(&last_body_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("json");
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                *last_body.lock().await = Some(parsed);
+                if n == 0 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unknown parameter: stream_options"}}"#,
+                    )
+                        .into_response();
+                }
+                sse_response(vec![Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )])
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-reasoning-test")),
+    )
+    .expect("build");
+
+    let req = ChatRequest::new(
+        "o4-mini",
+        vec![sample_user_msg("solve")],
+        ModelParams {
+            temperature: Some(0.9),
+            top_p: Some(0.8),
+            max_tokens: Some(4096),
+            reasoning_effort: Some(ReasoningEffort::High),
+            system_prompt: None,
+        },
+    );
+
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("fallback retry succeeds");
+    let mut text = String::new();
+    while let Some(part) = stream.next().await {
+        if let StreamPart::Text(t) = part.expect("ok") {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "ok");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let sent = last_body.lock().await.clone().expect("body");
+    assert_eq!(sent["max_completion_tokens"], 4096);
+    assert!(sent.get("max_tokens").is_none());
+    assert!(sent.get("temperature").is_none());
+    assert!(sent.get("top_p").is_none());
+    assert!(sent.get("stream_options").is_none());
+    assert_eq!(sent["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn inline_think_tags_split_across_chunks() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let events = [
+                r#"{"choices":[{"index":0,"delta":{"content":"<th"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"ink>\nstep 1"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":" -> step 2</th"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"ink>\n\nFinal answer"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ];
+            let chunks: Vec<Bytes> = events
+                .iter()
+                .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                .collect();
+            // Intentionally omit `[DONE]` to also test local-server EOF tolerance after finish_reason.
+            sse_response(chunks)
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    // Notice Ollama base URL WITHOUT `/v1` — provider must normalize to `/v1/chat/completions`!
+    let provider =
+        build_provider(&provider_cfg(ProviderKind::Ollama, base), None).expect("build ollama");
+
+    let req = ChatRequest::new(
+        "deepseek-r1:8b",
+        vec![sample_user_msg("think")],
+        ModelParams::default(),
+    );
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream");
+
+    let mut reasoning = String::new();
+    let mut text = String::new();
+    let mut finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("ok") {
+            StreamPart::Reasoning(r) => reasoning.push_str(&r),
+            StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Finish(f) => finish = Some(f),
+            _ => {}
+        }
+    }
+    assert_eq!(reasoning, "step 1 -> step 2");
+    assert_eq!(text, "Final answer");
+    assert_eq!(finish, Some(FinishReason::Stop));
+}
+
+#[tokio::test]
+async fn openai_non_reasoning_models_omit_reasoning_effort_and_400_fallback_strips_it() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let bodies_srv = Arc::clone(&bodies_srv);
+            async move {
+                let parsed: Value = serde_json::from_str(&body).expect("valid json");
+                bodies_srv.lock().await.push(parsed.clone());
+
+                let model = parsed["model"].as_str().unwrap_or("");
+                // Reject `stream_options` first on custom-compat, then reject `reasoning_effort`.
+                if model == "compat-model" && parsed.get("stream_options").is_some() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unknown parameter: stream_options"}}"#,
+                    )
+                        .into_response();
+                }
+                if (model == "compat-model" || model == "o3-legacy")
+                    && parsed.get("reasoning_effort").is_some()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+                    )
+                        .into_response();
+                }
+
+                sse_response(vec![Bytes::from(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )])
+            }
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+
+    // 1. Non-reasoning OpenAI models must NEVER receive `reasoning_effort`.
+    let openai = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-openai-test")),
+    )
+    .expect("build openai");
+
+    for non_reasoning_model in ["gpt-4.1", "gpt-4o", "gpt-5-chat-latest"] {
+        let mut s = openai
+            .stream_chat(
+                ChatRequest::new(
+                    non_reasoning_model,
+                    vec![sample_user_msg("hi")],
+                    ModelParams {
+                        temperature: Some(0.5),
+                        reasoning_effort: Some(ReasoningEffort::Medium),
+                        ..ModelParams::default()
+                    },
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("non-reasoning OpenAI stream succeeds");
+        while let Some(ev) = s.next().await {
+            ev.expect("clean part");
+        }
+    }
+
+    // 2. OpenAI-compatible gateway: strips `stream_options` then `reasoning_effort` on HTTP 400.
+    let compat = build_provider(
+        &provider_cfg(ProviderKind::OpenAiCompatible, format!("{base}/v1")),
+        Some(SecretKey::new("sk-compat-test")),
+    )
+    .expect("build compat");
+
+    let mut s = compat
+        .stream_chat(
+            ChatRequest::new(
+                "compat-model",
+                vec![sample_user_msg("hi")],
+                ModelParams {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compat retries past stream_options and reasoning_effort 400s");
+    let mut text = String::new();
+    while let Some(ev) = s.next().await {
+        if let StreamPart::Text(t) = ev.expect("clean part") {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "ok");
+
+    // 3. OpenAI reasoning model (`o3-legacy`) sends `reasoning_effort` initially, then retries without it on 400.
+    let mut s = openai
+        .stream_chat(
+            ChatRequest::new(
+                "o3-legacy",
+                vec![sample_user_msg("hi")],
+                ModelParams {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelParams::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("o3-legacy falls back without reasoning_effort");
+    while let Some(ev) = s.next().await {
+        ev.expect("clean part");
+    }
+
+    let recorded = bodies.lock().await;
+    // 3 non-reasoning OpenAI calls + 3 compat calls (400 stream_options -> 400 reasoning_effort -> 200)
+    // + 2 o3-legacy calls (400 reasoning_effort -> 200) = 8 requests total.
+    assert_eq!(recorded.len(), 8);
+
+    for idx in 0..3 {
+        assert!(
+            recorded[idx].get("reasoning_effort").is_none(),
+            "non-reasoning model {} must omit reasoning_effort",
+            recorded[idx]["model"]
+        );
+        assert_eq!(recorded[idx]["temperature"], 0.5);
+    }
+
+    // Compat sequence
+    assert!(recorded[3].get("stream_options").is_some());
+    assert_eq!(recorded[3]["reasoning_effort"], "high");
+    assert!(recorded[4].get("stream_options").is_none());
+    assert_eq!(recorded[4]["reasoning_effort"], "high");
+    assert!(recorded[5].get("stream_options").is_none());
+    assert!(recorded[5].get("reasoning_effort").is_none());
+
+    // OpenAI reasoning fallback sequence
+    assert_eq!(recorded[6]["reasoning_effort"], "high");
+    assert!(recorded[7].get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn openai_list_models_excludes_responses_only_models() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            axum::Json(json!({
+                "object": "list",
+                "data": [
+                    { "id": "gpt-4o", "object": "model" },
+                    { "id": "gpt-4.1", "object": "model" },
+                    { "id": "gpt-5", "object": "model" },
+                    { "id": "gpt-5-mini", "object": "model" },
+                    { "id": "gpt-5-chat-latest", "object": "model" },
+                    { "id": "o3", "object": "model" },
+                    { "id": "o4-mini", "object": "model" },
+                    { "id": "o1-pro", "object": "model" },
+                    { "id": "o1-pro-2025-03-19", "object": "model" },
+                    { "id": "o3-pro", "object": "model" },
+                    { "id": "o3-pro-2025-06-10", "object": "model" },
+                    { "id": "gpt-5-pro", "object": "model" },
+                    { "id": "gpt-5-pro-2025-10-06", "object": "model" },
+                    { "id": "gpt-5.2-pro", "object": "model" },
+                    { "id": "gpt-5-codex", "object": "model" },
+                    { "id": "gpt-5.1-codex-mini", "object": "model" },
+                    { "id": "codex-mini-latest", "object": "model" },
+                    { "id": "o3-deep-research", "object": "model" },
+                    { "id": "o4-mini-deep-research-2025-06-26", "object": "model" },
+                    { "id": "computer-use-preview", "object": "model" },
+                    { "id": "gpt-image-1", "object": "model" },
+                    { "id": "gpt-4o-realtime-preview", "object": "model" },
+                    { "id": "text-embedding-3-large", "object": "model" },
+                    { "id": "whisper-1", "object": "model" }
+                ]
+            }))
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let openai = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-openai-test")),
+    )
+    .expect("build openai");
+
+    let models = openai.list_models().await.expect("list_models");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gpt-4.1",
+            "gpt-4o",
+            "gpt-5",
+            "gpt-5-chat-latest",
+            "gpt-5-mini",
+            "o3",
+            "o4-mini",
+        ]
+    );
+}

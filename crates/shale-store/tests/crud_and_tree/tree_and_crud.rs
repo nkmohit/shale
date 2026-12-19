@@ -1,0 +1,494 @@
+use super::*;
+
+#[test]
+fn file_store_pragmas_migrations_and_reopen_idempotency() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("shale.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let latest = shale_store::migrations::latest_version();
+
+    {
+        let store = Store::open(&db_path, secrets.clone()).unwrap();
+        assert_eq!(store.path(), Some(db_path.as_path()));
+        assert_eq!(store.schema_version().unwrap(), latest);
+
+        // Built-in presets and default provider configs seeded on first init.
+        let presets = store.list_presets().unwrap();
+        assert_eq!(presets.len(), builtin_presets().len());
+        assert_eq!(presets[0].name, "General Assistant");
+
+        let providers = store.list_provider_configs().unwrap();
+        assert_eq!(providers.len(), ProviderKind::ALL.len());
+
+        // Delete one preset and one provider to make sure reopening doesn't resurrect them.
+        assert!(store.delete_preset(presets[0].id).unwrap());
+        assert!(store.delete_provider_config(providers[0].id).unwrap());
+    }
+
+    // Inspect SQLite file pragmas / WAL mode directly via rusqlite.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, latest);
+    }
+
+    // Reopen: deleted built-ins stay deleted.
+    {
+        let store = Store::open(&db_path, secrets.clone()).unwrap();
+        assert_eq!(
+            store.list_presets().unwrap().len(),
+            builtin_presets().len() - 1
+        );
+        assert_eq!(
+            store.list_provider_configs().unwrap().len(),
+            ProviderKind::ALL.len() - 1
+        );
+    }
+
+    // Simulate a newer schema version written by a future build -> SchemaTooNew.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let err = Store::open(&db_path, secrets).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::SchemaTooNew {
+            found: 999,
+            supported
+        } if supported == latest
+    ));
+}
+
+#[test]
+fn open_colon_memory_path_works() {
+    let store = Store::open(":memory:", Arc::new(MemorySecretStore::new())).unwrap();
+    assert!(store.path().is_none());
+    assert_eq!(
+        store.schema_version().unwrap(),
+        shale_store::migrations::latest_version()
+    );
+}
+
+#[test]
+fn conversation_tree_roundtrip_branching_and_fork_preservation() {
+    let store = mem_store();
+    let t0 = Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap();
+
+    let mut conv = Conversation::new("Branching Chat");
+    conv.created_at = t0;
+    conv.updated_at = t0;
+    let conv_id = conv.id;
+
+    let mut tree = ConversationTree::new(conv);
+
+    let mut u1 = Message::user(conv_id, None, "Explain Rust borrowing");
+    u1.created_at = t0 + Duration::seconds(1);
+    u1.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "notes.png".into(),
+        mime_type: "image/png".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 12,
+        path: Some("/tmp/notes.png".into()),
+        data_base64: Some("iVBORw0KGgo=".into()),
+    });
+    let u1_id = tree.insert_message(u1).unwrap();
+
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Borrowing lets you reference data without taking ownership.",
+        MessageStatus::Complete,
+    );
+    a1.created_at = t0 + Duration::seconds(2);
+    a1.reasoning = Some("Think clearly about shared vs mutable borrows.".into());
+    a1.usage = Some(TokenUsage {
+        input_tokens: 150,
+        output_tokens: 80,
+        reasoning_tokens: 20,
+        cached_tokens: 50,
+        cache_creation_tokens: 0,
+    });
+    a1.latency = Some(ResponseLatency::from_metrics(180, 980, 80));
+    let mut tc = ToolCallRecord::pending(
+        "filesystem",
+        "read_file",
+        serde_json::json!({"path": "lib.rs"}),
+    );
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(ToolCallOutput {
+        content: "fn main() {}".into(),
+        is_error: false,
+        structured_content: None,
+    });
+    tc.finished_at = Some(t0 + Duration::seconds(2));
+    a1.tool_calls.push(tc);
+    let a1_id = tree.insert_message(a1).unwrap();
+
+    // Branch 2: edit u1 non-destructively and add a child reply.
+    let u1_alt_id = tree
+        .edit_and_branch(u1_id, "Explain lifetimes instead".into(), Vec::new())
+        .unwrap();
+    tree.get_mut(u1_alt_id).unwrap().created_at = t0 + Duration::seconds(3);
+
+    let mut a2 = Message::assistant(
+        conv_id,
+        Some(u1_alt_id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "Lifetimes describe how long references remain valid.",
+        MessageStatus::Complete,
+    );
+    a2.created_at = t0 + Duration::seconds(4);
+    let a2_id = tree.insert_message(a2).unwrap();
+
+    // Regenerate assistant under u1_alt (2nd assistant sibling).
+    let mut a2_regen = Message::assistant(
+        conv_id,
+        Some(u1_alt_id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "Lifetimes are compile-time regions proving references never dangle.",
+        MessageStatus::Complete,
+    );
+    a2_regen.created_at = t0 + Duration::seconds(5);
+    let a2_regen_id = tree.insert_message(a2_regen).unwrap();
+
+    // Save entire tree and reload.
+    store.save_tree(&tree).unwrap();
+    let mut loaded = store.load_tree(conv_id).unwrap();
+
+    assert_eq!(loaded.len(), 5);
+    assert_eq!(loaded.conversation().active_leaf, Some(a2_regen_id));
+    assert_eq!(loaded.siblings(u1_alt_id), (1, 2, vec![u1_id, u1_alt_id]));
+    assert_eq!(
+        loaded.siblings(a2_regen_id),
+        (1, 2, vec![a2_id, a2_regen_id])
+    );
+
+    let loaded_a1 = loaded.get(a1_id).unwrap();
+    assert_eq!(
+        loaded_a1.reasoning.as_deref(),
+        Some("Think clearly about shared vs mutable borrows.")
+    );
+    assert_eq!(loaded_a1.provider_id, Some(ProviderKind::Anthropic));
+    assert_eq!(
+        loaded_a1.model_id.as_deref(),
+        Some("claude-sonnet-4-20250514")
+    );
+    assert_eq!(loaded_a1.usage.unwrap().cached_tokens, 50);
+    assert_eq!(loaded_a1.tool_calls.len(), 1);
+    assert_eq!(loaded_a1.tool_calls[0].tool_name, "read_file");
+
+    let loaded_u1 = loaded.get(u1_id).unwrap();
+    assert_eq!(loaded_u1.attachments.len(), 1);
+    assert_eq!(
+        loaded_u1.attachments[0].data_base64.as_deref(),
+        Some("iVBORw0KGgo=")
+    );
+
+    // Fork from a1 and persist the forked tree cleanly.
+    let fork = loaded.fork_from(a1_id, "Forked Chat").unwrap();
+    let fork_id = fork.conversation().id;
+    store.save_tree(&fork).unwrap();
+    let reloaded_fork = store.load_tree(fork_id).unwrap();
+    assert_eq!(reloaded_fork.len(), 2);
+    assert_eq!(reloaded_fork.conversation().title, "Forked Chat");
+
+    // Switch sibling in memory and persist new active leaf.
+    let switched = loaded.switch_sibling(u1_alt_id, -1).unwrap();
+    assert_eq!(switched, a1_id);
+    store.set_active_leaf(conv_id, Some(switched)).unwrap();
+    assert_eq!(
+        store.load_tree(conv_id).unwrap().conversation().active_leaf,
+        Some(a1_id)
+    );
+
+    // Deleting the branching conversation cascades cleanly with FK ON.
+    assert!(store.delete_conversation(conv_id).unwrap());
+    assert!(!store.delete_conversation(conv_id).unwrap());
+    assert!(matches!(
+        store.load_tree(conv_id),
+        Err(StoreError::NotFound {
+            entity: "conversation",
+            ..
+        })
+    ));
+    // Forked conversation remains intact.
+    assert_eq!(store.load_tree(fork_id).unwrap().len(), 2);
+}
+
+#[test]
+fn conversation_listing_pinning_folders_and_message_updates() {
+    let store = mem_store();
+    let t0 = Utc.with_ymd_and_hms(2026, 5, 2, 10, 0, 0).unwrap();
+
+    let work = Folder::new("Work", 1);
+    let personal = Folder::new("Personal", 2);
+    store.create_folder(&work).unwrap();
+    store.create_folder(&personal).unwrap();
+    assert_eq!(store.list_folders().unwrap().len(), 2);
+    store.rename_folder(work.id, "Engineering").unwrap();
+    store.set_folder_order(personal.id, 0).unwrap();
+    let folders = store.list_folders().unwrap();
+    assert_eq!(folders[0].name, "Personal");
+    assert_eq!(folders[1].name, "Engineering");
+
+    let mut c1 = Conversation::new("Older");
+    c1.created_at = t0;
+    c1.updated_at = t0;
+    let mut c2 = Conversation::new("Newer");
+    c2.created_at = t0 + Duration::seconds(10);
+    c2.updated_at = t0 + Duration::seconds(10);
+    let mut c3 = Conversation::new("Pinned");
+    c3.created_at = t0 - Duration::seconds(100);
+    c3.updated_at = t0 - Duration::seconds(100);
+    c3.pinned = true;
+
+    store.create_conversation(&c1).unwrap();
+    store.create_conversation(&c2).unwrap();
+    store.create_conversation(&c3).unwrap();
+
+    store
+        .move_conversation_to_folder(c1.id, Some(work.id))
+        .unwrap();
+    store.rename_conversation(c2.id, "Newer Renamed").unwrap();
+    store.set_conversation_pinned(c1.id, true).unwrap();
+
+    let listed = store.list_conversations().unwrap();
+    let ids: Vec<ConversationId> = listed.iter().map(|s| s.id).collect();
+    // Pinned first (c1 has newer updated_at than c3), then unpinned (c2).
+    assert_eq!(ids, vec![c1.id, c3.id, c2.id]);
+    assert_eq!(listed[2].title, "Newer Renamed");
+
+    // Folder filtering
+    assert_eq!(
+        store
+            .list_conversations_in_folder(Some(work.id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.list_conversations_in_folder(None).unwrap().len(), 2);
+
+    // Deleting folder unfiles its conversations (ON DELETE SET NULL).
+    assert!(store.delete_folder(work.id).unwrap());
+    assert_eq!(store.get_conversation(c1.id).unwrap().folder_id, None);
+
+    // Insert & mutate messages
+    let mut msg = Message::assistant(
+        c2.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "initial",
+        MessageStatus::Streaming,
+    );
+    msg.created_at = t0 + Duration::seconds(20);
+    store.insert_message(&msg).unwrap();
+
+    store
+        .update_message_content(msg.id, "updated text", Some("step 1"))
+        .unwrap();
+    store
+        .update_message_usage(
+            msg.id,
+            Some(&TokenUsage {
+                input_tokens: 10,
+                output_tokens: 20,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+                cache_creation_tokens: 0,
+            }),
+        )
+        .unwrap();
+    store
+        .update_message_latency(msg.id, Some(&ResponseLatency::from_metrics(50, 500, 20)))
+        .unwrap();
+    let tc = ToolCallRecord::pending("srv", "tool", serde_json::json!({}));
+    store.update_message_tool_calls(msg.id, &[tc]).unwrap();
+
+    // Recover interrupted streaming messages -> marks as Cancelled.
+    assert_eq!(store.recover_interrupted_messages().unwrap(), 1);
+    let reloaded = store.get_message(msg.id).unwrap();
+    assert_eq!(reloaded.content, "updated text");
+    assert_eq!(reloaded.reasoning.as_deref(), Some("step 1"));
+    assert_eq!(reloaded.status, MessageStatus::Cancelled);
+    assert_eq!(reloaded.tool_calls.len(), 1);
+    assert_eq!(store.count_messages().unwrap(), 1);
+
+    // Update status to Complete.
+    store
+        .update_message_status(msg.id, &MessageStatus::Complete)
+        .unwrap();
+    assert_eq!(store.recover_interrupted_messages().unwrap(), 0);
+}
+
+#[test]
+fn recover_interrupted_messages_up_to_respects_seq_cutoff() {
+    let store = mem_store();
+    assert_eq!(store.max_message_seq().unwrap(), 0);
+    assert_eq!(store.recover_interrupted_messages_up_to(0).unwrap(), 0);
+
+    let conv_a = Conversation::new("Orphaned Thread");
+    let conv_b = Conversation::new("Live Thread");
+    store.create_conversation(&conv_a).unwrap();
+    store.create_conversation(&conv_b).unwrap();
+
+    let orphaned_streaming = Message::assistant(
+        conv_a.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial before crash",
+        MessageStatus::Streaming,
+    );
+    let orphaned_pending = Message::assistant(
+        conv_a.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "",
+        MessageStatus::Pending,
+    );
+    store.insert_message(&orphaned_streaming).unwrap();
+    store.insert_message(&orphaned_pending).unwrap();
+
+    // Capture startup cutoff before any post-startup live turn is inserted.
+    let cutoff = store.max_message_seq().unwrap();
+    assert!(cutoff >= 2);
+
+    // Simulate an early live turn inserted after startup.
+    let live_streaming = Message::assistant(
+        conv_b.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "live chunk",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&live_streaming).unwrap();
+    assert!(store.max_message_seq().unwrap() > cutoff);
+
+    // Recovery bounded to `cutoff` repairs both pre-startup rows without touching the live turn.
+    assert_eq!(store.recover_interrupted_messages_up_to(cutoff).unwrap(), 2);
+    assert_eq!(
+        store.get_message(orphaned_streaming.id).unwrap().status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_message(orphaned_pending.id).unwrap().status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_message(live_streaming.id).unwrap().status,
+        MessageStatus::Streaming
+    );
+}
+
+#[test]
+fn presets_providers_arena_and_settings_crud() {
+    let store = mem_store();
+
+    // Custom preset upsert + get + delete
+    let mut preset = AssistantPreset {
+        id: PresetId::new(),
+        name: "SQL Expert".into(),
+        description: "SQLite wizard".into(),
+        icon: "database".into(),
+        system_prompt: "Optimize SQL queries.".into(),
+        default_provider: Some(ProviderKind::OpenAi),
+        default_model: Some("gpt-4.1".into()),
+        default_params: ModelParams {
+            temperature: Some(0.1),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..ModelParams::default()
+        },
+        enabled_mcp_servers: vec!["sqlite".into()],
+        hotkey_slot: Some(9),
+    };
+    store.upsert_preset(&preset).unwrap();
+    assert_eq!(store.get_preset(preset.id).unwrap(), preset);
+    preset.name = "SQLite Tuning Expert".into();
+    store.upsert_preset(&preset).unwrap();
+    assert_eq!(
+        store.get_preset(preset.id).unwrap().name,
+        "SQLite Tuning Expert"
+    );
+    assert!(store.delete_preset(preset.id).unwrap());
+
+    // Custom OpenAI-compatible provider config
+    let cfg = ProviderConfig {
+        id: ProviderId::new(),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "Together".into(),
+        base_url: "https://api.together.xyz/v1".into(),
+        enabled: true,
+        keychain_account: "together-api-key".into(),
+    };
+    store.upsert_provider_config(&cfg).unwrap();
+    assert!(
+        store
+            .list_provider_configs()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == cfg.id)
+    );
+    assert!(store.delete_provider_config(cfg.id).unwrap());
+
+    // Arena session CRUD
+    let cols = vec![
+        ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+        ArenaColumn::new(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            ModelParams::default(),
+        ),
+    ];
+    let mut session = ArenaSession::new("Compare quicksort vs mergesort", cols).unwrap();
+    session.created_at = Utc.with_ymd_and_hms(2026, 5, 3, 14, 30, 0).unwrap();
+    session
+        .append_delta(0, "Quicksort is in-place", None)
+        .unwrap();
+    session
+        .append_delta(1, "Mergesort is stable", Some("Thinking"))
+        .unwrap();
+    session.pick_winner(1).unwrap();
+    store.save_arena_session(&session).unwrap();
+    let loaded = store.load_arena_session(session.id).unwrap();
+    assert_eq!(loaded, session);
+    assert_eq!(store.list_arena_sessions(10).unwrap().len(), 1);
+    assert!(store.delete_arena_session(session.id).unwrap());
+    assert!(store.list_arena_sessions(10).unwrap().is_empty());
+
+    // Settings
+    store.set_setting("theme", "shale-dark").unwrap();
+    assert_eq!(
+        store.get_setting("theme").unwrap().as_deref(),
+        Some("shale-dark")
+    );
+    store
+        .set_setting_json("window_size", &(1440u32, 900u32))
+        .unwrap();
+    assert_eq!(
+        store.get_setting_json::<(u32, u32)>("window_size").unwrap(),
+        Some((1440, 900))
+    );
+    assert!(store.delete_setting("theme").unwrap());
+    assert_eq!(store.get_setting("theme").unwrap(), None);
+}

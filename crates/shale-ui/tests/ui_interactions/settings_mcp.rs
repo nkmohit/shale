@@ -1,0 +1,626 @@
+use super::helpers::*;
+use super::*;
+
+#[gpui_kit::test]
+fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+
+        // MCP Add & Delete
+        window.click("settings-nav-MCP Servers", cx);
+        let mcp_name = view.read(cx).new_mcp_name_input().clone();
+        let mcp_cmd = view.read(cx).new_mcp_cmd_input().clone();
+        mcp_name.update(cx, |s, cx| s.set_value("memory", window, cx));
+        mcp_cmd.update(cx, |s, cx| s.set_value("npx -y mcp-memory", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.click("settings-mcp-delete-0", cx);
+
+        // Presets Save & Delete
+        window.click("settings-nav-Presets", cx);
+        let preset_name = view.read(cx).new_preset_name_input().clone();
+        let preset_prompt = view.read(cx).new_preset_prompt_input().clone();
+        preset_name.update(cx, |s, cx| s.set_value("SQL Architect", window, cx));
+        preset_prompt.update(cx, |s, cx| {
+            s.set_value("Optimize SQLite WAL queries.", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-save-preset-btn", cx);
+        window.click("settings-delete-preset-0", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::SaveMcpServer { config } if config.name == "memory"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeleteMcpServer { .. }))
+    );
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, AppCommand::SavePreset { preset } if preset.name == "SQL Architect")
+        )
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::DeletePreset { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Helpful empty state + docs link + import card visible when zero MCP servers exist
+        assert!(window.try_find("settings-mcp-empty-state").is_some());
+        assert!(window.try_find("settings-mcp-docs-link").is_some());
+        assert!(window.try_find("settings-mcp-server-list").is_none());
+        assert!(window.try_find("settings-mcp-import-card").is_some());
+
+        // 2. Add Stdio server with command, quoted path arg containing spaces, and masked env secrets
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let args_in = view.read(cx).new_mcp_args_input().clone();
+
+        name_in.update(cx, |s, cx| s.set_value("Filesystem", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("npx", window, cx));
+        args_in.update(cx, |s, cx| {
+            s.set_value(
+                "-y @modelcontextprotocol/server-filesystem '/tmp/my dir'",
+                window,
+                cx,
+            )
+        });
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 1);
+        let k0 = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        let v0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        k0.update(cx, |s, cx| s.set_value("GITHUB_TOKEN", window, cx));
+        v0.update(cx, |s, cx| s.set_value("ghp_secret_123", window, cx));
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 2);
+        let k1 = view.read(cx).mcp_secret_key_input(1).unwrap().clone();
+        let v1 = view.read(cx).mcp_secret_value_input(1).unwrap().clone();
+        k1.update(cx, |s, cx| s.set_value("LOG_LEVEL", window, cx));
+        v1.update(cx, |s, cx| s.set_value("debug", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        // Empty state disappears; UI state holds ONLY redacted secrets (never plaintext) and form resets
+        assert!(window.try_find("settings-mcp-empty-state").is_none());
+        assert!(window.try_find("settings-mcp-server-list").is_some());
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 1);
+        assert_eq!(
+            view.read(cx)
+                .mcp_secret_value_input(0)
+                .unwrap()
+                .read(cx)
+                .value(),
+            ""
+        );
+        {
+            let servers = &view.read(cx).state().mcp_servers;
+            assert_eq!(servers.len(), 1);
+            assert!(matches!(
+                &servers[0].0.transport,
+                shale_core::McpTransport::Stdio { env, .. }
+                    if env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                        && env.get("LOG_LEVEL").map(String::as_str) == Some("")
+            ));
+        }
+
+        // 3. Edit existing Stdio server: args with spaces are quoted on load and round-trip losslessly;
+        //    preserve GITHUB_TOKEN (leave masked value blank), drop LOG_LEVEL, add EXTRA_SECRET
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(name_in.read(cx).value(), "Filesystem");
+        assert_eq!(cmd_in.read(cx).value(), "npx");
+        assert_eq!(
+            args_in.read(cx).value(),
+            "-y @modelcontextprotocol/server-filesystem '/tmp/my dir'"
+        );
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 2);
+        // BTreeMap ordering: row 0 = GITHUB_TOKEN, row 1 = LOG_LEVEL
+        assert_eq!(
+            view.read(cx)
+                .mcp_secret_key_input(0)
+                .unwrap()
+                .read(cx)
+                .value(),
+            "GITHUB_TOKEN"
+        );
+        assert_eq!(
+            view.read(cx)
+                .mcp_secret_value_input(0)
+                .unwrap()
+                .read(cx)
+                .value(),
+            ""
+        );
+        assert_eq!(
+            view.read(cx)
+                .mcp_secret_key_input(1)
+                .unwrap()
+                .read(cx)
+                .value(),
+            "LOG_LEVEL"
+        );
+
+        name_in.update(cx, |s, cx| s.set_value("Filesystem Local", window, cx));
+        // Remove LOG_LEVEL (row 1) and add EXTRA_SECRET
+        window.click("settings-mcp-secret-remove-1", cx);
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        let ek = view.read(cx).mcp_secret_key_input(1).unwrap().clone();
+        let ev = view.read(cx).mcp_secret_value_input(1).unwrap().clone();
+        ek.update(cx, |s, cx| s.set_value("EXTRA_SECRET", window, cx));
+        ev.update(cx, |s, cx| s.set_value("fresh_val", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        {
+            let servers = &view.read(cx).state().mcp_servers;
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].0.name, "Filesystem Local");
+            assert!(matches!(
+                &servers[0].0.transport,
+                shale_core::McpTransport::Stdio { args, env, .. }
+                    if args == &vec![
+                        "-y".to_owned(),
+                        "@modelcontextprotocol/server-filesystem".to_owned(),
+                        "/tmp/my dir".to_owned(),
+                    ]
+                        && env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                        && env.get("EXTRA_SECRET").map(String::as_str) == Some("")
+                        && !env.contains_key("LOG_LEVEL")
+            ));
+        }
+
+        // 4. Entering an https:// URL while Stdio is selected does NOT silently switch to HTTP
+        name_in.update(cx, |s, cx| s.set_value("GitHub MCP", window, cx));
+        cmd_in.update(cx, |s, cx| {
+            s.set_value("https://api.githubcopilot.com/mcp", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().mcp_servers.len(),
+            1,
+            "HTTP URL under Stdio mode must not silently create an HTTP server"
+        );
+
+        // Switch explicitly to HTTP, add header secrets, then enter Edit and Cancel
+        window.click("settings-mcp-transport-http", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert!(window.try_find("settings-mcp-args-input").is_none());
+
+        let hk0 = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        let hv0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        hk0.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        hv0.update(cx, |s, cx| s.set_value("Bearer ghp_hdr_tok", window, cx));
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        let hk1 = view.read(cx).mcp_secret_key_input(1).unwrap().clone();
+        let hv1 = view.read(cx).mcp_secret_value_input(1).unwrap().clone();
+        hk1.update(cx, |s, cx| s.set_value("X-Custom", window, cx));
+        hv1.update(cx, |s, cx| s.set_value("val1", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 2);
+
+        window.click("settings-mcp-edit-1", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("github-mcp"));
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert_eq!(
+            view.read(cx)
+                .mcp_secret_key_input(0)
+                .unwrap()
+                .read(cx)
+                .value(),
+            "Authorization"
+        );
+        window.click("settings-mcp-cancel-edit-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        assert_eq!(name_in.read(cx).value(), "");
+
+        // 5. Stale edit is cleared if McpServersUpdated removes the server being edited
+        window.click("settings-mcp-edit-1", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("github-mcp"));
+        let remaining_only_first = vec![view.read(cx).state().mcp_servers[0].clone()];
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::McpServersUpdated {
+                    servers: remaining_only_first,
+                    tools: vec![],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+
+        // 6. Delete while editing clears edit mode; deleting last server restores empty state
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
+        window.click("settings-mcp-delete-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).editing_mcp_server_id(), None);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(window.try_find("settings-mcp-empty-state").is_some());
+
+        // 7. Direct Import buttons (Claude Desktop, Cursor, VS Code, Zed) + Custom path
+        window.click("settings-mcp-import-claude-btn", cx);
+        window.click("settings-mcp-import-cursor-btn", cx);
+        window.click("settings-mcp-import-vscode-btn", cx);
+        window.click("settings-mcp-import-zed-btn", cx);
+
+        let ext_in = view.read(cx).external_config_path_input().clone();
+        ext_in.update(cx, |s, cx| s.set_value("/tmp/custom-mcp.json", window, cx));
+        window.render_frame(cx);
+        window.click("settings-mcp-import-custom-btn", cx);
+
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ExternalConfigImported {
+                    source_app: "Claude Desktop".into(),
+                    mcp_servers_imported: 1,
+                    providers_imported: 1,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-mcp-import-summary").is_some());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+
+    // Verify Add Stdio command carried real env secrets
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "filesystem"
+                && config.name == "Filesystem"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Stdio { command, args, env }
+                        if command == "npx"
+                            && args == &vec![
+                                "-y".to_owned(),
+                                "@modelcontextprotocol/server-filesystem".to_owned(),
+                                "/tmp/my dir".to_owned(),
+                            ]
+                            && env.get("GITHUB_TOKEN").map(String::as_str) == Some("ghp_secret_123")
+                            && env.get("LOG_LEVEL").map(String::as_str) == Some("debug")
+                )
+    )));
+
+    // Verify Edit Stdio command preserved `/tmp/my dir` arg intact + blank GITHUB_TOKEN + EXTRA_SECRET
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "filesystem"
+                && config.name == "Filesystem Local"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Stdio { command, args, env }
+                        if command == "npx"
+                            && args == &vec![
+                                "-y".to_owned(),
+                                "@modelcontextprotocol/server-filesystem".to_owned(),
+                                "/tmp/my dir".to_owned(),
+                            ]
+                            && env.get("GITHUB_TOKEN").map(String::as_str) == Some("")
+                            && env.get("EXTRA_SECRET").map(String::as_str) == Some("fresh_val")
+                            && !env.contains_key("LOG_LEVEL")
+                )
+    )));
+
+    // Verify Add HTTP command carried header secrets
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveMcpServer { config }
+            if config.id == "github-mcp"
+                && matches!(
+                    &config.transport,
+                    shale_core::McpTransport::Http { url, headers }
+                        if url == "https://api.githubcopilot.com/mcp"
+                            && headers.get("Authorization").map(String::as_str) == Some("Bearer ghp_hdr_tok")
+                            && headers.get("X-Custom").map(String::as_str) == Some("val1")
+                )
+    )));
+
+    // Verify Delete command
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::DeleteMcpServer { server_id } if server_id == "filesystem"
+    )));
+
+    // Verify Direct External Config Import commands
+    let import_paths: Vec<&str> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::ImportExternalConfig { source_path } => Some(source_path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        import_paths
+            .iter()
+            .any(|p| p.ends_with("claude_desktop_config.json")),
+        "missing Claude Desktop import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.contains(".cursor")),
+        "missing Cursor import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.contains("Code")),
+        "missing VS Code import path: {import_paths:?}"
+    );
+    assert!(
+        import_paths.iter().any(|p| p.ends_with("settings.json")),
+        "missing Zed import path: {import_paths:?}"
+    );
+    assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
+}
+
+#[gpui_kit::test]
+fn mcp_settings_form_validates_and_roundtrips_tool_timeout(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let timeout_in = view.read(cx).new_mcp_timeout_input().clone();
+
+        // 1. Rejects out-of-range timeout (0 or > 600) without saving
+        name_in.update(cx, |s, cx| s.set_value("Builder", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("cargo-mcp", window, cx));
+        timeout_in.update(cx, |s, cx| s.set_value("999", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(commands.lock().unwrap().is_empty());
+
+        // 2. Accepts valid custom timeout (180s) and emits SaveMcpServer with tool_timeout_secs = Some(180)
+        timeout_in.update(cx, |s, cx| s.set_value("180", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(timeout_in.read(cx).value(), "");
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 1);
+        assert_eq!(
+            view.read(cx).state().mcp_servers[0].0.tool_timeout_secs,
+            Some(180)
+        );
+        {
+            let cmds = commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SaveMcpServer { config }
+                    if config.name == "Builder" && config.tool_timeout_secs == Some(180)
+            )));
+        }
+
+        // 3. Editing reloads "180" into the timeout input, and clearing it reverts to None
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(timeout_in.read(cx).value(), "180");
+
+        timeout_in.update(cx, |s, cx| s.set_value("", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().mcp_servers[0].0.tool_timeout_secs,
+            None
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Open Settings -> Keybindings.
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-Keybindings", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Keybindings);
+        assert!(window.try_find("global-hotkey-settings-card").is_some());
+        assert!(window.try_find("global-hotkey-status-badge").is_some());
+        assert!(window.try_find("global-hotkey-current-chip").is_some());
+        assert!(window.try_find("global-hotkey-record-btn").is_some());
+        assert!(window.try_find("keep-in-tray-switch").is_some());
+        assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
+        assert!(window.try_find("global-hotkey-conflict-banner").is_none());
+
+        // 1. Clicking "Re-probe portal" emits AppCommand::RefreshGlobalHotkeyStatus.
+        window.click("global-hotkey-refresh-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::RefreshGlobalHotkeyStatus)),
+            "clicking Re-probe portal must emit RefreshGlobalHotkeyStatus"
+        );
+
+        // 2. Receiving Degraded Wayland portal diagnostics updates status state cleanly.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::GlobalHotkeyStatusUpdated {
+                    status: shale_core::GlobalHotkeyStatus {
+                        state: shale_core::GlobalHotkeyState::Degraded,
+                        backend: "Wayland XDG GlobalShortcuts Portal".into(),
+                        shortcut: "Ctrl+Shift+Space".into(),
+                        portal_trigger_description: None,
+                        diagnostic: Some("org.freedesktop.portal.GlobalShortcuts not found".into()),
+                        fallback_instructions: Some(
+                            "Install xdg-desktop-portal-hyprland or bind `shale --quick-ask`."
+                                .into(),
+                        ),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().global_hotkey_status.state,
+            shale_core::GlobalHotkeyState::Degraded
+        );
+        assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
+
+        // 3. Preset button Alt+Space rebinds shortcut and persists preferences.
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-preset-alt-space", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().global_quick_ask_shortcut, "Alt+Space");
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::RebindGlobalShortcut { shortcut } if shortcut == "Alt+Space"
+            )),
+            "Alt+Space preset must emit RebindGlobalShortcut"
+        );
+
+        // 4. Interactive shortcut recorder detects conflicts with built-in shortcuts (Ctrl+K / Cmd+K).
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        window.press(&mod_shortcut("k"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().recording_global_shortcut);
+        assert!(
+            view.read(cx)
+                .state()
+                .global_shortcut_conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("Command Palette"))
+        );
+        assert!(window.try_find("global-hotkey-conflict-banner").is_some());
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::RebindGlobalShortcut { .. })),
+            "conflicting shortcut must not emit RebindGlobalShortcut"
+        );
+
+        // 5. Recording a valid combination clears conflict and emits RebindGlobalShortcut.
+        commands.lock().unwrap().clear();
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        window.press("alt-shift-q", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_shortcut_conflict.is_none());
+        assert_eq!(
+            view.read(cx).state().global_quick_ask_shortcut,
+            "Alt+Shift+Q"
+        );
+        assert!(window.try_find("global-hotkey-conflict-banner").is_none());
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::RebindGlobalShortcut { shortcut } if shortcut == "Alt+Shift+Q"
+            )),
+            "valid recorded shortcut must emit RebindGlobalShortcut"
+        );
+
+        // 6. Toggling "Keep Shale resident in system tray / menu bar" persists preference.
+        commands.lock().unwrap().clear();
+        assert!(!view.read(cx).state().keep_in_tray);
+        window.click("keep-in-tray-switch", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().keep_in_tray);
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SavePreferences { preferences } if preferences.keep_in_tray
+            )),
+            "toggling keep-in-tray must emit SavePreferences with keep_in_tray=true"
+        );
+
+        // 7. Navigating to another Settings tab or leaving Settings clears shortcut recording state.
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().recording_global_shortcut,
+            "switching Settings tabs must cancel global shortcut recording"
+        );
+
+        window.click("settings-nav-Keybindings", cx);
+        window.render_frame(cx);
+        window.click("global-hotkey-record-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().recording_global_shortcut);
+
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).state().recording_global_shortcut,
+            "leaving Settings mode must cancel global shortcut recording"
+        );
+    })
+    .unwrap();
+}

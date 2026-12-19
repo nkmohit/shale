@@ -1,0 +1,36 @@
+//! End-to-end integration tests for [`ShaleEngine`] wired against
+//! `shale-store`, `shale-providers`, `shale-mcp`, and `shale-bench`'s local
+//! OpenAI-compatible mock SSE server (`127.0.0.1:0`).
+
+use std::collections::HashMap;
+
+use std::sync::Arc;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::time::Duration;
+
+use shale_app::{EngineConfig, ShaleEngine, seed_demo_data};
+
+use shale_bench::{
+    DEFAULT_SEED, MOCK_ARENA_MODELS, MockServerConfig, SeedConfig, expected_response_tokens,
+    export_chatgpt_json, spawn_mock_server,
+};
+
+use shale_core::{
+    AppCommand, ArenaTarget, CoreEvent, CostPeriod, ExportFormat, MessageStatus, ModelParams,
+    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
+};
+
+use shale_store::{MemorySecretStore, Store};
+
+use tokio::sync::mpsc;
+
+mod arena_and_quick_ask;
+mod cancellation;
+mod chat_and_branching;
+mod helpers;
+mod multi_window;
+mod tool_cancellation;
+mod tool_guards;
+mod tool_limits_and_cost;

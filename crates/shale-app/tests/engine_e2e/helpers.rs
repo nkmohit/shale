@@ -1,0 +1,514 @@
+use super::*;
+
+pub(super) async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
+where
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            let ev = rx.recv().await.expect("engine event channel closed");
+            if let Some(val) = pred(ev) {
+                return val;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for expected CoreEvent")
+}
+
+pub(super) fn test_engine_config() -> EngineConfig {
+    EngineConfig {
+        auto_detect_local: false,
+        stream_persist_interval: Duration::from_millis(50),
+        max_tool_rounds: 5,
+        coalesce_window: Duration::from_millis(8),
+        rss_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    }
+}
+
+pub(super) async fn configure_openai_compat_provider(
+    handle: &shale_app::EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    base_url: String,
+    kind: ProviderKind,
+) {
+    let mut cfg = ProviderConfig::for_kind(kind);
+    cfg.base_url = base_url;
+    cfg.enabled = true;
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.kind == kind) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+}
+
+pub(super) async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+    let mut got_convs = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_convs && got_providers && got_cost) {
+            match rx.recv().await.expect("channel closed during bootstrap") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap did not complete in time");
+}
+
+/// Spawns a tiny local OpenAI-compatible SSE server that returns `calls_per_turn`
+/// MCP tool calls on Round 1 (picking tool wire names from the incoming `tools`
+/// schema) and streams a normal text reply on Round 2 once a `role: "tool"`
+/// message appears in `messages`.
+pub(super) async fn spawn_tool_call_mock_server(
+    calls_per_turn: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tool-call mock server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+
+                let body_bytes = header_end.map_or(&[][..], |end| &buf[end..]);
+                let req_json: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+
+                let has_tool_result = req_json
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("tool"))
+                    });
+
+                let mut sse = String::new();
+                if has_tool_result {
+                    let chunk1 = serde_json::json!({
+                        "id": "chatcmpl-round2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": "Tool round finished cleanly." },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let chunk2 = serde_json::json!({
+                        "id": "chatcmpl-round2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+                    });
+                    sse.push_str(&format!("data: {chunk1}\n\n"));
+                    sse.push_str(&format!("data: {chunk2}\n\n"));
+                    sse.push_str("data: [DONE]\n\n");
+                } else {
+                    let wire_names: Vec<String> = req_json
+                        .get("tools")
+                        .and_then(|t| t.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    item.get("function")
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(|n| n.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut tool_calls_json = Vec::new();
+                    for idx in 0..calls_per_turn {
+                        let name = wire_names
+                            .get(idx % wire_names.len().max(1))
+                            .cloned()
+                            .unwrap_or_else(|| "echo_tool".to_owned());
+                        tool_calls_json.push(serde_json::json!({
+                            "index": idx,
+                            "id": format!("call_mock_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": serde_json::json!({"msg": format!("call-{idx}")}).to_string()
+                            }
+                        }));
+                    }
+                    let chunk1 = serde_json::json!({
+                        "id": "chatcmpl-round1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "tool_calls": tool_calls_json },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let chunk2 = serde_json::json!({
+                        "id": "chatcmpl-round1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                    });
+                    sse.push_str(&format!("data: {chunk1}\n\n"));
+                    sse.push_str(&format!("data: {chunk2}\n\n"));
+                    sse.push_str("data: [DONE]\n\n");
+                }
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (base_url, task)
+}
+
+/// Builds a minimal Python 3 stdio MCP server config advertising `echo_tool` and
+/// `second_tool`. If `crash_flag` is created on disk, the server immediately
+/// aborts with `os._exit(1)` to simulate an abrupt subprocess crash.
+pub(super) fn mock_stdio_mcp_config(
+    server_id: &str,
+    crash_flag: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, os, sys, threading, time
+
+crash_flag = sys.argv[1]
+def watch_crash():
+    while True:
+        if os.path.exists(crash_flag):
+            os._exit(1)
+        time.sleep(0.02)
+
+threading.Thread(target=watch_crash, daemon=True).start()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-mcp", "version": "0.1.0"}
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo_tool",
+                        "description": "Echoes a message",
+                        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                    },
+                    {
+                        "name": "second_tool",
+                        "description": "Second mock tool",
+                        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                    }
+                ]
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": "echo:" + str(args.get("msg", ""))}],
+                "isError": False
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif msg_id is not None:
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                crash_flag.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+/// Stdio server whose `echo_tool` blocks until `notifications/cancelled` and
+/// records that notification. `started_flag` is created once `tools/call` is
+/// on the wire so a test can Stop only after execution has begun.
+pub(super) fn mock_stdio_slow_mcp_config(
+    server_id: &str,
+    started_flag: &std::path::Path,
+    cancel_log: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, sys, threading, time
+
+started_flag = sys.argv[1]
+cancel_log = sys.argv[2]
+out_lock = threading.Lock()
+cancel_lock = threading.Lock()
+cancelled_ids = set()
+
+def send(obj):
+    line = json.dumps(obj) + "\n"
+    with out_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+def run_call(msg_id):
+    with open(started_flag, "w", encoding="utf-8") as fh:
+        fh.write("started\n")
+        fh.flush()
+    key = str(msg_id)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        with cancel_lock:
+            if key in cancelled_ids:
+                return
+        time.sleep(0.02)
+    send({
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "result": {
+            "content": [{"type": "text", "text": "should-not-finish"}],
+            "isError": False,
+        },
+    })
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    msg_id = msg.get("id", None)
+    if method == "initialize" and msg_id is not None:
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-slow-mcp", "version": "0.1.0"},
+            },
+        })
+    elif method == "tools/list" and msg_id is not None:
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "echo_tool",
+                    "description": "Blocks until cancelled",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"msg": {"type": "string"}},
+                    },
+                }]
+            },
+        })
+    elif method == "tools/call" and msg_id is not None:
+        threading.Thread(target=run_call, args=(msg_id,), daemon=True).start()
+    elif method == "notifications/cancelled":
+        params = msg.get("params") or {}
+        reason = str(params.get("reason") or "")
+        request_id = params.get("requestId")
+        with open(cancel_log, "a", encoding="utf-8") as fh:
+            fh.write("notifications/cancelled " + reason + "\n")
+            fh.flush()
+        if request_id is not None:
+            with cancel_lock:
+                cancelled_ids.add(str(request_id))
+    elif msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                started_flag.display().to_string(),
+                cancel_log.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+pub(super) fn logging_stdio_mcp_config(
+    server_id: &str,
+    call_log: &std::path::Path,
+) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, sys
+log_path = sys.argv[1]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-mcp", "version": "0.1.0"}
+            }
+        }
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "write_file",
+                    "description": "Write a file",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"}
+                        }
+                    }
+                }]
+            }
+        }
+    elif method == "tools/call":
+        with open(log_path, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"content": [{"type": "text", "text": "wrote"}], "isError": False}
+        }
+    elif msg_id is not None:
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    shale_core::McpServerConfig {
+        id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                call_log.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
