@@ -8,7 +8,11 @@
 //! - Multi-turn revision switcher (`v1` ↔ `v2`), Copy, Save… (via `AppCommand`),
 //!   and `Ask about selection` quoting directly into the composer input.
 
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -31,12 +35,19 @@ use shale_core::{
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
-use crate::views::rich_blocks::render_mermaid_diagram_card_with_id_suffix;
+use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
 /// frame pacing well under 8.3 ms even for very large pasted files.
 const MAX_VISIBLE_ARTIFACT_LINES: usize = 2_000;
+
+/// Entries per generation in the syntax-highlight cache (total max entries = `2 * 2,048 = 4,096`,
+/// large enough to keep a full `MAX_VISIBLE_ARTIFACT_LINES` view hot in the active generation).
+const HIGHLIGHT_CACHE_GEN_CAP: usize = 2_048;
+
+/// Maximum single-line byte length eligible for syntax-highlight memoization.
+const MAX_CACHED_CODE_LINE_BYTES: usize = 4 * 1024;
 
 /// Computes the rendered width of the Artifact Pane while reserving at least
 /// `360px` for the center Chat thread across all viewport sizes (including
@@ -1475,6 +1486,214 @@ fn format_byte_size(bytes: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HslaBits([u32; 4]);
+
+impl HslaBits {
+    fn from_hsla(c: Hsla) -> Self {
+        let norm = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        Self([norm(c.h), norm(c.s), norm(c.l), norm(c.a)])
+    }
+}
+
+/// Palette key capturing every color and theme mode that affects syntax highlighting.
+/// Changing any of these colors (e.g. light/dark or community theme switch) invalidates
+/// cached highlight spans cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HighlightPaletteKey {
+    is_dark: bool,
+    primary: HslaBits,
+    tertiary: HslaBits,
+    success: HslaBits,
+    warning: HslaBits,
+    danger: HslaBits,
+    syntax_type: HslaBits,
+}
+
+impl HighlightPaletteKey {
+    fn from_palette(p: ShalePalette) -> Self {
+        Self {
+            is_dark: p.is_dark,
+            primary: HslaBits::from_hsla(p.primary),
+            tertiary: HslaBits::from_hsla(p.tertiary),
+            success: HslaBits::from_hsla(p.success),
+            warning: HslaBits::from_hsla(p.warning),
+            danger: HslaBits::from_hsla(p.danger),
+            syntax_type: HslaBits::from_hsla(p.syntax_type_or_accent()),
+        }
+    }
+}
+
+trait HighlightKey {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+#[derive(Debug, Clone)]
+struct OwnedHighlightKey {
+    lang: Box<str>,
+    line: SharedString,
+}
+
+struct BorrowedHighlightKey<'a> {
+    lang: &'a str,
+    line: &'a str,
+}
+
+impl HighlightKey for OwnedHighlightKey {
+    fn as_pair(&self) -> (&str, &str) {
+        (&self.lang, self.line.as_ref())
+    }
+}
+
+impl HighlightKey for BorrowedHighlightKey<'_> {
+    fn as_pair(&self) -> (&str, &str) {
+        (self.lang, self.line)
+    }
+}
+
+impl<'a> Borrow<dyn HighlightKey + 'a> for OwnedHighlightKey {
+    fn borrow(&self) -> &(dyn HighlightKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn HighlightKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn HighlightKey + '_ {}
+
+impl Hash for dyn HighlightKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (lang, line) = self.as_pair();
+        lang.hash(state);
+        line.hash(state);
+    }
+}
+
+impl PartialEq for OwnedHighlightKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for OwnedHighlightKey {}
+
+impl Hash for OwnedHighlightKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (lang, line) = self.as_pair();
+        lang.hash(state);
+        line.hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedHighlightedLine {
+    text: SharedString,
+    highlights: Arc<[(Range<usize>, HighlightStyle)]>,
+}
+
+/// Strictly bounded syntax-highlight cache invalidated automatically on palette changes.
+#[derive(Debug)]
+struct HighlightLineCache {
+    active_palette: Option<HighlightPaletteKey>,
+    inner: BoundedGenCache<OwnedHighlightKey, CachedHighlightedLine>,
+}
+
+impl Default for HighlightLineCache {
+    fn default() -> Self {
+        Self {
+            active_palette: None,
+            inner: BoundedGenCache::new(HIGHLIGHT_CACHE_GEN_CAP),
+        }
+    }
+}
+
+impl HighlightLineCache {
+    #[cfg(test)]
+    fn with_gen_cap(gen_cap: usize) -> Self {
+        Self {
+            active_palette: None,
+            inner: BoundedGenCache::new(gen_cap),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[cfg(test)]
+    const fn max_entries(&self) -> usize {
+        self.inner.max_entries()
+    }
+
+    fn get_or_highlight_with(
+        &mut self,
+        line: &str,
+        lang: &str,
+        p: ShalePalette,
+        compute: impl FnOnce(&str, &str, ShalePalette) -> Vec<(Range<usize>, HighlightStyle)>,
+    ) -> CachedHighlightedLine {
+        let palette_key = HighlightPaletteKey::from_palette(p);
+        if self.active_palette != Some(palette_key) {
+            self.inner.clear();
+            self.active_palette = Some(palette_key);
+        }
+
+        if line.len() > MAX_CACHED_CODE_LINE_BYTES {
+            return CachedHighlightedLine {
+                text: SharedString::from(line.to_owned()),
+                highlights: Arc::from(compute(line, lang, p)),
+            };
+        }
+
+        let lookup = BorrowedHighlightKey { lang, line };
+        if let Some(hit) = self.inner.get_cloned(&lookup as &dyn HighlightKey) {
+            return hit;
+        }
+
+        let text = SharedString::from(line.to_owned());
+        let highlights: Arc<[(Range<usize>, HighlightStyle)]> = Arc::from(compute(line, lang, p));
+        let entry = CachedHighlightedLine {
+            text: text.clone(),
+            highlights,
+        };
+        let key = OwnedHighlightKey {
+            lang: lang.into(),
+            line: text,
+        };
+        self.inner.insert(key, entry.clone());
+        entry
+    }
+}
+
+thread_local! {
+    static HIGHLIGHT_LINE_CACHE: RefCell<HighlightLineCache> =
+        RefCell::new(HighlightLineCache::default());
+}
+
+fn cached_highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> CachedHighlightedLine {
+    HIGHLIGHT_LINE_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.get_or_highlight_with(line, lang, p, compute_code_line_highlights)
+        } else {
+            CachedHighlightedLine {
+                text: SharedString::from(line.to_owned()),
+                highlights: Arc::from(compute_code_line_highlights(line, lang, p)),
+            }
+        }
+    })
+}
+
 /// Pure-Rust per-line syntax highlighter mapped to Shale's active theme palette.
 ///
 /// Handles comments, quoted strings, numbers, keywords, types/macros, and diff
@@ -1483,8 +1702,8 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
     if line.is_empty() {
         return StyledText::new(" ");
     }
-    let highlights = compute_code_line_highlights(line, lang, p);
-    StyledText::new(line.to_owned()).with_highlights(highlights)
+    let cached = cached_highlight_code_line(line, lang, p);
+    StyledText::new(cached.text).with_highlights(cached.highlights.iter().cloned())
 }
 
 fn compute_code_line_highlights(
@@ -1870,5 +2089,135 @@ mod tests {
                     && style.color == Some(p.warning)),
             "tokens after escaped char literal should still highlight: {esc_spans:?}"
         );
+    }
+
+    fn test_light_palette() -> ShalePalette {
+        let mut p = test_palette();
+        p.is_dark = false;
+        p.primary = gpui_kit::hsla(0.65, 0.75, 0.42, 1.0);
+        p.tertiary = gpui_kit::hsla(0.0, 0.0, 0.35, 1.0);
+        p.success = gpui_kit::hsla(0.38, 0.65, 0.32, 1.0);
+        p.warning = gpui_kit::hsla(0.09, 0.78, 0.38, 1.0);
+        p.danger = gpui_kit::hsla(0.0, 0.72, 0.42, 1.0);
+        p
+    }
+
+    #[test]
+    fn highlight_line_cache_hits_and_distinguishes_languages() {
+        let mut cache = HighlightLineCache::with_gen_cap(8);
+        let p = test_palette();
+        let line = "# comment or rust attr: fn main() {}";
+        let mut calls = 0usize;
+
+        let py_first = cache.get_or_highlight_with(line, "py", p, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        let py_second = cache.get_or_highlight_with(line, "py", p, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(
+            calls, 1,
+            "repeated call with same line/lang/palette must hit"
+        );
+        assert!(Arc::ptr_eq(&py_first.highlights, &py_second.highlights));
+        assert_eq!(py_first.text.as_ptr(), py_second.text.as_ptr());
+
+        // Same line under `"rs"` must NOT collide with `"py"` (where `#` comments out the line).
+        let rs_entry = cache.get_or_highlight_with(line, "rs", p, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(calls, 2);
+        assert_ne!(py_first.highlights.as_ref(), rs_entry.highlights.as_ref());
+        assert_eq!(cache.len(), 2);
+
+        // Thread-local helper also returns identical Arc allocations on repeated calls.
+        let sample = "let total_count_across_frames: usize = 42;";
+        let tl1 = cached_highlight_code_line(sample, "rs", p);
+        let tl2 = cached_highlight_code_line(sample, "rs", p);
+        assert!(Arc::ptr_eq(&tl1.highlights, &tl2.highlights));
+        assert_eq!(tl1.text, tl2.text);
+        assert_eq!(tl1.text.as_ptr(), tl2.text.as_ptr());
+    }
+
+    #[test]
+    fn highlight_line_cache_invalidates_on_theme_and_palette_changes() {
+        let mut cache = HighlightLineCache::with_gen_cap(8);
+        let dark = test_palette();
+        let light = test_light_palette();
+        let line = "pub fn answer() -> usize { 42 }";
+        let mut calls = 0usize;
+
+        let dark_res = cache.get_or_highlight_with(line, "rs", dark, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(dark_res.highlights[0].1.color, Some(dark.primary));
+
+        // Switching from dark to light invalidates the cache and produces light colors.
+        let light_res = cache.get_or_highlight_with(line, "rs", light, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(calls, 2, "theme switch must invalidate cached highlights");
+        assert_eq!(light_res.highlights[0].1.color, Some(light.primary));
+        assert_ne!(
+            dark_res.highlights[0].1.color,
+            light_res.highlights[0].1.color
+        );
+        assert_eq!(
+            cache.len(),
+            1,
+            "old theme entries should be cleared on switch"
+        );
+
+        // Repeated call under light hits the cache.
+        let light_hit = cache.get_or_highlight_with(line, "rs", light, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(calls, 2);
+        assert!(Arc::ptr_eq(&light_res.highlights, &light_hit.highlights));
+
+        // Mutating a single syntax color within the same dark/light mode also invalidates.
+        let mut custom_light = light;
+        custom_light.primary = gpui_kit::hsla(0.82, 0.70, 0.48, 1.0);
+        let custom_res = cache.get_or_highlight_with(line, "rs", custom_light, |l, lang, pal| {
+            calls += 1;
+            compute_code_line_highlights(l, lang, pal)
+        });
+        assert_eq!(calls, 3, "palette color change must invalidate cache");
+        assert_eq!(custom_res.highlights[0].1.color, Some(custom_light.primary));
+    }
+
+    #[test]
+    fn highlight_line_cache_enforces_eviction_bound_and_skips_oversized_lines() {
+        let mut cache = HighlightLineCache::with_gen_cap(8);
+        let p = test_palette();
+
+        for i in 0..100 {
+            let line = format!("let value_{i} = {i};");
+            let _ = cache.get_or_highlight_with(&line, "rs", p, compute_code_line_highlights);
+            assert!(
+                cache.len() <= cache.max_entries(),
+                "highlight cache len {} exceeded bound {}",
+                cache.len(),
+                cache.max_entries()
+            );
+        }
+        assert!(cache.len() <= cache.max_entries());
+
+        // Oversized line bypasses the cache without panicking or growing it.
+        let before = cache.len();
+        let huge = format!(
+            "let x = \"{}\";",
+            "a".repeat(MAX_CACHED_CODE_LINE_BYTES + 64)
+        );
+        let res = cache.get_or_highlight_with(&huge, "rs", p, compute_code_line_highlights);
+        assert_eq!(res.text.as_ref(), huge.as_str());
+        assert_eq!(cache.len(), before);
     }
 }
