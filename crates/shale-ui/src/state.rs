@@ -9019,6 +9019,158 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
+        let win2_conv = Conversation::new("Window 2 Existing Chat");
+        let win2_conv_id = win2_conv.id;
+        let win2_tree = ConversationTree::new(win2_conv);
+
+        let unrelated_conv = Conversation::new("Unrelated Other Window Click");
+        let unrelated_tree = ConversationTree::new(unrelated_conv);
+
+        // Window 1 starts blank after empty-store bootstrap (`accept_initial_conversation = false`).
+        let mut win1 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+        // Window 2 already displays its own active conversation.
+        let mut win2 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            active_tree: Some(win2_tree),
+            ..ShaleUiState::default()
+        };
+
+        // 1. Arena "Continue in chat" from blank Window 1 pre-allocates `arena_id`.
+        let arena_id = ConversationId::new();
+        win1.pending_conversation_id = Some(arena_id);
+
+        // An unrelated ConversationLoaded arriving before `arena_id` must be ignored
+        // and must NOT clear `pending_conversation_id`.
+        win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree.clone()),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree),
+        });
+        assert!(win1.active_tree.is_none());
+        assert_eq!(win1.pending_conversation_id, Some(arena_id));
+        assert_eq!(win2.active_conversation_id(), Some(win2_conv_id));
+
+        let mut arena_conv = Conversation::new("Compare four models");
+        arena_conv.id = arena_id;
+        let mut arena_tree = ConversationTree::new(arena_conv);
+        let u1 = arena_tree
+            .insert_message(Message::user(arena_id, None, "Compare four models"))
+            .unwrap();
+        arena_tree
+            .insert_message(Message::assistant(
+                arena_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Winning arena answer.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let arena_summary = ConversationSummary {
+            id: arena_id,
+            title: "Compare four models".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: arena_tree.conversation().created_at,
+            updated_at: arena_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Winning arena answer.".into()),
+        };
+
+        let eff1 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(arena_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(win1.active_message_count(), 2);
+        assert_eq!(eff1.reset_scroller, Some(2));
+        assert!(eff1.scroll_to_end);
+        assert!(win1.conversations.iter().any(|c| c.id == arena_id));
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation on broadcast promotion"
+        );
+        assert!(win2.conversations.iter().any(|c| c.id == arena_id));
+
+        // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces the old conversation.
+        let qa_id = ConversationId::new();
+        win1.pending_conversation_id = Some(qa_id);
+        let mut qa_conv = Conversation::new("Explain WAL checkpoints");
+        qa_conv.id = qa_id;
+        let mut qa_tree = ConversationTree::new(qa_conv);
+        let u2 = qa_tree
+            .insert_message(Message::user(qa_id, None, "Explain WAL checkpoints"))
+            .unwrap();
+        qa_tree
+            .insert_message(Message::assistant(
+                qa_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Checkpoints copy frames back to the main DB.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let qa_summary = ConversationSummary {
+            id: qa_id,
+            title: "Explain WAL checkpoints".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: qa_tree.conversation().created_at,
+            updated_at: qa_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Checkpoints copy frames back to the main DB.".into()),
+        };
+
+        let eff2 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(qa_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(eff2.reset_scroller, Some(2));
+        assert!(eff2.scroll_to_end);
+        assert_eq!(
+            win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "Checkpoints copy frames back to the main DB."
+        );
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own conversation after second promotion"
+        );
+    }
+
+    #[test]
     fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
         let mut state = ShaleUiState::default();
         assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
