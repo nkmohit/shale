@@ -18,7 +18,7 @@ use crate::views::{ShaleRootView, keyed_focus_handle};
 /// Viewport width below which the title bar switches to compact button widths.
 const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
 /// Viewport width below which secondary title bar items (perf chip, shortcuts icon) hide.
-const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
+pub(crate) const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
 
 impl ShaleRootView {
     pub(crate) fn render_titlebar(

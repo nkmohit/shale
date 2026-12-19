@@ -50,7 +50,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::APP_VERSION;
-use crate::rss::sample_process_rss_bytes;
+use crate::rss::{
+    AdaptiveRssConfig, RssSnapshot, RssTelemetryControl, rss_telemetry_channel,
+    run_adaptive_rss_sampler, sample_process_rss_bytes,
+};
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
@@ -207,6 +210,8 @@ pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
+    rss_control: RssTelemetryControl,
+    rss_update_tx: watch::Sender<RssSnapshot>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
@@ -244,6 +249,26 @@ impl EngineHandle {
     #[must_use]
     pub fn rss_bytes_atomic(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.rss_bytes)
+    }
+
+    /// Returns the demand-driven control handle that pauses/resumes background RSS sampling.
+    #[must_use]
+    pub fn rss_telemetry_control(&self) -> RssTelemetryControl {
+        self.rss_control.clone()
+    }
+
+    /// Subscribes to live [`RssSnapshot`] updates pushed by the adaptive engine RSS sampler.
+    ///
+    /// Receives zero notifications while RSS polling is paused or when RSS stays steady.
+    #[must_use]
+    pub fn subscribe_rss(&self) -> watch::Receiver<RssSnapshot> {
+        self.rss_update_tx.subscribe()
+    }
+
+    /// Returns whether background RSS telemetry polling is currently active.
+    #[must_use]
+    pub fn is_rss_polling_active(&self) -> bool {
+        self.rss_control.is_active()
     }
 
     /// Latest sampled process resident set size in bytes (`0` if unavailable).
@@ -909,7 +934,6 @@ struct EngineState {
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
-    rss_bytes: Arc<AtomicU64>,
 }
 
 /// Per-month deduplication state for spend guardrail threshold crossings.
@@ -1018,7 +1042,10 @@ impl ShaleEngine {
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
-        let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
+        let initial_rss_bytes = sample_process_rss_bytes().unwrap_or(0);
+        let rss_bytes = Arc::new(AtomicU64::new(initial_rss_bytes));
+        let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(initial_rss_bytes);
+        let rss_sampler_config = AdaptiveRssConfig::new(config.rss_poll_interval);
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
@@ -1063,24 +1090,23 @@ impl ShaleEngine {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
-            rss_bytes: Arc::clone(&rss_bytes),
         });
 
-        // Background RSS sampler task (runs off UI thread).
-        let rss_state = Arc::clone(&state);
+        // Adaptive off-thread RSS sampler task: completely paused (zero timers / zero
+        // wakeups) until a focused, visible window displays the live perf chip.
+        let rss_task_bytes = Arc::clone(&rss_bytes);
+        let rss_task_tx = rss_update_tx.clone();
+        let rss_task_shutdown = shutdown.clone();
         rt.spawn(async move {
-            let mut ticker = tokio::time::interval(rss_state.config.rss_poll_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = rss_state.shutdown.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Some(bytes) = sample_process_rss_bytes() {
-                            rss_state.rss_bytes.store(bytes, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+            run_adaptive_rss_sampler(
+                rss_sampler_config,
+                rss_task_bytes,
+                rss_control_rx,
+                rss_task_tx,
+                rss_task_shutdown,
+                sample_process_rss_bytes,
+            )
+            .await;
         });
 
         // Dedicated single-flight latest-wins search worker (caps concurrent searches to 1).
@@ -1099,6 +1125,8 @@ impl ShaleEngine {
             cmd_tx,
             event_broadcast_tx,
             rss_bytes,
+            rss_control,
+            rss_update_tx,
             active_arena_count,
             active_background_task_count,
             shutdown_token: shutdown,
@@ -9916,7 +9944,6 @@ mod tests {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
-            rss_bytes: Arc::new(AtomicU64::new(0)),
         });
         (state, event_rx)
     }
@@ -10224,5 +10251,47 @@ mod tests {
             }
             other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn engine_rss_polling_is_paused_by_default_and_activates_on_demand() {
+        let store = Arc::new(
+            Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store"),
+        );
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_millis(15),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+        let mut rss_rx = handle.subscribe_rss();
+
+        // Starts paused: zero periodic wakeups or RSS notifications while idle.
+        assert!(!handle.is_rss_polling_active());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !rss_rx.has_changed().unwrap(),
+            "paused engine must not publish periodic RSS snapshots"
+        );
+
+        // Activating live telemetry immediately samples and publishes a snapshot.
+        let control = handle.rss_telemetry_control();
+        control.activate_and_refresh();
+        assert!(handle.is_rss_polling_active());
+        tokio::time::timeout(Duration::from_secs(1), rss_rx.changed())
+            .await
+            .expect("activating RSS polling must publish promptly")
+            .unwrap();
+        let snap = *rss_rx.borrow_and_update();
+        assert!(snap.seq >= 1);
+        #[cfg(target_os = "linux")]
+        assert!(snap.bytes > 1024 * 1024);
+
+        // Pausing stops background RSS polling cleanly.
+        control.set_active(false);
+        assert!(!handle.is_rss_polling_active());
+        handle.shutdown_and_wait().await;
     }
 }

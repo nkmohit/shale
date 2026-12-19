@@ -67,6 +67,11 @@ use crate::theme::{
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
+/// Callback invoked whenever a window's live-RSS indicator visibility changes
+/// (`true` when the window is focused, visible, wide enough for the titlebar perf chip,
+/// and the performance chip is enabled; `false` otherwise or when dropped).
+pub type RssVisibilityCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
 pub(crate) fn keyed_focus_handle(
@@ -209,11 +214,21 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Host callback notified whenever live RSS telemetry visibility changes on this window.
+    on_rss_visibility_change: Option<RssVisibilityCallback>,
+    /// Last reported live-RSS visibility state for this window (prevents duplicate callbacks).
+    live_rss_visible: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for ShaleRootView {
     fn drop(&mut self) {
+        if self.live_rss_visible {
+            self.live_rss_visible = false;
+            if let Some(cb) = &self.on_rss_visibility_change {
+                cb(false);
+            }
+        }
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
@@ -914,12 +929,26 @@ impl ShaleRootView {
             });
         }));
 
-        // Re-evaluate responsive layout (e.g. inspector auto-collapse) whenever the window resizes.
+        // Re-evaluate responsive layout (e.g. inspector auto-collapse) and live-RSS visibility
+        // whenever the window resizes.
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             let vw: f32 = window.viewport_size().width.into();
             this.state.sync_responsive_inspector_for_width(vw);
+            this.sync_live_rss_visibility(window);
             cx.notify();
         }));
+
+        // Pause live RSS telemetry when the window loses OS focus or is minimized/hidden,
+        // and resume immediately when focused and visible again.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, _cx| {
+            this.sync_live_rss_visibility(window);
+        }));
+        subscriptions.push(cx.observe_window_visibility(
+            window,
+            |this, _visibility, window, _cx| {
+                this.sync_live_rss_visibility(window);
+            },
+        ));
 
         focus_handle.focus(window, cx);
 
@@ -1000,8 +1029,11 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
+            on_rss_visibility_change: None,
+            live_rss_visible: false,
             _subscriptions: subscriptions,
         };
+        view.sync_live_rss_visibility(window);
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view
@@ -1182,15 +1214,76 @@ impl ShaleRootView {
                 self.open_quick_ask(window, cx);
             }
         }
+        self.sync_live_rss_visibility(window);
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
         cx.notify();
+    }
+
+    /// Minimum MiB delta required before an incoming RSS sample triggers a UI repaint.
+    pub const RSS_UPDATE_THRESHOLD_MIB: f32 = 0.1;
+
+    /// Registers a callback invoked whenever this window's live-RSS indicator transitions
+    /// between actively visible (`true`) and hidden/inactive (`false`).
+    #[must_use]
+    pub fn with_rss_visibility_callback(mut self, callback: RssVisibilityCallback) -> Self {
+        if self.live_rss_visible {
+            callback(true);
+        }
+        self.on_rss_visibility_change = Some(callback);
+        self
+    }
+
+    /// Returns whether this window is currently focused, visible, wide enough to display
+    /// the titlebar performance chip, and has the performance chip enabled.
+    #[must_use]
+    pub fn is_live_rss_visible(&self, window: &Window) -> bool {
+        !self.state.standalone_quick_ask
+            && self.state.show_perf_chip
+            && window.is_window_active()
+            && window.is_visible()
+            && f32::from(window.viewport_size().width) >= titlebar::ULTRA_COMPACT_TITLEBAR_WIDTH
+    }
+
+    /// Synchronizes cached live-RSS visibility state and notifies the host callback only on transitions.
+    pub(crate) fn sync_live_rss_visibility(&mut self, window: &Window) {
+        let visible = self.is_live_rss_visible(window);
+        if visible != self.live_rss_visible {
+            self.live_rss_visible = visible;
+            if let Some(cb) = &self.on_rss_visibility_change {
+                cb(visible);
+            }
+        }
+    }
+
+    /// Applies an updated process RSS measurement (in MiB) only when this window is actively
+    /// displaying the live performance chip and the delta meets [`Self::RSS_UPDATE_THRESHOLD_MIB`].
+    ///
+    /// Returns `true` if `cx.notify()` was invoked. When inactive, minimized/hidden, or when
+    /// the perf chip is disabled/collapsed, this performs zero state writes and zero repaints.
+    pub fn apply_rss_mb_if_visible(
+        &mut self,
+        rss_mb: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_live_rss_visibility(window);
+        if !rss_mb.is_finite() || rss_mb <= 0.0 || !self.live_rss_visible {
+            return false;
+        }
+        if (self.state.perf.rss_mb - rss_mb).abs() < Self::RSS_UPDATE_THRESHOLD_MIB {
+            return false;
+        }
+        self.state.perf.rss_mb = rss_mb;
+        cx.notify();
+        true
     }
 
     /// Updates whether the titlebar performance chip is shown, persists preferences,
     /// and starts or stops live GPUI frame-interval sampling accordingly.
     pub fn set_show_perf_chip(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.state.show_perf_chip = show;
+        self.sync_live_rss_visibility(window);
         self.sync_frame_sampler(window, cx);
         self.persist_preferences();
         cx.notify();
@@ -6256,5 +6349,211 @@ mod mcp_form_tests {
         )];
         assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
         assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
+    }
+}
+
+#[cfg(test)]
+mod rss_telemetry_visibility_tests {
+    use super::*;
+    use gpui_kit::component::Root;
+    use gpui_kit::{TestAppContext, WindowVisibility, size};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn open_test_view(
+        cx: &mut TestAppContext,
+        state: ShaleUiState,
+        width: f32,
+        visibility_log: Arc<Mutex<Vec<bool>>>,
+    ) -> (gpui_kit::WindowHandle<Root>, Entity<ShaleRootView>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::register_keybindings(cx);
+        });
+        let cb: RssVisibilityCallback = Arc::new(move |visible| {
+            visibility_log.lock().unwrap().push(visible);
+        });
+        let mut mounted = None;
+        let handle = cx.open_window(size(px(width), px(900.)), |window, cx| {
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx)
+                    .with_rss_visibility_callback(cb)
+            });
+            mounted = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (handle, mounted.expect("root view mounted"))
+    }
+
+    #[gpui_kit::test]
+    fn inactive_hidden_or_disabled_perf_chip_triggers_zero_rss_notifies(cx: &mut TestAppContext) {
+        let visibility_log = Arc::new(Mutex::new(Vec::new()));
+        let (handle, view) =
+            open_test_view(cx, ShaleUiState::default(), 1440.0, visibility_log.clone());
+
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_counter = Arc::clone(&notify_count);
+        let _obs = cx.update(|cx| {
+            cx.observe(&view, move |_, _| {
+                notify_counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+
+        // Activate window while perf chip is OFF (default).
+        cx.update_window(handle.into(), |_, window, _| {
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        notify_count.store(0, Ordering::SeqCst);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(window.is_window_active());
+            assert!(!view.read(cx).is_live_rss_visible(window));
+            let notified = view.update(cx, |v, cx| v.apply_rss_mb_if_visible(64.0, window, cx));
+            assert!(!notified);
+            assert_eq!(view.read(cx).state().perf.rss_mb, 0.0);
+        })
+        .unwrap();
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            0,
+            "RSS update with perf chip disabled must never invoke cx.notify()"
+        );
+        assert!(visibility_log.lock().unwrap().is_empty());
+
+        // Enable perf chip while window is active & visible -> callback sees true, RSS updates trigger notify.
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.set_show_perf_chip(true, window, cx));
+            assert!(view.read(cx).is_live_rss_visible(window));
+        })
+        .unwrap();
+        assert_eq!(*visibility_log.lock().unwrap(), vec![true]);
+
+        notify_count.store(0, Ordering::SeqCst);
+        cx.update_window(handle.into(), |_, window, cx| {
+            // Delta >= 0.1 MiB updates state and notifies once.
+            assert!(view.update(cx, |v, cx| v.apply_rss_mb_if_visible(64.5, window, cx)));
+            assert!((view.read(cx).state().perf.rss_mb - 64.5).abs() < 1e-4);
+            // Sub-threshold delta (< 0.1 MiB) does not notify.
+            assert!(!view.update(cx, |v, cx| v.apply_rss_mb_if_visible(64.54, window, cx)));
+        })
+        .unwrap();
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // Hide / minimize window -> visibility callback receives false, RSS updates produce 0 notifies.
+        cx.simulate_window_visibility_change(handle.into(), WindowVisibility::Hidden);
+        assert_eq!(*visibility_log.lock().unwrap(), vec![true, false]);
+
+        notify_count.store(0, Ordering::SeqCst);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!view.read(cx).is_live_rss_visible(window));
+            assert!(!view.update(cx, |v, cx| v.apply_rss_mb_if_visible(92.0, window, cx)));
+            assert!((view.read(cx).state().perf.rss_mb - 64.5).abs() < 1e-4);
+        })
+        .unwrap();
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            0,
+            "hidden/minimized window must receive zero cx.notify() wakeups from RSS updates"
+        );
+
+        // Restore window visibility -> callback receives true, RSS updates resume cleanly.
+        cx.simulate_window_visibility_change(handle.into(), WindowVisibility::Visible);
+        assert_eq!(*visibility_log.lock().unwrap(), vec![true, false, true]);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(view.update(cx, |v, cx| v.apply_rss_mb_if_visible(92.0, window, cx)));
+            assert!((view.read(cx).state().perf.rss_mb - 92.0).abs() < 1e-4);
+        })
+        .unwrap();
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // Resize below ultra-compact titlebar width (perf chip hidden) -> pauses RSS updates.
+        cx.simulate_window_resize(handle.into(), size(px(900.), px(900.)));
+        assert_eq!(
+            *visibility_log.lock().unwrap(),
+            vec![true, false, true, false]
+        );
+
+        notify_count.store(0, Ordering::SeqCst);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!view.read(cx).is_live_rss_visible(window));
+            assert!(!view.update(cx, |v, cx| v.apply_rss_mb_if_visible(110.0, window, cx)));
+        })
+        .unwrap();
+        assert_eq!(notify_count.load(Ordering::SeqCst), 0);
+
+        // Widen back above breakpoint -> resumes.
+        cx.simulate_window_resize(handle.into(), size(px(1200.), px(900.)));
+        assert_eq!(
+            *visibility_log.lock().unwrap(),
+            vec![true, false, true, false, true]
+        );
+
+        // Open and focus a second window -> primary window loses OS focus -> pauses RSS updates.
+        let secondary_log = Arc::new(Mutex::new(Vec::new()));
+        let (handle2, _view2) = open_test_view(cx, ShaleUiState::default(), 1200.0, secondary_log);
+        cx.update_window(handle2.into(), |_, window, _| {
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            *visibility_log.lock().unwrap(),
+            vec![true, false, true, false, true, false]
+        );
+
+        notify_count.store(0, Ordering::SeqCst);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!view.read(cx).is_live_rss_visible(window));
+            assert!(!view.update(cx, |v, cx| v.apply_rss_mb_if_visible(128.0, window, cx)));
+        })
+        .unwrap();
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            0,
+            "unfocused window must receive zero cx.notify() wakeups from RSS updates"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn standalone_quick_ask_window_never_activates_live_rss(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::register_keybindings(cx);
+        });
+        let visibility_log = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = Arc::clone(&visibility_log);
+        let cb: RssVisibilityCallback = Arc::new(move |visible| {
+            log_clone.lock().unwrap().push(visible);
+        });
+
+        let mut mounted = None;
+        let handle = cx.open_window(size(px(1200.), px(420.)), |window, cx| {
+            let mut state = ShaleUiState::default();
+            state.show_perf_chip = true;
+            let view = cx.new(|cx| {
+                ShaleRootView::quick_ask_window(state, Arc::new(|_| {}), window, cx)
+                    .with_rss_visibility_callback(cb)
+            });
+            mounted = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = mounted.expect("quick ask view mounted");
+
+        cx.update_window(handle.into(), |_, window, _| {
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(window.is_window_active());
+            assert!(!view.read(cx).is_live_rss_visible(window));
+            assert!(!view.update(cx, |v, cx| v.apply_rss_mb_if_visible(75.0, window, cx)));
+        })
+        .unwrap();
+        assert!(visibility_log.lock().unwrap().is_empty());
     }
 }
