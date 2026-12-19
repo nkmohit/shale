@@ -10,7 +10,9 @@ use shale_core::{CoreEvent, NotificationLevel, SecretStore};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
-use shale_store::{Store, StoreError};
+use shale_store::{
+    BackupReport, MemorySecretStore, RestoreReport, Store, StoreError, restore_database_from_backup,
+};
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,17 +33,35 @@ impl CliConfig {
     /// Resolves the effective database path (`--db` override or OS user data directory).
     #[must_use]
     pub fn resolved_db_path(&self) -> PathBuf {
-        self.db_path
-            .clone()
-            .or_else(default_db_path)
-            .unwrap_or_else(|| PathBuf::from("shale.db"))
+        resolve_db_path(self.db_path.as_deref())
     }
+}
+
+/// Resolves an optional `--db` override to a concrete database path.
+#[must_use]
+pub fn resolve_db_path(db_path: Option<&Path>) -> PathBuf {
+    db_path
+        .map(Path::to_path_buf)
+        .or_else(default_db_path)
+        .unwrap_or_else(|| PathBuf::from("shale.db"))
 }
 
 /// Top-level action produced by parsing CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Run(CliConfig),
+    BackupDb {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+        /// Destination file path for the quiescent SQLite backup.
+        dest_path: PathBuf,
+    },
+    RestoreDb {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+        /// Source backup file path to verify and restore.
+        source_path: PathBuf,
+    },
     PrintHelp,
     PrintVersion,
 }
@@ -65,11 +85,13 @@ pub fn help_text() -> String {
              shale [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-             --db <PATH>     Use a custom SQLite database file (or :memory:)\n\
-             --quick-ask     Launch the centered 680px Quick-Ask floating window\n\
-             --demo-seed     Seed showcase conversations if the database is empty\n\
-             -h, --help      Print this help message and exit\n\
-             -V, --version   Print version information and exit\n"
+             --db <PATH>          Use a custom SQLite database file (or :memory:)\n\
+             --backup-db <PATH>   Create a verified quiescent SQLite backup (VACUUM INTO) and exit\n\
+             --restore-db <PATH>  Verify and restore a SQLite backup into the database path and exit\n\
+             --quick-ask          Launch the centered 680px Quick-Ask floating window\n\
+             --demo-seed          Seed showcase conversations if the database is empty\n\
+             -h, --help           Print this help message and exit\n\
+             -V, --version        Print version information and exit\n"
     )
 }
 
@@ -79,38 +101,49 @@ pub fn version_text() -> String {
     format!("shale {APP_VERSION}")
 }
 
-/// Validates a raw `--db` argument string before turning it into a [`PathBuf`].
-///
-/// Rejects empty or whitespace-only values, embedded NUL bytes, flag-like tokens
-/// (`--quick-ask`, `-h`, etc.), trailing directory separators, and existing
-/// directories. The special SQLite in-memory marker `:memory:` is permitted.
-pub fn validate_db_path_arg(raw: &str) -> Result<PathBuf, String> {
+fn validate_path_arg(flag: &str, raw: &str, allow_memory: bool) -> Result<PathBuf, String> {
     if raw.is_empty() {
-        return Err("empty path provided to --db".to_owned());
+        return Err(format!("empty path provided to {flag}"));
     }
     if raw.trim().is_empty() {
-        return Err("whitespace-only path provided to --db".to_owned());
+        return Err(format!("whitespace-only path provided to {flag}"));
     }
     if raw.contains('\0') {
-        return Err("invalid path provided to --db: contains NUL byte".to_owned());
+        return Err(format!(
+            "invalid path provided to {flag}: contains NUL byte"
+        ));
     }
     if raw == ":memory:" {
-        return Ok(PathBuf::from(raw));
+        if allow_memory {
+            return Ok(PathBuf::from(raw));
+        }
+        return Err(format!(
+            "invalid path `:memory:` provided to {flag}: expected a filesystem path"
+        ));
     }
     if raw.starts_with('-') {
         return Err(format!(
-            "invalid path `{raw}` provided to --db: looks like a CLI flag (prefix relative filenames with `./`)"
+            "invalid path `{raw}` provided to {flag}: looks like a CLI flag (prefix relative filenames with `./`)"
         ));
     }
     if raw == "." || raw == ".." || raw.ends_with('/') || raw.ends_with('\\') {
         return Err(format!(
-            "invalid path `{raw}` provided to --db: expected a SQLite file path, not a directory"
+            "invalid path `{raw}` provided to {flag}: expected a SQLite file path, not a directory"
         ));
     }
 
     let path = PathBuf::from(raw);
     validate_db_path(&path)?;
     Ok(path)
+}
+
+/// Validates a raw `--db` argument string before turning it into a [`PathBuf`].
+///
+/// Rejects empty or whitespace-only values, embedded NUL bytes, flag-like tokens
+/// (`--quick-ask`, `-h`, etc.), trailing directory separators, and existing
+/// directories. The special SQLite in-memory marker `:memory:` is permitted.
+pub fn validate_db_path_arg(raw: &str) -> Result<PathBuf, String> {
+    validate_path_arg("--db", raw, true)
 }
 
 /// Validates a resolved database [`Path`] prior to opening SQLite.
@@ -161,6 +194,8 @@ where
     S: AsRef<str>,
 {
     let mut cfg = CliConfig::default();
+    let mut backup_dest: Option<PathBuf> = None;
+    let mut restore_source: Option<PathBuf> = None;
     let mut iter = args.into_iter();
 
     while let Some(raw) = iter.next() {
@@ -182,6 +217,30 @@ where
                 let validated = validate_db_path_arg(path)?;
                 cfg.db_path = Some(validated);
             }
+            "--backup-db" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing path value after --backup-db".to_owned())?;
+                let validated = validate_path_arg("--backup-db", value.as_ref(), false)?;
+                backup_dest = Some(validated);
+            }
+            other if other.starts_with("--backup-db=") => {
+                let path = &other["--backup-db=".len()..];
+                let validated = validate_path_arg("--backup-db", path, false)?;
+                backup_dest = Some(validated);
+            }
+            "--restore-db" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing path value after --restore-db".to_owned())?;
+                let validated = validate_path_arg("--restore-db", value.as_ref(), false)?;
+                restore_source = Some(validated);
+            }
+            other if other.starts_with("--restore-db=") => {
+                let path = &other["--restore-db=".len()..];
+                let validated = validate_path_arg("--restore-db", path, false)?;
+                restore_source = Some(validated);
+            }
             unknown => {
                 return Err(format!(
                     "unknown argument `{unknown}` (run `shale --help` for usage)"
@@ -190,7 +249,113 @@ where
         }
     }
 
-    Ok(CliAction::Run(cfg))
+    match (backup_dest, restore_source) {
+        (Some(_), Some(_)) => {
+            Err("cannot combine --backup-db and --restore-db in the same invocation".to_owned())
+        }
+        (Some(dest_path), None) => {
+            if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
+                return Err("cannot use --backup-db with `--db :memory:`".to_owned());
+            }
+            if cfg.quick_ask || cfg.demo_seed {
+                return Err(
+                    "cannot combine --backup-db with GUI launch flags (--quick-ask / --demo-seed)"
+                        .to_owned(),
+                );
+            }
+            Ok(CliAction::BackupDb {
+                db_path: cfg.db_path,
+                dest_path,
+            })
+        }
+        (None, Some(source_path)) => {
+            if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
+                return Err("cannot use --restore-db with `--db :memory:`".to_owned());
+            }
+            if cfg.quick_ask || cfg.demo_seed {
+                return Err(
+                    "cannot combine --restore-db with GUI launch flags (--quick-ask / --demo-seed)"
+                        .to_owned(),
+                );
+            }
+            Ok(CliAction::RestoreDb {
+                db_path: cfg.db_path,
+                source_path,
+            })
+        }
+        (None, None) => Ok(CliAction::Run(cfg)),
+    }
+}
+
+/// Executes a quiescent, integrity-verified SQLite backup (`VACUUM INTO`) for
+/// the CLI `--backup-db` command.
+///
+/// Uses [`MemorySecretStore`] so headless CLI backups never touch or prompt the
+/// OS keychain, and refuses to create a brand-new empty database if the source
+/// database path does not already exist.
+pub fn execute_backup_db(db_path: Option<&Path>, dest_path: &Path) -> anyhow::Result<BackupReport> {
+    let source_db = resolve_db_path(db_path);
+    validate_db_path(&source_db).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    if source_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot back up `:memory:` database from CLI");
+    }
+
+    let meta = std::fs::symlink_metadata(&source_db).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "source database `{}` does not exist (pass `--db <PATH>` to select a database)",
+                source_db.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "cannot inspect source database `{}`: {err}",
+                source_db.display()
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to back up symlink or non-regular database path `{}`",
+            source_db.display()
+        );
+    }
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&source_db, secrets).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to open source database `{}` for backup: {err}",
+            source_db.display()
+        )
+    })?;
+    let report = store.backup_to_path(dest_path).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to create verified backup at `{}`: {err}",
+            dest_path.display()
+        )
+    })?;
+    Ok(report)
+}
+
+/// Verifies `source_path` and atomically restores it into the resolved database
+/// path for the CLI `--restore-db` command.
+pub fn execute_restore_db(
+    db_path: Option<&Path>,
+    source_path: &Path,
+) -> anyhow::Result<RestoreReport> {
+    let target_db = resolve_db_path(db_path);
+    validate_db_path(&target_db).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    if target_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot restore into `:memory:` database");
+    }
+
+    let report = restore_database_from_backup(source_path, &target_db).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to restore backup `{}` into `{}`: {err}",
+            source_path.display(),
+            target_db.display()
+        )
+    })?;
+    Ok(report)
 }
 
 /// Details recorded when a corrupt SQLite database is quarantined during startup
@@ -555,5 +720,105 @@ mod tests {
         write_bench_ready_file(&ready).expect("write ready sentinel");
         let content = std::fs::read_to_string(&ready).expect("read ready sentinel");
         assert_eq!(content, "ready\n");
+    }
+
+    #[test]
+    fn parses_backup_and_restore_flags_and_help_text() {
+        let help = help_text();
+        assert!(help.contains("--backup-db <PATH>"));
+        assert!(help.contains("--restore-db <PATH>"));
+
+        assert_eq!(
+            parse_args(["--backup-db", "/tmp/shale-backup.db"]),
+            Ok(CliAction::BackupDb {
+                db_path: None,
+                dest_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+        assert_eq!(
+            parse_args(["--db", "/tmp/source.db", "--backup-db=/tmp/shale-backup.db"]),
+            Ok(CliAction::BackupDb {
+                db_path: Some(PathBuf::from("/tmp/source.db")),
+                dest_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+        assert_eq!(
+            parse_args(["--restore-db", "/tmp/shale-backup.db"]),
+            Ok(CliAction::RestoreDb {
+                db_path: None,
+                source_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+        assert_eq!(
+            parse_args(["--restore-db=/tmp/shale-backup.db", "--db=/tmp/target.db"]),
+            Ok(CliAction::RestoreDb {
+                db_path: Some(PathBuf::from("/tmp/target.db")),
+                source_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_backup_and_restore_combinations() {
+        assert!(parse_args(["--backup-db"]).is_err());
+        assert!(parse_args(["--backup-db="]).is_err());
+        assert!(parse_args(["--backup-db", ":memory:"]).is_err());
+        assert!(parse_args(["--backup-db", "--quick-ask"]).is_err());
+        assert!(parse_args(["--backup-db", "/tmp/dir/"]).is_err());
+
+        assert!(parse_args(["--restore-db"]).is_err());
+        assert!(parse_args(["--restore-db="]).is_err());
+        assert!(parse_args(["--restore-db", ":memory:"]).is_err());
+        assert!(parse_args(["--restore-db", "-h"]).is_err());
+        assert!(parse_args(["--restore-db", ".."]).is_err());
+
+        // Mutual exclusion and incompatible flags.
+        assert!(parse_args(["--backup-db", "/tmp/a.db", "--restore-db", "/tmp/b.db"]).is_err());
+        assert!(parse_args(["--db", ":memory:", "--backup-db", "/tmp/a.db"]).is_err());
+        assert!(parse_args(["--db", ":memory:", "--restore-db", "/tmp/a.db"]).is_err());
+        assert!(parse_args(["--backup-db", "/tmp/a.db", "--quick-ask"]).is_err());
+        assert!(parse_args(["--restore-db", "/tmp/a.db", "--demo-seed"]).is_err());
+    }
+
+    #[test]
+    fn execute_backup_and_restore_roundtrip_and_missing_source_rejection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_db = dir.path().join("live.db");
+        let backup_file = dir.path().join("backup.db");
+        let restored_db = dir.path().join("restored.db");
+
+        // Backing up a nonexistent database must fail without creating it.
+        assert!(execute_backup_db(Some(&source_db), &backup_file).is_err());
+        assert!(!source_db.exists());
+
+        // Populate source DB.
+        let conv = shale_core::Conversation::new("CLI Backup Roundtrip");
+        let msg = shale_core::Message::user(conv.id, None, "cli roundtrip payload");
+        {
+            let store =
+                Store::open(&source_db, Arc::new(MemorySecretStore::new())).expect("open source");
+            store.create_conversation(&conv).expect("create conv");
+            store.insert_message(&msg).expect("insert msg");
+        }
+
+        let backup_report =
+            execute_backup_db(Some(&source_db), &backup_file).expect("execute backup");
+        assert_eq!(backup_report.destination, backup_file);
+        assert!(backup_report.bytes > 0);
+
+        let restore_report =
+            execute_restore_db(Some(&restored_db), &backup_file).expect("execute restore");
+        assert_eq!(restore_report.target_db, restored_db);
+        assert!(restore_report.previous_db_backup.is_none());
+
+        let reopened =
+            Store::open(&restored_db, Arc::new(MemorySecretStore::new())).expect("open restored");
+        assert_eq!(
+            reopened
+                .get_message(msg.id)
+                .expect("read restored msg")
+                .content,
+            "cli roundtrip payload"
+        );
     }
 }
