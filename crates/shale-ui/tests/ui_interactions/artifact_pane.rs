@@ -549,3 +549,246 @@ fn artifact_pane_mermaid_preview_does_not_collide_with_row_zero(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn artifact_pane_virtualizes_large_code_artifact_with_shift_click_and_scroll_reset(
+    cx: &mut TestAppContext,
+) {
+    let v1_body: String = (1..=2_050)
+        .map(|n| format!("pub const V1_LINE_{n}: usize = {n}; // v1_line_{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let v2_body: String = (1..=2_200)
+        .map(|n| format!("pub const V2_LINE_{n}: usize = {n}; // v2_line_{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut tree = ConversationTree::new(Conversation::new("Large Virtualized Artifact"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Generate a 2050-line file"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```rust:src/large.rs\n{v1_body}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1), "Expand to 2200 lines"))
+        .expect("u2");
+    let _a2 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```rust:src/large.rs\n{v2_body}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("a2");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view, _captured) = mount_window(cx, state);
+
+    // 1. Open v2 (2,200 lines) and confirm only visible viewport rows are materialized.
+    let (line_3_center, line_7_center) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_artifact_by_id("file:src/large.rs".to_owned(), None, None, window, cx);
+            });
+            window.render_frame(cx);
+
+            assert!(
+                window.try_find("artifact-code-scroll").is_some(),
+                "virtualized uniform_list code scroll container must render"
+            );
+            assert!(
+                window.try_find("artifact-code-truncation-notice").is_some(),
+                "2,200-line artifact must display the truncation notice banner"
+            );
+            assert!(
+                window.try_find("artifact-line-1").is_some(),
+                "line 1 must be visible at initial scroll offset"
+            );
+            assert!(
+                window.try_find("artifact-line-1500").is_none(),
+                "off-screen line 1500 must be virtualized away"
+            );
+
+            let mounted_count = (1..=2_000)
+                .filter(|line_no| {
+                    window
+                        .try_find(gpui_kit::SharedString::from(format!(
+                            "artifact-line-{line_no}"
+                        )))
+                        .is_some()
+                })
+                .count();
+            assert!(
+                mounted_count > 10 && mounted_count <= 80,
+                "expected only visible viewport rows (~25-60) to be mounted, got {mounted_count}"
+            );
+
+            let l3 = window
+                .try_find("artifact-line-3")
+                .expect("artifact-line-3 must be visible")
+                .bounds()
+                .center();
+            let l7 = window
+                .try_find("artifact-line-7")
+                .expect("artifact-line-7 must be visible")
+                .bounds()
+                .center();
+            (l3, l7)
+        })
+        .unwrap();
+
+    // 2. Verify click and Shift-click range selection on virtualized rows.
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_mouse_down(
+        line_3_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(
+        line_3_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).state().artifact_pane.selected_line_range()),
+        Some((3, 3)),
+        "clicking line 3 must select line 3"
+    );
+
+    vcx.simulate_mouse_down(
+        line_7_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::shift(),
+    );
+    vcx.simulate_mouse_up(
+        line_7_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::shift(),
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).state().artifact_pane.selected_line_range()),
+        Some((3, 7)),
+        "Shift-clicking line 7 after line 3 must select range L3-L7"
+    );
+
+    // 3. Scroll far down to line 1501 (0-based index 1500) and verify virtualization + selection.
+    let (line_1501_center, line_1505_center) = vcx.update(|window, cx| {
+        view.read(cx)
+            .artifact_code_scroll_handle()
+            .scroll_to_item_strict(1_500, gpui_kit::ScrollStrategy::Top);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("artifact-line-1").is_none(),
+            "line 1 must be virtualized away after scrolling to line 1501"
+        );
+        let l1501 = window
+            .try_find("artifact-line-1501")
+            .expect("line 1501 must mount after scrolling to index 1500")
+            .bounds()
+            .center();
+        let l1505 = window
+            .try_find("artifact-line-1505")
+            .expect("line 1505 must be visible near line 1501")
+            .bounds()
+            .center();
+
+        let mounted_after_scroll = (1..=2_000)
+            .filter(|line_no| {
+                window
+                    .try_find(gpui_kit::SharedString::from(format!(
+                        "artifact-line-{line_no}"
+                    )))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            mounted_after_scroll > 10 && mounted_after_scroll <= 80,
+            "expected only visible viewport rows after scroll, got {mounted_after_scroll}"
+        );
+        (l1501, l1505)
+    });
+
+    vcx.simulate_mouse_down(
+        line_1501_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(
+        line_1501_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    vcx.simulate_mouse_down(
+        line_1505_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::shift(),
+    );
+    vcx.simulate_mouse_up(
+        line_1505_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::shift(),
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).state().artifact_pane.selected_line_range()),
+        Some((1_501, 1_505)),
+        "click + Shift-click after scrolling must select L1501-L1505"
+    );
+
+    // 4. Ask about selection quotes the scrolled range, and switching revisions resets scroll to top.
+    vcx.update(|window, cx| {
+        window.click("artifact-pane-ask-selection", cx);
+        window.render_frame(cx);
+        let composer_val = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(
+            composer_val.contains("src/large.rs")
+                && composer_val.contains("L1501-L1505")
+                && composer_val.contains("v2_line_1501")
+                && composer_val.contains("v2_line_1505"),
+            "Ask about selection must quote scrolled range L1501-L1505, got: {composer_val:?}"
+        );
+
+        // Switch from v2 back to v1 -> scroll handle must reset to line 1.
+        window.click("artifact-version-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 0);
+        let offset_y: f32 = view
+            .read(cx)
+            .artifact_code_scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .offset()
+            .y
+            .into();
+        assert!(
+            offset_y.abs() < 0.5,
+            "switching artifact revision must reset code scroll offset to top, got y={offset_y}"
+        );
+        assert!(
+            window.try_find("artifact-line-1").is_some(),
+            "line 1 must be visible after revision switch resets scroll"
+        );
+        assert!(
+            window.try_find("artifact-line-1501").is_none(),
+            "line 1501 must no longer be mounted after revision switch resets scroll"
+        );
+    });
+}
+

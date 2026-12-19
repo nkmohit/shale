@@ -29,7 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -117,6 +117,16 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) renaming_folder_id: Option<FolderId>,
 }
 
+/// Tracks which artifact revision is currently bound to `artifact_code_scroll_handle`
+/// so switching artifacts or revisions resets the code viewer back to line 1 without
+/// disturbing scroll position during live streaming updates to the same revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArtifactCodeScrollKey {
+    pub(crate) artifact_id: Option<String>,
+    pub(crate) message_id: Option<MessageId>,
+    pub(crate) version: usize,
+}
+
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 /// Active inline template variable fill session inside the Composer card.
 pub(crate) struct ActivePromptVarFill {
@@ -138,6 +148,8 @@ pub struct ShaleRootView {
     pane_cycle_index: usize,
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
+    pub(crate) artifact_code_scroll_handle: UniformListScrollHandle,
+    pub(crate) artifact_code_scroll_key: ArtifactCodeScrollKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
@@ -928,6 +940,7 @@ impl ShaleRootView {
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
+        let artifact_code_scroll_handle = UniformListScrollHandle::new();
         let mut view = Self {
             state,
             on_command,
@@ -940,6 +953,8 @@ impl ShaleRootView {
             pane_cycle_index: 0,
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
+            artifact_code_scroll_handle,
+            artifact_code_scroll_key: ArtifactCodeScrollKey::default(),
             scroller,
             arena_scroll_handles,
             arena_last_offsets,
@@ -4800,6 +4815,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn sidebar_list_state(&self) -> &ListState {
         &self.sidebar_list_state
+    }
+
+    /// Returns the virtualized Artifact Pane code-view [`UniformListScrollHandle`].
+    #[must_use]
+    pub fn artifact_code_scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.artifact_code_scroll_handle
     }
 
     /// Returns the Sidebar `+ Folder` [`InputState`] entity.
