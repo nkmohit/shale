@@ -1,7 +1,7 @@
-//! Shale theme tokens, GPUI `Theme` integration, 6 built-in themes, Zed live import, and micro-primitives.
+//! Shale theme tokens, GPUI `Theme` integration, 8 built-in themes, Zed live import, and micro-primitives.
 //!
-//! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
-//! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
+//! All built-in themes maintain WCAG 2.1 AA contrast (`>= 4.5:1`) for primary text, muted labels,
+//! `tertiary` metadata, and syntax tokens across their painted surfaces, with Indigo-tinted
 //! popover shadows, focus rings, and tabular mono telemetry.
 
 use std::sync::{Arc, LazyLock};
@@ -9,13 +9,13 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, Rgba, SharedString, Styled as _,
     Window, div, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
     CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, contrasting_accent_foreground, import_zed_theme_json,
 };
 
 static TABULAR_MONO_FEATURES: LazyLock<FontFeatures> =
@@ -49,7 +49,7 @@ pub fn shale_dark_tokens() -> ShaleThemeTokens {
     tokens.error = RgbaColor::rgb(0xF0, 0x6A, 0x6A);
     tokens.syntax.keyword = RgbaColor::rgb(0xB7, 0x9C, 0xFF);
     tokens.syntax.string = RgbaColor::rgb(0x9B, 0xD8, 0xA4);
-    tokens.syntax.comment = RgbaColor::rgb(0x7B, 0x80, 0x8E);
+    tokens.syntax.comment = RgbaColor::rgb(0x84, 0x88, 0x95);
     tokens.syntax.function = RgbaColor::rgb(0x8F, 0xB4, 0xFF);
     tokens.syntax.type_name = RgbaColor::rgb(0x6F, 0xD3, 0xC7);
     tokens.syntax.number = RgbaColor::rgb(0xF0, 0xA4, 0x6A);
@@ -77,17 +77,17 @@ pub fn shale_light_tokens() -> ShaleThemeTokens {
     tokens.accent = RgbaColor::rgb(0x4A, 0x55, 0xD6);
     tokens.accent_foreground = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
     tokens.selection = RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26);
-    tokens.success = RgbaColor::rgb(0x1D, 0x86, 0x4E);
-    tokens.warning = RgbaColor::rgb(0xA8, 0x6C, 0x18);
-    tokens.error = RgbaColor::rgb(0xC9, 0x37, 0x37);
+    tokens.success = RgbaColor::rgb(0x1A, 0x76, 0x45);
+    tokens.warning = RgbaColor::rgb(0x90, 0x5C, 0x15);
+    tokens.error = RgbaColor::rgb(0xBF, 0x33, 0x33);
     tokens.syntax.keyword = RgbaColor::rgb(0x69, 0x3F, 0xCC);
     tokens.syntax.string = RgbaColor::rgb(0x28, 0x73, 0x47);
-    tokens.syntax.comment = RgbaColor::rgb(0x6D, 0x6C, 0x66);
+    tokens.syntax.comment = RgbaColor::rgb(0x66, 0x65, 0x60);
     tokens.syntax.function = RgbaColor::rgb(0x30, 0x46, 0xC9);
     tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x74, 0x6A);
-    tokens.syntax.number = RgbaColor::rgb(0xAE, 0x53, 0x17);
+    tokens.syntax.number = RgbaColor::rgb(0xA6, 0x4F, 0x16);
     tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x49, 0x44);
-    tokens.syntax.constant = RgbaColor::rgb(0x9E, 0x5B, 0x10);
+    tokens.syntax.constant = RgbaColor::rgb(0x98, 0x58, 0x0F);
     tokens.syntax.variable = RgbaColor::rgb(0x1B, 0x1A, 0x17);
     tokens.syntax.punctuation = RgbaColor::rgb(0x65, 0x64, 0x5E);
     tokens
@@ -124,6 +124,22 @@ pub fn core_rgba_to_hsla(c: RgbaColor) -> Hsla {
         | ((u32::from(c.b)) << 8)
         | u32::from(c.a);
     rgba(packed).into()
+}
+
+/// Converts a GPUI [`Hsla`] color to an 8-bit sRGBA [`RgbaColor`].
+#[must_use]
+pub fn hsla_to_core_rgba(c: Hsla) -> RgbaColor {
+    let rgba = Rgba::from(c);
+    let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    RgbaColor::rgba(to_u8(rgba.r), to_u8(rgba.g), to_u8(rgba.b), to_u8(rgba.a))
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) of `fg` composited over `bg` in sRGB.
+#[must_use]
+pub fn hsla_contrast_ratio_over(fg: Hsla, bg: Hsla) -> f64 {
+    let composited_fg = hsla_to_core_rgba(bg.blend(fg));
+    let opaque_bg = hsla_to_core_rgba(bg);
+    composited_fg.contrast_ratio(opaque_bg)
 }
 
 /// Additional derived UI surface colors resolved from the active GPUI [`Theme`].
@@ -197,38 +213,85 @@ impl ShalePalette {
         let t = cx.theme();
         let is_dark = t.is_dark();
         let default_dark_bg: Hsla = rgb(0x0F_10_13).into();
+        let default_dark_surface: Hsla = rgb(0x13_14_18).into();
         let default_light_bg: Hsla = rgb(0xFF_FF_FF).into();
+        let default_light_surface: Hsla = rgb(0xF6_F6_F4).into();
 
-        // Explicit WCAG AA tertiary tokens:
-        // Dark `#838896` (>= 5.18:1 on surface / 5.35:1 on bg),
-        // Light `#65645E` (>= 5.51:1 on surface / 5.97:1 on bg).
+        let surfaces = [
+            t.background,
+            t.sidebar,
+            t.secondary,
+            t.sidebar_accent,
+            t.popover,
+            t.muted,
+        ];
+
+        // Explicit WCAG AA tertiary tokens for default Shale themes:
+        // Dark `#838896` (>= 4.59:1 on elevated / 5.19:1 on surface / 5.36:1 on bg),
+        // Light `#65645E` (>= 4.88:1 on elevated / 5.49:1 on surface / 5.94:1 on bg).
+        // All other built-in and imported themes derive the softest hue-faithful blend
+        // that still clears WCAG AA (>= 4.5:1) against every painted surface.
         let tertiary = if is_dark {
-            if approx_hsla_eq(t.background, default_dark_bg) {
+            if approx_hsla_eq(t.background, default_dark_bg)
+                && approx_hsla_eq(t.sidebar, default_dark_surface)
+            {
                 rgb(0x83_88_96).into()
             } else {
-                t.background.blend(t.muted_foreground.opacity(0.84))
+                derive_wcag_aa_tertiary(
+                    t.background,
+                    t.muted_foreground,
+                    t.foreground,
+                    &surfaces,
+                    true,
+                )
             }
-        } else if approx_hsla_eq(t.background, default_light_bg) {
+        } else if approx_hsla_eq(t.background, default_light_bg)
+            && approx_hsla_eq(t.sidebar, default_light_surface)
+        {
             rgb(0x65_64_5E).into()
         } else {
-            t.background.blend(t.muted_foreground.opacity(0.86))
+            derive_wcag_aa_tertiary(
+                t.background,
+                t.muted_foreground,
+                t.foreground,
+                &surfaces,
+                false,
+            )
         };
 
-        let (syntax_key, syntax_string, syntax_number, syntax_punct) = if is_dark {
-            (
-                rgb(0x8F_B4_FF).into(),
-                rgb(0x9B_D8_A4).into(),
-                rgb(0xF0_A4_6A).into(),
-                rgb(0x8A_8F_9C).into(),
-            )
-        } else {
-            (
-                rgb(0x30_46_C9).into(),
-                rgb(0x28_73_47).into(),
-                rgb(0xAE_53_17).into(),
-                rgb(0x65_64_5E).into(),
-            )
-        };
+        let (default_key, default_string, default_number, default_punct): (Hsla, Hsla, Hsla, Hsla) =
+            if is_dark {
+                (
+                    rgb(0x8F_B4_FF).into(),
+                    rgb(0x9B_D8_A4).into(),
+                    rgb(0xF0_A4_6A).into(),
+                    rgb(0x8A_8F_9C).into(),
+                )
+            } else {
+                (
+                    rgb(0x30_46_C9).into(),
+                    rgb(0x28_73_47).into(),
+                    rgb(0xA64F16).into(),
+                    rgb(0x65_64_5E).into(),
+                )
+            };
+        let hl_syntax = &t.highlight_theme.style.syntax;
+        let syntax_key = hl_syntax
+            .style("function")
+            .and_then(|s| s.color)
+            .unwrap_or(default_key);
+        let syntax_string = hl_syntax
+            .style("string")
+            .and_then(|s| s.color)
+            .unwrap_or(default_string);
+        let syntax_number = hl_syntax
+            .style("number")
+            .and_then(|s| s.color)
+            .unwrap_or(default_number);
+        let syntax_punct = hl_syntax
+            .style("punctuation")
+            .and_then(|s| s.color)
+            .unwrap_or(default_punct);
 
         let focus_cfg = cx
             .try_global::<ShaleFocusRingConfig>()
@@ -291,6 +354,67 @@ impl ShalePalette {
     pub fn focus_ring_shadow(self) -> Vec<BoxShadow> {
         focus_ring_shadow(self)
     }
+}
+
+/// Derives a hue-faithful `tertiary` metadata color by softening `muted_fg` toward `bg`
+/// only as far as WCAG 2.1 AA (`>= 4.5:1`) permits against every surface in `surfaces`.
+fn derive_wcag_aa_tertiary(
+    bg: Hsla,
+    muted_fg: Hsla,
+    foreground: Hsla,
+    surfaces: &[Hsla],
+    is_dark: bool,
+) -> Hsla {
+    const MIN_CONTRAST: f64 = 4.55;
+
+    let min_contrast = |candidate: Hsla| -> f64 {
+        surfaces
+            .iter()
+            .map(|&surface| hsla_contrast_ratio_over(candidate, surface))
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let preferred_alpha = if is_dark { 0.84 } else { 0.86 };
+    let preferred = bg.blend(muted_fg.opacity(preferred_alpha));
+    if min_contrast(preferred) >= MIN_CONTRAST {
+        return preferred;
+    }
+
+    if min_contrast(muted_fg) >= MIN_CONTRAST {
+        let mut lo = preferred_alpha;
+        let mut hi = 1.0_f32;
+        let mut best = muted_fg;
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            let candidate = bg.blend(muted_fg.opacity(mid));
+            if min_contrast(candidate) >= MIN_CONTRAST {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return best;
+    }
+
+    if min_contrast(foreground) >= MIN_CONTRAST {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        let mut best = foreground;
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            let candidate = muted_fg.blend(foreground.opacity(mid));
+            if min_contrast(candidate) >= MIN_CONTRAST {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return best;
+    }
+
+    muted_fg
 }
 
 fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
@@ -448,8 +572,9 @@ pub fn apply_shale_theme_with_typography(
         ThemeMode::Light
     };
 
+    let is_high_contrast = is_high_contrast_theme_name(&tokens.name);
     Theme::change(mode, None, cx);
-    set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
+    set_high_contrast_theme_global(is_high_contrast, cx);
 
     let bg = core_rgba_to_hsla(tokens.background);
     let surface = core_rgba_to_hsla(tokens.surface);
@@ -465,15 +590,19 @@ pub fn apply_shale_theme_with_typography(
     let success = core_rgba_to_hsla(tokens.success);
     let warning = core_rgba_to_hsla(tokens.warning);
     let danger = core_rgba_to_hsla(tokens.error);
-    let info: Hsla = if is_dark {
-        rgb(0x5A_B8_E8).into()
+    let info_rgba = if is_dark {
+        RgbaColor::rgb(0x5A, 0xB8, 0xE8)
+    } else if is_high_contrast {
+        RgbaColor::rgb(0x1A, 0x54, 0x80)
     } else {
-        rgb(0x2B_7F_B8).into()
+        RgbaColor::rgb(0x24, 0x6B, 0x9C)
     };
+    let info = core_rgba_to_hsla(info_rgba);
 
     let (sidebar_hover, popover_bg, muted_bg, input_border, ring, scrollbar_thumb, overlay) =
         if is_dark {
-            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13);
+            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13)
+                && tokens.surface == RgbaColor::rgb(0x13, 0x14, 0x18);
             if is_default_dark {
                 (
                     rgb(0x1B_1D_22).into(),
@@ -496,7 +625,8 @@ pub fn apply_shale_theme_with_typography(
                 )
             }
         } else {
-            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF)
+                && tokens.surface == RgbaColor::rgb(0xF6, 0xF6, 0xF4);
             if is_default_light {
                 (
                     rgb(0xED_ED_EA).into(),
@@ -605,13 +735,23 @@ pub fn apply_shale_theme_with_typography(
     colors.tab_active_foreground = fg;
 
     colors.success = success;
-    colors.success_foreground = accent_fg;
+    colors.success_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.success,
+        tokens.background,
+    ));
     colors.warning = warning;
-    colors.warning_foreground = accent_fg;
+    colors.warning_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.warning,
+        tokens.background,
+    ));
     colors.danger = danger;
-    colors.danger_foreground = rgb(0xFF_FF_FF).into();
+    colors.danger_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.error,
+        tokens.background,
+    ));
     colors.info = info;
-    colors.info_foreground = accent_fg;
+    colors.info_foreground =
+        core_rgba_to_hsla(contrasting_accent_foreground(info_rgba, tokens.background));
 
     colors.slider_bar = accent;
     colors.slider_thumb = if is_dark {
@@ -913,5 +1053,76 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_all_themes_meet_wcag_aa_across_core_surfaces() {
+        const WCAG_AA: f64 = 4.5;
+
+        let themes = builtin_all_themes();
+        assert_eq!(themes.len(), 8);
+
+        for theme in &themes {
+            let surfaces = [
+                ("background", theme.background),
+                ("surface", theme.surface),
+                ("elevated_surface", theme.elevated_surface),
+            ];
+            let foregrounds = [
+                ("text", theme.text),
+                ("text_muted", theme.text_muted),
+                ("text_accent", theme.text_accent),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+                ("syntax.keyword", theme.syntax.keyword),
+                ("syntax.string", theme.syntax.string),
+                ("syntax.comment", theme.syntax.comment),
+                ("syntax.function", theme.syntax.function),
+                ("syntax.type_name", theme.syntax.type_name),
+                ("syntax.number", theme.syntax.number),
+                ("syntax.operator", theme.syntax.operator),
+                ("syntax.constant", theme.syntax.constant),
+                ("syntax.variable", theme.syntax.variable),
+                ("syntax.punctuation", theme.syntax.punctuation),
+            ];
+
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio_over(bg);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{}: {fg_name} ({fg}) on {bg_name} ({bg}) = {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derive_wcag_aa_tertiary_preserves_contrast_even_for_tight_custom_palettes() {
+        let bg = core_rgba_to_hsla(RgbaColor::rgb(0x1E, 0x1E, 0x2E));
+        let surface = core_rgba_to_hsla(RgbaColor::rgb(0x18, 0x18, 0x25));
+        let elevated = core_rgba_to_hsla(RgbaColor::rgb(0x31, 0x32, 0x44));
+        let fg = core_rgba_to_hsla(RgbaColor::rgb(0xCD, 0xD6, 0xF4));
+        // Deliberately under-contrasted muted color (~3.0:1 on elevated) as from a Zed theme.
+        let weak_muted = core_rgba_to_hsla(RgbaColor::rgb(0x75, 0x7A, 0x90));
+
+        let surfaces = [bg, surface, elevated];
+        let tertiary = derive_wcag_aa_tertiary(bg, weak_muted, fg, &surfaces, true);
+        for surface in surfaces {
+            let ratio = hsla_contrast_ratio_over(tertiary, surface);
+            assert!(
+                ratio >= 4.5,
+                "derived tertiary must meet WCAG AA on every surface, got {ratio:.2}:1"
+            );
+        }
     }
 }
