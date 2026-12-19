@@ -140,6 +140,7 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
@@ -282,6 +283,7 @@ impl ShaleRootView {
         let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
             .map(|_| ScrollHandle::new())
             .collect();
+        let arena_track_scroll_handle = ScrollHandle::new();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
@@ -942,6 +944,7 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
+            arena_track_scroll_handle,
             arena_last_offsets,
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
@@ -4767,6 +4770,31 @@ impl ShaleRootView {
     #[must_use]
     pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
         self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the tracked horizontal [`ScrollHandle`] for the Arena column track.
+    #[must_use]
+    pub fn arena_track_scroll_handle(&self) -> &ScrollHandle {
+        &self.arena_track_scroll_handle
+    }
+
+    /// Scrolls the horizontal Arena column track so `column_index` sits cleanly inside the viewport.
+    pub fn scroll_arena_column_into_view(
+        &self,
+        column_index: usize,
+        col_width: f32,
+        available_width: f32,
+        col_count: usize,
+    ) {
+        let target_x = crate::views::arena::arena_column_scroll_target_x(
+            column_index,
+            col_width,
+            available_width,
+            col_count,
+            f32::from(self.arena_track_scroll_handle.max_offset().x),
+        );
+        self.arena_track_scroll_handle
+            .set_offset(point(px(-target_x), px(0.)));
     }
 
     /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
