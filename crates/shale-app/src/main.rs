@@ -7,7 +7,6 @@ mod window_bridge;
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
@@ -24,8 +23,8 @@ use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
 };
 use crate::window_bridge::{
-    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
-    spawn_secondary_window_loop,
+    PrimaryWindowBridgeConfig, RssWindowCoordinator, SecondaryWindowBridgeConfig,
+    spawn_primary_window_bridge, spawn_rss_fanout_task, spawn_secondary_window_loop,
 };
 
 fn main() -> ExitCode {
@@ -89,7 +88,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         .build()?;
 
     let engine_cfg = EngineConfig {
-        rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
         ..EngineConfig::default()
     };
@@ -112,6 +110,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     });
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
+    let rss_coordinator = RssWindowCoordinator::new(engine_handle.rss_telemetry_control());
+    let rss_update_rx = engine_handle.subscribe_rss();
     let quick_ask = config.quick_ask;
     let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
     let integrity_store = Arc::downgrade(&store);
@@ -135,7 +135,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             // Trigger clean engine shutdown and app exit immediately when the
             // last window closes (even when idle with no incoming CoreEvents).
             let close_shutdown = Arc::clone(&app_shutdown);
-            cx.on_window_closed(move |cx, _window_id| {
+            let close_rss_coordinator = Arc::clone(&rss_coordinator);
+            cx.on_window_closed(move |cx, window_id| {
+                close_rss_coordinator.unregister_window(window_id);
                 if cx.windows().is_empty() {
                     close_shutdown.begin_shutdown();
                     cx.quit();
@@ -154,6 +156,13 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             })
             .detach();
 
+            spawn_rss_fanout_task(
+                cx,
+                Arc::clone(&rss_coordinator),
+                rss_update_rx,
+                app_shutdown.ui_stop_token(),
+            );
+
             spawn_secondary_window_loop(
                 cx,
                 SecondaryWindowBridgeConfig {
@@ -162,6 +171,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_command: Arc::clone(&on_command),
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
+                    rss_coordinator: Arc::clone(&rss_coordinator),
                     deferred_secrets: Arc::clone(&deferred_secrets),
                     ui_stop: app_shutdown.ui_stop_token(),
                 },
@@ -179,6 +189,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     hotkey_rx,
                     deferred_secrets,
                     rss_atomic,
+                    rss_coordinator,
                     integrity_store,
                     integrity_db_path,
                     shutdown: app_shutdown,
