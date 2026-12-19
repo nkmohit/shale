@@ -261,14 +261,73 @@ impl Store {
         })
     }
 
-    /// Renames a conversation.
+    /// Renames a conversation without altering its manual-title flag.
     pub fn rename_conversation(&self, id: ConversationId, title: &str) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE conversations SET title = ?2 WHERE id = ?1",
-                params![id.to_string(), title],
-            )?;
+            let n = conn
+                .prepare_cached("UPDATE conversations SET title = ?2 WHERE id = ?1")?
+                .execute(params![id.to_string(), title])?;
             expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Persists a user-chosen conversation title and durably marks
+    /// `title_manually_set = 1` so automatic titling will never overwrite it
+    /// (even if the user chose a fallback-looking title such as `"New Chat"`).
+    /// Creates the conversation row atomically if it does not exist yet.
+    pub fn upsert_manual_conversation_title(
+        &self,
+        id: ConversationId,
+        title: &str,
+    ) -> StoreResult<Conversation> {
+        self.with_tx(|tx| {
+            let n = tx
+                .prepare_cached(
+                    "UPDATE conversations
+                     SET title = ?2, title_manually_set = 1
+                     WHERE id = ?1",
+                )?
+                .execute(params![id.to_string(), title])?;
+            if n == 0 {
+                let mut conv = Conversation::new(title);
+                conv.id = id;
+                insert_conversation_tx(tx, &conv)?;
+                tx.prepare_cached("UPDATE conversations SET title_manually_set = 1 WHERE id = ?1")?
+                    .execute(params![id.to_string()])?;
+            }
+            load_conversation(tx, id)
+        })
+    }
+
+    /// Returns `true` if the conversation exists and its title was explicitly
+    /// set by the user.
+    pub fn is_conversation_title_manually_set(&self, id: ConversationId) -> StoreResult<bool> {
+        self.with_read_conn(|conn| {
+            let flag: Option<i64> = conn
+                .prepare_cached("SELECT title_manually_set FROM conversations WHERE id = ?1")?
+                .query_row(params![id.to_string()], |r| r.get(0))
+                .optional()?;
+            Ok(flag.unwrap_or(0) != 0)
+        })
+    }
+
+    /// Updates a conversation's title only if it has not been manually set by
+    /// the user (`title_manually_set = 0`). Returns `true` if the row was
+    /// updated, or `false` if the conversation was manually titled or absent.
+    pub fn auto_rename_conversation_if_not_manual(
+        &self,
+        id: ConversationId,
+        title: &str,
+    ) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let n = conn
+                .prepare_cached(
+                    "UPDATE conversations
+                     SET title = ?2
+                     WHERE id = ?1 AND title_manually_set = 0",
+                )?
+                .execute(params![id.to_string(), title])?;
+            Ok(n > 0)
         })
     }
 

@@ -411,6 +411,15 @@ CREATE INDEX idx_arena_sessions_created
     ON arena_sessions(created_at DESC, id ASC);
 "#;
 
+/// Schema version 10: durably track whether a conversation's title was
+/// explicitly set by the user so automatic titling never overwrites manual
+/// choices (including fallback-looking titles such as `"New Chat"`) after
+/// in-memory cache eviction or process restart.
+const V10_CONVERSATION_MANUAL_TITLE: &str = r#"
+ALTER TABLE conversations
+    ADD COLUMN title_manually_set INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -457,6 +466,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "ordered_listing_indexes",
         sql: V9_ORDERED_LISTING_INDEXES,
+    },
+    Migration {
+        version: 10,
+        name: "conversation_manual_title",
+        sql: V10_CONVERSATION_MANUAL_TITLE,
     },
 ];
 

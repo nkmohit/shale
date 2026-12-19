@@ -10,8 +10,8 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, params};
 use shale_core::{
-    ArenaColumn, ArenaSession, Conversation, Folder, Message, MessageStatus, ModelParams,
-    PromptTemplate, ProviderKind, TokenUsage,
+    ArenaColumn, ArenaSession, Conversation, ConversationId, Folder, Message, MessageStatus,
+    ModelParams, PromptTemplate, ProviderKind, TokenUsage,
 };
 use shale_store::{MemorySecretStore, Store, migrations};
 use tempfile::tempdir;
@@ -383,7 +383,8 @@ fn v9_migration_upgrades_v8_database_and_eliminates_listing_temp_btrees() {
         .unwrap();
     }
 
-    // Opening via Store upgrades v8 -> latest (v9) and replaces the listing indexes cleanly.
+    // Opening via Store upgrades v8 -> latest (v10), replacing listing indexes
+    // and adding the durable title_manually_set column cleanly.
     let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
@@ -392,6 +393,12 @@ fn v9_migration_upgrades_v8_database_and_eliminates_listing_temp_btrees() {
     let listed = store.list_conversations().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].title, "Legacy v8 Chat");
+    assert!(
+        !store
+            .is_conversation_title_manually_set(listed[0].id)
+            .unwrap(),
+        "upgraded legacy conversations default to title_manually_set = 0"
+    );
 
     let conn = Connection::open(&db_path).unwrap();
     let all_plan = explain_plan(
@@ -413,4 +420,101 @@ fn v9_migration_upgrades_v8_database_and_eliminates_listing_temp_btrees() {
         "idx_conversations_folder",
     );
     assert_no_temp_btree("v9.list_conversations_in_folder", &folder_plan);
+}
+
+#[test]
+fn manual_title_flag_persists_durably_and_blocks_auto_rename() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("manual_title.db");
+    let conv_existing = Conversation::new("Initial Title");
+    let conv_missing_id = ConversationId::new();
+    let conv_auto = Conversation::new("New Chat");
+
+    {
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        store.create_conversation(&conv_existing).unwrap();
+        store.create_conversation(&conv_auto).unwrap();
+
+        assert!(
+            !store
+                .is_conversation_title_manually_set(conv_existing.id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_conversation_title_manually_set(conv_missing_id)
+                .unwrap()
+        );
+
+        // Manually rename an existing conversation to fallback-looking "New Chat".
+        let updated = store
+            .upsert_manual_conversation_title(conv_existing.id, "New Chat")
+            .unwrap();
+        assert_eq!(updated.title, "New Chat");
+        assert!(
+            store
+                .is_conversation_title_manually_set(conv_existing.id)
+                .unwrap()
+        );
+
+        // Manually rename a not-yet-created conversation ID (upsert creates it marked manual).
+        let created = store
+            .upsert_manual_conversation_title(conv_missing_id, "New Chat")
+            .unwrap();
+        assert_eq!(created.id, conv_missing_id);
+        assert_eq!(created.title, "New Chat");
+        assert!(
+            store
+                .is_conversation_title_manually_set(conv_missing_id)
+                .unwrap()
+        );
+    }
+
+    // Reopen from disk to prove manual intent survives full process restart.
+    let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    assert!(
+        !reopened
+            .auto_rename_conversation_if_not_manual(conv_existing.id, "Derived Title")
+            .unwrap()
+    );
+    assert_eq!(
+        reopened.get_conversation(conv_existing.id).unwrap().title,
+        "New Chat"
+    );
+
+    assert!(
+        !reopened
+            .auto_rename_conversation_if_not_manual(conv_missing_id, "Derived Title")
+            .unwrap()
+    );
+    assert_eq!(
+        reopened.get_conversation(conv_missing_id).unwrap().title,
+        "New Chat"
+    );
+
+    // Untouched conversation still permits auto-rename.
+    assert!(
+        reopened
+            .auto_rename_conversation_if_not_manual(conv_auto.id, "Rust Borrow Checker")
+            .unwrap()
+    );
+    assert_eq!(
+        reopened.get_conversation(conv_auto.id).unwrap().title,
+        "Rust Borrow Checker"
+    );
+
+    // Verify PK index lookup on the manual-title read query.
+    let conn = Connection::open(&db_path).unwrap();
+    let plan = explain_plan(
+        &conn,
+        &format!(
+            "SELECT title_manually_set FROM conversations WHERE id = '{}'",
+            conv_existing.id
+        ),
+    );
+    assert_uses_index(
+        "is_conversation_title_manually_set",
+        &plan,
+        "sqlite_autoindex_conversations_1",
+    );
 }

@@ -77,8 +77,11 @@ const MAX_CACHED_TREES: usize = 8;
 /// in-flight events without unbounded growth across multi-day sessions.
 const MAX_DELETED_CONVERSATION_TOMBSTONES: usize = 512;
 
-/// Maximum number of manually-renamed conversation IDs tracked to suppress
-/// auto-titling without unbounded growth across multi-day sessions.
+/// Maximum number of manually-renamed conversation IDs cached in memory as a
+/// fast-path guard against auto-titling without unbounded growth across
+/// multi-day sessions. Durable manual-title intent is persisted in SQLite
+/// (`conversations.title_manually_set`) so FIFO eviction never allows
+/// auto-titling to overwrite a user-chosen title.
 const MAX_MANUALLY_RENAMED_CONVERSATIONS: usize = 1024;
 
 /// Maximum retained bucket capacity for `KeyedLaneMap::queues` once idle/empty.
@@ -4426,16 +4429,7 @@ async fn handle_rename_conversation(
 ) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        match store.rename_conversation(conversation_id, &title) {
-            Ok(()) => {}
-            Err(shale_store::StoreError::NotFound { .. }) => {
-                let mut conv = Conversation::new(title);
-                conv.id = conversation_id;
-                store.create_conversation(&conv)?;
-            }
-            Err(err) => return Err(err),
-        }
-        store.get_conversation(conversation_id)
+        store.upsert_manual_conversation_title(conversation_id, &title)
     })
     .await
     {
@@ -4992,8 +4986,11 @@ async fn handle_send_message(
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
 
-        // Auto-title brand new conversations from the first user prompt.
+        // Auto-title brand new conversations from the first user prompt without
+        // ever overwriting a durably marked manual title (even one matching a
+        // fallback label such as "New Chat" after in-memory FIFO eviction).
         let mut conversations_changed = created_conversation;
+        let mut manual_title_preserved = false;
         let existing_title = tree.conversation().title.trim();
         if auto_title_enabled
             && (existing_title.is_empty()
@@ -5001,9 +4998,12 @@ async fn handle_send_message(
                 || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
             && let Some(derived) = derive_conversation_title(&user_msg.content)
         {
-            tree.conversation_mut().title = derived.clone();
-            store.rename_conversation(conversation_id, &derived)?;
-            conversations_changed = true;
+            if store.auto_rename_conversation_if_not_manual(conversation_id, &derived)? {
+                tree.conversation_mut().title = derived;
+                conversations_changed = true;
+            } else {
+                manual_title_preserved = true;
+            }
         }
 
         // Snapshot prompt history BEFORE appending the empty assistant placeholder.
@@ -5027,25 +5027,31 @@ async fn handle_send_message(
             assistant_msg,
             history,
             conversations_changed,
+            manual_title_preserved,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Send Failed",
-                format!("Could not save message: {err}"),
-            );
-            return;
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "send_message preparation panicked");
-            return;
-        }
-    };
+    let (tree, user_msg, assistant_msg, history, conversations_changed, manual_title_preserved) =
+        match prep {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                state.notify(
+                    NotificationLevel::Error,
+                    "Send Failed",
+                    format!("Could not save message: {err}"),
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "send_message preparation panicked");
+                return;
+            }
+        };
+
+    if manual_title_preserved {
+        state.mark_manually_renamed(conversation_id);
+    }
 
     state.clear_conversation_deleted(conversation_id);
     let conv = tree.conversation().clone();
@@ -9420,6 +9426,30 @@ fn maybe_spawn_background_auto_title(
             return;
         }
 
+        // Consult SQLite's durable manual-title flag before issuing an LLM
+        // request so manual renames evicted from the bounded in-memory set (or
+        // saved before a restart) are respected without wasting a network call.
+        let store_check = Arc::clone(&state.store);
+        match tokio::task::spawn_blocking(move || {
+            store_check.is_conversation_title_manually_set(conversation_id)
+        })
+        .await
+        {
+            Ok(Ok(true)) => {
+                state.mark_manually_renamed(conversation_id);
+                return;
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "background auto-title manual flag check failed");
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "background auto-title manual flag check panicked");
+                return;
+            }
+        }
+
         let user_snippet: String = first_user_content.chars().take(600).collect();
         let assistant_snippet: String = first_assistant_content.chars().take(400).collect();
         let prompt = format!(
@@ -9461,12 +9491,14 @@ fn maybe_spawn_background_auto_title(
         let store = Arc::clone(&state.store);
         let title_for_db = refined_title.clone();
         match tokio::task::spawn_blocking(move || {
-            store.rename_conversation(conversation_id, &title_for_db)?;
-            store.get_conversation(conversation_id)
+            if !store.auto_rename_conversation_if_not_manual(conversation_id, &title_for_db)? {
+                return Ok(None);
+            }
+            store.get_conversation(conversation_id).map(Some)
         })
         .await
         {
-            Ok(Ok(conversation)) => {
+            Ok(Ok(Some(conversation))) => {
                 if !state.is_manually_renamed(conversation_id)
                     && !state.is_conversation_deleted(conversation_id)
                 {
@@ -9477,6 +9509,7 @@ fn maybe_spawn_background_auto_title(
                         .await;
                 }
             }
+            Ok(Ok(None)) => {}
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "background auto-title persistence skipped");
             }
@@ -10492,8 +10525,30 @@ mod tests {
             );
         }
 
-        let first_renamed = ConversationId::new();
-        state.mark_manually_renamed(first_renamed);
+        // Manually rename a conversation to the fallback-looking title "New Chat",
+        // evict it from the bounded in-memory fast-path set via >1,024 subsequent
+        // renames, then send a message with auto-title enabled and verify the
+        // durably persisted manual title is NOT overwritten in SQLite.
+        assert_ne!(
+            state.current_preferences().auto_title_mode,
+            AutoTitleMode::Off,
+            "auto-title must be enabled for manual-rename eviction regression test"
+        );
+        let first_conv = Conversation::new("Initial Title");
+        let first_renamed = first_conv.id;
+        state
+            .store
+            .create_conversation(&first_conv)
+            .expect("create first conversation");
+        handle_rename_conversation(&state, first_renamed, "New Chat".into()).await;
+        assert!(state.is_manually_renamed(first_renamed));
+        assert!(
+            state
+                .store
+                .is_conversation_title_manually_set(first_renamed)
+                .expect("read manual title flag")
+        );
+
         for _ in 0..(MAX_MANUALLY_RENAMED_CONVERSATIONS + 128) {
             state.mark_manually_renamed(ConversationId::new());
         }
@@ -10505,7 +10560,76 @@ mod tests {
                 .len(),
             MAX_MANUALLY_RENAMED_CONVERSATIONS
         );
-        assert!(!state.is_manually_renamed(first_renamed));
+        assert!(
+            !state.is_manually_renamed(first_renamed),
+            "in-memory fast-path set must evict oldest entries at capacity"
+        );
+
+        handle_send_message(
+            &state,
+            first_renamed,
+            None,
+            "Please explain how Rust borrow checking works with lifetimes.".into(),
+            Vec::new(),
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514".into(),
+            ModelParams::default(),
+            false,
+        )
+        .await;
+        state
+            .cancel_and_drain_conversation_stream(first_renamed, None, false, "test cleanup")
+            .await;
+        assert_eq!(
+            state
+                .store
+                .get_conversation(first_renamed)
+                .expect("load first_renamed after send")
+                .title,
+            "New Chat",
+            "auto-titling must not overwrite a manually chosen 'New Chat' title after FIFO eviction"
+        );
+        assert_eq!(
+            state
+                .cached_tree_clone(first_renamed)
+                .map(|t| t.conversation().title.clone())
+                .as_deref(),
+            Some("New Chat")
+        );
+
+        // Control: an untouched conversation created with "New Chat" still auto-titles on send.
+        let auto_conv = Conversation::new("New Chat");
+        let auto_conv_id = auto_conv.id;
+        state
+            .store
+            .create_conversation(&auto_conv)
+            .expect("create auto conversation");
+        handle_send_message(
+            &state,
+            auto_conv_id,
+            None,
+            "Please explain how Rust borrow checking works with lifetimes.".into(),
+            Vec::new(),
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514".into(),
+            ModelParams::default(),
+            false,
+        )
+        .await;
+        state
+            .cancel_and_drain_conversation_stream(auto_conv_id, None, false, "test cleanup")
+            .await;
+        let auto_titled = state
+            .store
+            .get_conversation(auto_conv_id)
+            .expect("load auto_conv after send")
+            .title;
+        assert_ne!(
+            auto_titled, "New Chat",
+            "untouched 'New Chat' conversation should still auto-title on send"
+        );
 
         // Deleting a conversation clears its manually_renamed entry immediately.
         let conv = Conversation::new("Temp Chat");
@@ -10514,7 +10638,7 @@ mod tests {
             .store
             .create_conversation(&conv)
             .expect("create conversation");
-        state.mark_manually_renamed(conv_id);
+        handle_rename_conversation(&state, conv_id, "Renamed Temp Chat".into()).await;
         assert!(state.is_manually_renamed(conv_id));
         handle_delete_conversation(&state, conv_id).await;
         assert!(!state.is_manually_renamed(conv_id));
