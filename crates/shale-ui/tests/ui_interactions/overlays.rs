@@ -850,3 +850,152 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestAppContext) {
+    let mut state_a = shale_ui::ShaleUiState::default();
+    state_a.multi_window_scoped = true;
+    let mut state_b = shale_ui::ShaleUiState::default();
+    state_b.multi_window_scoped = true;
+    let win_a_id = state_a.window_id;
+    let win_b_id = state_b.window_id;
+    assert_ne!(win_a_id, win_b_id);
+
+    let (handle_a, view_a, cmds_a) = mount_window(cx, state_a);
+    let (handle_b, view_b, cmds_b) = mount_window(cx, state_b);
+
+    // Interleave A1 ("alpha"), B1 ("beta"), A2 ("alpha2") across both open Global Search overlays.
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_a.update(cx, |v, cx| v.open_global_search(window, cx));
+        let input = view_a.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("alpha", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_b.update(cx, |v, cx| v.open_global_search(window, cx));
+        let input = view_b.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("beta", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        let input = view_a.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("alpha2", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let search_cmds_a: Vec<(shale_core::WindowId, u64, String)> = cmds_a
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => Some((*window_id, *request_seq, query.clone())),
+            _ => None,
+        })
+        .collect();
+    let search_cmds_b: Vec<(shale_core::WindowId, u64, String)> = cmds_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => Some((*window_id, *request_seq, query.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        search_cmds_a,
+        vec![
+            (win_a_id, 1, "alpha".to_owned()),
+            (win_a_id, 2, "alpha2".to_owned()),
+        ]
+    );
+    assert_eq!(search_cmds_b, vec![(win_b_id, 1, "beta".to_owned())]);
+
+    let make_hit = |title: &str, snippet: &str| shale_core::SearchHit {
+        conversation_id: shale_core::ConversationId::new(),
+        conversation_title: title.to_owned(),
+        message_id: shale_core::MessageId::new(),
+        snippet: snippet.to_owned(),
+        role: Role::Assistant,
+        created_at: chrono::Utc::now(),
+    };
+    let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
+    let hit_b1 = make_hit("Beta Current", "beta current hit");
+    let hit_a2 = make_hit("Alpha Latest", "alpha2 latest hit");
+
+    let ev_a1 = CoreEvent::SearchResults {
+        window_id: win_a_id,
+        request_seq: 1,
+        query: "alpha".into(),
+        hits: vec![hit_a1],
+        elapsed_ms: 3,
+    };
+    let ev_b1 = CoreEvent::SearchResults {
+        window_id: win_b_id,
+        request_seq: 1,
+        query: "beta".into(),
+        hits: vec![hit_b1.clone()],
+        elapsed_ms: 4,
+    };
+    let ev_a2 = CoreEvent::SearchResults {
+        window_id: win_a_id,
+        request_seq: 2,
+        query: "alpha2".into(),
+        hits: vec![hit_a2.clone()],
+        elapsed_ms: 5,
+    };
+
+    // Deliver out of order: A2 -> B1 -> A1 to BOTH windows.
+    for ev in [&ev_a2, &ev_b1, &ev_a1] {
+        cx.update_window(handle_a.into(), |_, window, cx| {
+            view_a.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle_b.into(), |_, window, cx| {
+            view_b.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(handle_a.into(), |_, _, cx| {
+        let state = view_a.read(cx).state();
+        assert_eq!(state.search_query, "alpha2");
+        assert_eq!(state.search_hits, vec![hit_a2]);
+        assert_eq!(state.search_elapsed_ms, 5);
+    })
+    .unwrap();
+    cx.update_window(handle_b.into(), |_, _, cx| {
+        let state = view_b.read(cx).state();
+        assert_eq!(state.search_query, "beta");
+        assert_eq!(state.search_hits, vec![hit_b1]);
+        assert_eq!(state.search_elapsed_ms, 4);
+    })
+    .unwrap();
+}

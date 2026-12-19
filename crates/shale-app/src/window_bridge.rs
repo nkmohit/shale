@@ -12,7 +12,7 @@ use shale_app::cli::{
     secret_store_status_event,
 };
 use shale_app::{HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
+use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -26,6 +26,15 @@ use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
+/// different window, avoiding unnecessary cross-window wakes and updates.
+fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
+    match event {
+        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        _ => true,
+    }
+}
 
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
@@ -116,6 +125,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_stop = ui_stop.clone();
 
             let mut win_state = ShaleUiState::default();
+            let win_id = win_state.window_id;
             win_state.multi_window_scoped = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
@@ -216,10 +226,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
                     let mut batch = Vec::with_capacity(8);
                     if let Some(ev) = first_event {
-                        batch.push(ev);
-                        while batch.len() < MAX_EVENTS_PER_TICK {
+                        if should_deliver_event_to_window(&ev, win_id) {
+                            batch.push(ev);
+                        }
+                        let mut drained = 1usize;
+                        while drained < MAX_EVENTS_PER_TICK {
                             match win_rx.try_recv() {
-                                Ok(ev) => batch.push(ev),
+                                Ok(ev) => {
+                                    drained += 1;
+                                    if should_deliver_event_to_window(&ev, win_id) {
+                                        batch.push(ev);
+                                    }
+                                }
                                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                                     lagged_skipped = lagged_skipped.saturating_add(skipped);
                                     break;
@@ -291,6 +309,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     } = cfg;
 
     let mut initial_state = ShaleUiState::default();
+    let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
@@ -525,12 +544,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             };
 
             let mut batch = Vec::with_capacity(8);
-            batch.push(first_event);
-            while batch.len() < MAX_EVENTS_PER_TICK {
+            if should_deliver_event_to_window(&first_event, primary_window_id) {
+                batch.push(first_event);
+            }
+            let mut drained = 1usize;
+            while drained < MAX_EVENTS_PER_TICK {
                 match event_rx.try_recv() {
-                    Ok(ev) => batch.push(ev),
+                    Ok(ev) => {
+                        drained += 1;
+                        if should_deliver_event_to_window(&ev, primary_window_id) {
+                            batch.push(ev);
+                        }
+                    }
                     Err(_) => break,
                 }
+            }
+            if batch.is_empty() {
+                continue;
             }
 
             let secret_status = deferred_secrets.try_status();
@@ -548,4 +578,42 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_bridge_filters_cross_window_search_results_only() {
+        let win_a = WindowId::new();
+        let win_b = WindowId::new();
+
+        let ev_a = CoreEvent::SearchResults {
+            window_id: win_a,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: Vec::new(),
+            elapsed_ms: 2,
+        };
+        let ev_b = CoreEvent::SearchResults {
+            window_id: win_b,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: Vec::new(),
+            elapsed_ms: 3,
+        };
+        let shared = CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            title: "Info".into(),
+            message: "Shared event".into(),
+        };
+
+        assert!(should_deliver_event_to_window(&ev_a, win_a));
+        assert!(!should_deliver_event_to_window(&ev_a, win_b));
+        assert!(should_deliver_event_to_window(&ev_b, win_b));
+        assert!(!should_deliver_event_to_window(&ev_b, win_a));
+        assert!(should_deliver_event_to_window(&shared, win_a));
+        assert!(should_deliver_event_to_window(&shared, win_b));
+    }
 }

@@ -27,7 +27,7 @@ use shale_core::{
     MessageStatus, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptImportMode,
     PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ResponseLatency, Role,
     SecretKey, SecretStore, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolApprovalState,
-    ToolCallOutput, ToolCallRecord, UpdateCheckStatus, build_compaction_prompt,
+    ToolCallOutput, ToolCallRecord, UpdateCheckStatus, WindowId, build_compaction_prompt,
     builtin_model_catalog, estimate_context_usage, estimate_cost_for_model, import_zed_theme_json,
 };
 use shale_mcp::{DEFAULT_CALL_TIMEOUT, McpManager, ToolOutputBudget, apply_tool_output_budget};
@@ -557,26 +557,59 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+/// Maximum number of window search slots retained before pruning idle windows.
+const MAX_TRACKED_SEARCH_WINDOWS: usize = 256;
+
 struct SearchRequest {
-    seq: u64,
+    window_id: WindowId,
+    request_seq: u64,
+    engine_seq: u64,
     query: String,
     limit: usize,
 }
 
-/// Single-flight latest-wins coordinator for `AppCommand::SearchConversations`.
+#[derive(Default)]
+struct WindowSearchSlot {
+    latest_client_seq: u64,
+    latest_engine_seq: u64,
+    pending: Option<SearchRequest>,
+}
+
+#[derive(Default)]
+struct SearchQueueState {
+    slots: HashMap<WindowId, WindowSearchSlot>,
+    /// Round-robin FIFO queue of windows with a pending search request.
+    ready_windows: VecDeque<WindowId>,
+    in_flight_window: Option<WindowId>,
+}
+
+/// Per-window latest-wins coordinator for `AppCommand::SearchConversations`.
+///
+/// Each window maintains its own independent pending slot and monotonic sequence
+/// so overlapping searches across different windows never cancel or replace one
+/// another, while rapid keystrokes within the same window still coalesce.
 struct SearchCoordinator {
-    latest_seq: AtomicU64,
-    pending: Mutex<Option<SearchRequest>>,
+    state: Mutex<SearchQueueState>,
     notify: Notify,
 }
 
 impl SearchCoordinator {
     fn new() -> Self {
         Self {
-            latest_seq: AtomicU64::new(0),
-            pending: Mutex::new(None),
+            state: Mutex::new(SearchQueueState::default()),
             notify: Notify::new(),
         }
+    }
+}
+
+struct InFlightSearchGuard<'a> {
+    state: &'a EngineState,
+    window_id: WindowId,
+}
+
+impl Drop for InFlightSearchGuard<'_> {
+    fn drop(&mut self) {
+        self.state.finish_in_flight_search(self.window_id);
     }
 }
 
@@ -1387,39 +1420,117 @@ impl EngineState {
         }
     }
 
-    fn enqueue_search(&self, query: String, limit: usize) {
-        if let Ok(mut pending) = self.search.pending.lock() {
-            let seq = self.search.latest_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            *pending = Some(SearchRequest { seq, query, limit });
+    fn enqueue_search(&self, window_id: WindowId, request_seq: u64, query: String, limit: usize) {
+        let mut should_notify = false;
+        if let Ok(mut queue) = self.search.state.lock() {
+            if queue.slots.len() >= MAX_TRACKED_SEARCH_WINDOWS
+                && !queue.slots.contains_key(&window_id)
+            {
+                let in_flight = queue.in_flight_window;
+                queue
+                    .slots
+                    .retain(|wid, slot| slot.pending.is_some() || in_flight == Some(*wid));
+            }
+            let slot = queue.slots.entry(window_id).or_default();
+            if slot.latest_client_seq > 0 && request_seq < slot.latest_client_seq {
+                return;
+            }
+            slot.latest_client_seq = slot.latest_client_seq.max(request_seq);
+            slot.latest_engine_seq = slot.latest_engine_seq.saturating_add(1);
+            let engine_seq = slot.latest_engine_seq;
+            let was_empty = slot.pending.is_none();
+            slot.pending = Some(SearchRequest {
+                window_id,
+                request_seq,
+                engine_seq,
+                query,
+                limit,
+            });
+            if was_empty {
+                queue.ready_windows.push_back(window_id);
+            }
+            should_notify = true;
         }
-        self.search.notify.notify_one();
+        if should_notify {
+            self.search.notify.notify_one();
+        }
+    }
+
+    fn take_next_search(&self) -> Option<SearchRequest> {
+        let Ok(mut queue) = self.search.state.lock() else {
+            return None;
+        };
+        while let Some(window_id) = queue.ready_windows.pop_front() {
+            if let Some(slot) = queue.slots.get_mut(&window_id)
+                && let Some(req) = slot.pending.take()
+            {
+                queue.in_flight_window = Some(window_id);
+                return Some(req);
+            }
+        }
+        queue.in_flight_window = None;
+        None
+    }
+
+    fn finish_in_flight_search(&self, window_id: WindowId) {
+        if let Ok(mut queue) = self.search.state.lock()
+            && queue.in_flight_window == Some(window_id)
+        {
+            queue.in_flight_window = None;
+        }
+    }
+
+    fn is_latest_search(&self, window_id: WindowId, engine_seq: u64) -> bool {
+        self.search
+            .state
+            .lock()
+            .ok()
+            .and_then(|queue| {
+                queue
+                    .slots
+                    .get(&window_id)
+                    .map(|slot| slot.latest_engine_seq == engine_seq)
+            })
+            .unwrap_or(false)
     }
 
     fn emit_search_result_if_latest(
         &self,
-        seq: u64,
+        window_id: WindowId,
+        request_seq: u64,
+        engine_seq: u64,
         query: String,
         hits: Vec<shale_core::SearchHit>,
         elapsed_ms: u64,
     ) {
-        let Ok(_guard) = self.search.pending.lock() else {
+        let Ok(queue) = self.search.state.lock() else {
             return;
         };
-        if seq != self.search.latest_seq.load(Ordering::SeqCst) {
+        let is_latest = queue
+            .slots
+            .get(&window_id)
+            .is_some_and(|slot| slot.latest_engine_seq == engine_seq);
+        if !is_latest {
             return;
         }
         self.emit(CoreEvent::SearchResults {
+            window_id,
+            request_seq,
             query,
             hits,
             elapsed_ms,
         });
     }
 
-    fn notify_search_error_if_latest(&self, seq: u64, message: String) {
-        let Ok(_guard) = self.search.pending.lock() else {
+    fn notify_search_error_if_latest(&self, window_id: WindowId, engine_seq: u64, message: String) {
+        let Ok(queue) = self.search.state.lock() else {
             return;
         };
-        if seq != self.search.latest_seq.load(Ordering::SeqCst) {
+        let is_latest = queue
+            .slots
+            .get(&window_id)
+            .is_some_and(|slot| slot.latest_engine_seq == engine_seq);
+        if !is_latest {
             return;
         }
         self.notify(NotificationLevel::Error, "Search Failed", message);
@@ -2870,16 +2981,14 @@ async fn run_search_worker(state: Arc<EngineState>) {
             if state.shutdown.is_cancelled() {
                 return;
             }
-            let next_req = state
-                .search
-                .pending
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            let Some(req) = next_req else {
+            let Some(req) = state.take_next_search() else {
                 break;
             };
-            if req.seq != state.search.latest_seq.load(Ordering::SeqCst) {
+            let _in_flight_guard = InFlightSearchGuard {
+                state: &state,
+                window_id: req.window_id,
+            };
+            if !state.is_latest_search(req.window_id, req.engine_seq) {
                 continue;
             }
 
@@ -2891,17 +3000,25 @@ async fn run_search_worker(state: Arc<EngineState>) {
             if state.shutdown.is_cancelled() {
                 return;
             }
-            if req.seq != state.search.latest_seq.load(Ordering::SeqCst) {
+            if !state.is_latest_search(req.window_id, req.engine_seq) {
                 continue;
             }
 
             match res {
                 Ok(Ok((hits, elapsed_ms))) => {
-                    state.emit_search_result_if_latest(req.seq, req.query, hits, elapsed_ms);
+                    state.emit_search_result_if_latest(
+                        req.window_id,
+                        req.request_seq,
+                        req.engine_seq,
+                        req.query,
+                        hits,
+                        elapsed_ms,
+                    );
                 }
                 Ok(Err(err)) => {
                     state.notify_search_error_if_latest(
-                        req.seq,
+                        req.window_id,
+                        req.engine_seq,
                         format!("FTS5 query failed: {err}"),
                     );
                 }
@@ -3520,8 +3637,13 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     .await;
             });
         }
-        AppCommand::SearchConversations { query, limit } => {
-            state.enqueue_search(query, limit);
+        AppCommand::SearchConversations {
+            window_id,
+            request_seq,
+            query,
+            limit,
+        } => {
+            state.enqueue_search(window_id, request_seq, query, limit);
         }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();
@@ -10224,5 +10346,121 @@ mod tests {
             }
             other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_coordinator_isolates_windows_and_coalesces_per_window() {
+        let (state, mut event_rx) = test_engine_state();
+        let win_a = WindowId::new();
+        let win_b = WindowId::new();
+
+        // Interleave A1, B1, A2 before the worker pops any request.
+        // A2 must coalesce A1 within Window A, while B1 remains intact for Window B.
+        state.enqueue_search(win_a, 1, "alpha".into(), 50);
+        state.enqueue_search(win_b, 1, "beta".into(), 50);
+        state.enqueue_search(win_a, 2, "alpha2".into(), 50);
+
+        // An out-of-order stale A1 arriving after A2 must be dropped immediately.
+        state.enqueue_search(win_a, 1, "alpha_stale".into(), 50);
+
+        let first = state.take_next_search().expect("first search");
+        assert_eq!(first.window_id, win_a);
+        assert_eq!(first.request_seq, 2);
+        assert_eq!(first.query, "alpha2");
+
+        // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
+        state.enqueue_search(win_b, 2, "beta2".into(), 50);
+        assert!(
+            state.is_latest_search(first.window_id, first.engine_seq),
+            "Window B's search must never cancel Window A's in-flight search"
+        );
+        state.emit_search_result_if_latest(
+            first.window_id,
+            first.request_seq,
+            first.engine_seq,
+            first.query.clone(),
+            Vec::new(),
+            3,
+        );
+        state.finish_in_flight_search(first.window_id);
+
+        let second = state.take_next_search().expect("second search");
+        assert_eq!(second.window_id, win_b);
+        assert_eq!(second.request_seq, 2);
+        assert_eq!(second.query, "beta2");
+
+        // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
+        state.enqueue_search(win_a, 3, "alpha3".into(), 50);
+        assert!(
+            state.is_latest_search(second.window_id, second.engine_seq),
+            "Window A's newer search must never cancel Window B's in-flight search"
+        );
+        state.emit_search_result_if_latest(
+            second.window_id,
+            second.request_seq,
+            second.engine_seq,
+            second.query.clone(),
+            Vec::new(),
+            4,
+        );
+        state.finish_in_flight_search(second.window_id);
+
+        let third = state.take_next_search().expect("third search");
+        assert_eq!(third.window_id, win_a);
+        assert_eq!(third.request_seq, 3);
+        assert_eq!(third.query, "alpha3");
+
+        // A4 arriving while A3 is in-flight DOES supersede A3 within Window A.
+        state.enqueue_search(win_a, 4, "alpha4".into(), 50);
+        assert!(
+            !state.is_latest_search(third.window_id, third.engine_seq),
+            "newer query in the same window must supersede older in-flight query"
+        );
+        state.emit_search_result_if_latest(
+            third.window_id,
+            third.request_seq,
+            third.engine_seq,
+            third.query,
+            Vec::new(),
+            5,
+        );
+        state.finish_in_flight_search(third.window_id);
+
+        let fourth = state.take_next_search().expect("fourth search");
+        assert_eq!(fourth.window_id, win_a);
+        assert_eq!(fourth.request_seq, 4);
+        assert_eq!(fourth.query, "alpha4");
+        state.emit_search_result_if_latest(
+            fourth.window_id,
+            fourth.request_seq,
+            fourth.engine_seq,
+            fourth.query,
+            Vec::new(),
+            6,
+        );
+        state.finish_in_flight_search(fourth.window_id);
+        assert!(state.take_next_search().is_none());
+
+        // Emitted events must be exactly A2, B2, A4 (never A1, B1, or A3).
+        let mut emitted = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let CoreEvent::SearchResults {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } = ev
+            {
+                emitted.push((window_id, request_seq, query));
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![
+                (win_a, 2, "alpha2".to_owned()),
+                (win_b, 2, "beta2".to_owned()),
+                (win_a, 4, "alpha4".to_owned()),
+            ]
+        );
     }
 }
