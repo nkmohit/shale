@@ -60,13 +60,36 @@ impl ShaleRootView {
             .latency
             .map(|l| format!("{}ms · {:.0} tok/s", l.ttft_ms, l.tokens_per_sec));
 
+        let viewport = window.viewport_size();
+        let viewport_w: f32 = viewport.width.into();
+        let viewport_h: f32 = viewport.height.into();
+        let available_card_w = (viewport_w - 32.0).clamp(0.0, 680.0);
+        let available_card_h = if standalone {
+            (viewport_h - 32.0).max(94.0)
+        } else {
+            (viewport_h - 134.0).max(94.0)
+        };
+        let static_chrome_h = 56.0 + 36.0 + 2.0 + if missing_key { 48.0 } else { 0.0 };
+        let remaining_for_body = (available_card_h - static_chrome_h).max(0.0);
+        let picker_max_h = if show_answer_pane {
+            (remaining_for_body * 0.5).min(200.0)
+        } else {
+            remaining_for_body.min(240.0)
+        };
+        let overlay_answer_max_h = (remaining_for_body
+            - if model_picker_open { picker_max_h } else { 0.0 })
+        .clamp(80.0, 420.0);
+        let compact_footer = available_card_w < 620.0;
+
         v_flex()
             .id("shale-quick-ask-card")
             .test_support()
             .aria_label("Quick Ask")
             .w_full()
             .max_w(px(680.))
-            .mx(px(16.))
+            .max_h_full()
+            .when(standalone && show_answer_pane, |el| el.h_full())
+            .when(!standalone, |el| el.mx(px(16.)))
             .rounded(px(12.))
             .bg(p.popover)
             .border_1()
@@ -78,7 +101,10 @@ impl ShaleRootView {
             .child(
                 // Large Spotlight input row (56px)
                 h_flex()
+                    .id("quick-ask-header")
+                    .test_support()
                     .h(px(56.))
+                    .flex_shrink_0()
                     .px(px(18.))
                     .gap(px(12.))
                     .items_center()
@@ -155,6 +181,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(format!("{provider_label} has no API key configured"))
                         .w_full()
+                        .flex_shrink_0()
                         .px(px(18.))
                         .py(px(8.))
                         .gap(px(8.))
@@ -203,7 +230,7 @@ impl ShaleRootView {
                 let mut list = v_flex()
                     .id("quick-ask-model-picker-list")
                     .w_full()
-                    .max_h(px(240.))
+                    .max_h(px(picker_max_h))
                     .py(px(6.))
                     .overflow_y_scrollbar();
                 for (idx, opt) in model_options.into_iter().enumerate() {
@@ -306,6 +333,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label("Quick Ask model picker")
                         .w_full()
+                        .flex_shrink_0()
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .bg(p.surface)
@@ -316,8 +344,17 @@ impl ShaleRootView {
             .when(show_answer_pane, |this| {
                 this.child(
                     v_flex()
+                        .id("quick-ask-answer-pane")
+                        .test_support()
+                        .relative()
                         .w_full()
-                        .max_h(px(420.))
+                        .min_w_0()
+                        .when(standalone, |el| el.flex_1().min_h_0())
+                        .when(!standalone, |el| {
+                            el.flex_shrink(1.0)
+                                .min_h_0()
+                                .max_h(px(overlay_answer_max_h))
+                        })
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .overflow_hidden()
@@ -325,7 +362,9 @@ impl ShaleRootView {
                             v_flex()
                                 .id("quick-ask-answer-scroll")
                                 .w_full()
-                                .max_h(px(420.))
+                                .min_w_0()
+                                .when(standalone, |el| el.size_full())
+                                .when(!standalone, |el| el.max_h(px(overlay_answer_max_h)))
                                 .px(px(18.))
                                 .py(px(14.))
                                 .gap(px(8.))
@@ -395,16 +434,23 @@ impl ShaleRootView {
                                 })
                                 .when(has_response, |el| {
                                     el.child(
-                                        TextView::markdown("quick-ask-md", response_text)
-                                            .style(build_markdown_style_with_typography(
-                                                p,
-                                                self.state.prose_size_px,
-                                                self.state.line_height,
-                                            ))
-                                            .blockquote_style(build_blockquote_style(p))
-                                            .selectable(true)
-                                            .stream_fade(is_streaming && !reduced_motion)
-                                            .code_block_actions(code_block_copy_actions),
+                                        div()
+                                            .id("quick-ask-answer-body")
+                                            .test_support()
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(
+                                                TextView::markdown("quick-ask-md", response_text)
+                                                    .style(build_markdown_style_with_typography(
+                                                        p,
+                                                        self.state.prose_size_px,
+                                                        self.state.line_height,
+                                                    ))
+                                                    .blockquote_style(build_blockquote_style(p))
+                                                    .selectable(true)
+                                                    .stream_fade(is_streaming && !reduced_motion)
+                                                    .code_block_actions(code_block_copy_actions),
+                                            ),
                                     )
                                 })
                                 .when(is_streaming && !has_response, |el| {
@@ -430,18 +476,21 @@ impl ShaleRootView {
             .child(
                 // Footer strip (36px)
                 h_flex()
+                    .id("quick-ask-footer")
+                    .test_support()
                     .h(px(36.))
-                    .px(px(14.))
+                    .flex_shrink_0()
+                    .px(px(if compact_footer { 10. } else { 14. }))
                     .bg(p.surface)
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(px(if compact_footer { 6. } else { 8. }))
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(if compact_footer { 6. } else { 8. }))
                             .items_center()
                             .min_w_0()
                             .overflow_hidden()
@@ -471,21 +520,23 @@ impl ShaleRootView {
                                     )
                                     .into_any_element()
                             })
-                            .child(
-                                h_flex()
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(kbd_chip("Esc", cx))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.muted_foreground)
-                                            .whitespace_nowrap()
-                                            .child("Dismiss"),
-                                    ),
-                            )
+                            .when(!compact_footer, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(kbd_chip("Esc", cx))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.muted_foreground)
+                                                .whitespace_nowrap()
+                                                .child("Dismiss"),
+                                        ),
+                                )
+                            })
                             .child(
                                 Button::new("quick-ask-promote")
                                     .ghost()
@@ -496,7 +547,9 @@ impl ShaleRootView {
                                         this.promote_quick_ask(window, cx);
                                     })),
                             )
-                            .child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                            .when(!compact_footer, |row| {
+                                row.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                            })
                             .child(
                                 Button::new("quick-ask-arena")
                                     .ghost()
@@ -507,12 +560,18 @@ impl ShaleRootView {
                                         this.open_quick_ask_in_arena(window, cx);
                                     })),
                             )
-                            .child(kbd_chip(platform_shortcut("⌘⇧A", "Ctrl+Shift+A"), cx)),
+                            .when(!compact_footer, |row| {
+                                row.child(kbd_chip(
+                                    platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
+                                    cx,
+                                ))
+                            }),
                     )
                     .child(if is_local {
                         h_flex()
                             .gap(px(5.))
                             .items_center()
+                            .min_w_0()
                             .flex_shrink_0()
                             .child(Icon::new(IconName::Cpu).xsmall().text_color(p.success))
                             .child(
@@ -521,7 +580,8 @@ impl ShaleRootView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
                                     .text_color(p.muted_foreground)
-                                    .whitespace_nowrap()
+                                    .max_w(px(if compact_footer { 96. } else { 140. }))
+                                    .truncate()
                                     .child(format!("Local · {provider_label}")),
                             )
                             .into_any_element()
@@ -531,7 +591,8 @@ impl ShaleRootView {
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono)
                             .text_color(p.tertiary)
-                            .whitespace_nowrap()
+                            .max_w(px(if compact_footer { 96. } else { 140. }))
+                            .truncate()
                             .flex_shrink_0()
                             .child(provider_label)
                             .into_any_element()
@@ -556,6 +617,8 @@ impl ShaleRootView {
             .justify_center()
             .items_start()
             .pt(px(110.))
+            .pb(px(24.))
+            .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

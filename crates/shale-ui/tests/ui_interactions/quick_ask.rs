@@ -506,3 +506,734 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
     })
     .unwrap();
 }
+
+fn long_quick_ask_markdown_reply() -> String {
+    let mut out = String::from(
+        "## SQLite WAL & Checkpoint Walkthrough\n\n\
+         Below is a comprehensive breakdown covering write-ahead logging, reader snapshots, \
+         and checkpoint starvation.\n\n",
+    );
+    for i in 1..=45 {
+        out.push_str(&format!(
+            "{i}. WAL frame {i}: readers pin a consistent snapshot while writers append sequentially.\n"
+        ));
+    }
+    out.push_str("\n```rust\n");
+    for i in 1..=35 {
+        out.push_str(&format!(
+            "fn wal_frame_{i:02}(page: u32, salt: u64) -> u64 {{ (page as u64).wrapping_mul({i}) ^ salt }}\n"
+        ));
+    }
+    out.push_str("```\n\n");
+    out.push_str(
+        "| Mode | Blocks Readers | Truncates WAL | Notes |\n\
+         | --- | --- | --- | --- |\n",
+    );
+    for i in 1..=25 {
+        out.push_str(&format!(
+            "| checkpoint_{i:02} | No | Optional | Verified row {i} in long table |\n"
+        ));
+    }
+    out.push_str(
+        "\nFinal summary line: all 100+ lines including code block and table must scroll cleanly \
+         above the Quick Ask footer.\n",
+    );
+    out
+}
+
+fn mount_standalone_quick_ask(
+    cx: &mut TestAppContext,
+    vw: f32,
+    vh: f32,
+    mut state: shale_ui::ShaleUiState,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+
+    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    let cb: CommandCallback = Arc::new(move |cmd| {
+        if let Ok(mut guard) = sink.lock() {
+            guard.push(cmd);
+        }
+    });
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(vw), px(vh)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::quick_ask_window(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("standalone quick ask root view constructed");
+    (handle, view, captured)
+}
+
+fn assert_quick_ask_chrome_and_footer_in_bounds(
+    window: &gpui_kit::Window,
+    vw: f32,
+    vh: f32,
+    expect_streaming: bool,
+    context: &str,
+) {
+    let card = window.find("shale-quick-ask-card").bounds();
+    let header = window.find("quick-ask-header").bounds();
+    let answer = window.find("quick-ask-answer-pane").bounds();
+    let footer = window.find("quick-ask-footer").bounds();
+    let promote = window.find("quick-ask-promote").bounds();
+    let arena = window.find("quick-ask-arena").bounds();
+
+    let card_top: f32 = card.top().into();
+    let card_bottom: f32 = card.bottom().into();
+    let card_right: f32 = card.right().into();
+    let header_top: f32 = header.top().into();
+    let header_bottom: f32 = header.bottom().into();
+    let answer_top: f32 = answer.top().into();
+    let answer_bottom: f32 = answer.bottom().into();
+    let footer_top: f32 = footer.top().into();
+    let footer_bottom: f32 = footer.bottom().into();
+    let footer_left: f32 = footer.left().into();
+    let footer_right: f32 = footer.right().into();
+
+    assert!(
+        card_top >= 0.0 && card_bottom <= vh + 0.5 && card_right <= vw + 0.5,
+        "{context}: card [{card_top}..{card_bottom}] right={card_right} must stay inside {vw}x{vh}"
+    );
+    assert!(
+        header_top >= 0.0 && header_bottom <= vh + 0.5 && (header_bottom - header_top) >= 54.0,
+        "{context}: header [{header_top}..{header_bottom}] must preserve full height inside {vw}x{vh}"
+    );
+    assert!(
+        answer_top >= header_bottom - 1.0 && answer_bottom <= footer_top + 1.0,
+        "{context}: answer pane [{answer_top}..{answer_bottom}] must stay between header ({header_bottom}) and footer ({footer_top})"
+    );
+    assert!(
+        footer_top >= 0.0
+            && footer_bottom <= vh + 0.5
+            && (footer_bottom - footer_top) >= 34.0
+            && footer_right <= vw + 0.5,
+        "{context}: footer [{footer_top}..{footer_bottom}] right={footer_right} must remain visible inside {vw}x{vh}"
+    );
+
+    for (name, bounds) in [("quick-ask-promote", promote), ("quick-ask-arena", arena)] {
+        let l: f32 = bounds.left().into();
+        let r: f32 = bounds.right().into();
+        let t: f32 = bounds.top().into();
+        let b: f32 = bounds.bottom().into();
+        assert!(
+            l >= footer_left - 0.5
+                && r <= footer_right + 0.5
+                && r <= vw + 0.5
+                && t >= footer_top - 0.5
+                && b <= footer_bottom + 0.5
+                && b <= vh + 0.5
+                && (r - l) >= 24.0
+                && (b - t) >= 16.0,
+            "{context}: {name} [{l}..{r}, {t}..{b}] clipped outside footer [{footer_left}..{footer_right}, {footer_top}..{footer_bottom}] / viewport {vw}x{vh}"
+        );
+    }
+
+    if expect_streaming {
+        let stop = window.find("quick-ask-stop").bounds();
+        let l: f32 = stop.left().into();
+        let r: f32 = stop.right().into();
+        let t: f32 = stop.top().into();
+        let b: f32 = stop.bottom().into();
+        assert!(
+            l >= footer_left - 0.5
+                && r <= footer_right + 0.5
+                && b <= footer_bottom + 0.5
+                && b <= vh + 0.5
+                && (r - l) >= 24.0,
+            "{context}: quick-ask-stop [{l}..{r}, {t}..{b}] clipped outside footer / viewport {vw}x{vh}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_quick_ask_long_reply_keeps_footer_in_bounds_and_scrolls_to_end(
+    cx: &mut TestAppContext,
+) {
+    let long_reply = long_quick_ask_markdown_reply();
+
+    for (vw, vh) in [(520.0_f32, 300.0_f32), (680.0, 420.0), (900.0, 650.0)] {
+        let (handle, view, _commands) =
+            mount_standalone_quick_ask(cx, vw, vh, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        let label = format!("standalone {vw}x{vh}");
+
+        // 1. Submit query via Enter and flush any input events before streaming deltas.
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("Explain SQLite WAL checkpoints in detail", window, cx);
+                s.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 2. Stream a long 100+ line reply with code block and table.
+        let req_id = cx
+            .update_window(win, |_, window, cx| {
+                let req_id = view
+                    .read(cx)
+                    .state()
+                    .quick_ask
+                    .active_request_id
+                    .expect("Quick Ask stream must be active after Enter");
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(
+                        CoreEvent::QuickAskDelta {
+                            request_id: req_id,
+                            text_delta: long_reply.clone(),
+                            reasoning_delta: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+                req_id
+            })
+            .unwrap();
+        // Let TextView::markdown finish background parsing & syntax highlighting.
+        cx.run_until_parked();
+
+        // 3. Verify mid-stream bounds with the fully laid-out 100+ line reply, then complete stream.
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                true,
+                &format!("{label} mid-stream"),
+            );
+
+            let answer_bottom: f32 = window.find("quick-ask-answer-pane").bounds().bottom().into();
+            let body_bottom: f32 = window
+                .find("quick-ask-answer-body")
+                .bounds()
+                .bottom()
+                .into();
+            assert!(
+                body_bottom > answer_bottom + 40.0,
+                "{label} mid-stream: expected parsed long reply body bottom ({body_bottom}) to overflow answer pane bottom ({answer_bottom})"
+            );
+
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::QuickAskCompleted {
+                        request_id: req_id,
+                        usage: None,
+                        latency: Some(ResponseLatency::from_metrics(55, 640, 120)),
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 4. Verify completed bounds, scroll to the very end, and test model picker coexistence.
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                false,
+                &format!("{label} completed"),
+            );
+
+            // The 100+ line reply must genuinely overflow the bounded answer viewport,
+            // and scrolling down must bring the very bottom of the answer inside view
+            // without moving or clipping the footer.
+            let answer_bounds = window.find("quick-ask-answer-pane").bounds();
+            let answer_bottom: f32 = answer_bounds.bottom().into();
+            let body_bottom_before: f32 = window
+                .find("quick-ask-answer-body")
+                .bounds()
+                .bottom()
+                .into();
+            assert!(
+                body_bottom_before > answer_bottom + 40.0,
+                "{label}: expected long reply body bottom ({body_bottom_before}) to overflow answer pane bottom ({answer_bottom})"
+            );
+
+            for _ in 0..24 {
+                window.scroll(
+                    "quick-ask-answer-pane",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+
+            let body_bottom_after: f32 = window
+                .find("quick-ask-answer-body")
+                .bounds()
+                .bottom()
+                .into();
+            assert!(
+                body_bottom_after < body_bottom_before - 100.0,
+                "{label}: answer scroll did not move content (before={body_bottom_before}, after={body_bottom_after})"
+            );
+            assert!(
+                body_bottom_after <= answer_bottom + 2.0,
+                "{label}: scrolling to end must reveal the last line inside answer pane (body_bottom={body_bottom_after}, answer_bottom={answer_bottom})"
+            );
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                false,
+                &format!("{label} after scrolling to end"),
+            );
+
+            // Even with the model picker open alongside the long reply, the footer must remain visible.
+            window.click("quick-ask-model-chip", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("quick-ask-model-picker").is_some());
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                false,
+                &format!("{label} with model picker open"),
+            );
+            window.click("quick-ask-model-chip", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_quick_ask_footer_actions_work_by_mouse_and_keyboard_across_viewports(
+    cx: &mut TestAppContext,
+) {
+    let long_reply = long_quick_ask_markdown_reply();
+
+    for (vw, vh) in [(520.0_f32, 300.0_f32), (680.0, 420.0), (900.0, 650.0)] {
+        let label = format!("actions {vw}x{vh}");
+
+        // (1) Mouse Stop while streaming + Keyboard Stop + Mouse Open in Arena + Keyboard Cmd/Ctrl+Shift+A
+        let (handle, view, commands) =
+            mount_standalone_quick_ask(cx, vw, vh, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("Compare WAL and rollback journal", window, cx);
+                s.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let first_req_id = cx
+            .update_window(win, |_, window, cx| {
+                let req_id = view
+                    .read(cx)
+                    .state()
+                    .quick_ask
+                    .active_request_id
+                    .expect("active request");
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(
+                        CoreEvent::QuickAskDelta {
+                            request_id: req_id,
+                            text_delta: long_reply.clone(),
+                            reasoning_delta: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+                req_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(window, vw, vh, true, &label);
+
+            // Mouse click Stop cancels stream.
+            window.click("quick-ask-stop", cx);
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).state().quick_ask.is_streaming,
+                "{label}: clicking Stop must cancel streaming"
+            );
+
+            // Re-stream and cancel via keyboard StopGeneration (Cmd/Ctrl+.).
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| s.focus(window, cx));
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).state().quick_ask.is_streaming);
+            window.press(&mod_shortcut("."), cx);
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).state().quick_ask.is_streaming,
+                "{label}: StopGeneration shortcut must cancel streaming"
+            );
+
+            // Start another stream for completed Arena handoff checks.
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| s.focus(window, cx));
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(win, |_, window, cx| {
+            let req_id = view
+                .read(cx)
+                .state()
+                .quick_ask
+                .active_request_id
+                .expect("active request for arena handoff");
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::QuickAskDelta {
+                        request_id: req_id,
+                        text_delta: long_reply.clone(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::QuickAskCompleted {
+                        request_id: req_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(window, vw, vh, false, &label);
+            window.click("quick-ask-arena", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state().mode,
+                AppMode::Arena,
+                "{label}: clicking Open in Arena must switch mode to Arena"
+            );
+            assert_eq!(
+                view.read(cx)
+                    .arena_composer_input()
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "Compare WAL and rollback journal"
+            );
+
+            // Reset mode and verify keyboard Cmd/Ctrl+Shift+A Open in Arena.
+            view.update(cx, |v, cx| {
+                v.state_mut().mode = AppMode::Chat;
+                cx.notify();
+            });
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| s.focus(window, cx));
+            window.render_frame(cx);
+            window.press(&mod_shortcut("shift-a"), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state().mode,
+                AppMode::Arena,
+                "{label}: Cmd/Ctrl+Shift+A must hand off standalone Quick Ask to Arena"
+            );
+        })
+        .unwrap();
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::CancelQuickAsk { request_id: Some(id) } if *id == first_req_id)),
+            "{label}: expected CancelQuickAsk for request {first_req_id}"
+        );
+
+        // (2) Mouse click "Open in full chat" with long completed reply.
+        let (handle, view, commands) =
+            mount_standalone_quick_ask(cx, vw, vh, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("Promote via mouse", window, cx);
+                s.focus(window, cx);
+            });
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            let req_id = view
+                .read(cx)
+                .state()
+                .quick_ask
+                .active_request_id
+                .expect("active request for mouse promote");
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::QuickAskDelta {
+                        request_id: req_id,
+                        text_delta: long_reply.clone(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::QuickAskCompleted {
+                        request_id: req_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(window, vw, vh, false, &label);
+            window.click("quick-ask-promote", cx);
+        })
+        .unwrap();
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::PromoteQuickAsk { prompt, response, .. }
+                if prompt == "Promote via mouse" && response.contains("Final summary line")
+            )),
+            "{label}: mouse click Open in full chat must emit PromoteQuickAsk with full long reply"
+        );
+
+        // (3) Keyboard Cmd/Ctrl+Enter with long completed reply.
+        let (handle, view, commands) =
+            mount_standalone_quick_ask(cx, vw, vh, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let qa_input = view.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("Promote via keyboard", window, cx);
+                s.focus(window, cx);
+            });
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            let req_id = view
+                .read(cx)
+                .state()
+                .quick_ask
+                .active_request_id
+                .expect("active request for keyboard promote");
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::QuickAskDelta {
+                        request_id: req_id,
+                        text_delta: long_reply.clone(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+                v.apply_core_event(
+                    CoreEvent::QuickAskCompleted {
+                        request_id: req_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(&mod_shortcut("enter"), cx);
+        })
+        .unwrap();
+        assert!(
+            commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::PromoteQuickAsk { prompt, response, .. }
+                if prompt == "Promote via keyboard" && response.contains("Final summary line")
+            )),
+            "{label}: Cmd/Ctrl+Enter must emit PromoteQuickAsk with full long reply"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_quick_ask_runtime_resize_and_compact_overlay_preserve_footer_bounds(
+    cx: &mut TestAppContext,
+) {
+    let long_reply = long_quick_ask_markdown_reply();
+
+    // Runtime window resize across 900x650 -> 680x420 -> 520x300 -> 900x650.
+    let (handle, view, _commands) =
+        mount_standalone_quick_ask(cx, 900.0, 650.0, demo_showcase_state());
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Resize stability check", window, cx);
+            s.focus(window, cx);
+        });
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, window, cx| {
+        let req_id = view
+            .read(cx)
+            .state()
+            .quick_ask
+            .active_request_id
+            .expect("active request for resize check");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: req_id,
+                    text_delta: long_reply.clone(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id: req_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert_quick_ask_chrome_and_footer_in_bounds(
+            window,
+            900.0,
+            650.0,
+            false,
+            "initial 900x650",
+        );
+    })
+    .unwrap();
+
+    for (vw, vh) in [(680.0_f32, 420.0_f32), (520.0, 300.0), (900.0, 650.0)] {
+        cx.simulate_window_resize(win, size(px(vw), px(vh)));
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                false,
+                &format!("resized to {vw}x{vh}"),
+            );
+        })
+        .unwrap();
+    }
+
+    // Compact 900x600 main window overlay Quick Ask with long reply must also keep footer visible.
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let mut overlay_state = demo_showcase_state();
+    overlay_state.quick_ask_open = true;
+    overlay_state.quick_ask.prompt = "Overlay long reply".into();
+    overlay_state.quick_ask.answered_prompt = Some("Overlay long reply".into());
+    overlay_state.quick_ask.response = long_reply;
+    overlay_state.quick_ask.response_status = Some(MessageStatus::Complete);
+
+    let overlay_handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view =
+            cx.new(|cx| ShaleRootView::with_state(overlay_state, Arc::new(|_| {}), window, cx));
+        Root::new(view, window, cx)
+    });
+    let overlay_win: gpui_kit::AnyWindowHandle = overlay_handle.into();
+    cx.update_window(overlay_win, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(overlay_win, |_, window, cx| {
+        window.render_frame(cx);
+        assert_quick_ask_chrome_and_footer_in_bounds(
+            window,
+            900.0,
+            600.0,
+            false,
+            "overlay 900x600",
+        );
+    })
+    .unwrap();
+}
