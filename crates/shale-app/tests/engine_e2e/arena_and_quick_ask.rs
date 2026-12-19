@@ -578,10 +578,11 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
             title: Some("Concurrent Chat".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

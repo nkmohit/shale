@@ -3534,6 +3534,7 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             title,
             folder_id,
             preset_id,
+            request_id,
         } => {
             state.next_selection_seq();
             let mut conv = Conversation::new(
@@ -3546,7 +3547,7 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let cid = conv.id;
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
-                handle_create_conversation(&s, conv).await;
+                handle_create_conversation(&s, conv, request_id).await;
             });
         }
         AppCommand::RenameConversation {
@@ -4272,7 +4273,11 @@ async fn handle_select_conversation(
     }
 }
 
-async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
+async fn handle_create_conversation(
+    state: &Arc<EngineState>,
+    conv: Conversation,
+    request_id: Option<u64>,
+) {
     let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let conv_id = conv.id;
@@ -4281,19 +4286,25 @@ async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
             state.cache_tree_if_fresh(tree.clone(), epoch);
-            state.emit(CoreEvent::ConversationLoaded {
+            state.emit(CoreEvent::ConversationCreated {
+                request_id,
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(conv_id).await;
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Create Failed",
-                format!("Could not create conversation: {err}"),
-            );
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: format!("Could not create conversation: {err}"),
+            });
         }
-        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "create conversation panicked");
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: "Could not create conversation: worker task failed.".to_owned(),
+            });
+        }
     }
 }
 
@@ -10115,7 +10126,7 @@ mod tests {
         conv.folder_id = Some(folder_id);
         conv.preset_id = Some(preset_id);
         let conv_id = conv.id;
-        handle_create_conversation(&state, conv).await;
+        handle_create_conversation(&state, conv, None).await;
         let cached = state
             .cached_tree_clone(conv_id)
             .expect("fresh create should populate tree_cache");

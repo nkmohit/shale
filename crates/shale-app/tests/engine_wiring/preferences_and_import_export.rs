@@ -104,10 +104,11 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
                 title: Some("Kernel Thread".into()),
                 folder_id: None,
                 preset_id: None,
+                request_id: None,
             })
             .unwrap();
         let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-            CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+            CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
             _ => None,
         })
         .await;
@@ -447,10 +448,11 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
             title: Some("Privacy Audit Report".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

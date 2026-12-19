@@ -62,13 +62,14 @@ fn clean_engine_shutdown_drains_tasks_and_truncates_wal() {
             title: Some("Persisted Across Clean Shutdown".to_owned()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("send CreateConversation");
 
     let created_id = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(CoreEvent::ConversationLoaded { tree })) =
+            if let Ok(Some(CoreEvent::ConversationCreated { tree, .. })) =
                 tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await
                 && tree.conversation().title == "Persisted Across Clean Shutdown"
             {
@@ -77,7 +78,7 @@ fn clean_engine_shutdown_drains_tasks_and_truncates_wal() {
         }
         None
     });
-    let created_id = created_id.expect("engine should emit ConversationLoaded");
+    let created_id = created_id.expect("engine should emit ConversationCreated");
 
     let msg = Message::user(created_id, None, "WAL durability check message");
     store.insert_message(&msg).expect("insert message");

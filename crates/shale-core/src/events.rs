@@ -543,6 +543,9 @@ pub enum AppCommand {
         title: Option<String>,
         folder_id: Option<FolderId>,
         preset_id: Option<PresetId>,
+        /// Optional per-request correlation token echoed in
+        /// [`CoreEvent::ConversationCreated`] or [`CoreEvent::ConversationCreateFailed`].
+        request_id: Option<u64>,
     },
     /// Renames a conversation.
     RenameConversation {
@@ -735,8 +738,20 @@ pub enum CoreEvent {
         conversations: Vec<ConversationSummary>,
         folders: Vec<Folder>,
     },
-    /// Full conversation tree loaded in response to selection or creation.
+    /// Full conversation tree loaded in response to selection, fork, import, or bootstrap.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// Newly persisted conversation tree emitted in response to [`AppCommand::CreateConversation`].
+    ConversationCreated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        tree: Box<ConversationTree>,
+    },
+    /// Creation failure emitted in response to [`AppCommand::CreateConversation`].
+    ConversationCreateFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        error: String,
+    },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.

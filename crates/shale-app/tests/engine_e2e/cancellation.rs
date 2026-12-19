@@ -30,10 +30,11 @@ async fn stop_generation_cancels_mid_stream_cleanly() {
             title: Some("Cancel Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -267,10 +268,11 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             title: Some("Cancelled Partial Usage".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

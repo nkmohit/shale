@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -315,9 +316,19 @@ pub struct ArenaColumnBadges {
     pub highest_tps: bool,
 }
 
-/// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
+static NEXT_CREATE_CONVERSATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide unique request ID for [`AppCommand::CreateConversation`] so
+/// concurrent creates across multiple windows never collide.
+#[must_use]
+pub fn next_create_conversation_request_id() -> u64 {
+    NEXT_CREATE_CONVERSATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Queued outgoing message awaiting its correlated [`CoreEvent::ConversationCreated`] event.
 #[derive(Debug, Clone)]
 pub struct PendingSend {
+    pub request_id: u64,
     pub content: String,
     pub attachments: Vec<Attachment>,
     pub provider_id: Option<ProviderId>,
@@ -325,6 +336,15 @@ pub struct PendingSend {
     pub model_id: String,
     pub params: ModelParams,
     pub use_knowledge: bool,
+}
+
+/// Resolved first-message dispatch produced when a window's correlated
+/// [`CoreEvent::ConversationCreated`] arrives.
+#[derive(Debug, Clone)]
+pub struct PendingSendDispatch {
+    pub conversation_id: ConversationId,
+    pub parent_id: Option<MessageId>,
+    pub pending: PendingSend,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -731,7 +751,9 @@ pub struct CoreEventEffect {
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
-    pub flush_pending_send: Option<ConversationId>,
+    pub flush_pending_send: Option<PendingSendDispatch>,
+    pub restore_composer_draft: Option<String>,
+    pub restored_composer_attachments: bool,
     pub open_quick_ask: bool,
 }
 
@@ -1555,7 +1577,8 @@ pub struct ShaleUiState {
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
     pub pending_conversation_id: Option<ConversationId>,
-    pub awaiting_new_conversation: bool,
+    /// Correlation token for an in-flight `AppCommand::CreateConversation` initiated by this window.
+    pub pending_create_request_id: Option<u64>,
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
@@ -1707,7 +1730,7 @@ impl Default for ShaleUiState {
             accept_initial_conversation: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
-            awaiting_new_conversation: false,
+            pending_create_request_id: None,
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
@@ -2518,6 +2541,63 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    fn apply_loaded_conversation_tree(
+        &mut self,
+        tree: ConversationTree,
+        effect: &mut CoreEventEffect,
+    ) {
+        let loaded_id = tree.conversation().id;
+        let switched_conversation =
+            self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
+        if self.pending_conversation_id == Some(loaded_id) {
+            self.pending_conversation_id = None;
+        }
+        self.accept_initial_conversation = false;
+        self.active_tree = Some(tree);
+        self.invalidate_message_text_cache();
+        self.rebuild_active_path_cache();
+        if switched_conversation {
+            self.artifact_pane.reset_for_conversation_change();
+        } else {
+            self.reconcile_artifact_pane_for_active_branch();
+        }
+        let count = self.active_message_count();
+        let target_row = self
+            .pending_scroll_message_id
+            .take()
+            .and_then(|target_id| self.active_row_index(target_id).map(|ix| (target_id, ix)));
+        self.editing_message_id = None;
+        if let Some((target_id, row_ix)) = target_row {
+            self.highlighted_message_id = Some(target_id);
+            effect.scroll_to_row = Some(row_ix);
+            effect.scroll_to_end = false;
+        } else {
+            self.highlighted_message_id = None;
+            effect.scroll_to_end = true;
+        }
+        if self.in_chat_find_open {
+            self.recompute_in_chat_find_matches();
+        }
+        self.sync_compaction_in_progress();
+        effect.reset_scroller = Some(count);
+    }
+
+    fn restore_pending_send_draft(&mut self, pending: &PendingSend, effect: &mut CoreEventEffect) {
+        if !pending.attachments.is_empty() {
+            let mut restored = pending.attachments.clone();
+            for existing in std::mem::take(&mut self.composer_attachments) {
+                if !restored.iter().any(|att| att.id == existing.id) {
+                    restored.push(existing);
+                }
+            }
+            self.composer_attachments = restored;
+            effect.restored_composer_attachments = true;
+        }
+        if !pending.content.is_empty() {
+            effect.restore_composer_draft = Some(pending.content.clone());
+        }
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2535,55 +2615,86 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
-                let switched_conversation =
-                    self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 if self.multi_window_scoped {
                     let active_matches = self
                         .active_tree
                         .as_ref()
                         .is_some_and(|t| t.conversation().id == loaded_id);
                     let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
-                        || self.awaiting_new_conversation
-                        || self.pending_send.is_some()
-                        || (self.accept_initial_conversation && self.active_tree.is_none());
+                        || (self.accept_initial_conversation
+                            && self.active_tree.is_none()
+                            && self.pending_create_request_id.is_none()
+                            && self.pending_send.is_none());
                     if !active_matches && !explicitly_requested {
                         return effect;
                     }
                 }
-                if self.pending_conversation_id == Some(loaded_id) {
-                    self.pending_conversation_id = None;
+                // Never flush `pending_send` on generic `ConversationLoaded`; only the
+                // correlated `ConversationCreated` for this window's create request may dispatch it.
+                self.apply_loaded_conversation_tree(*tree, &mut effect);
+            }
+            CoreEvent::ConversationCreated { request_id, tree } => {
+                let matches_pending_send = request_id.is_some()
+                    && self
+                        .pending_send
+                        .as_ref()
+                        .is_some_and(|pending| Some(pending.request_id) == request_id);
+                let matches_pending_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                let accept_uncorrelated_single_window = request_id.is_none()
+                    && !self.multi_window_scoped
+                    && self.pending_create_request_id.is_none()
+                    && self.pending_send.is_none();
+
+                if !matches_pending_send
+                    && !matches_pending_create
+                    && !accept_uncorrelated_single_window
+                {
+                    return effect;
                 }
-                self.accept_initial_conversation = false;
-                self.awaiting_new_conversation = false;
-                self.active_tree = Some(*tree);
-                self.invalidate_message_text_cache();
-                self.rebuild_active_path_cache();
-                if switched_conversation {
-                    self.artifact_pane.reset_for_conversation_change();
-                } else {
-                    self.reconcile_artifact_pane_for_active_branch();
+
+                if matches_pending_create {
+                    self.pending_create_request_id = None;
                 }
-                let count = self.active_message_count();
-                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
-                    self.active_row_index(target_id).map(|ix| (target_id, ix))
-                });
-                self.editing_message_id = None;
-                if let Some((target_id, row_ix)) = target_row {
-                    self.highlighted_message_id = Some(target_id);
-                    effect.scroll_to_row = Some(row_ix);
-                    effect.scroll_to_end = false;
-                } else {
-                    self.highlighted_message_id = None;
-                    effect.scroll_to_end = true;
+                let created_id = tree.conversation().id;
+                let parent_id = tree.conversation().active_leaf;
+                self.apply_loaded_conversation_tree(*tree, &mut effect);
+
+                if matches_pending_send && let Some(pending) = self.pending_send.take() {
+                    effect.flush_pending_send = Some(PendingSendDispatch {
+                        conversation_id: created_id,
+                        parent_id,
+                        pending,
+                    });
                 }
-                if self.in_chat_find_open {
-                    self.recompute_in_chat_find_matches();
+            }
+            CoreEvent::ConversationCreateFailed { request_id, error } => {
+                let matches_pending_send = request_id.is_some()
+                    && self
+                        .pending_send
+                        .as_ref()
+                        .is_some_and(|pending| Some(pending.request_id) == request_id);
+                let matches_pending_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                let accept_uncorrelated_single_window = request_id.is_none()
+                    && !self.multi_window_scoped
+                    && self.pending_create_request_id.is_none()
+                    && self.pending_send.is_none();
+
+                if !matches_pending_send
+                    && !matches_pending_create
+                    && !accept_uncorrelated_single_window
+                {
+                    return effect;
                 }
-                if self.pending_send.is_some() {
-                    effect.flush_pending_send = Some(loaded_id);
+
+                if matches_pending_create {
+                    self.pending_create_request_id = None;
                 }
-                self.sync_compaction_in_progress();
-                effect.reset_scroller = Some(count);
+                if matches_pending_send && let Some(pending) = self.pending_send.take() {
+                    self.restore_pending_send_draft(&pending, &mut effect);
+                }
+                self.push_notification(NotificationLevel::Error, "Create Failed", error);
             }
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
@@ -9080,5 +9191,211 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    fn test_text_attachment(name: &str, body: &str) -> Attachment {
+        Attachment {
+            id: AttachmentId::new(),
+            kind: AttachmentKind::TextSnippet,
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: body.len() as u64,
+            path: None,
+            data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn multi_window_concurrent_creates_correlate_pending_send_in_both_arrival_orders() {
+        for deliver_b_first in [false, true] {
+            let req_a = next_create_conversation_request_id();
+            let req_b = next_create_conversation_request_id();
+            assert_ne!(req_a, req_b);
+
+            let att_a = test_text_attachment("notes_a.txt", "alpha context");
+            let att_b = test_text_attachment("notes_b.txt", "beta context");
+
+            let mut win_a = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_a),
+                pending_send: Some(PendingSend {
+                    request_id: req_a,
+                    content: "First message for Window A".into(),
+                    attachments: vec![att_a.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::Anthropic,
+                    model_id: DEFAULT_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: false,
+                }),
+                ..ShaleUiState::default()
+            };
+            let mut win_b = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_b),
+                pending_send: Some(PendingSend {
+                    request_id: req_b,
+                    content: "First message for Window B".into(),
+                    attachments: vec![att_b.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::OpenAi,
+                    model_id: DEFAULT_OPENAI_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: true,
+                }),
+                ..ShaleUiState::default()
+            };
+
+            let conv_a = Conversation::new("Window A Thread");
+            let conv_a_id = conv_a.id;
+            let tree_a = ConversationTree::new(conv_a);
+
+            let conv_b = Conversation::new("Window B Thread");
+            let conv_b_id = conv_b.id;
+            let tree_b = ConversationTree::new(conv_b);
+
+            // An unrelated ConversationLoaded arriving while both creates are in flight
+            // must never hijack either window or flush either pending send.
+            let unrelated_conv = Conversation::new("Unrelated Thread");
+            let unrelated_msg = Message::user(unrelated_conv.id, None, "existing");
+            let unrelated_tree =
+                ConversationTree::from_messages(unrelated_conv, vec![unrelated_msg])
+                    .expect("unrelated tree");
+            let eff_u_a = win_a.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree.clone()),
+            });
+            let eff_u_b = win_b.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree),
+            });
+            assert!(eff_u_a.flush_pending_send.is_none());
+            assert!(eff_u_b.flush_pending_send.is_none());
+            assert!(win_a.active_tree.is_none());
+            assert!(win_b.active_tree.is_none());
+
+            let ev_a = CoreEvent::ConversationCreated {
+                request_id: Some(req_a),
+                tree: Box::new(tree_a),
+            };
+            let ev_b = CoreEvent::ConversationCreated {
+                request_id: Some(req_b),
+                tree: Box::new(tree_b),
+            };
+
+            let events = if deliver_b_first {
+                vec![ev_b, ev_a]
+            } else {
+                vec![ev_a, ev_b]
+            };
+
+            let mut dispatches_a = Vec::new();
+            let mut dispatches_b = Vec::new();
+            for ev in events {
+                if let Some(d) = win_a.apply_core_event(ev.clone()).flush_pending_send {
+                    dispatches_a.push(d);
+                }
+                if let Some(d) = win_b.apply_core_event(ev).flush_pending_send {
+                    dispatches_b.push(d);
+                }
+            }
+
+            assert_eq!(dispatches_a.len(), 1);
+            assert_eq!(dispatches_a[0].conversation_id, conv_a_id);
+            assert_eq!(dispatches_a[0].parent_id, None);
+            assert_eq!(
+                dispatches_a[0].pending.content,
+                "First message for Window A"
+            );
+            assert_eq!(dispatches_a[0].pending.attachments, vec![att_a]);
+            assert_eq!(win_a.active_conversation_id(), Some(conv_a_id));
+            assert!(win_a.pending_send.is_none());
+            assert!(win_a.pending_create_request_id.is_none());
+
+            assert_eq!(dispatches_b.len(), 1);
+            assert_eq!(dispatches_b[0].conversation_id, conv_b_id);
+            assert_eq!(dispatches_b[0].parent_id, None);
+            assert_eq!(
+                dispatches_b[0].pending.content,
+                "First message for Window B"
+            );
+            assert_eq!(dispatches_b[0].pending.attachments, vec![att_b]);
+            assert_eq!(win_b.active_conversation_id(), Some(conv_b_id));
+            assert!(win_b.pending_send.is_none());
+            assert!(win_b.pending_create_request_id.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_create_restores_draft_and_unrelated_load_or_create_never_dispatches() {
+        let req_fail = next_create_conversation_request_id();
+        let req_other = next_create_conversation_request_id();
+        let att_1 = test_text_attachment("spec.md", "design spec");
+        let att_2 = test_text_attachment("trace.log", "stack trace");
+
+        let mut win = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            pending_create_request_id: Some(req_fail),
+            pending_send: Some(PendingSend {
+                request_id: req_fail,
+                content: "Draft that failed to persist".into(),
+                attachments: vec![att_1.clone(), att_2.clone()],
+                provider_id: None,
+                provider: ProviderKind::Anthropic,
+                model_id: DEFAULT_MODEL_ID.into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            }),
+            ..ShaleUiState::default()
+        };
+
+        // Failure for a different window's request must not touch this window's queued send.
+        let eff_other_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_other),
+            error: "other window error".into(),
+        });
+        assert!(eff_other_fail.restore_composer_draft.is_none());
+        assert!(win.pending_send.is_some());
+        assert!(win.composer_attachments.is_empty());
+
+        // Matching creation failure restores draft text + attachments and clears pending state.
+        let eff_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_fail),
+            error: "SQLite constraint failed".into(),
+        });
+        assert!(eff_fail.flush_pending_send.is_none());
+        assert_eq!(
+            eff_fail.restore_composer_draft.as_deref(),
+            Some("Draft that failed to persist")
+        );
+        assert!(eff_fail.restored_composer_attachments);
+        assert_eq!(win.composer_attachments, vec![att_1.clone(), att_2.clone()]);
+        assert!(win.pending_send.is_none());
+        assert!(win.pending_create_request_id.is_none());
+        assert!(win.notifications.iter().any(|n| n.title == "Create Failed"));
+
+        // Subsequent unrelated ConversationLoaded (even when explicitly opened) and
+        // unrelated ConversationCreated must never emit flush_pending_send.
+        let existing_conv = Conversation::new("Existing Thread");
+        let existing_id = existing_conv.id;
+        let existing_msg = Message::user(existing_id, None, "prior turn");
+        let existing_tree =
+            ConversationTree::from_messages(existing_conv, vec![existing_msg]).expect("existing");
+        win.pending_conversation_id = Some(existing_id);
+        let eff_load = win.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(existing_tree),
+        });
+        assert!(eff_load.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+
+        let other_tree = ConversationTree::new(Conversation::new("Other Window Chat"));
+        let eff_created = win.apply_core_event(CoreEvent::ConversationCreated {
+            request_id: Some(req_other),
+            tree: Box::new(other_tree),
+        });
+        assert!(eff_created.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+        assert_eq!(win.composer_attachments, vec![att_1, att_2]);
     }
 }

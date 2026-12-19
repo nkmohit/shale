@@ -55,8 +55,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    ModelPickerOption, ModelPickerTarget, PendingSend, PendingSendDispatch, ProviderPreset,
+    SendMode, SettingsTab, ShaleUiState, SlashMenuItem, next_create_conversation_request_id,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -1157,17 +1157,14 @@ impl ShaleRootView {
                 tool_call_id,
             });
         }
-        if let Some(persisted_conv_id) = effect.flush_pending_send
-            && let Some(pending) = self.state.pending_send.take()
+        if let Some(PendingSendDispatch {
+            conversation_id,
+            parent_id,
+            pending,
+        }) = effect.flush_pending_send
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
-                conversation_id: persisted_conv_id,
+                conversation_id,
                 parent_id,
                 content: pending.content,
                 attachments: pending.attachments,
@@ -1177,6 +1174,21 @@ impl ShaleRootView {
                 params: pending.params,
                 use_knowledge: pending.use_knowledge,
             });
+        }
+        if effect.restored_composer_attachments
+            && let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut()
+        {
+            cache.clear();
+        }
+        if let Some(draft) = effect.restore_composer_draft {
+            let existing = self.composer_input.read(cx).value().to_string();
+            let restored = if existing.trim().is_empty() {
+                draft
+            } else {
+                format!("{draft}\n\n{existing}")
+            };
+            self.composer_input
+                .update(cx, |s, cx| s.set_value(restored, window, cx));
         }
         if effect.open_quick_ask {
             cx.activate(true);
@@ -3868,8 +3880,11 @@ impl ShaleRootView {
 
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
+            let request_id = next_create_conversation_request_id();
             let title: String = prompt.chars().take(48).collect();
+            self.state.pending_create_request_id = Some(request_id);
             self.state.pending_send = Some(PendingSend {
+                request_id,
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
@@ -3882,6 +3897,7 @@ impl ShaleRootView {
                 title: Some(title),
                 folder_id: None,
                 preset_id: self.state.active_preset_id,
+                request_id: Some(request_id),
             });
         } else {
             self.emit_command(AppCommand::PromoteQuickAsk {
@@ -5044,13 +5060,16 @@ impl ShaleRootView {
         self.state.invalidate_active_path_cache();
         self.state.editing_message_id = None;
         self.state.highlighted_message_id = None;
+        let request_id = next_create_conversation_request_id();
         self.state.pending_send = None;
-        self.state.awaiting_new_conversation = true;
+        self.state.pending_conversation_id = None;
+        self.state.pending_create_request_id = Some(request_id);
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
             title: None,
             folder_id: None,
             preset_id: self.state.active_preset_id,
+            request_id: Some(request_id),
         });
         self.composer_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -5131,7 +5150,8 @@ impl ShaleRootView {
         }
 
         // #26: Never invent an unpersisted phantom ConversationId when active_tree is None.
-        // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
+        // Emit CreateConversation with a correlation token first and flush the queued SendMessage
+        // only when the matching ConversationCreated arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
             let parent_id = tree.conversation().active_leaf;
@@ -5147,12 +5167,15 @@ impl ShaleRootView {
                 use_knowledge,
             });
         } else {
+            let request_id = next_create_conversation_request_id();
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
                 Some(shale_core::generate_auto_title(&content))
             } else {
                 None
             };
+            self.state.pending_create_request_id = Some(request_id);
             self.state.pending_send = Some(PendingSend {
+                request_id,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
@@ -5165,6 +5188,7 @@ impl ShaleRootView {
                 title,
                 folder_id: None,
                 preset_id: self.state.active_preset_id,
+                request_id: Some(request_id),
             });
         }
         cx.notify();

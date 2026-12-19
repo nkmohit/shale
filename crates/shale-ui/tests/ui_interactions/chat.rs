@@ -145,27 +145,30 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
 
         // Clicking Send with no persisted conversation emits CreateConversation (NOT phantom SendMessage)
         window.click("composer-send-btn", cx);
-        {
+        let create_req_id = {
             let cmds = commands.lock().unwrap();
-            assert!(
-                cmds.iter()
-                    .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
-            );
             assert!(
                 !cmds
                     .iter()
                     .any(|c| matches!(c, AppCommand::SendMessage { .. })),
                 "must not emit SendMessage with an unpersisted phantom ConversationId"
             );
-        }
+            cmds.iter()
+                .find_map(|c| match c {
+                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    _ => None,
+                })
+                .expect("CreateConversation must carry a correlation request_id")
+        };
 
-        // Once engine responds with ConversationLoaded containing real persisted ID, SendMessage flushes
+        // Once engine responds with correlated ConversationCreated containing real persisted ID, SendMessage flushes
         let persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
         let persisted_id = persisted_conv.id;
         let persisted_tree = shale_core::ConversationTree::new(persisted_conv);
         view.update(cx, |v, cx| {
             v.apply_core_event(
-                CoreEvent::ConversationLoaded {
+                CoreEvent::ConversationCreated {
+                    request_id: Some(create_req_id),
                     tree: Box::new(persisted_tree),
                 },
                 window,
@@ -177,8 +180,8 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
         let cmds = commands.lock().unwrap();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            AppCommand::SendMessage { conversation_id, content, .. }
-            if *conversation_id == persisted_id && content.contains("Pin<T>")
+            AppCommand::SendMessage { conversation_id, parent_id, content, .. }
+            if *conversation_id == persisted_id && parent_id.is_none() && content.contains("Pin<T>")
         )));
     })
     .unwrap();
@@ -791,6 +794,388 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
         });
         window.render_frame(cx);
         assert!(window.try_find("stream-caret-arena-0").is_some());
+    })
+    .unwrap();
+}
+
+fn make_test_attachment(
+    kind: shale_core::AttachmentKind,
+    name: &str,
+    mime: &str,
+    body: &str,
+) -> shale_core::Attachment {
+    shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        kind,
+        name: name.to_owned(),
+        mime_type: mime.to_owned(),
+        size_bytes: body.len() as u64,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+    }
+}
+
+fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_b_first: bool) {
+    let mut state_a = shale_ui::ShaleUiState::default();
+    state_a.multi_window_scoped = true;
+    state_a.accept_initial_conversation = false;
+
+    let mut state_b = shale_ui::ShaleUiState::default();
+    state_b.multi_window_scoped = true;
+    state_b.accept_initial_conversation = false;
+
+    let (handle_a, view_a, cmds_a) = mount_window(cx, state_a);
+    let (handle_b, view_b, cmds_b) = mount_window(cx, state_b);
+
+    let att_a1 = make_test_attachment(
+        shale_core::AttachmentKind::File,
+        "window_a.rs",
+        "text/plain",
+        "fn alpha() {}",
+    );
+    let att_a2 = make_test_attachment(
+        shale_core::AttachmentKind::Image,
+        "diagram_a.png",
+        "image/png",
+        "fake-png-a",
+    );
+    let att_b = make_test_attachment(
+        shale_core::AttachmentKind::TextSnippet,
+        "window_b.md",
+        "text/markdown",
+        "# Beta notes",
+    );
+
+    // Submit distinct first messages + attachments in both blank windows before either create resolves.
+    let req_a = cx
+        .update_window(handle_a.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let composer = view_a.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| {
+                s.set_value("Window A initial prompt", window, cx);
+            });
+            view_a.update(cx, |v, cx| {
+                v.state_mut().composer_attachments = vec![att_a1.clone(), att_a2.clone()];
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+
+            let cmds = cmds_a.lock().unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+                "Window A must not send before ConversationCreated arrives"
+            );
+            cmds.iter()
+                .find_map(|c| match c {
+                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    _ => None,
+                })
+                .expect("Window A CreateConversation must carry request_id")
+        })
+        .unwrap();
+
+    let req_b = cx
+        .update_window(handle_b.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let composer = view_b.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| {
+                s.set_value("Window B initial prompt", window, cx);
+            });
+            view_b.update(cx, |v, cx| {
+                v.state_mut().composer_attachments = vec![att_b.clone()];
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+
+            let cmds = cmds_b.lock().unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+                "Window B must not send before ConversationCreated arrives"
+            );
+            cmds.iter()
+                .find_map(|c| match c {
+                    AppCommand::CreateConversation { request_id, .. } => *request_id,
+                    _ => None,
+                })
+                .expect("Window B CreateConversation must carry request_id")
+        })
+        .unwrap();
+
+    assert_ne!(
+        req_a, req_b,
+        "concurrent CreateConversation requests across windows must have distinct request_ids"
+    );
+
+    let conv_a = shale_core::Conversation::new("Window A initial prompt");
+    let conv_a_id = conv_a.id;
+    let tree_a = shale_core::ConversationTree::new(conv_a);
+
+    let conv_b = shale_core::Conversation::new("Window B initial prompt");
+    let conv_b_id = conv_b.id;
+    let tree_b = shale_core::ConversationTree::new(conv_b);
+
+    let ev_a = CoreEvent::ConversationCreated {
+        request_id: Some(req_a),
+        tree: Box::new(tree_a),
+    };
+    let ev_b = CoreEvent::ConversationCreated {
+        request_id: Some(req_b),
+        tree: Box::new(tree_b),
+    };
+
+    let broadcast_sequence = if deliver_b_first {
+        vec![ev_b, ev_a]
+    } else {
+        vec![ev_a, ev_b]
+    };
+
+    // Deliver every broadcast event to BOTH windows (mirroring window_bridge.rs).
+    for ev in broadcast_sequence {
+        cx.update_window(handle_a.into(), |_, window, cx| {
+            view_a.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle_b.into(), |_, window, cx| {
+            view_b.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    // Assert exact destination conversation ID, parent_id, content, and attachments for Window A.
+    let sends_a: Vec<_> = cmds_a
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage {
+                conversation_id,
+                parent_id,
+                content,
+                attachments,
+                ..
+            } => Some((
+                *conversation_id,
+                *parent_id,
+                content.clone(),
+                attachments.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sends_a.len(),
+        1,
+        "Window A must emit exactly one SendMessage"
+    );
+    assert_eq!(sends_a[0].0, conv_a_id);
+    assert_eq!(sends_a[0].1, None);
+    assert_eq!(sends_a[0].2, "Window A initial prompt");
+    assert_eq!(sends_a[0].3, vec![att_a1, att_a2]);
+
+    // Assert exact destination conversation ID, parent_id, content, and attachments for Window B.
+    let sends_b: Vec<_> = cmds_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage {
+                conversation_id,
+                parent_id,
+                content,
+                attachments,
+                ..
+            } => Some((
+                *conversation_id,
+                *parent_id,
+                content.clone(),
+                attachments.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sends_b.len(),
+        1,
+        "Window B must emit exactly one SendMessage"
+    );
+    assert_eq!(sends_b[0].0, conv_b_id);
+    assert_eq!(sends_b[0].1, None);
+    assert_eq!(sends_b[0].2, "Window B initial prompt");
+    assert_eq!(sends_b[0].3, vec![att_b]);
+
+    cx.update_window(handle_a.into(), |_, _, cx| {
+        assert_eq!(
+            view_a.read(cx).state().active_conversation_id(),
+            Some(conv_a_id)
+        );
+        assert!(view_a.read(cx).state().pending_send.is_none());
+    })
+    .unwrap();
+    cx.update_window(handle_b.into(), |_, _, cx| {
+        assert_eq!(
+            view_b.read(cx).state().active_conversation_id(),
+            Some(conv_b_id)
+        );
+        assert!(view_b.read(cx).state().pending_send.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn multi_window_concurrent_first_message_creates_route_accurately_in_both_arrival_orders(
+    cx: &mut TestAppContext,
+) {
+    run_concurrent_two_window_create_order_case(cx, false);
+    run_concurrent_two_window_create_order_case(cx, true);
+}
+
+#[gpui_kit::test]
+fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create_never_sends(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.multi_window_scoped = true;
+    state.accept_initial_conversation = false;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let att_text = make_test_attachment(
+        shale_core::AttachmentKind::File,
+        "incident.log",
+        "text/plain",
+        "ERROR: disk full",
+    );
+    let att_image = make_test_attachment(
+        shale_core::AttachmentKind::Image,
+        "capture.png",
+        "image/png",
+        "png-bytes",
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Investigate failed persistence draft", window, cx);
+        });
+        view.update(cx, |v, cx| {
+            v.state_mut().composer_attachments = vec![att_text.clone(), att_image.clone()];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Submit first message from blank window.
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+
+        assert!(composer.read(cx).value().is_empty());
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+        assert!(view.read(cx).state().pending_send.is_some());
+
+        let create_req_id = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::CreateConversation { request_id, .. } => *request_id,
+                _ => None,
+            })
+            .expect("CreateConversation must include request_id");
+
+        // Engine reports creation failure for this request.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationCreateFailed {
+                    request_id: Some(create_req_id),
+                    error: "Could not create conversation: SQLite I/O error".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Draft text and attachments must be cleanly restored and pending state cleared.
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Investigate failed persistence draft"
+        );
+        assert_eq!(
+            view.read(cx).state().composer_attachments,
+            vec![att_text.clone(), att_image.clone()]
+        );
+        assert!(view.read(cx).state().pending_send.is_none());
+        assert!(view.read(cx).state().pending_create_request_id.is_none());
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.title == "Create Failed")
+        );
+
+        // Now deliver an unrelated existing conversation load (both unrequested broadcast and
+        // explicit selection) plus an unrelated window's ConversationCreated.
+        let existing_conv = shale_core::Conversation::new("Unrelated Existing Chat");
+        let existing_id = existing_conv.id;
+        let existing_msg = shale_core::Message::user(existing_id, None, "existing prompt");
+        let existing_tree =
+            shale_core::ConversationTree::from_messages(existing_conv, vec![existing_msg])
+                .expect("existing tree");
+
+        let other_window_tree =
+            shale_core::ConversationTree::new(shale_core::Conversation::new("Other Window Thread"));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(existing_tree.clone()),
+                },
+                window,
+                cx,
+            );
+            v.state_mut().pending_conversation_id = Some(existing_id);
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(existing_tree),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationCreated {
+                    request_id: Some(create_req_id.saturating_add(999)),
+                    tree: Box::new(other_window_tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let cmds = commands.lock().unwrap();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+            "unrelated ConversationLoaded / ConversationCreated after a failed create must emit zero SendMessage commands"
+        );
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Investigate failed persistence draft"
+        );
+        assert_eq!(
+            view.read(cx).state().composer_attachments,
+            vec![att_text, att_image]
+        );
     })
     .unwrap();
 }
