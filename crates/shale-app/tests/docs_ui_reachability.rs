@@ -67,7 +67,8 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     }
 
     // Verify the corresponding UI entry points exist in shale-ui.
-    let settings_rs = read_text(&root.join("crates/shale-ui/src/views/settings.rs"));
+    let settings_data_rs = read_text(&root.join("crates/shale-ui/src/views/settings/data.rs"));
+    let settings_mcp_rs = read_text(&root.join("crates/shale-ui/src/views/settings/mcp.rs"));
     let inspector_rs = read_text(&root.join("crates/shale-ui/src/views/inspector.rs"));
     let composer_rs = read_text(&root.join("crates/shale-ui/src/views/composer.rs"));
     let empty_state_rs = read_text(&root.join("crates/shale-ui/src/views/empty_state.rs"));
@@ -79,14 +80,22 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
         "settings-import-auto-btn",
         "settings-external-config-card",
         "settings-import-config-btn",
+    ] {
+        assert!(
+            settings_data_rs.contains(id),
+            "expected UI control `{id}` in crates/shale-ui/src/views/settings/data.rs"
+        );
+    }
+
+    for id in [
         "settings-mcp-import-claude-btn",
         "settings-mcp-import-cursor-btn",
         "settings-mcp-import-vscode-btn",
         "settings-mcp-import-zed-btn",
     ] {
         assert!(
-            settings_rs.contains(id),
-            "expected UI control `{id}` in crates/shale-ui/src/views/settings.rs"
+            settings_mcp_rs.contains(id),
+            "expected UI control `{id}` in crates/shale-ui/src/views/settings/mcp.rs"
         );
     }
 

@@ -56,6 +56,19 @@ pub(crate) fn compute_artifact_pane_effective_width(
         .clamp(300.0, crate::state::ARTIFACT_PANE_MAX_WIDTH)
 }
 
+/// Inputs required to render the Artifact Pane view-mode and diff toolbar.
+struct ArtifactToolbarProps<'a> {
+    rev: &'a ArtifactRevision,
+    clamped_idx: usize,
+    view_mode: ArtifactViewMode,
+    can_diff: bool,
+    hunk_count: usize,
+    active_hunk_idx: usize,
+    selected_range: Option<(usize, usize)>,
+    p: ShalePalette,
+    mono: SharedString,
+}
+
 impl ShaleRootView {
     /// Opens the right-hand Artifact Pane to a specific branch artifact revision,
     /// auto-collapsing the Inspector on viewports narrower than `1280px`.
@@ -365,16 +378,17 @@ impl ShaleRootView {
             };
 
             inner = inner.child(self.render_artifact_toolbar(
-                &history,
-                &rev,
-                clamped_idx,
-                view_mode,
-                can_diff,
-                hunks.len(),
-                active_hunk_idx,
-                selected_range,
-                p,
-                mono.clone(),
+                ArtifactToolbarProps {
+                    rev: &rev,
+                    clamped_idx,
+                    view_mode,
+                    can_diff,
+                    hunk_count: hunks.len(),
+                    active_hunk_idx,
+                    selected_range,
+                    p,
+                    mono: mono.clone(),
+                },
                 cx,
             ));
 
@@ -700,21 +714,22 @@ impl ShaleRootView {
         list
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_artifact_toolbar(
         &self,
-        _history: &ArtifactHistory,
-        rev: &ArtifactRevision,
-        clamped_idx: usize,
-        view_mode: ArtifactViewMode,
-        can_diff: bool,
-        hunk_count: usize,
-        active_hunk_idx: usize,
-        selected_range: Option<(usize, usize)>,
-        p: ShalePalette,
-        mono: SharedString,
+        props: ArtifactToolbarProps<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let ArtifactToolbarProps {
+            rev,
+            clamped_idx,
+            view_mode,
+            can_diff,
+            hunk_count,
+            active_hunk_idx,
+            selected_range,
+            p,
+            mono,
+        } = props;
         let mut bar = v_flex()
             .w_full()
             .min_w_0()
