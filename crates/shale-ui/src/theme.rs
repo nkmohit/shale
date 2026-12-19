@@ -379,9 +379,34 @@ pub fn apply_shale_light(cx: &mut App) {
     apply_shale_theme(&shale_light_tokens(), cx);
 }
 
+/// Minimum allowed global UI zoom factor (`85%`).
+pub const MIN_UI_FONT_SCALE: f32 = 0.85;
+
+/// Maximum allowed global UI zoom factor (`140%`).
+pub const MAX_UI_FONT_SCALE: f32 = 1.40;
+
+/// Default base UI and prose font size in logical pixels (`1.0rem` at `100%` zoom).
+pub const BASE_UI_FONT_SIZE_PX: f32 = 14.0;
+
+/// Normalizes a UI zoom factor into the supported `0.85..=1.40` range (`1.0` for non-finite values).
+#[must_use]
+pub fn clamp_ui_font_scale(ui_font_scale: f32) -> f32 {
+    if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// Scales a base logical-pixel dimension (font size, spacing, or row height) by `ui_font_scale`.
+#[must_use]
+pub fn scaled_ui_px(base_px: f32, ui_font_scale: f32) -> gpui_kit::Pixels {
+    px(base_px * clamp_ui_font_scale(ui_font_scale))
+}
+
 /// Updates GPUI's global prose & mono font sizes live from a UI scale factor (`0.85`–`1.40`).
 pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
-    apply_typography_settings(14.0, 13.0, scale, cx);
+    apply_typography_settings(BASE_UI_FONT_SIZE_PX, 13.0, scale, cx);
 }
 
 /// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
@@ -391,15 +416,11 @@ pub fn apply_typography_settings(
     ui_font_scale: f32,
     cx: &mut App,
 ) {
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
+    let clamped_scale = clamp_ui_font_scale(ui_font_scale);
     let base_prose = if prose_size_px.is_finite() {
         prose_size_px.clamp(12.0, 20.0)
     } else {
-        14.0
+        BASE_UI_FONT_SIZE_PX
     };
     let base_code = if code_size_px.is_finite() {
         code_size_px.clamp(11.0, 18.0)
@@ -637,15 +658,11 @@ pub fn apply_shale_theme_with_typography(
     let highlight_theme = build_highlight_theme(tokens, mode);
     let sans_font = SharedString::from(tokens.typography.sans_font.clone());
     let mono_font = SharedString::from(tokens.typography.mono_font.clone());
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
+    let clamped_scale = clamp_ui_font_scale(ui_font_scale);
     let base_prose = if prose_size_px.is_finite() {
         prose_size_px.clamp(12.0, 20.0)
     } else {
-        14.0
+        BASE_UI_FONT_SIZE_PX
     };
     let base_code = if code_size_px.is_finite() {
         code_size_px.clamp(11.0, 18.0)

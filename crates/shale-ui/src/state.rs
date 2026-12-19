@@ -4077,11 +4077,7 @@ impl ShaleUiState {
 
     /// Sets the global UI zoom factor (`0.85..=1.40`, i.e. `85%`–`140%`).
     pub fn set_ui_font_scale(&mut self, scale: f32) {
-        self.ui_font_scale = if scale.is_finite() {
-            scale.clamp(0.85, 1.40)
-        } else {
-            1.0
-        };
+        self.ui_font_scale = crate::theme::clamp_ui_font_scale(scale);
     }
 
     /// Steps the global UI zoom factor by `delta` (typically `±0.05`), snapping to the

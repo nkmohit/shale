@@ -10,11 +10,13 @@ pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
 mod settings;
-mod sidebar;
+pub mod sidebar;
 pub mod thread;
 mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+
+pub use sidebar::SidebarMetrics;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -112,6 +114,7 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) row_count: usize,
     pub(crate) search_query: String,
     pub(crate) compact_density: bool,
+    pub(crate) ui_font_scale_milli: u32,
     pub(crate) active_thread_menu_id: Option<ConversationId>,
     pub(crate) renaming_conversation_id: Option<ConversationId>,
     pub(crate) renaming_folder_id: Option<FolderId>,

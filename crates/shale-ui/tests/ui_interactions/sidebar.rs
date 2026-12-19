@@ -826,3 +826,381 @@ fn settings_monthly_budget_update_immediately_updates_sidebar_spend_bar_and_guar
         "saving monthly budget must emit AppCommand::UpdateMonthlyBudget"
     );
 }
+
+#[gpui_kit::test]
+fn sidebar_font_scale_100_to_140_scales_titles_timestamps_headers_folders_and_rows_without_clipping(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let cb: CommandCallback = Arc::new(|_| {});
+    let mut state = demo_showcase_state();
+    state.monthly_cost_summary.total_cost_usd = 12.48;
+    state.monthly_budget_usd = 50.0;
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    #[derive(Clone, Copy, Debug)]
+    struct SidebarBoundsSnapshot {
+        new_chat_h: f32,
+        new_chat_label_h: f32,
+        folders_header_h: f32,
+        folders_label_h: f32,
+        folder_row_h: f32,
+        folder_name_h: f32,
+        folder_count_h: f32,
+        section_header_h: f32,
+        thread_row_h: f32,
+        thread_title_h: f32,
+        thread_time_h: f32,
+        footer_h: f32,
+        cost_label_h: f32,
+        cost_value_h: f32,
+    }
+
+    let assert_contained = |child: gpui_kit::Bounds<gpui_kit::Pixels>,
+                            parent: gpui_kit::Bounds<gpui_kit::Pixels>,
+                            name: &str| {
+        let ct: f32 = child.top().into();
+        let cb: f32 = child.bottom().into();
+        let cl: f32 = child.left().into();
+        let cr: f32 = child.right().into();
+        let pt: f32 = parent.top().into();
+        let pb: f32 = parent.bottom().into();
+        let pl: f32 = parent.left().into();
+        let pr: f32 = parent.right().into();
+        assert!(
+            ct >= pt - 0.5 && cb <= pb + 0.5,
+            "{name} clipped vertically: child=[{ct:.1}..{cb:.1}] vs parent=[{pt:.1}..{pb:.1}]"
+        );
+        assert!(
+            cl >= pl - 0.5 && cr <= pr + 0.5,
+            "{name} overflowed horizontally: child=[{cl:.1}..{cr:.1}] vs parent=[{pl:.1}..{pr:.1}]"
+        );
+    };
+
+    let capture_and_verify = |window: &mut gpui_kit::Window,
+                              expected_metrics: shale_ui::SidebarMetrics|
+     -> SidebarBoundsSnapshot {
+        let sidebar_bounds = window.find("shale-sidebar").bounds();
+        let new_chat = window.find("sidebar-new-chat").bounds();
+        let new_chat_label = window.find("sidebar-new-chat-label").bounds();
+        let folders_header = window.find("sidebar-folders-header").bounds();
+        let folders_label = window.find("sidebar-folders-header-label").bounds();
+        let folder_row = window.find("sidebar-folder-0").bounds();
+        let folder_name = window.find("sidebar-folder-name-0").bounds();
+        let folder_count = window.find("sidebar-folder-count-0").bounds();
+
+        // Find the first visible SectionHeader (e.g. PINNED or TODAY).
+        let section_header = (0..12)
+            .find_map(|ix| window.try_find(format!("sidebar-section-header-{ix}")))
+            .expect("at least one sidebar section header must be visible")
+            .bounds();
+
+        let thread0 = window.find("sidebar-thread-0").bounds();
+        let thread0_title = window.find("sidebar-thread-title-0").bounds();
+        let thread1 = window.find("sidebar-thread-1").bounds();
+        let thread1_title = window.find("sidebar-thread-title-1").bounds();
+        let thread1_time = window.find("sidebar-thread-time-1").bounds();
+
+        let footer = window.find("sidebar-footer").bounds();
+        let cost_meter = window.find("sidebar-cost-meter").bounds();
+        let cost_label = window.find("sidebar-cost-label").bounds();
+        let cost_value = window.find("sidebar-cost-value").bounds();
+        let settings_btn = window.find("sidebar-settings").bounds();
+
+        // Every label stays strictly inside its container without vertical or horizontal clipping.
+        assert_contained(new_chat_label, new_chat, "sidebar-new-chat-label");
+        assert_contained(
+            folders_label,
+            folders_header,
+            "sidebar-folders-header-label",
+        );
+        assert_contained(folder_name, folder_row, "sidebar-folder-name-0");
+        assert_contained(folder_count, folder_row, "sidebar-folder-count-0");
+        assert_contained(thread0_title, thread0, "sidebar-thread-title-0");
+        assert_contained(thread1_title, thread1, "sidebar-thread-title-1");
+        assert_contained(thread1_time, thread1, "sidebar-thread-time-1");
+        assert_contained(cost_label, cost_meter, "sidebar-cost-label");
+        assert_contained(cost_value, cost_meter, "sidebar-cost-value");
+        assert_contained(cost_meter, footer, "sidebar-cost-meter");
+        assert_contained(footer, sidebar_bounds, "sidebar-footer");
+        assert!(
+            f32::from(footer.bottom()) <= 600.5,
+            "sidebar footer must stay within 900x600 viewport, bottom={}",
+            f32::from(footer.bottom())
+        );
+
+        // Zero horizontal overlap inside folder, thread, and footer rows.
+        assert!(
+            f32::from(folder_name.right()) <= f32::from(folder_count.left()) + 0.5,
+            "folder name overlaps item count: {} > {}",
+            f32::from(folder_name.right()),
+            f32::from(folder_count.left())
+        );
+        assert!(
+            f32::from(thread1_title.right()) <= f32::from(thread1_time.left()) + 0.5,
+            "thread title overlaps timestamp: {} > {}",
+            f32::from(thread1_title.right()),
+            f32::from(thread1_time.left())
+        );
+        assert!(
+            f32::from(cost_label.right()) <= f32::from(cost_value.left()) + 0.5,
+            "spend label overlaps spend value: {} > {}",
+            f32::from(cost_label.right()),
+            f32::from(cost_value.left())
+        );
+        assert!(
+            f32::from(cost_meter.right()) <= f32::from(settings_btn.left()) + 0.5,
+            "spend meter overlaps settings button: {} > {}",
+            f32::from(cost_meter.right()),
+            f32::from(settings_btn.left())
+        );
+
+        // Consecutive virtualized ListState rows never overlap vertically after remeasure.
+        assert!(
+            f32::from(folder_row.top()) >= f32::from(folders_header.bottom()) - 0.5,
+            "folder row overlaps folders header: top={} < bottom={}",
+            f32::from(folder_row.top()),
+            f32::from(folders_header.bottom())
+        );
+        assert!(
+            f32::from(thread1.top()) >= f32::from(thread0.bottom()) - 0.5,
+            "consecutive thread rows overlap vertically: thread1.top={} < thread0.bottom={}",
+            f32::from(thread1.top()),
+            f32::from(thread0.bottom())
+        );
+
+        // Row heights match the computed scaled SidebarMetrics.
+        assert!(
+            (f32::from(new_chat.size.height) - expected_metrics.row_height_px).abs() <= 1.0,
+            "new-chat height {} != expected {}",
+            f32::from(new_chat.size.height),
+            expected_metrics.row_height_px
+        );
+        assert!(
+            (f32::from(folder_row.size.height) - expected_metrics.folder_height_px).abs() <= 1.0,
+            "folder row height {} != expected {}",
+            f32::from(folder_row.size.height),
+            expected_metrics.folder_height_px
+        );
+        assert!(
+            (f32::from(thread0.size.height) - expected_metrics.row_height_px).abs() <= 1.0,
+            "thread row height {} != expected {}",
+            f32::from(thread0.size.height),
+            expected_metrics.row_height_px
+        );
+        assert!(
+            (f32::from(thread1.size.height) - expected_metrics.row_height_px).abs() <= 1.0,
+            "thread 1 row height {} != expected {}",
+            f32::from(thread1.size.height),
+            expected_metrics.row_height_px
+        );
+
+        SidebarBoundsSnapshot {
+            new_chat_h: new_chat.size.height.into(),
+            new_chat_label_h: new_chat_label.size.height.into(),
+            folders_header_h: folders_header.size.height.into(),
+            folders_label_h: folders_label.size.height.into(),
+            folder_row_h: folder_row.size.height.into(),
+            folder_name_h: folder_name.size.height.into(),
+            folder_count_h: folder_count.size.height.into(),
+            section_header_h: section_header.size.height.into(),
+            thread_row_h: thread1.size.height.into(),
+            thread_title_h: thread1_title.size.height.into(),
+            thread_time_h: thread1_time.size.height.into(),
+            footer_h: footer.size.height.into(),
+            cost_label_h: cost_label.size.height.into(),
+            cost_value_h: cost_value.size.height.into(),
+        }
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let snap_100 = capture_and_verify(window, shale_ui::SidebarMetrics::new(false, 1.0));
+
+        // Scale to 120% live via ZoomIn shortcut (4 x +5%) while the sidebar is open at 900x600.
+        for _ in 0..4 {
+            window.press(&mod_shortcut("="), cx);
+        }
+        window.render_frame(cx);
+        assert!((view.read(cx).state().ui_font_scale - 1.20).abs() < 1e-4);
+        let snap_120 = capture_and_verify(window, shale_ui::SidebarMetrics::new(false, 1.20));
+
+        // Scale to 140% (+4 x +5%).
+        for _ in 0..4 {
+            window.press(&mod_shortcut("="), cx);
+        }
+        window.render_frame(cx);
+        assert!((view.read(cx).state().ui_font_scale - 1.40).abs() < 1e-4);
+        let snap_140 = capture_and_verify(window, shale_ui::SidebarMetrics::new(false, 1.40));
+
+        // Every sidebar text element and container must scale strictly upward 100% -> 120% -> 140%.
+        assert!(
+            snap_100.new_chat_h < snap_120.new_chat_h && snap_120.new_chat_h < snap_140.new_chat_h
+        );
+        assert!(
+            snap_100.new_chat_label_h < snap_120.new_chat_label_h
+                && snap_120.new_chat_label_h < snap_140.new_chat_label_h
+        );
+        assert!(
+            snap_100.folders_header_h < snap_120.folders_header_h
+                && snap_120.folders_header_h < snap_140.folders_header_h
+        );
+        assert!(
+            snap_100.folders_label_h < snap_120.folders_label_h
+                && snap_120.folders_label_h < snap_140.folders_label_h
+        );
+        assert!(
+            snap_100.folder_row_h < snap_120.folder_row_h
+                && snap_120.folder_row_h < snap_140.folder_row_h
+        );
+        assert!(
+            snap_100.folder_name_h < snap_120.folder_name_h
+                && snap_120.folder_name_h < snap_140.folder_name_h
+        );
+        assert!(
+            snap_100.folder_count_h < snap_120.folder_count_h
+                && snap_120.folder_count_h < snap_140.folder_count_h
+        );
+        assert!(
+            snap_100.section_header_h < snap_120.section_header_h
+                && snap_120.section_header_h < snap_140.section_header_h
+        );
+        assert!(
+            snap_100.thread_row_h < snap_120.thread_row_h
+                && snap_120.thread_row_h < snap_140.thread_row_h
+        );
+        assert!(
+            snap_100.thread_title_h < snap_120.thread_title_h
+                && snap_120.thread_title_h < snap_140.thread_title_h
+        );
+        assert!(
+            snap_100.thread_time_h < snap_120.thread_time_h
+                && snap_120.thread_time_h < snap_140.thread_time_h
+        );
+        assert!(snap_100.footer_h < snap_120.footer_h && snap_120.footer_h < snap_140.footer_h);
+        assert!(
+            snap_100.cost_label_h < snap_120.cost_label_h
+                && snap_120.cost_label_h < snap_140.cost_label_h
+        );
+        assert!(
+            snap_100.cost_value_h < snap_120.cost_value_h
+                && snap_120.cost_value_h < snap_140.cost_value_h
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_font_scale_140_compact_density_and_scroll_preservation(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.compact_density = true;
+    let now = chrono::Utc::now();
+    for i in 0..80usize {
+        let ts = now - chrono::Duration::minutes((i + 30) as i64);
+        state.conversations.push(shale_core::ConversationSummary {
+            id: shale_core::ConversationId::new(),
+            title: format!("Compact scale thread #{i:02}"),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: ts,
+            updated_at: ts,
+            message_count: 2,
+            preview: None,
+        });
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row_h_100: f32 = window.find("sidebar-thread-1").bounds().size.height.into();
+        let title_h_100: f32 = window
+            .find("sidebar-thread-title-1")
+            .bounds()
+            .size
+            .height
+            .into();
+        let time_h_100: f32 = window
+            .find("sidebar-thread-time-1")
+            .bounds()
+            .size
+            .height
+            .into();
+        assert!((row_h_100 - 24.0).abs() <= 1.0);
+
+        // Increase font scale to 140% while in compact density: rows must grow to clear text.
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.40, cx);
+        });
+        window.render_frame(cx);
+
+        let expected = shale_ui::SidebarMetrics::new(true, 1.40);
+        let thread0 = window.find("sidebar-thread-0").bounds();
+        let thread1 = window.find("sidebar-thread-1").bounds();
+        let title1 = window.find("sidebar-thread-title-1").bounds();
+        let time1 = window.find("sidebar-thread-time-1").bounds();
+
+        assert!(
+            (f32::from(thread1.size.height) - expected.row_height_px).abs() <= 1.0,
+            "compact 140% thread height {} != expected {}",
+            f32::from(thread1.size.height),
+            expected.row_height_px
+        );
+        assert!(f32::from(title1.size.height) > title_h_100);
+        assert!(f32::from(time1.size.height) > time_h_100);
+        assert!(
+            f32::from(title1.top()) >= f32::from(thread1.top()) - 0.5
+                && f32::from(title1.bottom()) <= f32::from(thread1.bottom()) + 0.5,
+            "compact 140% title clipped inside row"
+        );
+        assert!(
+            f32::from(time1.top()) >= f32::from(thread1.top()) - 0.5
+                && f32::from(time1.bottom()) <= f32::from(thread1.bottom()) + 0.5,
+            "compact 140% timestamp clipped inside row"
+        );
+        assert!(
+            f32::from(thread1.top()) >= f32::from(thread0.bottom()) - 0.5,
+            "compact 140% consecutive thread rows overlap vertically"
+        );
+
+        // Scroll down and reset zoom via Cmd/Ctrl+0: remeasures rows without resetting scroll to 0.
+        view.read(cx)
+            .sidebar_list_state()
+            .scroll_to(gpui_kit::ListOffset {
+                item_ix: 40,
+                offset_in_item: gpui_kit::px(0.),
+            });
+        window.render_frame(cx);
+        let scrolled_ix = view
+            .read(cx)
+            .sidebar_list_state()
+            .logical_scroll_top()
+            .item_ix;
+        assert!(scrolled_ix >= 30);
+
+        window.press(&mod_shortcut("0"), cx);
+        window.render_frame(cx);
+        assert!((view.read(cx).state().ui_font_scale - 1.0).abs() < 1e-4);
+        let after_reset_ix = view
+            .read(cx)
+            .sidebar_list_state()
+            .logical_scroll_top()
+            .item_ix;
+        assert!(
+            after_reset_ix >= 25,
+            "zoom reset must remeasure in place rather than snapping scroll to 0, got {after_reset_ix}"
+        );
+    })
+    .unwrap();
+}

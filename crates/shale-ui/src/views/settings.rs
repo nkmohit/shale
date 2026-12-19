@@ -1803,16 +1803,27 @@ impl ShaleRootView {
                     .justify_between()
                     .gap(px(12.))
                     .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.foreground)
-                            .child(format!(
-                                "UI Zoom ({} / {} / {})",
-                                platform_shortcut("⌘=", "Ctrl+="),
-                                platform_shortcut("⌘-", "Ctrl+-"),
-                                platform_shortcut("⌘0", "Ctrl+0"),
-                            )),
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child(format!(
+                                        "UI Zoom ({} / {} / {})",
+                                        platform_shortcut("⌘=", "Ctrl+="),
+                                        platform_shortcut("⌘-", "Ctrl+-"),
+                                        platform_shortcut("⌘0", "Ctrl+0"),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted_foreground)
+                                    .child("Scales sidebar, navigation, prose, code, and controls (85%–140%)."),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -4239,7 +4250,7 @@ impl ShaleRootView {
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
                                             .child(format!(
-                                                "Scale prose & code size live ({} / {} / {}).",
+                                                "Scale sidebar, prose, and code size live ({} / {} / {}).",
                                                 platform_shortcut("⌘+", "Ctrl++"),
                                                 platform_shortcut("⌘-", "Ctrl+-"),
                                                 platform_shortcut("⌘0", "Ctrl+0"),

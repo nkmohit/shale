@@ -18,17 +18,161 @@ use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, clamp_ui_font_scale, focus_ring_shadow, format_usd,
+    tabular_mono_features,
 };
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
+/// Font-scale-aware typography and row layout metrics for the left sidebar.
+///
+/// All text sizes and vertical row/container dimensions scale proportionally with
+/// `ui_font_scale` (`0.85..=1.40`) so conversation titles, timestamps, section
+/// headers, folder labels, and spend footer text stay legible without vertical
+/// clipping inside virtualized [`gpui_kit::ListState`] rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarMetrics {
+    /// Clamped UI zoom factor (`0.85..=1.40`).
+    pub scale: f32,
+    /// Conversation title and "New Chat" action label font size (base `13.0px`).
+    pub title_font_px: f32,
+    /// Folder name and monthly spend USD amount font size (base `12.5px`).
+    pub folder_font_px: f32,
+    /// Section headers, timestamps, folder item counts, and footer label font size (base `11.0px`).
+    pub meta_font_px: f32,
+    /// Conversation row and "New Chat" button height (base `30.0px`, compact `24.0px`).
+    pub row_height_px: f32,
+    /// Folder row height (base `28.0px`, compact `24.0px`).
+    pub folder_height_px: f32,
+    /// Top padding above group section headers (base `14.0px`, compact `10.0px`).
+    pub section_pt_px: f32,
+    /// Bottom padding below group section headers (base `4.0px`).
+    pub section_pb_px: f32,
+    /// Active thread left accent bar height (base `18.0px`, compact `16.0px`).
+    pub active_bar_height_px: f32,
+    /// Vertical offset centering the active thread accent bar within [`Self::row_height_px`].
+    pub active_bar_top_px: f32,
+    /// Square hit-target size for conversation row `...` menu button (base `18.0px`).
+    pub thread_menu_button_px: f32,
+    /// Square hit-target size for folder hover action buttons (base `16.0px`).
+    pub folder_action_button_px: f32,
+    /// Streaming status indicator dot diameter (base `6.0px`).
+    pub streaming_dot_px: f32,
+    /// Top padding for the New Chat action row (base `8.0px`).
+    pub header_pt_px: f32,
+    /// Bottom padding for the New Chat action row (base `4.0px`).
+    pub header_pb_px: f32,
+    /// Top padding for the sidebar search input wrapper (base `8.0px`).
+    pub search_pt_px: f32,
+    /// Bottom padding for the sidebar search input wrapper (base `6.0px`).
+    pub search_pb_px: f32,
+    /// Bottom padding inside the virtualized list viewport (base `12.0px`).
+    pub list_pb_px: f32,
+    /// Vertical padding for inline create/rename input containers (base `4.0px` / `3.0px`).
+    pub inline_input_py_px: f32,
+    /// Minimum height for the sidebar footer spend meter + Settings bar (base `60.0px`).
+    pub footer_min_height_px: f32,
+    /// Top padding for the sidebar footer (base `8.0px`).
+    pub footer_pt_px: f32,
+    /// Bottom padding for the sidebar footer (base `12.0px`).
+    pub footer_pb_px: f32,
+    /// Gap between the spend header row and progress bar (base `4.0px`).
+    pub footer_gap_px: f32,
+    /// Height of the monthly spend progress bar track (base `3.0px`).
+    pub spend_bar_height_px: f32,
+}
+
+impl SidebarMetrics {
+    /// Base font size for conversation titles and the New Chat label at `100%`.
+    pub const BASE_TITLE_FONT_PX: f32 = 13.0;
+    /// Base font size for folder names and the monthly spend amount at `100%`.
+    pub const BASE_FOLDER_FONT_PX: f32 = 12.5;
+    /// Base font size for group headers, timestamps, folder counts, and footer labels at `100%`.
+    pub const BASE_META_FONT_PX: f32 = 11.0;
+
+    /// Computes scaled sidebar typography and row metrics for the given density and UI zoom scale.
+    #[must_use]
+    pub fn new(compact: bool, ui_font_scale: f32) -> Self {
+        let scale = clamp_ui_font_scale(ui_font_scale);
+        let title_font_px = Self::BASE_TITLE_FONT_PX * scale;
+        let folder_font_px = Self::BASE_FOLDER_FONT_PX * scale;
+        let meta_font_px = Self::BASE_META_FONT_PX * scale;
+
+        let base_row_h = if compact { 24.0 } else { 30.0 };
+        let base_folder_h = if compact { 24.0 } else { 28.0 };
+        let base_section_pt = if compact { 10.0 } else { 14.0 };
+        let base_active_bar_h = if compact { 16.0 } else { 18.0 };
+
+        // Guarantee rows always clear rendered single-line text + border chrome without clipping.
+        let min_title_row_h = (title_font_px * 1.75).ceil();
+        let min_folder_row_h = (folder_font_px * 1.75).ceil();
+
+        let row_height_px = (base_row_h * scale).ceil().max(min_title_row_h);
+        let folder_height_px = (base_folder_h * scale).ceil().max(min_folder_row_h);
+        let section_pt_px = (base_section_pt * scale).round();
+        let section_pb_px = (4.0 * scale).round().max(3.0);
+        let active_bar_height_px = (base_active_bar_h * scale).round().min(row_height_px - 4.0);
+        let active_bar_top_px = ((row_height_px - active_bar_height_px) * 0.5)
+            .floor()
+            .max(2.0);
+        let thread_menu_button_px = (18.0 * scale).round().min(row_height_px - 4.0);
+        let folder_action_button_px = (16.0 * scale).round().min(folder_height_px - 4.0);
+        let streaming_dot_px = (6.0 * scale).round().max(5.0);
+        let header_pt_px = (8.0 * scale).round();
+        let header_pb_px = (4.0 * scale).round().max(3.0);
+        let search_pt_px = (8.0 * scale).round();
+        let search_pb_px = (6.0 * scale).round();
+        let list_pb_px = (12.0 * scale).round();
+        let inline_input_py_px = (3.0 * scale).round().max(3.0);
+        let footer_pt_px = (8.0 * scale).round();
+        let footer_pb_px = (12.0 * scale).round();
+        let footer_gap_px = (4.0 * scale).round().max(3.0);
+        let spend_bar_height_px = (3.0 * scale).round().max(3.0);
+        let footer_min_height_px = (60.0 * scale).ceil();
+
+        Self {
+            scale,
+            title_font_px,
+            folder_font_px,
+            meta_font_px,
+            row_height_px,
+            folder_height_px,
+            section_pt_px,
+            section_pb_px,
+            active_bar_height_px,
+            active_bar_top_px,
+            thread_menu_button_px,
+            folder_action_button_px,
+            streaming_dot_px,
+            header_pt_px,
+            header_pb_px,
+            search_pt_px,
+            search_pb_px,
+            list_pb_px,
+            inline_input_py_px,
+            footer_min_height_px,
+            footer_pt_px,
+            footer_pb_px,
+            footer_gap_px,
+            spend_bar_height_px,
+        }
+    }
+
+    /// Quantized scale key in thousandths (`1000` = `100%`, `1400` = `140%`) for list sync checks.
+    #[must_use]
+    pub fn scale_milli(&self) -> u32 {
+        (self.scale * 1000.0).round() as u32
+    }
+}
+
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
+        let metrics = SidebarMetrics::new(self.state.compact_density, self.state.ui_font_scale);
         let next_key = SidebarListSyncKey {
             cache_rebuilds: self.state.sidebar_cache_rebuilds(),
             row_count,
             search_query: self.state.sidebar_search_query.clone(),
             compact_density: self.state.compact_density,
+            ui_font_scale_milli: metrics.scale_milli(),
             active_thread_menu_id: self.state.active_thread_menu_id,
             renaming_conversation_id: self.state.renaming_conversation_id,
             renaming_folder_id: self.state.renaming_folder_id,
@@ -37,11 +181,7 @@ impl ShaleRootView {
             return;
         }
 
-        let row_h = if self.state.compact_density {
-            px(24.)
-        } else {
-            px(30.)
-        };
+        let row_h = px(metrics.row_height_px);
         let old_count = self.sidebar_list_state.item_count();
         let search_changed = next_key.search_query != self.sidebar_list_sync_key.search_query;
 
@@ -76,8 +216,8 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let compact = self.state.compact_density;
-        let row_h = if compact { px(24.) } else { px(30.) };
+        let metrics = SidebarMetrics::new(self.state.compact_density, self.state.ui_font_scale);
+        let row_h = px(metrics.row_height_px);
         let reduced_motion = self.is_reduced_motion(cx);
         let target_width = if self.state.sidebar_collapsed {
             SIDEBAR_COLLAPSED_WIDTH
@@ -168,7 +308,7 @@ impl ShaleRootView {
             render_sidebar_row(&view, &rows, ix, window, cx)
         })
         .size_full()
-        .pb(px(12.));
+        .pb(px(metrics.list_pb_px));
 
         let spend = self.state.monthly_cost_summary().total_cost_usd;
         let budget = self.state.monthly_budget_usd;
@@ -213,8 +353,8 @@ impl ShaleRootView {
                 // gpui.rs example card spacing, stretched to the panel width.
                 h_flex()
                     .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(4.))
+                    .pt(px(metrics.header_pt_px))
+                    .pb(px(metrics.header_pb_px))
                     .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
@@ -240,7 +380,9 @@ impl ShaleRootView {
                                     .child(Icon::new(IconName::Plus).xsmall())
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .id("sidebar-new-chat-label")
+                                            .test_support()
+                                            .text_size(px(metrics.title_font_px))
                                             .font_weight(FontWeight::MEDIUM)
                                             .whitespace_nowrap()
                                             .child("New Chat"),
@@ -270,8 +412,8 @@ impl ShaleRootView {
                 // this field filters the list, and global search has no shortcut.
                 div()
                     .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(6.))
+                    .pt(px(metrics.search_pt_px))
+                    .pb(px(metrics.search_pb_px))
                     .flex_shrink_0()
                     .child(
                         Input::new(&self.sidebar_search_input)
@@ -307,10 +449,12 @@ impl ShaleRootView {
             .child(
                 // Footer monthly spend meter + Settings button
                 h_flex()
-                    .h(px(60.))
+                    .id("sidebar-footer")
+                    .test_support()
+                    .min_h(px(metrics.footer_min_height_px))
                     .px(px(12.))
-                    .pt(px(8.))
-                    .pb(px(12.))
+                    .pt(px(metrics.footer_pt_px))
+                    .pb(px(metrics.footer_pb_px))
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .items_center()
@@ -333,7 +477,7 @@ impl ShaleRootView {
                             .border_1()
                             .border_color(gpui_kit::transparent_black())
                             .shale_focus_ring(p)
-                            .gap(px(4.))
+                            .gap(px(metrics.footer_gap_px))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.settings_tab = SettingsTab::UsageCost;
                                 this.set_mode(AppMode::Settings, window, cx);
@@ -342,17 +486,23 @@ impl ShaleRootView {
                                 h_flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(4.))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .id("sidebar-cost-label")
+                                            .test_support()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(metrics.meta_font_px))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
-                                            .whitespace_nowrap()
                                             .child("This month"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .id("sidebar-cost-value")
+                                            .test_support()
+                                            .text_size(px(metrics.folder_font_px))
                                             .font_family(mono)
                                             .font_features(tabular_mono_features())
                                             .font_weight(FontWeight::MEDIUM)
@@ -364,13 +514,14 @@ impl ShaleRootView {
                                                 },
                                             )
                                             .whitespace_nowrap()
+                                            .flex_shrink_0()
                                             .child(format_usd(spend)),
                                     ),
                             )
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(3.))
+                                    .h(px(metrics.spend_bar_height_px))
                                     .rounded_full()
                                     .bg(p.border_subtle)
                                     .overflow_hidden()
@@ -414,12 +565,13 @@ fn render_sidebar_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let root = view.read(cx);
-    let compact = root.state.compact_density;
-    let row_h = if compact { px(24.) } else { px(30.) };
-    let folder_h = if compact { px(24.) } else { px(28.) };
-    let section_pt = if compact { px(10.) } else { px(14.) };
-    let active_bar_top = if compact { px(4.) } else { px(6.) };
-    let active_bar_h = if compact { px(16.) } else { px(18.) };
+    let metrics = SidebarMetrics::new(root.state.compact_density, root.state.ui_font_scale);
+    let row_h = px(metrics.row_height_px);
+    let folder_h = px(metrics.folder_height_px);
+    let section_pt = px(metrics.section_pt_px);
+    let section_pb = px(metrics.section_pb_px);
+    let active_bar_top = px(metrics.active_bar_top_px);
+    let active_bar_h = px(metrics.active_bar_height_px);
 
     match row {
         SidebarDisplayRow::CreateFolderInput => {
@@ -433,7 +585,7 @@ fn render_sidebar_row(
                 .mx(px(8.))
                 .mt(px(4.))
                 .px(px(6.))
-                .py(px(4.))
+                .py(px(metrics.inline_input_py_px))
                 .gap(px(4.))
                 .rounded(px(6.))
                 .bg(p.popover)
@@ -478,10 +630,13 @@ fn render_sidebar_row(
                 .into_any_element()
         }
         SidebarDisplayRow::SectionHeader(label) => div()
+            .id(SharedString::from(format!("sidebar-section-header-{ix}")))
+            .test_support()
+            .aria_label(*label)
             .px(px(12.))
             .pt(section_pt)
-            .pb(px(4.))
-            .text_size(px(11.))
+            .pb(section_pb)
+            .text_size(px(metrics.meta_font_px))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.tertiary)
             .whitespace_nowrap()
@@ -490,14 +645,19 @@ fn render_sidebar_row(
         SidebarDisplayRow::FoldersHeader => {
             let view_add = view.clone();
             h_flex()
+                .id("sidebar-folders-header")
+                .test_support()
+                .aria_label("Folders")
                 .px(px(12.))
                 .pt(section_pt)
-                .pb(px(4.))
+                .pb(section_pb)
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .id("sidebar-folders-header-label")
+                        .test_support()
+                        .text_size(px(metrics.meta_font_px))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
@@ -543,7 +703,7 @@ fn render_sidebar_row(
                 return h_flex()
                     .mx(px(6.))
                     .px(px(6.))
-                    .py(px(3.))
+                    .py(px(metrics.inline_input_py_px))
                     .gap(px(4.))
                     .rounded(px(6.))
                     .bg(p.elevated)
@@ -632,7 +792,10 @@ fn render_sidebar_row(
                         )
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .id(SharedString::from(format!("sidebar-folder-name-{f_idx}")))
+                                .test_support()
+                                .min_w_0()
+                                .text_size(px(metrics.folder_font_px))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
                                 .truncate()
@@ -653,8 +816,8 @@ fn render_sidebar_row(
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(px(metrics.folder_action_button_px))
+                                .h(px(metrics.folder_action_button_px))
                                 .rounded(px(4.))
                                 .flex()
                                 .items_center()
@@ -693,8 +856,8 @@ fn render_sidebar_row(
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(px(metrics.folder_action_button_px))
+                                .h(px(metrics.folder_action_button_px))
                                 .rounded(px(4.))
                                 .flex()
                                 .items_center()
@@ -723,7 +886,9 @@ fn render_sidebar_row(
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .id(SharedString::from(format!("sidebar-folder-count-{f_idx}")))
+                                .test_support()
+                                .text_size(px(metrics.meta_font_px))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono)
                                 .font_features(tabular_mono_features())
@@ -799,7 +964,7 @@ fn render_sidebar_row(
                 h_flex()
                     .mx(px(6.))
                     .px(px(4.))
-                    .py(px(3.))
+                    .py(px(metrics.inline_input_py_px))
                     .gap(px(4.))
                     .items_center()
                     .rounded(px(6.))
@@ -921,10 +1086,14 @@ fn render_sidebar_row(
                     })
                     .child(
                         div()
+                            .id(SharedString::from(format!(
+                                "sidebar-thread-title-{row_idx}"
+                            )))
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(px(metrics.title_font_px))
                             .child(title),
                     )
                     .child(
@@ -943,8 +1112,8 @@ fn render_sidebar_row(
                                     .tab_index(0)
                                     .tab_stop(true)
                                     .cursor_pointer()
-                                    .w(px(18.))
-                                    .h(px(18.))
+                                    .w(px(metrics.thread_menu_button_px))
+                                    .h(px(metrics.thread_menu_button_px))
                                     .rounded(px(4.))
                                     .flex()
                                     .items_center()
@@ -978,15 +1147,19 @@ fn render_sidebar_row(
                             )
                             .child(if is_streaming {
                                 div()
-                                    .w(px(6.))
-                                    .h(px(6.))
+                                    .w(px(metrics.streaming_dot_px))
+                                    .h(px(metrics.streaming_dot_px))
                                     .rounded_full()
                                     .bg(p.primary)
                                     .flex_shrink_0()
                                     .into_any_element()
                             } else {
                                 div()
-                                    .text_size(px(11.))
+                                    .id(SharedString::from(format!(
+                                        "sidebar-thread-time-{row_idx}"
+                                    )))
+                                    .test_support()
+                                    .text_size(px(metrics.meta_font_px))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
                                     .font_features(tabular_mono_features())
@@ -1236,5 +1409,104 @@ fn render_sidebar_row(
                 wrapper.into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SidebarMetrics;
+
+    #[test]
+    fn sidebar_metrics_baseline_100_percent_matches_design_tokens() {
+        let normal = SidebarMetrics::new(false, 1.0);
+        assert!((normal.scale - 1.0).abs() < 1e-6);
+        assert_eq!(normal.scale_milli(), 1000);
+        assert!((normal.title_font_px - 13.0).abs() < 1e-6);
+        assert!((normal.folder_font_px - 12.5).abs() < 1e-6);
+        assert!((normal.meta_font_px - 11.0).abs() < 1e-6);
+        assert_eq!(normal.row_height_px, 30.0);
+        assert_eq!(normal.folder_height_px, 28.0);
+        assert_eq!(normal.section_pt_px, 14.0);
+        assert_eq!(normal.section_pb_px, 4.0);
+        assert_eq!(normal.active_bar_height_px, 18.0);
+        assert_eq!(normal.active_bar_top_px, 6.0);
+        assert_eq!(normal.footer_min_height_px, 60.0);
+
+        let compact = SidebarMetrics::new(true, 1.0);
+        assert_eq!(compact.row_height_px, 24.0);
+        assert_eq!(compact.folder_height_px, 24.0);
+        assert_eq!(compact.section_pt_px, 10.0);
+        assert_eq!(compact.active_bar_height_px, 16.0);
+        assert_eq!(compact.active_bar_top_px, 4.0);
+    }
+
+    #[test]
+    fn sidebar_metrics_scale_monotonically_from_85_to_140_with_vertical_clearance() {
+        let scales = [0.85_f32, 1.0, 1.15, 1.20, 1.30, 1.40];
+        for compact in [false, true] {
+            let mut prev: Option<SidebarMetrics> = None;
+            for scale in scales {
+                let m = SidebarMetrics::new(compact, scale);
+                assert!((m.scale - scale).abs() < 1e-6);
+                assert!(
+                    m.row_height_px >= m.title_font_px * 1.75,
+                    "row height {} must leave comfortable vertical clearance for {}px title (compact={compact}, scale={scale})",
+                    m.row_height_px,
+                    m.title_font_px
+                );
+                assert!(
+                    m.folder_height_px >= m.folder_font_px * 1.75,
+                    "folder height {} must leave comfortable vertical clearance for {}px name (compact={compact}, scale={scale})",
+                    m.folder_height_px,
+                    m.folder_font_px
+                );
+                assert!(
+                    m.active_bar_top_px + m.active_bar_height_px <= m.row_height_px,
+                    "active indicator bar must stay inside row bounds"
+                );
+                assert!(
+                    m.thread_menu_button_px < m.row_height_px,
+                    "thread menu hit target must stay inside row bounds"
+                );
+                assert!(
+                    m.folder_action_button_px < m.folder_height_px,
+                    "folder action hit targets must stay inside folder row bounds"
+                );
+
+                if let Some(p) = prev {
+                    assert!(m.title_font_px > p.title_font_px);
+                    assert!(m.folder_font_px > p.folder_font_px);
+                    assert!(m.meta_font_px > p.meta_font_px);
+                    assert!(m.row_height_px > p.row_height_px);
+                    assert!(m.folder_height_px > p.folder_height_px);
+                    assert!(m.footer_min_height_px > p.footer_min_height_px);
+                    assert!(m.scale_milli() > p.scale_milli());
+                }
+                prev = Some(m);
+            }
+        }
+
+        let m140 = SidebarMetrics::new(false, 1.40);
+        assert!((m140.title_font_px - 18.2).abs() < 1e-4);
+        assert!((m140.folder_font_px - 17.5).abs() < 1e-4);
+        assert!((m140.meta_font_px - 15.4).abs() < 1e-4);
+        assert_eq!(m140.row_height_px, 42.0);
+        assert_eq!(m140.folder_height_px, 40.0);
+        assert_eq!(m140.footer_min_height_px, 84.0);
+    }
+
+    #[test]
+    fn sidebar_metrics_clamp_non_finite_and_out_of_range_scales() {
+        let low = SidebarMetrics::new(false, 0.25);
+        assert!((low.scale - 0.85).abs() < 1e-6);
+
+        let high = SidebarMetrics::new(false, 3.0);
+        assert!((high.scale - 1.40).abs() < 1e-6);
+
+        let nan = SidebarMetrics::new(false, f32::NAN);
+        assert!((nan.scale - 1.0).abs() < 1e-6);
+
+        let inf = SidebarMetrics::new(false, f32::INFINITY);
+        assert!((inf.scale - 1.0).abs() < 1e-6);
     }
 }
