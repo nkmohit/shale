@@ -29,6 +29,7 @@ use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
 };
@@ -404,7 +405,11 @@ impl ShaleRootView {
                         .into_any_element(),
                 };
 
-                let md_id: SharedString = format!("arena-col-{}-{idx}", sess_id.as_uuid()).into();
+                let md_id: ElementId = (
+                    "arena-col-md",
+                    uuid_element_key(sess_id.as_uuid(), idx as u64),
+                )
+                    .into();
                 let col_model_label: SharedString = self
                     .state
                     .arena_column_model_id_shared(idx)

@@ -13,9 +13,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString, StyleRefinement,
-    Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
+    App, ClipboardItem, Context, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
+    StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -29,6 +29,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
+use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
 impl ShaleRootView {
@@ -585,10 +586,15 @@ fn render_message_row(
         let prose_size_px = root.state.prose_size_px;
         let line_height = root.state.line_height;
         let raw_body_el = if content_find_matches.is_empty() {
+            let shared_content: SharedString = if msg.content.is_empty() {
+                SharedString::new_static("")
+            } else {
+                SharedString::from(root.state.message_content_shared(msg_id, &msg.content))
+            };
             crate::views::rich_blocks::render_rich_message_body(
                 msg_id,
                 ix,
-                &msg.content,
+                shared_content,
                 is_assistant,
                 is_streaming,
                 reduced_motion,
@@ -2528,8 +2534,11 @@ fn render_highlighted_message_body(
                     if raw.trim().is_empty() {
                         continue;
                     }
-                    let id: SharedString =
-                        format!("msg-md-find-{}-{block_idx}", msg_id.as_uuid()).into();
+                    let id: ElementId = (
+                        "msg-md-find",
+                        uuid_element_key(msg_id.as_uuid(), block_idx as u64),
+                    )
+                        .into();
                     children.push(
                         TextView::markdown(id, raw.to_owned())
                             .style(md_style.clone())
@@ -2582,10 +2591,10 @@ fn render_highlighted_message_body(
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "msg-find-code-{}-{block_idx}",
-                                            msg_id.as_uuid()
-                                        )))
+                                        .id((
+                                            "msg-find-code",
+                                            uuid_element_key(msg_id.as_uuid(), block_idx as u64),
+                                        ))
                                         .w_full()
                                         .overflow_x_scroll()
                                         .px(px(12.))
@@ -2674,7 +2683,7 @@ fn render_highlighted_message_body(
                     children.push(crate::views::rich_blocks::render_rich_message_body(
                         msg_id,
                         row_ix,
-                        raw,
+                        SharedString::from(raw.to_owned()),
                         is_assistant,
                         is_streaming,
                         reduced_motion,
