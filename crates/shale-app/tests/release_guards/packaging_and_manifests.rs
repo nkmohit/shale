@@ -1,0 +1,448 @@
+use super::*;
+
+#[test]
+fn shale_wxs_allows_same_version_upgrades_and_matches_winget_upgrade_code() {
+    let wxs = read_repo_normalized("packaging/windows/shale.wxs");
+    let major_upgrade_start = wxs
+        .find("<MajorUpgrade")
+        .expect("shale.wxs missing <MajorUpgrade");
+    let major_upgrade_end = wxs[major_upgrade_start..]
+        .find("/>")
+        .expect("shale.wxs <MajorUpgrade not closed");
+    let major_upgrade = &wxs[major_upgrade_start..major_upgrade_start + major_upgrade_end];
+    assert!(
+        major_upgrade.contains(r#"AllowSameVersionUpgrades="yes""#),
+        "shale.wxs <MajorUpgrade> must set AllowSameVersionUpgrades=\"yes\":\n{major_upgrade}"
+    );
+    assert!(
+        major_upgrade.contains("DowngradeErrorMessage="),
+        "shale.wxs <MajorUpgrade> must keep DowngradeErrorMessage:\n{major_upgrade}"
+    );
+
+    let upgrade_code_marker = r#"UpgradeCode=""#;
+    let code_start = wxs
+        .find(upgrade_code_marker)
+        .expect("shale.wxs missing UpgradeCode")
+        + upgrade_code_marker.len();
+    let code_end = wxs[code_start..]
+        .find('"')
+        .expect("shale.wxs UpgradeCode missing closing quote");
+    let upgrade_code = &wxs[code_start..code_start + code_end];
+
+    let installer_yaml =
+        read_repo_normalized("packaging/windows/winget/Shale.Shale.installer.yaml");
+    assert_eq!(
+        extract_yaml_scalar(&installer_yaml, "UpgradeCode"),
+        format!("{{{upgrade_code}}}"),
+        "WinGet installer manifest UpgradeCode must match shale.wxs"
+    );
+    assert_eq!(extract_yaml_scalar(&installer_yaml, "DisplayName"), "Shale");
+    assert_eq!(
+        extract_yaml_scalar(&installer_yaml, "Publisher"),
+        "Shale Contributors"
+    );
+}
+
+#[test]
+fn windows_release_workflow_maps_msi_version_via_release_guard() {
+    let windows = job_block(RELEASE_WORKFLOW, "build-windows");
+    assert!(
+        windows.contains("release_guards.sh msi-version"),
+        "build-windows must derive MSI_VERSION via release_guards.sh msi-version"
+    );
+    assert!(
+        !windows.contains(r#"MSI_VERSION="${VERSION%%-*}""#),
+        "build-windows must not drop prerelease suffix when computing MSI_VERSION"
+    );
+}
+
+#[test]
+fn msi_version_mapping_preserves_distinct_ordered_prerelease_and_final_versions() {
+    let ordered_semvers = [
+        "0.2.0-dev",
+        "0.2.0-dev.1",
+        "0.2.0-nightly.1",
+        "0.2.0-alpha.1",
+        "0.2.0-alpha.2",
+        "0.2.0-beta.1",
+        "0.2.0-rc.1",
+        "0.2.0-rc.2",
+        "0.2.0",
+        "0.2.1-dev",
+        "0.2.1-rc.1",
+        "0.2.1",
+    ];
+
+    let mapped: Vec<(String, (u16, u16, u16, u16))> = ordered_semvers
+        .iter()
+        .map(|semver| {
+            let msi = msi_version_via_guard(semver);
+            let quad = parse_msi_quad(&msi);
+            (msi, quad)
+        })
+        .collect();
+
+    for pair in mapped.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "expected strict MSI ordering: {} ({:?}) < {} ({:?})",
+            pair[0].0,
+            pair[0].1,
+            pair[1].0,
+            pair[1].1
+        );
+    }
+
+    let rc1 = msi_version_via_guard("0.2.0-rc.1");
+    let final_v = msi_version_via_guard("0.2.0");
+    assert_ne!(rc1, final_v, "RC and final MSI versions must never collide");
+    assert_eq!(parse_msi_quad(&final_v), (0, 2, 0, 65535));
+
+    let custom = msi_version_via_guard("0.2.0-preview.7");
+    let custom_quad = parse_msi_quad(&custom);
+    assert_eq!((custom_quad.0, custom_quad.1, custom_quad.2), (0, 2, 0));
+    assert!(
+        custom_quad.3 < 65535,
+        "custom prerelease revision must be strictly less than final: {custom}"
+    );
+    assert_eq!(
+        custom,
+        msi_version_via_guard("0.2.0-preview.7"),
+        "custom prerelease mapping must be deterministic"
+    );
+
+    for invalid in [
+        "0.2",
+        "256.0.0",
+        "0.256.0",
+        "0.0.65536",
+        "0.2.0-",
+        "0.2.0-rc..1",
+        "not-a-version",
+    ] {
+        let output = run(&["msi-version", invalid], &[]);
+        assert_failed(&output);
+    }
+}
+
+#[test]
+fn winget_templates_are_multifile_and_synced_with_workspace_version() {
+    assert!(
+        !repo_root().join("packaging/windows/winget.yaml").exists(),
+        "legacy singleton packaging/windows/winget.yaml must be removed"
+    );
+
+    let ws_version = manifest_workspace_version();
+    let expected_msi_version = msi_version_via_guard(&ws_version);
+
+    let version_yaml = read_repo_normalized("packaging/windows/winget/Shale.Shale.yaml");
+    let locale_yaml =
+        read_repo_normalized("packaging/windows/winget/Shale.Shale.locale.en-US.yaml");
+    let installer_yaml =
+        read_repo_normalized("packaging/windows/winget/Shale.Shale.installer.yaml");
+
+    for (label, content, expected_type, expected_schema) in [
+        (
+            "Shale.Shale.yaml",
+            &version_yaml,
+            "version",
+            "https://aka.ms/winget-manifest.version.1.6.0.schema.json",
+        ),
+        (
+            "Shale.Shale.locale.en-US.yaml",
+            &locale_yaml,
+            "defaultLocale",
+            "https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json",
+        ),
+        (
+            "Shale.Shale.installer.yaml",
+            &installer_yaml,
+            "installer",
+            "https://aka.ms/winget-manifest.installer.1.6.0.schema.json",
+        ),
+    ] {
+        assert!(
+            !content.contains("ManifestType: singleton"),
+            "{label} must not be a singleton manifest"
+        );
+        assert!(
+            content.contains(expected_schema),
+            "{label} missing expected schema {expected_schema}"
+        );
+        assert_eq!(
+            extract_yaml_scalar(content, "PackageIdentifier"),
+            "Shale.Shale",
+            "{label} PackageIdentifier mismatch"
+        );
+        assert_eq!(
+            extract_yaml_scalar(content, "PackageVersion"),
+            ws_version,
+            "{label} PackageVersion must match workspace Cargo.toml version"
+        );
+        assert_eq!(
+            extract_yaml_scalar(content, "ManifestType"),
+            expected_type,
+            "{label} ManifestType mismatch"
+        );
+        assert_eq!(
+            extract_yaml_scalar(content, "ManifestVersion"),
+            "1.6.0",
+            "{label} ManifestVersion mismatch"
+        );
+    }
+
+    assert_eq!(extract_yaml_scalar(&version_yaml, "DefaultLocale"), "en-US");
+    assert_eq!(extract_yaml_scalar(&locale_yaml, "PackageLocale"), "en-US");
+    assert_eq!(
+        extract_yaml_scalar(&locale_yaml, "ReleaseNotesUrl"),
+        format!("https://github.com/nkmohit/shale/releases/tag/v{ws_version}")
+    );
+    assert!(
+        installer_yaml.contains(&format!(
+            "https://github.com/nkmohit/shale/releases/download/v{ws_version}/shale-{ws_version}-x86_64-pc-windows-msvc.zip"
+        )),
+        "installer template zip URL out of sync with workspace version"
+    );
+    assert!(
+        installer_yaml.contains(&format!(
+            "https://github.com/nkmohit/shale/releases/download/v{ws_version}/shale-{ws_version}-x86_64.msi"
+        )),
+        "installer template MSI URL out of sync with workspace version"
+    );
+    assert_eq!(
+        extract_yaml_scalar(&installer_yaml, "DisplayVersion"),
+        expected_msi_version,
+        "installer template DisplayVersion must match mapped MSI version for workspace version"
+    );
+}
+
+#[test]
+fn render_manifests_generates_multifile_winget_synced_for_prerelease_and_final() {
+    let python = resolve_python_program();
+    let arm_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let intel_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let zip_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let msi_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let mut rendered_display_versions = Vec::new();
+    for version in ["0.2.0-rc.1", "0.2.0"] {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let checksums_path = dir.path().join("SHA256SUMS.txt");
+        let output_dir = dir.path().join("out");
+        let sums = format!(
+            "{arm_sha}  shale-{version}-aarch64-apple-darwin.dmg\n\
+             {intel_sha}  shale-{version}-x86_64-apple-darwin.dmg\n\
+             {zip_sha}  shale-{version}-x86_64-pc-windows-msvc.zip\n\
+             {msi_sha}  shale-{version}-x86_64.msi\n"
+        );
+        fs::write(&checksums_path, sums).expect("write SHA256SUMS.txt");
+
+        let output = Command::new(&python)
+            .current_dir(repo_root())
+            .arg("packaging/scripts/render_manifests.py")
+            .args(["--version", version])
+            .arg("--checksums")
+            .arg(&checksums_path)
+            .arg("--output-dir")
+            .arg(&output_dir)
+            .output()
+            .expect("execute render_manifests.py");
+        assert_ok(&output);
+
+        assert!(
+            !output_dir.join("winget.yaml").exists(),
+            "render_manifests.py must not emit legacy singleton winget.yaml"
+        );
+
+        let homebrew = fs::read_to_string(output_dir.join("shale.rb"))
+            .expect("read rendered shale.rb")
+            .replace("\r\n", "\n");
+        assert!(homebrew.contains(&format!(r#"version "{version}""#)));
+        assert!(homebrew.contains(arm_sha));
+        assert!(homebrew.contains(intel_sha));
+        assert!(!homebrew.contains("REPLACE_WITH_"));
+
+        let version_yaml = fs::read_to_string(output_dir.join("Shale.Shale.yaml"))
+            .expect("read rendered Shale.Shale.yaml")
+            .replace("\r\n", "\n");
+        let locale_yaml = fs::read_to_string(output_dir.join("Shale.Shale.locale.en-US.yaml"))
+            .expect("read rendered Shale.Shale.locale.en-US.yaml")
+            .replace("\r\n", "\n");
+        let installer_yaml = fs::read_to_string(output_dir.join("Shale.Shale.installer.yaml"))
+            .expect("read rendered Shale.Shale.installer.yaml")
+            .replace("\r\n", "\n");
+
+        for content in [&version_yaml, &locale_yaml, &installer_yaml] {
+            assert_eq!(extract_yaml_scalar(content, "PackageVersion"), version);
+            assert!(!content.contains("REPLACE_WITH_"));
+            assert!(!content.contains("ManifestType: singleton"));
+        }
+
+        assert_eq!(
+            extract_yaml_scalar(&version_yaml, "ManifestType"),
+            "version"
+        );
+        assert_eq!(
+            extract_yaml_scalar(&locale_yaml, "ManifestType"),
+            "defaultLocale"
+        );
+        assert_eq!(
+            extract_yaml_scalar(&locale_yaml, "ReleaseNotesUrl"),
+            format!("https://github.com/nkmohit/shale/releases/tag/v{version}")
+        );
+        assert_eq!(
+            extract_yaml_scalar(&installer_yaml, "ManifestType"),
+            "installer"
+        );
+        assert!(installer_yaml.contains(&format!(
+            "https://github.com/nkmohit/shale/releases/download/v{version}/shale-{version}-x86_64-pc-windows-msvc.zip"
+        )));
+        assert!(installer_yaml.contains(&format!(
+            "https://github.com/nkmohit/shale/releases/download/v{version}/shale-{version}-x86_64.msi"
+        )));
+        assert!(installer_yaml.contains(&zip_sha.to_ascii_uppercase()));
+        assert!(installer_yaml.contains(&msi_sha.to_ascii_uppercase()));
+
+        let expected_msi_version = msi_version_via_guard(version);
+        let display_version = extract_yaml_scalar(&installer_yaml, "DisplayVersion");
+        assert_eq!(
+            display_version, expected_msi_version,
+            "WinGet AppsAndFeaturesEntries.DisplayVersion must match MSI ProductVersion for {version}"
+        );
+        rendered_display_versions.push(display_version);
+    }
+
+    assert_ne!(
+        rendered_display_versions[0], rendered_display_versions[1],
+        "RC and final WinGet installer manifests must have distinct MSI DisplayVersions"
+    );
+}
+
+#[test]
+fn linux_release_builds_on_older_glibc_with_appstream_and_zsync() {
+    let linux = job_block(RELEASE_WORKFLOW, "build-linux");
+
+    // Must target Ubuntu 22.04 (glibc 2.35) rather than ubuntu-latest (24.04 / glibc 2.39).
+    assert!(
+        linux
+            .lines()
+            .any(|line| line.trim() == "runs-on: ubuntu-22.04"),
+        "build-linux must run on ubuntu-22.04 for older glibc compatibility:\n{linux}"
+    );
+    assert!(
+        !linux
+            .lines()
+            .any(|line| line.trim() == "runs-on: ubuntu-latest"),
+        "build-linux must not run on ubuntu-latest:\n{linux}"
+    );
+
+    // Must install appstream, desktop-file-utils, and zsync so AppStream validation
+    // and .zsync generation run in release builds.
+    for pkg in ["appstream", "desktop-file-utils", "zsync"] {
+        assert!(
+            linux.lines().any(|line| {
+                let token = line.trim().trim_end_matches('\\').trim();
+                token == pkg
+            }),
+            "build-linux must install `{pkg}`:\n{linux}"
+        );
+    }
+
+    // Must ship the reverse-DNS desktop entry and target-triple AppImage + .zsync.
+    assert!(
+        linux.contains("packaging/linux/dev.shale.app.desktop"),
+        "build-linux must package dev.shale.app.desktop:\n{linux}"
+    );
+    assert!(
+        !linux.contains("shale.desktop"),
+        "build-linux must not reference legacy shale.desktop:\n{linux}"
+    );
+    assert!(
+        linux.contains("shale-${VERSION}-x86_64-unknown-linux-gnu.AppImage"),
+        "build-linux must include the target triple in the AppImage filename:\n{linux}"
+    );
+    assert!(
+        linux.contains(".zsync"),
+        "build-linux must verify the generated .zsync file:\n{linux}"
+    );
+}
+
+#[test]
+fn appimage_script_embeds_update_info_and_enforces_appstream_validation() {
+    let script = read_repo_normalized("packaging/linux/build-appimage.sh");
+
+    assert!(
+        !script.contains("--no-appstream"),
+        "build-appimage.sh must not bypass AppStream validation with --no-appstream"
+    );
+    assert!(
+        script.contains(
+            "gh-releases-zsync|nkmohit|shale|latest|shale-*-${TARGET_TRIPLE}.AppImage.zsync"
+        ),
+        "build-appimage.sh must default to GitHub Releases zsync update information"
+    );
+    assert!(
+        script.contains("-u \"${UPDATE_INFO}\""),
+        "build-appimage.sh must pass -u update information to appimagetool"
+    );
+    assert!(
+        script.contains("ZSYNC_PATH=\"${OUTPUT_ABS}.zsync\""),
+        "build-appimage.sh must verify the generated .zsync file"
+    );
+    assert!(
+        script.contains("appstreamcli validate --no-net"),
+        "build-appimage.sh must run appstreamcli validate --no-net"
+    );
+    assert!(
+        script.contains("appstreamcli validate-tree --no-net"),
+        "build-appimage.sh must run appstreamcli validate-tree --no-net"
+    );
+    assert!(
+        script.contains("dev.shale.app.desktop"),
+        "build-appimage.sh must install dev.shale.app.desktop"
+    );
+    assert!(
+        !script.contains("shale.desktop"),
+        "build-appimage.sh must not reference legacy shale.desktop"
+    );
+}
+
+#[test]
+fn linux_desktop_and_appstream_metadata_ids_match_and_ci_validates_them() {
+    let desktop_path = repo_root().join("packaging/linux/dev.shale.app.desktop");
+    let legacy_desktop_path = repo_root().join("packaging/linux/shale.desktop");
+    assert!(
+        desktop_path.is_file(),
+        "expected reverse-DNS desktop file at {}",
+        desktop_path.display()
+    );
+    assert!(
+        !legacy_desktop_path.exists(),
+        "legacy desktop file {} should be removed in favor of dev.shale.app.desktop",
+        legacy_desktop_path.display()
+    );
+
+    let metainfo = read_repo_normalized("packaging/linux/dev.shale.app.metainfo.xml");
+    assert!(
+        metainfo.contains("<id>dev.shale.app</id>"),
+        "metainfo must declare <id>dev.shale.app</id>"
+    );
+    assert!(
+        metainfo.contains("<launchable type=\"desktop-id\">dev.shale.app.desktop</launchable>"),
+        "metainfo launchable desktop-id must match dev.shale.app.desktop"
+    );
+    assert!(
+        !metainfo.contains(">shale.desktop<"),
+        "metainfo must not launch legacy shale.desktop"
+    );
+
+    let ci = read_repo_normalized(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("appstreamcli validate --no-net"),
+        "CI must run appstreamcli validate --no-net on AppStream metadata"
+    );
+    assert!(
+        ci.contains("desktop-file-validate packaging/linux/dev.shale.app.desktop"),
+        "CI must validate packaging/linux/dev.shale.app.desktop"
+    );
+}
