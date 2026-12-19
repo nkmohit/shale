@@ -1063,10 +1063,15 @@ impl ShaleRootView {
                     s.scroll_to_end(cx);
                 }
             });
-        } else if let Some(row_ix) = effect.remeasure_row {
-            self.scroller.update(cx, |s, cx| {
-                s.remeasure_items(row_ix..row_ix + 1, cx);
-            });
+        } else {
+            let remeasure_rows = effect.remeasure_rows();
+            if !remeasure_rows.is_empty() {
+                self.scroller.update(cx, |s, cx| {
+                    for row_ix in remeasure_rows {
+                        s.remeasure_items(row_ix..row_ix + 1, cx);
+                    }
+                });
+            }
         }
         if let Some(theme) = effect.imported_theme {
             apply_shale_theme_with_typography(
