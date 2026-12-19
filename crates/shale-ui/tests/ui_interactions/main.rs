@@ -1,0 +1,49 @@
+//! Headless GPUI interaction, keyboard ergonomics, and virtualization tests for `shale-ui`.
+
+extern crate gpui_kit as gpui;
+
+use std::sync::{Arc, Mutex};
+
+use std::time::Instant;
+
+use gpui_kit::base::Root;
+
+use gpui_kit::component::ActiveTheme as _;
+
+use gpui_kit::test::TestWindowExt as _;
+
+use gpui_kit::{
+    AppContext as _, Entity, Focusable as _, TestAppContext, WindowHandle, point, px, size,
+};
+
+use serde_json::json;
+
+use shale_core::{
+    AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
+    CostSummary, Message, MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel,
+    ProviderKind, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallRecord,
+};
+
+use shale_ui::{
+    AppMode, CommandCallback, SettingsTab, ShaleRootView, apply_zed_theme_json,
+    benchmark_10k_state, demo_showcase_state, register_keybindings,
+};
+
+mod approvals;
+mod arena;
+mod arena_controls;
+mod artifact_pane;
+mod chat;
+mod composer;
+mod cost_and_inspector;
+mod helpers;
+mod layout_and_chrome;
+mod overlays;
+mod quick_ask;
+mod quick_ask_models;
+mod settings;
+mod settings_mcp;
+mod settings_prompts;
+mod sidebar;
+mod themes_and_accessibility;
+mod toasts;

@@ -1,0 +1,422 @@
+use super::*;
+
+#[test]
+fn rejects_empty_whitespace_invalid_utf8_and_zip_inputs() {
+    let store = mem_store();
+
+    for empty in [&b""[..], &b"   \n\t\r\n  "[..], &[0xEF, 0xBB, 0xBF]] {
+        assert!(matches!(
+            detect_import_format(empty),
+            Err(StoreError::Import(_))
+        ));
+        assert!(matches!(
+            store.import_auto(empty, ImportOptions::default()),
+            Err(StoreError::Import(_))
+        ));
+    }
+
+    let bad_utf8: &[u8] = &[0xFF, 0xFE, 0xFD, b'{', b'}'];
+    assert!(matches!(
+        detect_import_format(bad_utf8),
+        Err(StoreError::Import(_))
+    ));
+    assert!(matches!(
+        store.import_auto(bad_utf8, ImportOptions::default()),
+        Err(StoreError::Import(_))
+    ));
+
+    let dir = tempdir().unwrap();
+    let zip_path = dir.path().join("archive.zip");
+    std::fs::write(&zip_path, b"PK\x03\x04fake").unwrap();
+    let err = import_auto_file(&store, &zip_path, ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("zip")));
+}
+
+#[test]
+fn rejects_malformed_and_truncated_json_cleanly() {
+    let store = mem_store();
+
+    let cases: &[&[u8]] = &[
+        br#"{"format": "shale.conversation", "version": 1, "conve"#,
+        br#"[{"uuid": "1", "chat_messages": [{"sender": "human""#,
+        br#"[{"conversation_id": "1", "mapping": {"a": {"parent": null"#,
+        br#"{"chat-sessions": [{"id": "1", "messages": ["#,
+        br#"[]"#,
+        br#"{"unrelated_key": 42}"#,
+        b"just some random paragraph with no conversation headings at all",
+    ];
+
+    for raw in cases {
+        let err = store
+            .import_auto(*raw, ImportOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Import(_)),
+            "expected StoreError::Import for {:?}, got {err:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+
+    // Explicit format override on truncated Claude JSON also returns Import error.
+    let truncated_claude = br#"[{"uuid":"1","chat_messages":[{"sender":"human","text":"hi""#;
+    let err = store
+        .import_auto(
+            truncated_claude.as_slice(),
+            ImportOptions {
+                format_override: Some(ImportSourceFormat::Claude),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(_)));
+
+    // All-malformed JSONL fails cleanly.
+    let bad_jsonl = "{not json}\n[1,2,3]\n";
+    let err = store
+        .import_auto(
+            bad_jsonl,
+            ImportOptions {
+                format_override: Some(ImportSourceFormat::Jsonl),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(_)));
+}
+
+#[test]
+fn enforces_max_bytes_bound_across_slice_reader_and_file() {
+    let store = mem_store();
+    let payload = claude_sample();
+    let tight = ImportOptions {
+        max_bytes: 64,
+        ..ImportOptions::default()
+    };
+
+    // Byte slice
+    let err_bytes = store
+        .import_auto(payload.as_bytes(), tight.clone())
+        .unwrap_err();
+    assert!(matches!(err_bytes, StoreError::Import(msg) if msg.contains("exceeds maximum")));
+
+    // Streaming reader
+    let err_reader = store
+        .import_auto_reader(Cursor::new(payload.as_bytes()), tight.clone())
+        .unwrap_err();
+    assert!(matches!(err_reader, StoreError::Import(msg) if msg.contains("exceeds maximum")));
+
+    // File on disk (checked via metadata before reading)
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("claude.json");
+    std::fs::write(&file_path, &payload).unwrap();
+    let err_file = store.import_auto_path(&file_path, tight).unwrap_err();
+    assert!(matches!(err_file, StoreError::Import(msg) if msg.contains("exceeds maximum")));
+
+    assert!(store.list_conversations().unwrap().is_empty());
+}
+
+#[test]
+fn enforces_json_nesting_depth_bound_and_handles_escaped_quotes_in_strings() {
+    let store = mem_store();
+
+    // Pathologically nested JSON exceeding max_json_depth = 16
+    let mut deep = String::new();
+    for _ in 0..32 {
+        deep.push_str("{\"a\":");
+    }
+    deep.push('1');
+    for _ in 0..32 {
+        deep.push('}');
+    }
+
+    let err = store
+        .import_auto(
+            deep.as_bytes(),
+            ImportOptions {
+                format_override: Some(ImportSourceFormat::CherryStudio),
+                max_json_depth: 16,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("nesting depth")));
+
+    // String containing escaped backslashes + quotes + many `{` chars must NOT trigger depth limit!
+    let braces_in_string = json!({
+        "role": "user",
+        "content": format!("escaped quote \\\" and slash \\\\ and braces {}", "{".repeat(60))
+    })
+    .to_string();
+    let report = store
+        .import_auto(
+            braces_in_string.as_bytes(),
+            ImportOptions {
+                max_json_depth: 8,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.format, ImportSourceFormat::Jsonl);
+    assert_eq!(report.messages_imported, 1);
+}
+
+#[test]
+fn enforces_max_messages_bound_and_rolls_back_atomically() {
+    let store = mem_store();
+
+    // 2 conversations x 3 messages = 6 messages; cap at 4 messages -> entire import rolls back!
+    let mut lines = String::new();
+    for conv_i in 0..2 {
+        for msg_i in 0..3 {
+            lines.push_str(
+                &json!({
+                    "conversation_id": format!("batch-conv-{conv_i}"),
+                    "role": if msg_i % 2 == 0 { "user" } else { "assistant" },
+                    "content": format!("Message {conv_i}-{msg_i}")
+                })
+                .to_string(),
+            );
+            lines.push('\n');
+        }
+    }
+
+    let err = store
+        .import_auto(
+            lines.as_bytes(),
+            ImportOptions {
+                max_messages: 4,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("message count")));
+
+    // Atomic rollback: zero conversations persisted!
+    assert!(store.list_conversations().unwrap().is_empty());
+
+    // Same atomic rollback guarantee for ChatGPT streaming path!
+    let err_cgpt = store
+        .import_auto(
+            chatgpt_sample().as_bytes(),
+            ImportOptions {
+                max_messages: 2,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err_cgpt, StoreError::Import(msg) if msg.contains("message count")));
+    assert!(store.list_conversations().unwrap().is_empty());
+}
+
+#[test]
+fn normalizes_timestamps_roles_and_warns_on_unknown_roles() {
+    let store = mem_store();
+    let jsonl = concat!(
+        "{\"role\":\"human\",\"content\":\"Seconds ts\",\"created_at\":1700000000}\n",
+        "{\"role\":\"alien_role\",\"content\":\"Should be skipped\"}\n",
+        "{\"role\":\"AI\",\"content\":\"Millis ts\",\"created_at\":1700000005000}\n",
+        "{\"role\":\"user\",\"content\":\"Micros ts\",\"created_at\":1700000010000000}\n",
+        "{\"role\":\"claude\",\"content\":\"Nanos ts\",\"created_at\":1700000015000000000}\n",
+        "{\"role\":\"user\",\"content\":\"Out of order earlier ts\",\"created_at\":1600000000}\n"
+    );
+
+    let report = store
+        .import_auto(jsonl.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.format, ImportSourceFormat::Jsonl);
+    assert_eq!(report.conversations_imported, 1);
+    assert_eq!(report.messages_imported, 5);
+    assert_eq!(report.skipped, 1);
+    assert!(report.warnings.iter().any(|w| w.contains("alien_role")));
+
+    let summaries = store.list_conversations().unwrap();
+    let tree = store.load_tree(summaries[0].id).unwrap();
+    let path = tree.current_active_path();
+    assert_eq!(path.len(), 5);
+    assert_eq!(path[0].role, Role::User);
+    assert_eq!(path[1].role, Role::Assistant);
+    assert_eq!(path[2].role, Role::User);
+    assert_eq!(path[3].role, Role::Assistant);
+    assert_eq!(path[4].role, Role::User);
+
+    // Every timestamp is strictly increasing even though message 5 had an earlier raw timestamp.
+    for pair in path.windows(2) {
+        assert!(
+            pair[1].created_at > pair[0].created_at,
+            "expected monotonic timestamps: {:?} vs {:?}",
+            pair[0].created_at,
+            pair[1].created_at
+        );
+    }
+}
+
+#[test]
+fn file_path_import_derives_default_title_from_filename_and_supports_all_input_conversions() {
+    let dir = tempdir().unwrap();
+    let md_path = dir.path().join("Design Review 2026.md");
+    std::fs::write(
+        &md_path,
+        "## User\n\nFirst question\n\n## Assistant\n\nFirst answer\n",
+    )
+    .unwrap();
+
+    let store = mem_store();
+    let report = store
+        .import_auto(&md_path, ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.format, ImportSourceFormat::Markdown);
+    assert_eq!(report.conversations_imported, 1);
+    let summaries = store.list_conversations().unwrap();
+    assert_eq!(summaries[0].title, "Design Review 2026");
+
+    // Also exercise ImportInput::reader and Cursor conversion
+    let cursor = Cursor::new(b"{\"role\":\"user\",\"content\":\"Cursor input works\"}\n".to_vec());
+    let rep2 = store.import_auto(cursor, ImportOptions::default()).unwrap();
+    assert_eq!(rep2.format, ImportSourceFormat::Jsonl);
+    assert_eq!(rep2.conversations_imported, 1);
+
+    let rep3 = store
+        .import_auto(
+            ImportInput::reader(Cursor::new(
+                "## User\n\nReader input\n\n## Assistant\n\nWorks!\n".as_bytes(),
+            )),
+            ImportOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(rep3.format, ImportSourceFormat::Markdown);
+    assert_eq!(rep3.conversations_imported, 1);
+}
+
+#[test]
+fn file_backed_sqlite_wal_store_persists_imported_history_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("migration.db");
+
+    {
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        let rep = store
+            .import_auto(claude_sample().as_bytes(), ImportOptions::default())
+            .unwrap();
+        assert_eq!(rep.conversations_imported, 2);
+        assert_eq!(rep.messages_imported, 4);
+    }
+
+    // Reopen fresh handle and confirm WAL durability + FTS5 index persistence.
+    let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(reopened.list_conversations().unwrap().len(), 2);
+    let (hits, _) = reopened.search_messages("quasar_claude_token", 5).unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
+    let source_store = mem_store();
+    let conv = Conversation::new("Exported Cost Chat");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Analyze this dataset"))
+        .unwrap();
+    let mut a1 = Message::assistant(
+        conv_id,
+        Some(u1),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Analysis complete.",
+        MessageStatus::Complete,
+    );
+    a1.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    });
+    a1.latency = Some(shale_core::ResponseLatency::from_metrics(140, 1_800, 110));
+    tree.insert_message(a1).unwrap();
+    source_store.save_tree(&tree).unwrap();
+
+    let exported = export_conversation_json(&tree).unwrap();
+
+    // 1. First import into a fresh destination store preserves usage and latency.
+    let dest_store = mem_store();
+    let first = dest_store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(first.conversations_imported, 1);
+    let summary_first = dest_store.compute_cost_summary().unwrap();
+    assert_eq!(summary_first.total_requests, 1);
+    assert_eq!(summary_first.total_usage.input_tokens, 1_000_000);
+    assert!((summary_first.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // 2. Re-importing the same export with skip_existing=false remaps IDs and clears
+    //    usage/latency so cost analytics never double-count.
+    for expected_convs in [2usize, 3usize] {
+        let dup = dest_store
+            .import_auto(
+                exported.as_bytes(),
+                ImportOptions {
+                    skip_existing: false,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dup.conversations_imported, 1);
+        assert_eq!(
+            dest_store.list_conversations().unwrap().len(),
+            expected_convs
+        );
+
+        let summary_after = dest_store.compute_cost_summary().unwrap();
+        assert_eq!(summary_after.total_requests, 1);
+        assert_eq!(summary_after.total_usage.input_tokens, 1_000_000);
+        assert!((summary_after.total_cost_usd - 2.5).abs() < 1e-9);
+    }
+
+    // 3. Bulk array containing duplicate copies of the same conversation in a single
+    //    transaction with skip_existing=false counts usage only once.
+    let bulk_store = mem_store();
+    let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let bulk_json = serde_json::to_string(&json!([val.clone(), val])).unwrap();
+    let bulk_report = bulk_store
+        .import_auto(
+            bulk_json.as_bytes(),
+            ImportOptions {
+                skip_existing: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(bulk_report.conversations_imported, 2);
+    let bulk_summary = bulk_store.compute_cost_summary().unwrap();
+    assert_eq!(bulk_summary.total_requests, 1);
+    assert_eq!(bulk_summary.total_usage.input_tokens, 1_000_000);
+    assert!((bulk_summary.total_cost_usd - 2.5).abs() < 1e-9);
+
+    // 4. Message-ID collision under a different conversation ID also remaps and clears
+    //    usage/latency rather than double-counting.
+    let mut colliding_val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let new_conv_id = shale_core::ConversationId::new().to_string();
+    colliding_val["conversation"]["id"] = json!(new_conv_id);
+    if let Some(msgs) = colliding_val["messages"].as_array_mut() {
+        for m in msgs {
+            m["conversation_id"] = json!(new_conv_id);
+        }
+    }
+    let colliding_json = serde_json::to_string(&colliding_val).unwrap();
+    let collide_report = dest_store
+        .import_auto(
+            colliding_json.as_bytes(),
+            ImportOptions {
+                skip_existing: false,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(collide_report.conversations_imported, 1);
+    let after_collide = dest_store.compute_cost_summary().unwrap();
+    assert_eq!(after_collide.total_requests, 1);
+    assert_eq!(after_collide.total_usage.input_tokens, 1_000_000);
+    assert!((after_collide.total_cost_usd - 2.5).abs() < 1e-9);
+}
