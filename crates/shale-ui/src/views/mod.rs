@@ -1835,6 +1835,7 @@ impl ShaleRootView {
                     keychain_account: account,
                 },
             );
+            self.state.invalidate_provider_names_cache();
             self.sync_provider_url_widgets(window, cx);
         }
         self.emit_command(AppCommand::InstallProviderPreset {

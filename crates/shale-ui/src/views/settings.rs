@@ -705,6 +705,7 @@ impl ShaleRootView {
                                                 this.state
                                                     .providers
                                                     .retain(|c| c.id != provider_id);
+                                                this.state.invalidate_provider_names_cache();
                                                 this.sync_provider_url_widgets(window, cx);
                                                 this.emit_command(
                                                     AppCommand::DeleteProviderConfig {
