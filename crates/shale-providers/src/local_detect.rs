@@ -12,8 +12,8 @@ use shale_core::provider::{ModelInfo, ProviderKind};
 
 use crate::catalog::local_model;
 use crate::http::{
-    DnsPolicy, HardenedClient, HostClass, HttpSendError, MAX_JSON_BODY_BYTES, build_client,
-    join_url, read_body_capped, validate_base_url,
+    HardenedClient, HostClass, HttpSendError, MAX_JSON_BODY_BYTES, join_url, read_body_capped,
+    shared_local_network_discovery_client, validate_base_url,
 };
 
 /// Default timeout for local server discovery probes.
@@ -62,7 +62,7 @@ pub async fn detect_local_servers_at(
     lm_studio_base: &str,
     timeout: Duration,
 ) -> LocalDetectionReport {
-    let client = match build_client(true, Some(timeout), timeout, DnsPolicy::LocalNetwork) {
+    let client = match shared_local_network_discovery_client() {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(error = %e, "local probe client build failed");
@@ -73,8 +73,8 @@ pub async fn detect_local_servers_at(
         }
     };
     let (ollama, lm_studio) = tokio::join!(
-        probe_ollama(&client, ollama_base),
-        probe_lm_studio(&client, lm_studio_base),
+        probe_ollama(client, ollama_base, timeout),
+        probe_lm_studio(client, lm_studio_base, timeout),
     );
     LocalDetectionReport { ollama, lm_studio }
 }
@@ -106,14 +106,18 @@ fn is_valid_local_probe_base(kind: ProviderKind, base_url: &str) -> bool {
     )
 }
 
-async fn probe_ollama(client: &HardenedClient, base_url: &str) -> LocalServerProbe {
+async fn probe_ollama(
+    client: &HardenedClient,
+    base_url: &str,
+    timeout: Duration,
+) -> LocalServerProbe {
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     if !is_valid_local_probe_base(ProviderKind::Ollama, base_url) {
         tracing::debug!("ollama probe rejected non-local or blocked base URL");
         return offline(ProviderKind::Ollama, root);
     }
     let url = join_url(root, "api/tags");
-    let resp = match client.get(&url).send().await {
+    let resp = match client.get(&url).timeout(timeout).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             tracing::debug!(status = %r.status(), "ollama probe returned non-2xx");
@@ -138,7 +142,11 @@ async fn probe_ollama(client: &HardenedClient, base_url: &str) -> LocalServerPro
     }
 }
 
-async fn probe_lm_studio(client: &HardenedClient, base_url: &str) -> LocalServerProbe {
+async fn probe_lm_studio(
+    client: &HardenedClient,
+    base_url: &str,
+    timeout: Duration,
+) -> LocalServerProbe {
     let normalized = base_url.trim_end_matches('/');
     if !is_valid_local_probe_base(ProviderKind::LmStudio, base_url) {
         tracing::debug!("lm studio probe rejected non-local or blocked base URL");
@@ -149,7 +157,7 @@ async fn probe_lm_studio(client: &HardenedClient, base_url: &str) -> LocalServer
     } else {
         join_url(normalized, "v1/models")
     };
-    let resp = match client.get(&url).send().await {
+    let resp = match client.get(&url).timeout(timeout).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             tracing::debug!(status = %r.status(), "lm studio probe returned non-2xx");
@@ -214,4 +222,173 @@ pub(crate) fn parse_lm_studio_models(json: &serde_json::Value) -> Vec<ModelInfo>
             Some(local_model(ProviderKind::LmStudio, id, None))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::http::shared_loopback_discovery_client;
+
+    #[tokio::test]
+    async fn detect_local_servers_reuses_shared_client_and_enforces_per_call_timeout() {
+        let c1 = shared_local_network_discovery_client().expect("shared local-network client 1");
+        let c2 = shared_local_network_discovery_client().expect("shared local-network client 2");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "detect_local_servers_at must reuse a single OnceLock<HardenedClient>"
+        );
+        let lb = shared_loopback_discovery_client().expect("shared loopback client");
+        assert!(
+            !std::ptr::eq(c1, lb),
+            "LocalNetwork and LoopbackOnly discovery clients must not share the same instance"
+        );
+
+        // Verify keep-alive connection reuse across consecutive detect_local_servers_at calls.
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ollama");
+        let ollama_addr = ollama_listener.local_addr().expect("ollama addr");
+        let ollama_accepts = Arc::new(AtomicUsize::new(0));
+        let ollama_requests = Arc::new(AtomicUsize::new(0));
+        let ollama_accepts_srv = Arc::clone(&ollama_accepts);
+        let ollama_requests_srv = Arc::clone(&ollama_requests);
+
+        let ollama_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = ollama_listener.accept().await {
+                ollama_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let reqs = Arc::clone(&ollama_requests_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"models":[{"name":"llama3.2:latest"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let lm_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind lm studio");
+        let lm_addr = lm_listener.local_addr().expect("lm addr");
+        let lm_accepts = Arc::new(AtomicUsize::new(0));
+        let lm_requests = Arc::new(AtomicUsize::new(0));
+        let lm_accepts_srv = Arc::clone(&lm_accepts);
+        let lm_requests_srv = Arc::clone(&lm_requests);
+
+        let lm_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = lm_listener.accept().await {
+                lm_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let reqs = Arc::clone(&lm_requests_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        reqs.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"data":[{"id":"qwen2.5-7b-instruct"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let ollama_url = format!("http://{ollama_addr}");
+        let lm_url = format!("http://{lm_addr}/v1");
+
+        let r1 = detect_local_servers_at(&ollama_url, &lm_url, Duration::from_millis(500)).await;
+        let r2 = detect_local_servers_at(&ollama_url, &lm_url, Duration::from_millis(800)).await;
+        assert!(r1.ollama.online && r1.lm_studio.online);
+        assert!(r2.ollama.online && r2.lm_studio.online);
+        assert_eq!(ollama_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(lm_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            ollama_accepts.load(Ordering::SeqCst),
+            1,
+            "repeated detect_local_servers_at calls must reuse keep-alive connection for Ollama"
+        );
+        assert_eq!(
+            lm_accepts.load(Ordering::SeqCst),
+            1,
+            "repeated detect_local_servers_at calls must reuse keep-alive connection for LM Studio"
+        );
+
+        ollama_srv.abort();
+        lm_srv.abort();
+
+        // Verify strict per-call timeout when servers stall on headers or mid-body.
+        let stall_headers = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall headers");
+        let stall_headers_addr = stall_headers.local_addr().expect("stall headers addr");
+        let stall_headers_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = stall_headers.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let stall_body = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall body");
+        let stall_body_addr = stall_body.local_addr().expect("stall body addr");
+        let stall_body_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = stall_body.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n{\"data\":[")
+                        .await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let started = Instant::now();
+        let report = detect_local_servers_at(
+            &format!("http://{stall_headers_addr}"),
+            &format!("http://{stall_body_addr}/v1"),
+            Duration::from_millis(100),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(!report.ollama.online);
+        assert!(!report.lm_studio.online);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "detect_local_servers_at exceeded per-call timeout: {elapsed:?}"
+        );
+
+        stall_headers_srv.abort();
+        stall_body_srv.abort();
+    }
 }
