@@ -58,19 +58,25 @@ pub struct HotkeyDaemon {
 }
 
 impl HotkeyDaemon {
-    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
-    /// non-blocking [`HotkeyEvent`] receiver.
+    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and delivering events
+    /// into a pre-created [`HotkeyEventSink`].
     #[must_use]
-    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let (sink, rx) = HotkeyEventSink::channel();
-        let daemon = Self {
+    pub fn with_sink(backend: Box<dyn HotkeyBackend>, sink: HotkeyEventSink) -> Self {
+        Self {
             backend,
             sink,
             state: DaemonState::Idle,
             bindings: BTreeMap::new(),
             shortcut_index: BTreeMap::new(),
-        };
-        (daemon, rx)
+        }
+    }
+
+    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
+    /// non-blocking [`HotkeyEvent`] receiver.
+    #[must_use]
+    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+        let (sink, rx) = HotkeyEventSink::channel();
+        (Self::with_sink(backend, sink), rx)
     }
 
     /// Creates a [`HotkeyDaemon`] using the auto-detected backend for the
