@@ -126,6 +126,12 @@ impl ToolOutputPreviewCache {
         });
     }
 
+    /// Drops all cached tool-output previews (called on conversation switch).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
     /// Number of cached previews currently stored.
     #[must_use]
     pub(crate) fn len(&self) -> usize {

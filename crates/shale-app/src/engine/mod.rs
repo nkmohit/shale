@@ -64,7 +64,10 @@ use self::streaming::StreamRegistry;
 use self::tree_cache::TreeCache;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
-const EVENT_BROADCAST_CAPACITY: usize = 2048;
+///
+/// Kept moderate so broadcast ring slots do not retain large `ConversationLoaded`
+/// trees indefinitely across chat switches; lagged secondary windows resync cleanly.
+const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
@@ -83,6 +86,13 @@ const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
 const MAX_CACHED_TREES: usize = 8;
+
+/// Maximum estimated heap byte budget across cached conversation trees.
+///
+/// Small/medium conversations retain up to [`MAX_CACHED_TREES`] entries for instant
+/// re-selection, while large multi-hundred-message or 10k-message conversations evict
+/// cold trees promptly instead of pinning tens or hundreds of MiB alongside `active_tree`.
+const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
@@ -463,7 +473,7 @@ impl ShaleEngine {
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
-            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
             lanes: Arc::new(KeyedLaneMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),

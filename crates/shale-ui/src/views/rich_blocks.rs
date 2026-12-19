@@ -226,10 +226,10 @@ impl<K, V> BoundedGenCache<K, V> {
         self.current_weight.saturating_add(self.previous_weight)
     }
 
-    /// Drops all cached entries across both generations.
+    /// Drops all cached entries across both generations and releases table capacity.
     pub(crate) fn clear(&mut self) {
-        self.current.clear();
-        self.previous.clear();
+        self.current = HashMap::new();
+        self.previous = HashMap::new();
         self.current_weight = 0;
         self.previous_weight = 0;
     }
@@ -439,6 +439,26 @@ thread_local! {
         RefCell::new(MermaidLayoutCache::default());
     static INLINE_MATH_CACHE: RefCell<InlineMathCache> =
         RefCell::new(InlineMathCache::default());
+}
+
+/// Drops memoized LaTeX ASTs, Mermaid layouts, and inline-math blocks when switching
+/// or closing a conversation so switched-away rich blocks do not stay resident in RAM.
+pub(crate) fn clear_rich_block_caches() {
+    MATH_PARSE_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.inner.clear();
+        }
+    });
+    MERMAID_LAYOUT_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.inner.clear();
+        }
+    });
+    INLINE_MATH_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.inner.clear();
+        }
+    });
 }
 
 fn may_contain_inline_math(text: &str) -> bool {

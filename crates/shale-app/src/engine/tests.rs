@@ -172,7 +172,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
-        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
         lanes: Arc::new(KeyedLaneMap::new()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
@@ -500,4 +500,76 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+fn make_sized_tree(
+    title: &str,
+    payload_bytes: usize,
+) -> (ConversationId, shale_core::MessageId, ConversationTree) {
+    let conv = Conversation::new(title);
+    let cid = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let msg = Message::assistant(
+        cid,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "x".repeat(payload_bytes),
+        MessageStatus::Complete,
+    );
+    let mid = msg.id;
+    tree.insert_message(msg).expect("insert message");
+    (cid, mid, tree)
+}
+
+#[test]
+fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
+    // Allow up to 8 small entries, but cap total estimated bytes to 256 KiB.
+    let budget = 256 * 1024;
+    let mut cache = TreeCache::new(8, budget);
+
+    // Insert 4 trees of ~100 KiB each: total would be ~400 KiB > 256 KiB,
+    // so only the 2 most recent (~200 KiB) should remain resident.
+    let mut ids = Vec::new();
+    for idx in 0..4 {
+        let (cid, _, tree) = make_sized_tree(&format!("Chat {idx}"), 100 * 1024);
+        cache.insert(tree);
+        ids.push(cid);
+        assert!(
+            cache.total_bytes() <= budget,
+            "tree cache exceeded byte budget after insert {idx}: {} > {budget}",
+            cache.total_bytes()
+        );
+    }
+    assert_eq!(cache.len(), 2);
+    assert!(!cache.contains(ids[0]));
+    assert!(!cache.contains(ids[1]));
+    assert!(cache.contains(ids[2]));
+    assert!(cache.contains(ids[3]));
+
+    // Touching ids[2] makes it MRU; inserting a huge 350 KiB tree keeps only the
+    // newly active huge tree so in-conversation actions still hit cache.
+    assert!(cache.get_cloned(ids[2]).is_some());
+    let (huge_id, _, huge_tree) = make_sized_tree("Huge Chat", 350 * 1024);
+    cache.insert(huge_tree);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains(huge_id));
+
+    // Switching away to a small conversation immediately evicts the oversized inactive tree.
+    let (small_id, small_mid, small_tree) = make_sized_tree("Small Chat", 4 * 1024);
+    cache.insert(small_tree);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(huge_id));
+    assert!(cache.total_bytes() <= budget);
+
+    // Streaming appends that grow an active tree past the budget evict older cold entries.
+    let (cold_id, _, cold_tree) = make_sized_tree("Cold Chat", 180 * 1024);
+    cache.insert(cold_tree);
+    assert_eq!(cache.len(), 2);
+    cache.append_message_content(small_id, small_mid, &"y".repeat(120 * 1024), None);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(cold_id));
+    assert!(cache.total_bytes() <= budget);
 }

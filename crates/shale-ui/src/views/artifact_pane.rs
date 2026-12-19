@@ -1734,6 +1734,15 @@ thread_local! {
         RefCell::new(HighlightLineCache::default());
 }
 
+/// Drops all memoized artifact syntax-highlight lines (called on conversation switch).
+pub(crate) fn clear_highlight_cache() {
+    HIGHLIGHT_LINE_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.inner.clear();
+        }
+    });
+}
+
 fn cached_highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> CachedHighlightedLine {
     HIGHLIGHT_LINE_CACHE.with(|cache| {
         if let Ok(mut cache) = cache.try_borrow_mut() {
