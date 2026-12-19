@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use shale_app::hotkey::{
     BackendAvailability, BackendKind, BoundPortalShortcut, DaemonStartOutcome, DaemonState,
-    GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend, HotkeyDaemon, HotkeyError,
-    HotkeyEvent, KeyCode, LinuxSessionKind, MacOsBackend, MacOsKeySpec, MacOsPermissionState,
-    MockHotkeyBackend, Modifiers, Platform, PortalRequest, PortalSessionState, PortalTransport,
-    QUICK_ASK_SHORTCUT_ID, RegistrationFailureReason, SessionEnv, ShortcutBinding,
-    ShortcutParseError, WaylandPortalBackend, WindowsBackend, WindowsKeySpec, X11Backend,
-    X11KeySpec, XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH,
+    DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,
+    HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind,
+    MacOsBackend, MacOsKeySpec, MacOsPermissionState, MockHotkeyBackend, Modifiers, Platform,
+    PortalRequest, PortalSessionState, PortalTransport, QUICK_ASK_SHORTCUT_ID,
+    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    WaylandPortalBackend, WindowsBackend, WindowsKeySpec, X11Backend, X11KeySpec,
+    XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH,
     XDG_SESSION_INTERFACE, XdgPortalSession, parse_dbus_unix_path, parse_shortcut,
     parse_xdg_trigger, select_linux_backend,
 };
@@ -1610,4 +1611,298 @@ fn hotkey_event_to_core_event_maps_failures_and_degraded_events_honestly() {
         timestamp_ms: None,
     };
     assert_eq!(shale_app::hotkey_event_to_core_event(other_action), None);
+}
+
+struct GatedRegisterBackend {
+    inner: MockHotkeyBackend,
+    entered_register: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_register: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl GatedRegisterBackend {
+    fn new(
+        platform: Platform,
+    ) -> (
+        Self,
+        shale_app::MockHotkeyController,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (inner, controller) = MockHotkeyBackend::new(platform);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let backend = Self {
+            inner,
+            entered_register: Mutex::new(Some(entered_tx)),
+            release_register: Mutex::new(Some(release_rx)),
+        };
+        (backend, controller, entered_rx, release_tx)
+    }
+}
+
+impl HotkeyBackend for GatedRegisterBackend {
+    fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+
+    fn platform(&self) -> Platform {
+        self.inner.platform()
+    }
+
+    fn availability(&self) -> BackendAvailability {
+        self.inner.availability()
+    }
+
+    fn start(&mut self, sink: HotkeyEventSink) -> Result<(), HotkeyError> {
+        self.inner.start(sink)
+    }
+
+    fn register(
+        &mut self,
+        binding: &ShortcutBinding,
+    ) -> Result<shale_app::RegisteredShortcut, HotkeyError> {
+        if let Some(tx) = self
+            .entered_register
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self
+            .release_register
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = rx.recv();
+        }
+        self.inner.register(binding)
+    }
+
+    fn unregister(&mut self, id: &str) -> Result<(), HotkeyError> {
+        self.inner.unregister(id)
+    }
+
+    fn active_bindings(&self) -> Vec<shale_app::RegisteredShortcut> {
+        self.inner.active_bindings()
+    }
+
+    fn stop(&mut self) -> Result<(), HotkeyError> {
+        self.inner.stop()
+    }
+}
+
+#[test]
+fn deferred_hotkey_daemon_does_not_block_startup_and_delivers_events_asynchronously() {
+    let (backend, controller, entered_rx, release_tx) = GatedRegisterBackend::new(Platform::Linux);
+
+    let spawn_started = Instant::now();
+    let (deferred, mut rx) = DeferredHotkeyDaemon::spawn_with_factory(move || Box::new(backend));
+    // Must return immediately without waiting on slow backend registration.
+    assert!(
+        spawn_started.elapsed() < Duration::from_millis(100),
+        "deferred hotkey spawn blocked cold start for {:?}",
+        spawn_started.elapsed()
+    );
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background init thread should reach backend.register()");
+    assert!(!deferred.is_ready());
+    assert_eq!(deferred.try_outcome(), None);
+
+    // Unblock registration and verify outcome + asynchronous event delivery.
+    release_tx.send(()).expect("release slow register");
+    let outcome = deferred
+        .wait_ready_timeout(Duration::from_secs(2))
+        .expect("deferred hotkey should become ready");
+    assert_eq!(
+        outcome,
+        DaemonStartOutcome::Active {
+            backend: BackendKind::Mock,
+        }
+    );
+    assert!(deferred.is_ready());
+    assert_eq!(controller.active_bindings().len(), 1);
+
+    assert!(controller.simulate_trigger(QUICK_ASK_SHORTCUT_ID, Some(99)));
+    let hotkey_event = rx.try_recv().expect("asynchronous Quick Ask event");
+    assert_eq!(
+        shale_app::hotkey_event_to_core_event(hotkey_event),
+        Some(shale_core::CoreEvent::QuickAskTriggered)
+    );
+
+    assert_eq!(deferred.shutdown_and_wait(Duration::from_secs(2)), Ok(true));
+    assert!(deferred.is_stopped());
+    assert_eq!(controller.stopped_count(), 1);
+    assert!(controller.active_bindings().is_empty());
+
+    // Subsequent shutdown is idempotent.
+    assert_eq!(deferred.shutdown_and_wait(Duration::from_secs(2)), Ok(true));
+    assert_eq!(controller.stopped_count(), 1);
+}
+
+#[test]
+fn deferred_hotkey_daemon_shutdown_while_start_in_flight_unregisters_and_drains_cleanly() {
+    let (backend, controller, entered_rx, release_tx) = GatedRegisterBackend::new(Platform::Linux);
+
+    let (deferred, _rx) = DeferredHotkeyDaemon::spawn_with_factory(move || Box::new(backend));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background init thread should be blocked inside register()");
+
+    // Requesting shutdown while startup is still in flight must NOT block the caller.
+    let req_started = Instant::now();
+    deferred
+        .request_shutdown()
+        .expect("request_shutdown should succeed non-blockingly");
+    assert!(
+        req_started.elapsed() < Duration::from_millis(100),
+        "request_shutdown blocked caller for {:?}",
+        req_started.elapsed()
+    );
+    assert!(!deferred.is_stopped());
+
+    // Release the in-flight registration; the background thread must immediately
+    // unregister and stop the daemon cleanly.
+    release_tx.send(()).expect("release in-flight register");
+    assert!(deferred.wait_shutdown(Duration::from_secs(2)));
+    assert!(deferred.is_stopped());
+    assert_eq!(controller.stopped_count(), 1);
+    assert!(controller.active_bindings().is_empty());
+}
+
+#[test]
+fn deferred_hotkey_daemon_wait_shutdown_respects_timeout_when_backend_stalls() {
+    let (backend, controller, entered_rx, release_tx) = GatedRegisterBackend::new(Platform::Linux);
+
+    let (deferred, _rx) = DeferredHotkeyDaemon::spawn_with_factory(move || Box::new(backend));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background init thread should stall in register()");
+
+    deferred
+        .request_shutdown()
+        .expect("non-blocking shutdown request");
+
+    let wait_started = Instant::now();
+    let drained = deferred.wait_shutdown(Duration::from_millis(60));
+    assert!(!drained, "stalled backend should hit bounded timeout");
+    assert!(
+        wait_started.elapsed() < Duration::from_secs(1),
+        "wait_shutdown exceeded bounded timeout ({:?})",
+        wait_started.elapsed()
+    );
+
+    // Release stall and verify final teardown and thread join still succeed cleanly.
+    let _ = release_tx.send(());
+    assert!(deferred.wait_shutdown(Duration::from_secs(2)));
+    assert_eq!(controller.stopped_count(), 1);
+    assert!(controller.active_bindings().is_empty());
+}
+
+#[test]
+fn deferred_hotkey_daemon_pending_inline_startup_runs_on_caller_thread_and_cancels_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Case A: Shutdown requested before deferred inline startup ever runs.
+    let (pending, mut rx) = DeferredHotkeyDaemon::pending();
+    pending.request_shutdown().expect("cancel pending startup");
+    assert!(pending.is_stopped());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+
+    let factory_called = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&factory_called);
+    let outcome = pending.start_inline_with_factory(move || {
+        flag.store(true, Ordering::SeqCst);
+        let (mock, _) = MockHotkeyBackend::new(Platform::MacOs);
+        Box::new(mock)
+    });
+    assert_eq!(outcome, None);
+    assert!(
+        !factory_called.load(Ordering::SeqCst),
+        "factory must not run after pending daemon was shut down"
+    );
+
+    // Case B: Inline startup and teardown both execute on the caller thread
+    // (preserving macOS Carbon HIToolbox main-thread requirements).
+    struct ThreadAuditBackend {
+        start_tid: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        stop_tid: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    }
+
+    impl HotkeyBackend for ThreadAuditBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Mock
+        }
+        fn platform(&self) -> Platform {
+            Platform::MacOs
+        }
+        fn availability(&self) -> BackendAvailability {
+            BackendAvailability::Available
+        }
+        fn start(&mut self, _sink: HotkeyEventSink) -> Result<(), HotkeyError> {
+            *self.start_tid.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::thread::current().id());
+            Ok(())
+        }
+        fn register(
+            &mut self,
+            binding: &ShortcutBinding,
+        ) -> Result<shale_app::RegisteredShortcut, HotkeyError> {
+            Ok(shale_app::RegisteredShortcut {
+                id: binding.id.clone(),
+                action: binding.action.clone(),
+                requested: binding.shortcut,
+                effective: binding.shortcut.normalize_for_platform(Platform::MacOs),
+                description: binding.description.clone(),
+                backend: BackendKind::Mock,
+                portal_trigger_description: None,
+            })
+        }
+        fn unregister(&mut self, _id: &str) -> Result<(), HotkeyError> {
+            Ok(())
+        }
+        fn active_bindings(&self) -> Vec<shale_app::RegisteredShortcut> {
+            Vec::new()
+        }
+        fn stop(&mut self) -> Result<(), HotkeyError> {
+            *self.stop_tid.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::thread::current().id());
+            Ok(())
+        }
+    }
+
+    let start_tid = Arc::new(Mutex::new(None));
+    let stop_tid = Arc::new(Mutex::new(None));
+    let caller_tid = std::thread::current().id();
+
+    let (pending_live, _rx_live) = DeferredHotkeyDaemon::pending();
+    let inline_outcome = pending_live.start_inline_with_factory({
+        let start_tid = Arc::clone(&start_tid);
+        let stop_tid = Arc::clone(&stop_tid);
+        move || {
+            Box::new(ThreadAuditBackend {
+                start_tid,
+                stop_tid,
+            })
+        }
+    });
+    assert_eq!(
+        inline_outcome,
+        Some(DaemonStartOutcome::Active {
+            backend: BackendKind::Mock,
+        })
+    );
+    assert_eq!(*start_tid.lock().unwrap(), Some(caller_tid));
+
+    pending_live
+        .request_shutdown()
+        .expect("synchronous caller-thread shutdown");
+    assert_eq!(*stop_tid.lock().unwrap(), Some(caller_tid));
+    assert!(pending_live.is_stopped());
 }
