@@ -6,8 +6,11 @@
 //! `cargo-fuzz` / libFuzzer (nightly) and under deterministic corpus replay
 //! unit tests (stable Rust).
 
+use std::future::Future;
 use std::io::{Cursor, Read};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use shale_core::markdown::{
     split_frozen_and_tail, split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail,
@@ -23,7 +26,10 @@ use shale_mcp::jsonrpc::{
     Incoming, MAX_JSON_DEPTH, exceeds_json_depth, parse_payload, reply_to_server_request,
 };
 use shale_mcp::output::format_tool_result;
-use shale_mcp::transport::transport_event_channel;
+use shale_mcp::stdio::extract_oversized_response_id;
+use shale_mcp::transport::{
+    LineRead, OVERSIZED_PREFIX_BYTES, read_line_capped, transport_event_channel,
+};
 use shale_providers::config_import::{
     detect_and_import_external_config, import_claude_desktop_mcp_json, import_continue_config_json,
     import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
@@ -33,12 +39,16 @@ use shale_store::{
     ImportOptions, MAX_IMPORT_JSON_DEPTH, MemorySecretStore, Store, detect_import_format,
     extract_pdf_text, import_auto, import_chatgpt_reader,
 };
+use tokio::io::BufReader;
 
 /// Upper bound on input bytes passed to heavier SQLite-backed importer fuzzing
 /// per iteration so fuzzing stays fast and memory-bounded.
 const FUZZ_IMPORTER_MAX_BYTES: usize = 256 * 1024;
-/// Upper bound on lines split per iteration in MCP stdio line-framing fuzzing.
+/// Upper bound on lines read per iteration in MCP stdio line-framing fuzzing.
 const FUZZ_MCP_MAX_LINES: usize = 64;
+/// Small per-line cap used when fuzzing `read_line_capped` so both normal lines
+/// and oversized-line recovery paths are exercised on compact inputs.
+const FUZZ_MCP_STDIO_LINE_CAP: usize = 256;
 /// Upper bound on HTTP SSE framing buffer in MCP fuzzing.
 const FUZZ_MCP_SSE_CAP: usize = 64 * 1024;
 
@@ -379,19 +389,37 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
         exercise_incoming_messages(&messages, &tx);
     }
 
-    // 2. Line-delimited JSON-RPC framing (stdio transport style).
-    for line in data.split(|&b| b == b'\n').take(FUZZ_MCP_MAX_LINES) {
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(messages) = parse_payload(trimmed) {
-            exercise_incoming_messages(&messages, &tx);
+    // 2. Line-delimited JSON-RPC framing through the production stdio reader
+    // (`read_line_capped`) with a small line cap and chunked in-memory `BufReader`
+    // so multi-chunk assembly, oversized-line discarding, prefix ID extraction,
+    // framing recovery, and EOF handling are all exercised.
+    let stride = data.first().map_or(1, |&b| usize::from(b % 16) + 1);
+    let mut stdio_reader = BufReader::with_capacity(stride * 4, data);
+    for _ in 0..FUZZ_MCP_MAX_LINES {
+        match poll_ready_once(read_line_capped(&mut stdio_reader, FUZZ_MCP_STDIO_LINE_CAP)) {
+            Ok(LineRead::Line(line)) => {
+                assert!(line.len() <= FUZZ_MCP_STDIO_LINE_CAP);
+                assert!(!line.contains(&b'\n'));
+                let trimmed = line.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(messages) = parse_payload(trimmed) {
+                    exercise_incoming_messages(&messages, &tx);
+                }
+            }
+            Ok(LineRead::Oversized { total, prefix }) => {
+                assert!(total > FUZZ_MCP_STDIO_LINE_CAP);
+                assert!(prefix.len() <= FUZZ_MCP_STDIO_LINE_CAP.min(OVERSIZED_PREFIX_BYTES));
+                assert!(!prefix.contains(&b'\n'));
+                let _ = extract_oversized_response_id(&prefix);
+            }
+            Ok(LineRead::Eof) => break,
+            Err(err) => panic!("in-memory read_line_capped unexpectedly failed: {err}"),
         }
     }
 
     // 3. Streamable HTTP `text/event-stream` framing + payload parsing.
-    let stride = data.first().map_or(1, |&b| usize::from(b % 16) + 1);
     let mut sse = McpSseParser::new(FUZZ_MCP_SSE_CAP);
     for chunk in data.chunks(stride) {
         match sse.push(chunk) {
@@ -409,6 +437,15 @@ pub fn fuzz_mcp_jsonrpc(data: &[u8]) {
         && let Ok(messages) = parse_payload(&ev)
     {
         exercise_incoming_messages(&messages, &tx);
+    }
+}
+
+fn poll_ready_once<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("in-memory async read unexpectedly returned Pending"),
     }
 }
 
@@ -447,12 +484,24 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use shale_store::ImportSourceFormat;
+
     use super::*;
 
     fn corpus_dir(target: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("corpus")
             .join(target)
+    }
+
+    fn read_seed(target: &str, filename: &str) -> Vec<u8> {
+        let path = corpus_dir(target).join(filename);
+        fs::read(&path).unwrap_or_else(|e| panic!("failed to read seed {}: {e}", path.display()))
+    }
+
+    fn read_seed_str(target: &str, filename: &str) -> String {
+        String::from_utf8(read_seed(target, filename))
+            .unwrap_or_else(|e| panic!("seed {target}/{filename} must be valid UTF-8: {e}"))
     }
 
     /// Deterministic xorshift64* PRNG for repeatable adversarial mutation smoke testing
@@ -574,5 +623,334 @@ mod tests {
                 driver(&mutated);
             }
         }
+    }
+
+    #[test]
+    fn valid_importer_seeds_actually_import_expected_records() {
+        let cases = [
+            (
+                "shale_native.json",
+                ImportSourceFormat::ShaleJson,
+                1u64,
+                1u64,
+            ),
+            ("chatgpt.json", ImportSourceFormat::ChatGpt, 1, 3),
+            ("claude.json", ImportSourceFormat::Claude, 1, 2),
+            ("cherry_studio.json", ImportSourceFormat::CherryStudio, 1, 2),
+            ("chatbox.json", ImportSourceFormat::Chatbox, 1, 2),
+            ("open_webui.json", ImportSourceFormat::OpenWebUi, 1, 2),
+            ("markdown_chat.md", ImportSourceFormat::Markdown, 1, 2),
+            ("jsonl_chat.jsonl", ImportSourceFormat::Jsonl, 2, 4),
+        ];
+
+        for (file, expected_format, expected_convs, expected_msgs) in cases {
+            let bytes = read_seed("fuzz_importers", file);
+            let detected = detect_import_format(&bytes)
+                .unwrap_or_else(|e| panic!("detect_import_format failed for {file}: {e}"));
+            assert_eq!(detected, expected_format, "unexpected format for {file}");
+
+            let store =
+                Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+            let opts = ImportOptions {
+                format_override: None,
+                skip_existing: true,
+                default_title: Some("Smoke Seed".to_owned()),
+                max_bytes: FUZZ_IMPORTER_MAX_BYTES,
+                max_json_depth: MAX_IMPORT_JSON_DEPTH,
+                max_messages: 2_000,
+                optimize_fts: false,
+            };
+            let report = import_auto(&store, &bytes[..], opts)
+                .unwrap_or_else(|e| panic!("import_auto failed for {file}: {e}"));
+            assert_eq!(report.format, expected_format, "report format for {file}");
+            assert_eq!(
+                report.conversations_imported, expected_convs,
+                "conversations_imported mismatch for {file}: {report:?}"
+            );
+            assert_eq!(
+                report.messages_imported, expected_msgs,
+                "messages_imported mismatch for {file}: {report:?}"
+            );
+        }
+
+        // Verify the streaming ChatGPT reader imports the chatgpt.json seed as well.
+        let chatgpt_bytes = read_seed("fuzz_importers", "chatgpt.json");
+        let stream_store =
+            Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+        let stream_report = import_chatgpt_reader(&stream_store, Cursor::new(&chatgpt_bytes))
+            .expect("import_chatgpt_reader should import chatgpt.json seed");
+        assert_eq!(stream_report.imported_conversations, 1);
+        assert_eq!(stream_report.imported_messages, 3);
+
+        // Adversarial deeply-nested JSON seed must be rejected rather than imported.
+        let deep_bytes = read_seed("fuzz_importers", "deep_nested.json");
+        let deep_store =
+            Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+        assert!(
+            import_auto(&deep_store, &deep_bytes[..], ImportOptions::default()).is_err(),
+            "deep_nested.json seed should be rejected by depth limit"
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_reader_handles_oversized_recovery_and_eof() {
+        let seed = read_seed("fuzz_mcp_jsonrpc", "stdio_oversized_recovery.jsonl");
+
+        // Exercise both the fuzz line cap (256 < OVERSIZED_PREFIX_BYTES) and a cap
+        // larger than OVERSIZED_PREFIX_BYTES (600) so prefix truncation is covered.
+        for cap in [FUZZ_MCP_STDIO_LINE_CAP, 600] {
+            let mut reader = BufReader::with_capacity(16, &seed[..]);
+
+            // Line 1: oversized JSON-RPC response line; body discarded, header id preserved.
+            match poll_ready_once(read_line_capped(&mut reader, cap)).expect("read line 1") {
+                LineRead::Oversized { total, prefix } => {
+                    assert!(total > cap, "expected line 1 total ({total}) > cap ({cap})");
+                    assert_eq!(prefix.len(), cap.min(OVERSIZED_PREFIX_BYTES));
+                    assert_eq!(extract_oversized_response_id(&prefix), Some(7));
+                }
+                other => panic!("expected Oversized for line 1 (cap={cap}), got {other:?}"),
+            }
+
+            // Line 2: framing recovers and yields the following valid JSON-RPC response.
+            let line2 =
+                match poll_ready_once(read_line_capped(&mut reader, cap)).expect("read line 2") {
+                    LineRead::Line(bytes) => bytes,
+                    other => panic!("expected Line for line 2 (cap={cap}), got {other:?}"),
+                };
+            let msgs2 = parse_payload(line2.trim_ascii()).expect("valid JSON-RPC after oversized");
+            assert_eq!(msgs2.len(), 1);
+            match &msgs2[0] {
+                Incoming::Response { id, outcome } => {
+                    assert_eq!(id.as_ref().and_then(|r| r.as_client_id()), Some(8));
+                    let result = outcome.as_ref().expect("ok result");
+                    assert!(
+                        format_tool_result(result)
+                            .content
+                            .contains("recovered after oversized line"),
+                        "unexpected formatted tool result"
+                    );
+                }
+                other => panic!("expected Incoming::Response on line 2, got {other:?}"),
+            }
+
+            // Line 3: valid JSON-RPC notification terminated by EOF (no trailing newline).
+            let line3 =
+                match poll_ready_once(read_line_capped(&mut reader, cap)).expect("read line 3") {
+                    LineRead::Line(bytes) => bytes,
+                    other => {
+                        panic!("expected Line for EOF-terminated line 3 (cap={cap}), got {other:?}")
+                    }
+                };
+            let msgs3 = parse_payload(line3.trim_ascii()).expect("valid EOF-terminated JSON-RPC");
+            assert_eq!(msgs3.len(), 1);
+            assert!(matches!(
+                &msgs3[0],
+                Incoming::Notification { method, .. }
+                    if method == "notifications/tools/list_changed"
+            ));
+
+            // Subsequent read hits clean EOF.
+            assert_eq!(
+                poll_ready_once(read_line_capped(&mut reader, cap)).expect("read EOF"),
+                LineRead::Eof
+            );
+        }
+
+        // Also verify an oversized line terminated directly by EOF (no `\n`).
+        let oversized_eof = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"result":"{}"}}"#,
+            "z".repeat(400)
+        );
+        let mut eof_reader = BufReader::with_capacity(12, oversized_eof.as_bytes());
+        match poll_ready_once(read_line_capped(&mut eof_reader, FUZZ_MCP_STDIO_LINE_CAP))
+            .expect("read oversized EOF")
+        {
+            LineRead::Oversized { total, prefix } => {
+                assert_eq!(total, oversized_eof.len());
+                assert_eq!(prefix.len(), FUZZ_MCP_STDIO_LINE_CAP);
+                assert_eq!(extract_oversized_response_id(&prefix), Some(9));
+            }
+            other => panic!("expected Oversized at EOF, got {other:?}"),
+        }
+        assert_eq!(
+            poll_ready_once(read_line_capped(&mut eof_reader, FUZZ_MCP_STDIO_LINE_CAP))
+                .expect("read trailing EOF"),
+            LineRead::Eof
+        );
+    }
+
+    #[test]
+    fn valid_non_importer_seeds_exercise_intended_parsers() {
+        // fuzz_sse
+        let openai = run_sse_chunked(&read_seed("fuzz_sse", "openai_stream.txt"), 5)
+            .expect("openai_stream.txt should parse");
+        assert_eq!(openai.len(), 3);
+        let anthropic = run_sse_chunked(&read_seed("fuzz_sse", "anthropic_crlf_bom.txt"), 3)
+            .expect("anthropic_crlf_bom.txt should parse");
+        assert_eq!(anthropic.len(), 2);
+        let think_text = read_seed_str("fuzz_sse", "think_tags_split.txt");
+        let mut splitter = ThinkTagSplitter::new();
+        let mut segs = Vec::new();
+        splitter.push(&think_text, &mut segs);
+        splitter.finish(&mut segs);
+        let (plain, reasoning) = flatten_think(segs);
+        assert!(reasoning.contains("Step 1"));
+        assert!(plain.contains("Final answer"));
+
+        // fuzz_markdown
+        for file in [
+            "blocks_and_tables.md",
+            "nested_delimiters.md",
+            "rich_math_mermaid.md",
+        ] {
+            let md = read_seed_str("fuzz_markdown", file);
+            assert!(
+                split_markdown_blocks(&md).len() >= 2,
+                "{file} should yield multiple Markdown blocks"
+            );
+            assert!(
+                !split_rich_blocks(&md).is_empty(),
+                "{file} should yield rich blocks"
+            );
+        }
+
+        // fuzz_math
+        let inline_math = read_seed_str("fuzz_math", "inline_and_currency.txt");
+        let math_spans: Vec<&str> = find_math_spans(&inline_math)
+            .into_iter()
+            .map(|span| span.content(&inline_math))
+            .collect();
+        assert!(
+            math_spans.contains(&r"\alpha_1 + \beta^2"),
+            "inline_and_currency.txt should extract inline math span: {math_spans:?}"
+        );
+        assert!(
+            math_spans.contains(&r"\sum_{i=1}^n \frac{1}{i^2}"),
+            "inline_and_currency.txt should extract display math span: {math_spans:?}"
+        );
+        assert!(
+            !math_spans.contains(&"a+b"),
+            "inline_and_currency.txt should skip inline code span: {math_spans:?}"
+        );
+        let matrices = read_seed_str("fuzz_math", "matrices_and_roots.txt");
+        let parsed_math = parse_latex_detailed(&matrices);
+        assert!(!parsed_math.ast.is_empty());
+        assert!(!parsed_math.ast.render_unicode().trim().is_empty());
+
+        // fuzz_mermaid
+        for file in [
+            "flowchart_cycle.mmd",
+            "sequence_blocks.mmd",
+            "state_composite.mmd",
+        ] {
+            let src = read_seed_str("fuzz_mermaid", file);
+            let graph = parse_and_layout_mermaid(&src)
+                .unwrap_or_else(|e| panic!("mermaid seed {file} failed to parse/layout: {e}"));
+            assert!(!graph.nodes.is_empty(), "{file} should produce nodes");
+            assert!(!graph.edges.is_empty(), "{file} should produce edges");
+        }
+
+        // fuzz_pdf
+        let minimal_pdf = extract_pdf_text(&read_seed("fuzz_pdf", "minimal_text.pdf"))
+            .expect("minimal_text.pdf should extract text");
+        assert!(minimal_pdf.contains("Hello"));
+        let hex_pdf = extract_pdf_text(&read_seed("fuzz_pdf", "hex_utf16be.pdf"))
+            .expect("hex_utf16be.pdf should extract UTF-16BE text");
+        assert!(hex_pdf.contains("Hi"));
+        let flate_pdf = extract_pdf_text(&read_seed("fuzz_pdf", "flate_stream.pdf"))
+            .expect("flate_stream.pdf should decompress and extract text");
+        assert!(!flate_pdf.trim().is_empty());
+        assert!(
+            extract_pdf_text(&read_seed("fuzz_pdf", "malformed_flate.pdf")).is_none(),
+            "malformed_flate.pdf should cleanly yield None"
+        );
+
+        // fuzz_config_import
+        let claude_cfg = read_seed_str("fuzz_config_import", "claude_desktop.json");
+        assert_eq!(
+            detect_and_import_external_config(None, &claude_cfg)
+                .expect("auto-detect claude_desktop.json")
+                .mcp_servers
+                .len(),
+            1
+        );
+        assert_eq!(
+            import_claude_desktop_mcp_json(&claude_cfg)
+                .expect("claude_desktop.json")
+                .len(),
+            1
+        );
+        let continue_cfg = read_seed_str("fuzz_config_import", "continue_config.json");
+        assert_eq!(
+            detect_and_import_external_config(None, &continue_cfg)
+                .expect("auto-detect continue_config.json")
+                .provider_models
+                .len(),
+            2
+        );
+        assert_eq!(
+            import_continue_config_json(&continue_cfg)
+                .expect("continue_config.json")
+                .len(),
+            2
+        );
+        let vscode_cfg = read_seed_str("fuzz_config_import", "vscode_mcp.json");
+        assert_eq!(
+            detect_and_import_external_config(None, &vscode_cfg)
+                .expect("auto-detect vscode_mcp.json")
+                .mcp_servers
+                .len(),
+            1
+        );
+        assert_eq!(
+            import_vscode_mcp_json(&vscode_cfg)
+                .expect("vscode_mcp.json")
+                .len(),
+            1
+        );
+        let vscode_ssrf = read_seed_str("fuzz_config_import", "vscode_mcp_ssrf.json");
+        assert!(
+            import_vscode_mcp_json(&vscode_ssrf).is_err(),
+            "vscode_mcp_ssrf.json should be rejected by SSRF validation"
+        );
+        let zed_cfg = read_seed_str("fuzz_config_import", "zed_settings.jsonc");
+        assert!(
+            !detect_and_import_external_config(None, &zed_cfg)
+                .expect("auto-detect zed_settings.jsonc")
+                .mcp_servers
+                .is_empty()
+        );
+        let zed_imported = import_zed_settings_json(&zed_cfg).expect("zed_settings.jsonc");
+        assert!(!zed_imported.mcp_servers.is_empty());
+
+        // fuzz_theme_json
+        let zed_themes =
+            import_zed_theme_json(&read_seed_str("fuzz_theme_json", "zed_theme_family.json"))
+                .expect("zed_theme_family.json should import");
+        assert_eq!(zed_themes.len(), 2);
+
+        // fuzz_mcp_jsonrpc (single, batch, SSE, deep-nested)
+        let single_msgs = parse_payload(&read_seed("fuzz_mcp_jsonrpc", "single_response.json"))
+            .expect("single_response.json");
+        assert_eq!(single_msgs.len(), 1);
+        let batch_msgs = parse_payload(&read_seed("fuzz_mcp_jsonrpc", "batch_mixed.json"))
+            .expect("batch_mixed.json");
+        assert_eq!(batch_msgs.len(), 3);
+        let mut mcp_sse = McpSseParser::new(FUZZ_MCP_SSE_CAP);
+        let mut sse_msgs = Vec::new();
+        for ev in mcp_sse
+            .push(&read_seed("fuzz_mcp_jsonrpc", "sse_stream.txt"))
+            .expect("sse_stream.txt push")
+        {
+            sse_msgs.extend(parse_payload(&ev).expect("valid JSON-RPC in SSE event"));
+        }
+        if let Some(ev) = mcp_sse.finish().expect("sse_stream.txt finish") {
+            sse_msgs.extend(parse_payload(&ev).expect("valid trailing JSON-RPC SSE event"));
+        }
+        assert_eq!(sse_msgs.len(), 2);
+        assert!(
+            parse_payload(&read_seed("fuzz_mcp_jsonrpc", "deep_nested.json")).is_err(),
+            "deep_nested.json should be rejected by JSON depth limit"
+        );
     }
 }

@@ -24,6 +24,7 @@ shale-core = { path = "../crates/shale-core" }
 shale-mcp = { path = "../crates/shale-mcp" }
 shale-providers = { path = "../crates/shale-providers" }
 shale-store = { path = "../crates/shale-store", default-features = false }
+tokio = { version = "1", features = ["io-util"] }
 
 [[bin]]
 name = "fuzz_sse"
