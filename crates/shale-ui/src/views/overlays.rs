@@ -1,7 +1,5 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
-use std::collections::HashMap;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -376,36 +374,28 @@ impl ShaleRootView {
         }
 
         if !is_empty_query || matched.len() < limit {
-            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
-                HashMap::new();
-            for cfg in &self.state.providers {
-                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
-                    for m in list {
-                        let names = provider_names_by_model
-                            .entry((m.provider_kind, m.id.as_str()))
-                            .or_default();
-                        if !names.contains(&cfg.display_name.as_str()) {
-                            names.push(cfg.display_name.as_str());
-                        }
-                    }
-                }
-            }
+            let provider_names_by_model = self.state.provider_names_by_model();
+            let mut search_terms: Vec<&str> = Vec::with_capacity(6);
 
             for model in &self.state.models {
                 if is_empty_query && matched.len() >= limit {
                     break;
                 }
                 let kind_name = model.provider_kind.display_name();
-                let mapped_names = provider_names_by_model
-                    .get(&(model.provider_kind, model.id.as_str()))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
-                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
+                let mapped_names = provider_names_by_model.get(model.provider_kind, &model.id);
+                let primary_provider = mapped_names.first().map(AsRef::as_ref).unwrap_or(kind_name);
+                search_terms.clear();
                 search_terms.push(model.id.as_str());
                 search_terms.push(model.display_name.as_str());
-                search_terms.extend_from_slice(mapped_names);
-                if !mapped_names.contains(&kind_name) {
+                let mut has_kind_name = false;
+                for name in mapped_names {
+                    let s = name.as_ref();
+                    if s == kind_name {
+                        has_kind_name = true;
+                    }
+                    search_terms.push(s);
+                }
+                if !has_kind_name {
                     search_terms.push(kind_name);
                 }
 

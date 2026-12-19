@@ -555,6 +555,7 @@ impl ShaleRootView {
                             .border_b_1()
                             .border_color(p.border_subtle)
                             .bg(p.background.opacity(0.6))
+                            .font_family(mono.clone())
                             .items_center()
                             .overflow_hidden()
                             .flex_shrink_0();
@@ -572,7 +573,6 @@ impl ShaleRootView {
                                     .border_color(p.success.opacity(0.40))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(mono.clone())
                                     .text_color(p.success)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
@@ -593,7 +593,6 @@ impl ShaleRootView {
                                     .border_color(p.success.opacity(0.40))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(mono.clone())
                                     .text_color(p.success)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
@@ -614,7 +613,6 @@ impl ShaleRootView {
                                     .border_color(p.primary.opacity(0.40))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(mono.clone())
                                     .text_color(p.primary)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
@@ -632,7 +630,6 @@ impl ShaleRootView {
                                     .border_color(p.primary.opacity(0.35))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(mono.clone())
                                     .text_color(p.primary)
                                     .whitespace_nowrap()
                                     .child("Selected Winner"),
@@ -664,7 +661,7 @@ impl ShaleRootView {
                                     }))
                                     .child(if let Some(err) = error_message {
                                         let display_err: SharedString = if err.trim().is_empty() {
-                                            SharedString::from("Request failed")
+                                            SharedString::new_static("Request failed")
                                         } else {
                                             SharedString::from(err.to_owned())
                                         };
@@ -774,13 +771,13 @@ impl ShaleRootView {
                                                         .bg(p.primary.opacity(0.10))
                                                         .border_1()
                                                         .border_color(p.primary.opacity(0.32))
+                                                        .font_family(mono.clone())
                                                         .items_center()
                                                         .justify_between()
                                                         .child(
                                                             div()
                                                                 .text_size(px(11.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .font_family(mono.clone())
                                                                 .text_color(p.primary)
                                                                 .child(if is_winner {
                                                                     "Baseline · Winner"
@@ -791,7 +788,6 @@ impl ShaleRootView {
                                                         .child(
                                                             div()
                                                                 .text_size(px(10.5))
-                                                                .font_family(mono.clone())
                                                                 .text_color(p.muted_foreground)
                                                                 .child(format!(
                                                                     "{} lines",
@@ -1050,11 +1046,10 @@ impl ShaleRootView {
             }
         } else if let Some(slots) = slots {
             for (idx, slot) in slots.iter().enumerate() {
-                let model_label = self.state.arena_model_short_name(
-                    slot.provider_id,
-                    slot.provider_kind,
-                    &slot.model_id,
-                );
+                let model_label: SharedString = self
+                    .state
+                    .arena_model_short_name(slot.provider_id, slot.provider_kind, &slot.model_id)
+                    .into();
                 let is_ready = self
                     .state
                     .is_provider_ready(slot.provider_id, slot.provider_kind);
@@ -1068,12 +1063,12 @@ impl ShaleRootView {
                 } else {
                     p.warning
                 };
-                let provider_label = slot
+                let provider_label: SharedString = slot
                     .provider_id
                     .and_then(|pid| self.state.providers.iter().find(|c| c.id == pid))
                     .map_or_else(
-                        || slot.provider_kind.display_name().to_owned(),
-                        |c| c.display_name.clone(),
+                        || SharedString::new_static(slot.provider_kind.display_name()),
+                        |c| SharedString::from(c.display_name.as_str()),
                     );
 
                 let empty_col = v_flex()
@@ -1328,9 +1323,9 @@ impl ShaleRootView {
                                 .icon(IconName::Square)
                                 .label("Stop")
                                 .accessibility_label("Stop Arena")
-                                .tooltip(format!(
-                                    "Stop Arena ({})",
-                                    platform_shortcut("⌘.", "Ctrl+.")
+                                .tooltip(platform_shortcut(
+                                    "Stop Arena (⌘.)",
+                                    "Stop Arena (Ctrl+.)",
                                 ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.stop_arena(cx);
@@ -1375,7 +1370,7 @@ fn render_arena_myers_diff(
     mono: SharedString,
 ) -> impl IntoElement {
     let diff = compute_line_diff(baseline, candidate);
-    let aligned_rows = build_side_by_side(&diff.lines);
+    let aligned_row_count = build_side_by_side(&diff.lines).len();
     let added = diff.stats.added;
     let removed = diff.stats.removed;
     let unchanged = diff.stats.equal;
@@ -1385,14 +1380,18 @@ fn render_arena_myers_diff(
         .rounded(px(6.))
         .border_1()
         .border_color(p.border)
+        .font_family(mono.clone())
+        .font_features(tabular_mono_features())
+        .text_size(px(11.5))
+        .line_height(px(17.))
         .overflow_hidden();
 
-    for (line_idx, line) in diff.lines.iter().take(240).enumerate() {
+    for (line_idx, line) in diff.lines.into_iter().take(240).enumerate() {
         let (gutter, line_no, text, row_bg, accent, text_color) = match line {
             DiffLine::Added { new_line, content } => (
                 "+",
                 format!("{new_line:>3}"),
-                content.as_str(),
+                content,
                 p.success.opacity(0.13),
                 Some(p.success),
                 p.foreground,
@@ -1400,7 +1399,7 @@ fn render_arena_myers_diff(
             DiffLine::Removed { old_line, content } => (
                 "-",
                 format!("{old_line:>3}"),
-                content.as_str(),
+                content,
                 p.danger.opacity(0.13),
                 Some(p.danger),
                 p.muted_foreground,
@@ -1410,62 +1409,59 @@ fn render_arena_myers_diff(
             } => (
                 " ",
                 format!("{new_line:>3}"),
-                content.as_str(),
+                content,
                 p.background,
                 None,
                 p.muted_foreground,
             ),
         };
+        let display_text: SharedString = if text.is_empty() {
+            SharedString::new_static(" ")
+        } else {
+            text.into()
+        };
 
-        rows =
-            rows.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "arena-diff-line-{col_idx}-{line_idx}"
-                    )))
-                    .w_full()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .gap(px(6.))
-                    .bg(row_bg)
-                    .when_some(accent, |this, color| this.border_l_2().border_color(color))
-                    .items_start()
-                    .font_family(mono.clone())
-                    .font_features(tabular_mono_features())
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .text_right()
-                            .text_color(p.tertiary)
-                            .flex_shrink_0()
-                            .child(line_no),
-                    )
-                    .child(
-                        div()
-                            .w(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(accent.unwrap_or(p.tertiary))
-                            .flex_shrink_0()
-                            .child(gutter),
-                    )
-                    .child(div().flex_1().min_w_0().text_color(text_color).child(
-                        if text.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            text.to_owned()
-                        },
-                    )),
-            );
+        rows = rows.child(
+            h_flex()
+                .id(("arena-diff-line", col_idx * 1024 + line_idx))
+                .w_full()
+                .px(px(6.))
+                .py(px(2.))
+                .gap(px(6.))
+                .bg(row_bg)
+                .when_some(accent, |this, color| this.border_l_2().border_color(color))
+                .items_start()
+                .child(
+                    div()
+                        .w(px(22.))
+                        .text_right()
+                        .text_color(p.tertiary)
+                        .flex_shrink_0()
+                        .child(line_no),
+                )
+                .child(
+                    div()
+                        .w(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(accent.unwrap_or(p.tertiary))
+                        .flex_shrink_0()
+                        .child(gutter),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(text_color)
+                        .child(display_text),
+                ),
+        );
     }
 
     v_flex()
         .id(SharedString::from(format!("arena-diff-view-{col_idx}")))
         .test_support()
         .aria_label(format!(
-            "Myers diff vs {baseline_label}: +{added} -{removed} ({} aligned rows)",
-            aligned_rows.len()
+            "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"
         ))
         .w_full()
         .gap(px(8.))
@@ -1477,6 +1473,7 @@ fn render_arena_myers_diff(
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border_subtle)
+                .font_family(mono)
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -1484,7 +1481,6 @@ fn render_arena_myers_diff(
                     h_flex()
                         .gap(px(6.))
                         .items_center()
-                        .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1500,7 +1496,6 @@ fn render_arena_myers_diff(
                 .child(
                     div()
                         .text_size(px(10.5))
-                        .font_family(mono)
                         .text_color(p.tertiary)
                         .truncate()
                         .child(format!("vs {baseline_label}")),
