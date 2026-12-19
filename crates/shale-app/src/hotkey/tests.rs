@@ -213,3 +213,120 @@ fn windows_worker_unregister_and_failed_post_cleanup() {
     assert_eq!(unregistered, vec![21]);
     reply_rx.try_recv().expect("unregister reply");
 }
+
+#[test]
+fn deferred_hotkey_daemon_spawn_error_emits_one_actionable_fallback_event() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::{
+        DaemonStartOutcome, DeferredHotkeyDaemon, MockHotkeyBackend, RegistrationFailureReason,
+        hotkey_event_to_core_event,
+    };
+
+    let factory_called = Arc::new(AtomicBool::new(false));
+    let factory_flag = Arc::clone(&factory_called);
+
+    let (deferred, mut rx) = DeferredHotkeyDaemon::spawn_with_factory_and_spawner(
+        move || {
+            factory_flag.store(true, Ordering::SeqCst);
+            let (backend, _) = MockHotkeyBackend::new(Platform::current());
+            Box::new(backend)
+        },
+        |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated OS thread spawn refusal",
+            ))
+        },
+    );
+
+    assert!(
+        !factory_called.load(Ordering::SeqCst),
+        "backend factory must not execute when OS thread spawn fails"
+    );
+    assert!(deferred.is_stopped());
+    assert!(!deferred.is_ready());
+
+    let outcome = deferred
+        .try_outcome()
+        .expect("spawn error should record degraded outcome");
+    let expected_fallback = match &outcome {
+        DaemonStartOutcome::Degraded {
+            backend,
+            reason,
+            fallback_instructions,
+        } => {
+            assert_eq!(*backend, BackendKind::HeadlessFallback);
+            assert!(
+                reason.contains("simulated OS thread spawn refusal"),
+                "unexpected degraded reason: {reason}"
+            );
+            assert!(
+                fallback_instructions.contains("shale --quick-ask"),
+                "expected actionable fallback instructions, got: {fallback_instructions}"
+            );
+            fallback_instructions.clone()
+        }
+        other => panic!("expected Degraded outcome on spawn error, got {other:?}"),
+    };
+    assert_eq!(
+        deferred.wait_ready_timeout(Duration::from_millis(50)),
+        Some(outcome)
+    );
+
+    // Desktop UI listener consumes `hotkey_rx` via `hotkey_event_to_core_event`
+    // and must receive exactly one actionable fallback notification.
+    let event = rx
+        .try_recv()
+        .expect("spawn failure must emit an actionable fallback event on hotkey_rx");
+    assert!(matches!(
+        &event,
+        HotkeyEvent::RegistrationFailed {
+            id,
+            shortcut,
+            reason: RegistrationFailureReason::BackendUnavailable { detail },
+            fallback_instructions,
+        } if id == QUICK_ASK_SHORTCUT_ID
+            && *shortcut == GlobalShortcut::default_quick_ask().normalize_for_platform(Platform::current())
+            && detail.contains("simulated OS thread spawn refusal")
+            && fallback_instructions == &expected_fallback
+    ));
+
+    let core_event = hotkey_event_to_core_event(event)
+        .expect("spawn failure event must map to a user-visible UI notification");
+    assert!(matches!(
+        core_event,
+        shale_core::CoreEvent::Notification {
+            level: shale_core::NotificationLevel::Warning,
+            ref title,
+            ref message,
+        } if title == "Global Hotkey Unavailable"
+            && message.contains("simulated OS thread spawn refusal")
+            && message.contains(&expected_fallback)
+    ));
+
+    // No duplicate events and no leaked sender keeping `hotkey_rx` open.
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert_eq!(
+        deferred.shutdown_and_wait(Duration::from_millis(50)),
+        Ok(true)
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn deferred_hotkey_daemon_spawn_default_available_on_non_macos() {
+    use std::sync::Arc;
+
+    use super::DeferredHotkeyDaemon;
+
+    let _ctor: fn() -> (
+        Arc<DeferredHotkeyDaemon>,
+        tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+    ) = DeferredHotkeyDaemon::spawn_default;
+}
