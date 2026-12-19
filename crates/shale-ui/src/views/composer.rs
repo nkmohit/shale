@@ -3,6 +3,10 @@
 //! The field follows the GPUI `input` example (flat inset, border chrome). Send uses the
 //! gpui.rs counter's inverted button. Shortcut text lives in tooltips.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +19,8 @@ use gpui_kit::{
 };
 
 use shale_core::{
-    AppCommand, AttachmentKind, MentionCategory, decode_base64_utf8, estimate_attachment_tokens,
+    AppCommand, Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8,
+    estimate_attachment_tokens,
 };
 
 use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
@@ -78,6 +83,164 @@ fn format_compact_tokens(tokens: usize) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// Maximum number of decoded composer attachment preview snippets kept in cache.
+const ATTACHMENT_PREVIEW_CACHE_CAP: usize = 32;
+/// Base64 payloads up to this byte length are hashed in full; larger payloads use an O(1)
+/// length + head/mid/tail fingerprint whose head slice still covers the full 4-line / 280-char
+/// preview prefix.
+const ATTACHMENT_PREVIEW_FULL_HASH_BYTES: usize = 2048;
+const ATTACHMENT_PREVIEW_HEAD_HASH_BYTES: usize = 1536;
+const ATTACHMENT_PREVIEW_SAMPLE_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachmentPreviewFingerprint {
+    data_len: Option<usize>,
+    hash: u64,
+}
+
+impl AttachmentPreviewFingerprint {
+    #[must_use]
+    fn compute(att: &Attachment) -> Self {
+        let mut hasher = DefaultHasher::new();
+        std::mem::discriminant(&att.kind).hash(&mut hasher);
+        att.name.hash(&mut hasher);
+        att.mime_type.hash(&mut hasher);
+        att.size_bytes.hash(&mut hasher);
+        let data_len = att.data_base64.as_deref().map(|raw| {
+            let bytes = raw.as_bytes();
+            let len = bytes.len();
+            len.hash(&mut hasher);
+            if len <= ATTACHMENT_PREVIEW_FULL_HASH_BYTES {
+                bytes.hash(&mut hasher);
+            } else {
+                bytes[..ATTACHMENT_PREVIEW_HEAD_HASH_BYTES].hash(&mut hasher);
+                let mid_start = (len / 2).saturating_sub(ATTACHMENT_PREVIEW_SAMPLE_BYTES / 2);
+                let mid_end = (mid_start + ATTACHMENT_PREVIEW_SAMPLE_BYTES).min(len);
+                bytes[mid_start..mid_end].hash(&mut hasher);
+                let tail_start = len.saturating_sub(ATTACHMENT_PREVIEW_SAMPLE_BYTES);
+                bytes[tail_start..].hash(&mut hasher);
+            }
+            len
+        });
+        Self {
+            data_len,
+            hash: hasher.finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AttachmentPreviewCacheEntry {
+    id: AttachmentId,
+    fingerprint: AttachmentPreviewFingerprint,
+    preview: SharedString,
+}
+
+/// Bounded UI-thread cache of decoded composer attachment preview snippets (`SharedString`).
+///
+/// Keyed by `(AttachmentId, fingerprint)` so expanding an attachment preview chip
+/// performs zero `decode_base64_utf8` calls on subsequent keystrokes and paint frames.
+#[derive(Debug, Default)]
+pub(crate) struct ComposerAttachmentPreviewCache {
+    entries: Vec<AttachmentPreviewCacheEntry>,
+    computations: u64,
+}
+
+impl ComposerAttachmentPreviewCache {
+    pub(crate) const CAP: usize = ATTACHMENT_PREVIEW_CACHE_CAP;
+
+    /// Returns a cached preview snippet or decodes and caches it on a miss.
+    #[must_use]
+    pub(crate) fn get_or_compute(&mut self, att: &Attachment) -> SharedString {
+        let fingerprint = AttachmentPreviewFingerprint::compute(att);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.id == att.id && entry.fingerprint == fingerprint)
+        {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return self.entries[last].preview.clone();
+        }
+
+        let preview = build_attachment_preview_body(att);
+        self.computations = self.computations.saturating_add(1);
+        self.entries.retain(|entry| entry.id != att.id);
+        if self.entries.len() >= Self::CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(AttachmentPreviewCacheEntry {
+            id: att.id,
+            fingerprint,
+            preview: preview.clone(),
+        });
+        preview
+    }
+
+    pub(crate) fn remove(&mut self, id: AttachmentId) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn computations(&self) -> u64 {
+        self.computations
+    }
+}
+
+/// Builds the 4-line / 280-char decoded preview body for a composer attachment.
+#[must_use]
+fn build_attachment_preview_body(att: &Attachment) -> SharedString {
+    let body = match att.kind {
+        AttachmentKind::Image => format!(
+            "Image attachment ({}) · {} · ~{} tok",
+            att.mime_type,
+            format_bytes(att.size_bytes),
+            format_number(estimate_attachment_tokens(att) as u64)
+        ),
+        AttachmentKind::File | AttachmentKind::TextSnippet => att
+            .data_base64
+            .as_deref()
+            .and_then(decode_base64_utf8)
+            .map(|text| {
+                let snippet: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
+                if snippet.chars().count() > 280 {
+                    let head: String = snippet.chars().take(279).collect();
+                    format!("{head}…")
+                } else {
+                    snippet
+                }
+            })
+            .unwrap_or_else(|| format!("{} ({})", att.name, format_bytes(att.size_bytes))),
+    };
+    SharedString::from(body)
+}
+
+/// Returns a cached attachment preview snippet backed by `cache` (O(1) refcount clone on hit).
+#[must_use]
+pub(crate) fn cached_attachment_preview_body(
+    cache: &RefCell<ComposerAttachmentPreviewCache>,
+    att: &Attachment,
+) -> SharedString {
+    if let Ok(mut cache) = cache.try_borrow_mut() {
+        return cache.get_or_compute(att);
+    }
+    build_attachment_preview_body(att)
 }
 
 impl ShaleRootView {
@@ -156,7 +319,7 @@ impl ShaleRootView {
             .iter()
             .filter(|f| f.enabled)
             .count();
-        let attachments = self.state.composer_attachments.clone();
+        let attachments = &self.state.composer_attachments;
         let has_sendable = has_text || !attachments.is_empty();
         let pending_urls = self.state.pending_url_fetches.clone();
         let preview_attachment_id = self.state.preview_attachment_id;
@@ -960,6 +1123,11 @@ impl ShaleRootView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.state.composer_attachments.retain(|a| a.id != att_id);
+                                    if let Ok(mut cache) =
+                                        this.composer_attachment_preview_cache.try_borrow_mut()
+                                    {
+                                        cache.remove(att_id);
+                                    }
                                     if this.state.preview_attachment_id == Some(att_id) {
                                         this.state.preview_attachment_id = None;
                                     }
@@ -976,28 +1144,8 @@ impl ShaleRootView {
         if let Some(preview_id) = preview_attachment_id
             && let Some(att) = attachments.iter().find(|a| a.id == preview_id)
         {
-            let preview_body = match att.kind {
-                AttachmentKind::Image => format!(
-                    "Image attachment ({}) · {} · ~{} tok",
-                    att.mime_type,
-                    format_bytes(att.size_bytes),
-                    format_number(estimate_attachment_tokens(att) as u64)
-                ),
-                AttachmentKind::File | AttachmentKind::TextSnippet => att
-                    .data_base64
-                    .as_deref()
-                    .and_then(decode_base64_utf8)
-                    .map(|text| {
-                        let snippet: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
-                        if snippet.chars().count() > 280 {
-                            let head: String = snippet.chars().take(279).collect();
-                            format!("{head}…")
-                        } else {
-                            snippet
-                        }
-                    })
-                    .unwrap_or_else(|| format!("{} ({})", att.name, format_bytes(att.size_bytes))),
-            };
+            let preview_body =
+                cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
@@ -1952,5 +2100,115 @@ mod tests {
         assert!(ultra < standard);
         assert!(ultra >= 72.0);
         assert!(standard <= 140.0);
+    }
+
+    fn make_text_attachment(id: AttachmentId, name: &str, text: &str) -> Attachment {
+        Attachment {
+            id,
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            kind: AttachmentKind::TextSnippet,
+            size_bytes: text.len() as u64,
+            path: None,
+            data_base64: Some(shale_core::encode_base64(text.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn attachment_preview_cache_hits_on_repeated_renders_including_large_payloads() {
+        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
+        // Multi-megabyte text attachment (>2 MiB raw, >2.6 MiB base64).
+        let mut big_text = String::from("line 1\nline 2\nline 3\nline 4\nline 5\n");
+        big_text.push_str(&"payload line for stress test\n".repeat(80_000));
+        let att = make_text_attachment(AttachmentId::new(), "huge.log", &big_text);
+
+        let first = cached_attachment_preview_body(&cache, &att);
+        let second = cached_attachment_preview_body(&cache, &att);
+        let third = cached_attachment_preview_body(&cache, &att);
+
+        assert_eq!(first.as_ref(), "line 1\nline 2\nline 3\nline 4");
+        // Identical Arc<str> pointer proves O(1) reuse without re-decoding base64.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(first.as_ptr(), third.as_ptr());
+        assert_eq!(cache.borrow().computations(), 1);
+        assert_eq!(cache.borrow().len(), 1);
+    }
+
+    #[test]
+    fn attachment_preview_cache_truncates_over_280_chars_and_invalidates_on_change() {
+        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
+        let id = AttachmentId::new();
+        let long_line = "a".repeat(320);
+        let mut att = make_text_attachment(id, "long.txt", &long_line);
+
+        let first = cached_attachment_preview_body(&cache, &att);
+        assert_eq!(first.chars().count(), 280);
+        assert!(first.ends_with('…'));
+        assert_eq!(cache.borrow().computations(), 1);
+
+        // Mutating attachment payload with the same id invalidates and recomputes.
+        let updated_text = "updated first line\nsecond line";
+        att.data_base64 = Some(shale_core::encode_base64(updated_text.as_bytes()));
+        att.size_bytes = updated_text.len() as u64;
+        let second = cached_attachment_preview_body(&cache, &att);
+        assert_eq!(second.as_ref(), updated_text);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        assert_eq!(cache.borrow().computations(), 2);
+        assert_eq!(cache.borrow().len(), 1);
+
+        // Explicit removal evicts the cached entry so a subsequent lookup recomputes.
+        cache.borrow_mut().remove(id);
+        assert_eq!(cache.borrow().len(), 0);
+        let third = cached_attachment_preview_body(&cache, &att);
+        assert_eq!(third.as_ref(), updated_text);
+        assert_eq!(cache.borrow().computations(), 3);
+    }
+
+    #[test]
+    fn attachment_preview_cache_handles_images_invalid_base64_and_enforces_cap() {
+        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
+
+        let image = Attachment {
+            id: AttachmentId::new(),
+            name: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            kind: AttachmentKind::Image,
+            size_bytes: 2048,
+            path: None,
+            data_base64: None,
+        };
+        let img_a = cached_attachment_preview_body(&cache, &image);
+        let img_b = cached_attachment_preview_body(&cache, &image);
+        assert!(img_a.starts_with("Image attachment (image/png)"));
+        assert_eq!(img_a, img_b);
+        assert_eq!(cache.borrow().computations(), 1);
+
+        let invalid = Attachment {
+            id: AttachmentId::new(),
+            name: "broken.bin".to_owned(),
+            mime_type: "application/octet-stream".to_owned(),
+            kind: AttachmentKind::File,
+            size_bytes: 512,
+            path: None,
+            data_base64: Some("!!!not-valid-base64!!!".to_owned()),
+        };
+        let fallback_a = cached_attachment_preview_body(&cache, &invalid);
+        let fallback_b = cached_attachment_preview_body(&cache, &invalid);
+        assert_eq!(fallback_a.as_ref(), "broken.bin (512 B)");
+        assert_eq!(fallback_a, fallback_b);
+        assert_eq!(cache.borrow().computations(), 2);
+
+        for i in 0..(ComposerAttachmentPreviewCache::CAP + 12) {
+            let att = make_text_attachment(
+                AttachmentId::new(),
+                &format!("file-{i}.txt"),
+                &format!("content {i}"),
+            );
+            let _ = cached_attachment_preview_body(&cache, &att);
+        }
+        assert_eq!(cache.borrow().len(), ComposerAttachmentPreviewCache::CAP);
+
+        cache.borrow_mut().clear();
+        assert_eq!(cache.borrow().len(), 0);
     }
 }
