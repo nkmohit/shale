@@ -1,0 +1,800 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderMap, HeaderValue};
+use shale_core::provider::{ProviderKind, SecretKey};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::error::ProviderError;
+
+use super::client::build_client;
+use super::retry::{
+    parse_http_date, read_body_strict, read_error_body_capped, retry_after_duration_at,
+    retry_after_secs, retry_after_secs_at, retry_backoff_delay, utc_to_system_time,
+};
+use super::*;
+
+#[test]
+fn base_url_validation() {
+    let ok = validate_base_url(ProviderKind::OpenAi, "", true).unwrap();
+    assert_eq!(ok.url, "https://api.openai.com/v1");
+    assert_eq!(ok.host_class, HostClass::Public);
+    assert!(validate_base_url(ProviderKind::OpenAiCompatible, "", false).is_err());
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://api.example.com/v1",
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://127.0.0.1:8000/v1/",
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://192.168.1.5:8000/v1",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "https://192.168.1.5:8000/v1",
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://192.168.1.5:8000/v1",
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "https://169.254.169.254/latest/meta-data",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "https://[fe80::1]/v1",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://0.0.0.0:8000/v1",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        validate_base_url(ProviderKind::OpenAiCompatible, "http://[::]:8000/v1", false).is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::OpenAiCompatible,
+            "http://[::1]:8000/v1",
+            false
+        )
+        .is_ok()
+    );
+    assert!(validate_base_url(ProviderKind::Ollama, "http://192.168.1.5:11434", false).is_ok());
+    assert!(
+        validate_base_url(ProviderKind::OpenAi, "https://u:p@api.openai.com/v1", true).is_err()
+    );
+    assert!(
+        validate_base_url(
+            ProviderKind::Google,
+            "https://x.googleapis.com/v1beta?key=abc",
+            true
+        )
+        .is_err()
+    );
+    assert!(validate_base_url(ProviderKind::OpenAi, "ftp://x", true).is_err());
+    assert!(validate_base_url(ProviderKind::OpenAi, "not a url", true).is_err());
+}
+
+#[test]
+fn sensitive_header_marks_value() {
+    let key = SecretKey::new("abc");
+    let hv = sensitive_header("Bearer ", &key, "OpenAI").unwrap();
+    assert!(hv.is_sensitive());
+    assert!(!format!("{hv:?}").contains("abc"));
+    assert!(sensitive_header("", &SecretKey::new("bad\nkey"), "X").is_err());
+}
+
+fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for &(k, v) in pairs {
+        map.insert(
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    map
+}
+
+#[test]
+fn retry_after_parses_numeric_seconds_and_clamps_huge_floats() {
+    let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+    assert_eq!(retry_after_secs(&HeaderMap::new()), None);
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", "0")])),
+        Some(0)
+    );
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", " 5 ")])),
+        Some(5)
+    );
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", "0.1")])),
+        Some(1)
+    );
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", "1.5")])),
+        Some(2)
+    );
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", "0.0")])),
+        Some(0)
+    );
+
+    // Huge floats and integer overflows clamp cleanly to MAX_RETRY_AFTER_SECS, never u64::MAX.
+    assert_eq!(
+        retry_after_secs(&headers_with(&[("retry-after", "1e300")])),
+        Some(MAX_RETRY_AFTER_SECS)
+    );
+    assert_eq!(
+        retry_after_secs(&headers_with(&[(
+            "retry-after",
+            "9999999999999999999999999"
+        )])),
+        Some(MAX_RETRY_AFTER_SECS)
+    );
+    assert_eq!(
+        retry_after_secs_at(&headers_with(&[("retry-after", "1e20")]), now),
+        Some(MAX_RETRY_AFTER_SECS)
+    );
+
+    // Negative, NaN, infinite, empty, or garbage values are rejected.
+    for bad in ["-1", "-0", "NaN", "inf", "-inf", "", "   ", "not-a-date"] {
+        assert_eq!(
+            retry_after_secs_at(&headers_with(&[("retry-after", bad)]), now),
+            None,
+            "expected None for `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn retry_after_parses_milliseconds_and_prefers_ms_precision() {
+    let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+    let h_zero = headers_with(&[("retry-after-ms", "0")]);
+    assert_eq!(retry_after_secs_at(&h_zero, now), Some(0));
+    assert_eq!(retry_after_duration_at(&h_zero, now), Some(Duration::ZERO));
+
+    let h_subsec = headers_with(&[("retry-after-ms", "250")]);
+    assert_eq!(retry_after_secs_at(&h_subsec, now), Some(1));
+    assert_eq!(
+        retry_after_duration_at(&h_subsec, now),
+        Some(Duration::from_millis(250))
+    );
+
+    let h_exact = headers_with(&[("retry-after-ms", "2000")]);
+    assert_eq!(retry_after_secs_at(&h_exact, now), Some(2));
+    assert_eq!(
+        retry_after_duration_at(&h_exact, now),
+        Some(Duration::from_secs(2))
+    );
+
+    let h_huge = headers_with(&[("retry-after-ms", "1e300")]);
+    assert_eq!(
+        retry_after_secs_at(&h_huge, now),
+        Some(MAX_RETRY_AFTER_SECS)
+    );
+
+    // When both headers are present, valid retry-after-ms provides sub-second precision.
+    let h_both = headers_with(&[("retry-after", "1"), ("retry-after-ms", "125")]);
+    assert_eq!(
+        retry_after_duration_at(&h_both, now),
+        Some(Duration::from_millis(125))
+    );
+
+    // Invalid retry-after-ms falls back cleanly to Retry-After.
+    let h_fallback = headers_with(&[("retry-after", "4"), ("retry-after-ms", "bogus")]);
+    assert_eq!(retry_after_secs_at(&h_fallback, now), Some(4));
+}
+
+#[test]
+fn retry_after_parses_rfc9110_http_dates() {
+    let now = utc_to_system_time(2026, 12, 13, 10, 40, 0).unwrap();
+
+    // IMF-fixdate (future, exact, past, far-future clamped).
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:40:07 GMT")]),
+            now
+        ),
+        Some(7)
+    );
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:40:00 GMT")]),
+            now
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sun, 13 Dec 2026 10:35:00 GMT")]),
+            now
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sun, 13 Dec 2099 10:40:00 GMT")]),
+            now
+        ),
+        Some(MAX_RETRY_AFTER_SECS)
+    );
+
+    // RFC 850 obsolete format.
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sunday, 13-Dec-26 10:40:12 GMT")]),
+            now
+        ),
+        Some(12)
+    );
+
+    // ANSI C asctime() format.
+    assert_eq!(
+        retry_after_secs_at(
+            &headers_with(&[("retry-after", "Sun Dec 13 10:40:19 2026")]),
+            now
+        ),
+        Some(19)
+    );
+
+    // Leap year validation.
+    assert!(parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
+    assert!(parse_http_date("Sun, 29 Feb 2026 00:00:00 GMT").is_none());
+}
+
+#[test]
+fn retry_backoff_is_bounded_and_jittered() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let d0 = retry_backoff_delay(0);
+        assert!(d0 >= Duration::from_millis(187) && d0 <= Duration::from_millis(313));
+        seen.insert(d0.as_millis());
+    }
+    assert!(seen.len() > 1, "expected jittered delays to vary");
+
+    let d1 = retry_backoff_delay(1);
+    assert!(d1 >= Duration::from_millis(375) && d1 <= Duration::from_millis(625));
+
+    let d2 = retry_backoff_delay(2);
+    assert!(d2 >= Duration::from_millis(750) && d2 <= Duration::from_millis(1250));
+
+    let d_high = retry_backoff_delay(20);
+    assert!(d_high <= Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS));
+}
+
+#[tokio::test]
+async fn read_error_body_capped_enforces_timeout_and_cancel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 1000\r\n\r\npartial-err",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+                // Hold connection open so the client blocks waiting for the rest of the body.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    let client = build_client(true, None, CONNECT_TIMEOUT, DnsPolicy::LoopbackOnly).unwrap();
+    let url = format!("http://{addr}/");
+
+    // 1. Bounded timeout returns partial body instead of hanging.
+    let resp = client.get(&url).send().await.unwrap();
+    let t0 = tokio::time::Instant::now();
+    let body = read_error_body_capped(
+        resp,
+        MAX_ERROR_BODY_BYTES,
+        Duration::from_millis(80),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(body, "partial-err");
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    // 2. Cancellation token aborts immediately with ProviderError::Cancelled.
+    let resp2 = client.get(&url).send().await.unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_trigger.cancel();
+    });
+    let t1 = tokio::time::Instant::now();
+    let err = read_error_body_capped(
+        resp2,
+        MAX_ERROR_BODY_BYTES,
+        Duration::from_secs(10),
+        &cancel,
+    )
+    .await
+    .expect_err("cancellation must abort stalled error body");
+    assert_eq!(err, ProviderError::Cancelled);
+    assert!(t1.elapsed() < Duration::from_millis(500));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn read_body_strict_rejects_oversized_responses() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        // 1. Oversized Content-Length header.
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                .await;
+            let _ = sock.write_all(&vec![b'x'; 1024]).await;
+        }
+        // 2. Oversized chunked transfer encoding (no Content-Length header).
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let _ = sock
+                .write_all(b"40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let client = build_client(
+        true,
+        Some(METADATA_TIMEOUT),
+        CONNECT_TIMEOUT,
+        DnsPolicy::LoopbackOnly,
+    )
+    .unwrap();
+    let url = format!("http://{addr}/");
+    let ctx = ReqCtx {
+        label: "TestProvider",
+        secret: None,
+    };
+
+    let resp1 = client.get(&url).send().await.unwrap();
+    let err1 = read_body_strict(resp1, 32, &ctx)
+        .await
+        .expect_err("oversized Content-Length must fail");
+    assert!(
+        matches!(err1, ProviderError::Protocol(ref m) if m.contains("exceeds 32 byte limit")),
+        "got {err1:?}"
+    );
+
+    let resp2 = client.get(&url).send().await.unwrap();
+    let err2 = read_body_strict(resp2, 32, &ctx)
+        .await
+        .expect_err("oversized chunked body must fail");
+    assert!(
+        matches!(err2, ProviderError::Protocol(ref m) if m.contains("exceeds 32 byte limit")),
+        "got {err2:?}"
+    );
+
+    srv.abort();
+}
+
+struct FixedResolver {
+    addrs: Vec<SocketAddr>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Resolve for FixedResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let addrs = self.addrs.clone();
+        Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+    }
+}
+
+#[tokio::test]
+async fn system_snapshot_preflights_proxied_targets_and_direct_does_not() {
+    use std::sync::atomic::Ordering;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resolver = Arc::new(FixedResolver {
+        addrs: vec![SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)),
+            0,
+        )],
+        calls: Arc::clone(&calls),
+    });
+    let snapshot =
+        crate::proxy_dns::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
+    let client = build_hardened_client(
+        ProxyMode::System(snapshot),
+        Some(Duration::from_secs(1)),
+        Duration::from_secs(1),
+        DnsPolicy::PublicOnly,
+        Some(resolver),
+    )
+    .expect("client");
+    let url = Url::parse("https://rebind.example.com/v1").expect("url");
+    let err = client.preflight(&url).await.expect_err("metadata IP");
+    assert!(
+        err.to_string().contains("blocked by SSRF policy"),
+        "unexpected preflight error: {err}"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+
+    let quiet = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct = build_hardened_client(
+        ProxyMode::direct(),
+        Some(Duration::from_secs(1)),
+        Duration::from_secs(1),
+        DnsPolicy::PublicOnly,
+        Some(Arc::new(FixedResolver {
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+            )],
+            calls: Arc::clone(&quiet),
+        })),
+    )
+    .expect("direct client");
+    direct
+        .preflight(&url)
+        .await
+        .expect("direct skips preflight");
+    assert_eq!(quiet.load(Ordering::SeqCst), 0);
+}
+
+struct HangResolver;
+
+impl Resolve for HangResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        Box::pin(async { std::future::pending().await })
+    }
+}
+
+#[tokio::test]
+async fn preflight_uses_the_client_timeout_when_dns_stalls() {
+    let snapshot =
+        crate::proxy_dns::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
+    let client = build_hardened_client(
+        ProxyMode::System(snapshot),
+        Some(Duration::from_millis(40)),
+        Duration::from_millis(40),
+        DnsPolicy::PublicOnly,
+        Some(Arc::new(HangResolver)),
+    )
+    .expect("client");
+    let url = Url::parse("https://rebind.example.com/v1").expect("url");
+    let started = tokio::time::Instant::now();
+    let err = client.preflight(&url).await.expect_err("stalled DNS");
+    assert!(
+        matches!(err, crate::proxy_dns::PreflightError::TimedOut { .. }),
+        "unexpected error: {err}"
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn http_client_pool_reuses_same_policy_and_segregates_dns_policies() {
+    use shale_core::provider::ProviderConfig;
+
+    let pool = HttpClientPool::new();
+    assert!(pool.is_empty());
+
+    let openai = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    let anthropic = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    let google = ProviderConfig::for_kind(ProviderKind::Google);
+
+    let _p1 = crate::build_provider_with_pool(&openai, Some(SecretKey::new("sk-1")), &pool)
+        .expect("openai");
+    assert_eq!(pool.len(), 1);
+
+    let _p2 = crate::build_provider_with_pool(&anthropic, Some(SecretKey::new("sk-2")), &pool)
+        .expect("anthropic");
+    let _p3 = crate::build_provider_with_pool(&google, Some(SecretKey::new("sk-3")), &pool)
+        .expect("google");
+    assert_eq!(
+        pool.len(),
+        1,
+        "public cloud providers must share one pooled (stream, meta) client pair"
+    );
+
+    let mut ollama_loopback = ProviderConfig::for_kind(ProviderKind::Ollama);
+    ollama_loopback.base_url = "http://127.0.0.1:11434".to_owned();
+    let _p4 =
+        crate::build_provider_with_pool(&ollama_loopback, None, &pool).expect("ollama loopback");
+    assert_eq!(
+        pool.len(),
+        2,
+        "loopback policy must be segregated from public policy"
+    );
+
+    let mut ollama_lan = ProviderConfig::for_kind(ProviderKind::Ollama);
+    ollama_lan.base_url = "http://192.168.1.50:11434".to_owned();
+    let _p5 = crate::build_provider_with_pool(&ollama_lan, None, &pool).expect("ollama lan");
+    assert_eq!(
+        pool.len(),
+        3,
+        "local-network policy must be segregated from loopback and public policies"
+    );
+
+    let mut custom_lan_https = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    custom_lan_https.base_url = "https://192.168.1.50/v1".to_owned();
+    let _p6 =
+        crate::build_provider_with_pool(&custom_lan_https, Some(SecretKey::new("sk-lan")), &pool)
+            .expect("custom lan https");
+    assert_eq!(
+        pool.len(),
+        4,
+        "PrivateOrPublic policy must be segregated from all other policies"
+    );
+}
+
+#[tokio::test]
+async fn http_client_pool_reuses_tcp_keepalive_connection_across_rebuilt_providers() {
+    use std::sync::atomic::AtomicUsize;
+
+    use shale_core::provider::ProviderConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let auth_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let accepts_srv = Arc::clone(&accepts);
+    let requests_srv = Arc::clone(&requests);
+    let auth_srv = Arc::clone(&auth_headers);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let requests_conn = Arc::clone(&requests_srv);
+            let auth_conn = Arc::clone(&auth_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    for line in req_text.lines() {
+                        if let Some(val) = line
+                            .strip_prefix("authorization: ")
+                            .or_else(|| line.strip_prefix("Authorization: "))
+                        {
+                            auth_conn.lock().expect("lock").push(val.trim().to_owned());
+                        }
+                    }
+                    requests_conn.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"data":[{"id":"gpt-4o"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = HttpClientPool::new();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    cfg.base_url = format!("http://{addr}/v1");
+
+    let p1 = crate::build_provider_with_pool(&cfg, Some(SecretKey::new("sk-first")), &pool)
+        .expect("provider 1");
+    let p2 = crate::build_provider_with_pool(&cfg, Some(SecretKey::new("sk-second")), &pool)
+        .expect("provider 2");
+    assert_eq!(pool.len(), 1);
+
+    let m1 = p1.list_models().await.expect("list_models 1");
+    let m2 = p2.list_models().await.expect("list_models 2");
+    assert_eq!(m1.len(), 1);
+    assert_eq!(m2.len(), 1);
+
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "rebuilt providers sharing HttpClientPool must reuse the keep-alive TCP connection"
+    );
+    let seen = auth_headers.lock().expect("lock").clone();
+    assert_eq!(seen, vec!["Bearer sk-first", "Bearer sk-second"]);
+
+    server.abort();
+}
+
+#[test]
+fn shared_discovery_clients_reuse_instance_and_segregate_dns_policies() {
+    let lb1 = shared_loopback_discovery_client().expect("loopback discovery client 1");
+    let lb2 = shared_loopback_discovery_client().expect("loopback discovery client 2");
+    assert!(
+        std::ptr::eq(lb1, lb2),
+        "repeated LoopbackOnly discovery calls must reuse the same HardenedClient instance"
+    );
+
+    let lan1 = shared_local_network_discovery_client().expect("local-network discovery client 1");
+    let lan2 = shared_local_network_discovery_client().expect("local-network discovery client 2");
+    assert!(
+        std::ptr::eq(lan1, lan2),
+        "repeated LocalNetwork discovery calls must reuse the same HardenedClient instance"
+    );
+
+    assert!(
+        !std::ptr::eq(lb1, lan1),
+        "LoopbackOnly and LocalNetwork discovery clients must remain distinct instances"
+    );
+}
+
+#[tokio::test]
+async fn hardened_request_timeout_bounds_proxied_dns_preflight_and_transport() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Proxied DNS preflight respects per-request `.timeout(...)` even when the
+    //    shared client itself has no total timeout and a long connect timeout.
+    let snapshot =
+        crate::proxy_dns::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
+    let proxied_client = build_hardened_client(
+        ProxyMode::System(snapshot),
+        None,
+        CONNECT_TIMEOUT,
+        DnsPolicy::PublicOnly,
+        Some(Arc::new(HangResolver)),
+    )
+    .expect("proxied client");
+
+    let started = tokio::time::Instant::now();
+    let err = proxied_client
+        .get("https://rebind.example.com/v1")
+        .timeout(Duration::from_millis(50))
+        .send()
+        .await
+        .expect_err("stalled proxied DNS must respect per-request timeout");
+    assert!(
+        matches!(
+            err,
+            HttpSendError::Preflight(crate::proxy_dns::PreflightError::TimedOut { timeout })
+                if timeout == Duration::from_millis(50)
+        ),
+        "expected preflight timeout with 50ms budget, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "per-request preflight timeout took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Direct shared client (no client-level total timeout) enforces per-request
+    //    `.timeout(...)` on both stalled response headers and stalled response bodies.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let srv = tokio::spawn(async move {
+        // Request 1: stall before sending any response headers.
+        if let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+        // Request 2: send headers immediately, then stall mid-body.
+        if let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let client = shared_loopback_discovery_client().expect("shared loopback client");
+    let url = format!("http://{addr}/probe");
+
+    let t0 = tokio::time::Instant::now();
+    let header_err = client
+        .get(&url)
+        .timeout(Duration::from_millis(60))
+        .send()
+        .await
+        .expect_err("stalled headers must time out");
+    assert!(
+        matches!(header_err, HttpSendError::Transport(ref e) if e.is_timeout()),
+        "expected transport timeout on stalled headers, got {header_err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "stalled headers exceeded per-request timeout: {:?}",
+        t0.elapsed()
+    );
+
+    let t1 = tokio::time::Instant::now();
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_millis(80))
+        .send()
+        .await
+        .expect("headers arrive immediately");
+    let partial = read_body_capped(resp, 4096).await;
+    assert_eq!(partial, "{\"partial\":");
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "stalled body exceeded per-request timeout: {:?}",
+        t1.elapsed()
+    );
+
+    srv.abort();
+}
