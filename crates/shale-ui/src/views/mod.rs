@@ -12,7 +12,7 @@ pub mod rich_blocks;
 mod settings;
 mod sidebar;
 pub mod thread;
-mod titlebar;
+pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
 
