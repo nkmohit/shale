@@ -93,9 +93,9 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
-const MIN_VECTOR_SIMILARITY: f32 = 0.16;
+const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
-const MIN_SEMANTIC_SIMILARITY: f32 = 0.20;
+const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
