@@ -1007,10 +1007,10 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
 
     let ts_user = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
     let ts_complete = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
-    let ts_streaming = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+    let ts_streaming = Utc.with_ymd_and_hms(2026, 12, 20, 2, 15, 0).unwrap();
 
     let build_tree = || {
-        let conv = Conversation::new("Timezone check");
+        let mut conv = Conversation::new("Timezone check");
         let conv_id = conv.id;
 
         let mut u1 = Message::user(conv_id, None, "Hi");
@@ -1037,6 +1037,7 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
             MessageStatus::Streaming,
         );
         a2.created_at = ts_streaming;
+        conv.active_leaf = Some(a2.id);
 
         ConversationTree::from_messages(conv, vec![u1, a1, a2]).expect("valid tree")
     };
