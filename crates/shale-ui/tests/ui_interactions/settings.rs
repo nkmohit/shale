@@ -81,6 +81,22 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                 cx,
             );
         });
+        // Empty Chat window must keep off-screen Settings/Overlay inputs lazily unallocated (#360).
+        assert_eq!(
+            view.read(cx).allocated_input_entity_count(),
+            2,
+            "empty Chat window should only allocate sidebar_search_input + composer_input"
+        );
+        assert!(
+            view.read(cx)
+                .provider_url_input(ProviderKind::Ollama)
+                .is_none(),
+            "provider inputs should not be allocated before Settings -> Providers is opened"
+        );
+
+        // Opening Settings -> Providers lazily materializes provider inputs with the synced URL.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
         let url_val = view
             .read(cx)
             .provider_url_input(ProviderKind::Ollama)
@@ -89,6 +105,11 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
             .value()
             .to_string();
         assert_eq!(url_val, "http://127.0.0.1:22434");
+        assert!(
+            view.read(cx).allocated_input_entity_count() > 2,
+            "opening Settings -> Providers should lazily allocate provider inputs"
+        );
+        window.click("mode-chat", cx);
 
         // ModelsUpdated alone (e.g. startup fallback catalog) must NOT flip local_ollama_detected (#150)
         let ollama_model = shale_core::ModelInfo {

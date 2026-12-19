@@ -610,8 +610,18 @@ impl HardenedClient {
 static LOOPBACK_DISCOVERY_CLIENT: OnceLock<HardenedClient> = OnceLock::new();
 static LOCAL_NETWORK_DISCOVERY_CLIENT: OnceLock<HardenedClient> = OnceLock::new();
 
+/// Returns whether the shared local-network discovery HTTP client has already
+/// been lazily initialized.
+pub(crate) fn is_local_network_discovery_client_initialized() -> bool {
+    LOCAL_NETWORK_DISCOVERY_CLIENT.get().is_some()
+}
+
 /// Returns a lazily initialized shared direct (`.no_proxy()`) [`HardenedClient`]
 /// for strict-loopback local-runtime discovery (`DnsPolicy::LoopbackOnly`).
+///
+/// Built without loading system/WebPKI TLS root certificate stores because
+/// loopback discovery targets plaintext `http://127.0.0.1` endpoints, keeping
+/// idle RSS free of parsed OS root certificates.
 ///
 /// The shared client has no fixed total timeout; callers must bound each probe
 /// with [`HardenedRequest::timeout`].
@@ -621,6 +631,10 @@ pub(crate) fn shared_loopback_discovery_client() -> Result<&'static HardenedClie
 
 /// Returns a lazily initialized shared direct (`.no_proxy()`) [`HardenedClient`]
 /// for local-network server auto-detection (`DnsPolicy::LocalNetwork`).
+///
+/// Built without loading system/WebPKI TLS root certificate stores for
+/// plaintext local HTTP probes; callers probing `https://` LAN endpoints should
+/// build a TLS-enabled client explicitly.
 ///
 /// The shared client has no fixed total timeout; callers must bound each probe
 /// with [`HardenedRequest::timeout`].
@@ -636,7 +650,14 @@ fn shared_discovery_client(
     if let Some(client) = slot.get() {
         return Ok(client);
     }
-    let built = build_client(true, None, CONNECT_TIMEOUT, policy)?;
+    let built = build_hardened_client_inner(
+        ProxyMode::direct(),
+        None,
+        CONNECT_TIMEOUT,
+        policy,
+        None,
+        false,
+    )?;
     let _ = slot.set(built);
     slot.get().ok_or_else(|| {
         ProviderError::InvalidConfig("failed to initialize shared discovery HTTP client".to_owned())
@@ -815,6 +836,17 @@ pub(crate) fn build_hardened_client(
     policy: DnsPolicy,
     resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<HardenedClient, ProviderError> {
+    build_hardened_client_inner(mode, total_timeout, connect_timeout, policy, resolver, true)
+}
+
+fn build_hardened_client_inner(
+    mode: ProxyMode,
+    total_timeout: Option<Duration>,
+    connect_timeout: Duration,
+    policy: DnsPolicy,
+    resolver: Option<Arc<dyn Resolve>>,
+    tls_built_in_root_certs: bool,
+) -> Result<HardenedClient, ProviderError> {
     let inner: Arc<dyn Resolve> = match resolver {
         Some(resolver) => resolver,
         None => Arc::new(SystemDnsResolver),
@@ -824,6 +856,7 @@ pub(crate) fn build_hardened_client(
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::clone(&validating))
+        .tls_built_in_root_certs(tls_built_in_root_certs)
         .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
     if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);

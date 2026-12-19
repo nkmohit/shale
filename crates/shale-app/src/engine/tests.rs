@@ -162,13 +162,13 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
     let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
         crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
     ));
-    let (event_broadcast_tx, _) = broadcast::channel(64);
+    let event_broadcaster = LazyEventBroadcaster::new();
     let state = Arc::new(EngineState {
         store,
         secrets,
         mcp: Arc::new(McpManager::new()),
         event_tx,
-        event_broadcast_tx,
+        event_broadcaster,
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
@@ -500,4 +500,93 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn empty_bootstrap_keeps_broadcaster_lazy_and_trims_idle_sqlite_readers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("empty_bootstrap_idle.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets)).expect("open file store"));
+    assert_eq!(store.open_read_connections(), 0);
+
+    let cfg = EngineConfig {
+        auto_detect_local: false,
+        ..EngineConfig::default()
+    };
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        cfg,
+    );
+    let broadcaster = handle.lazy_event_broadcaster();
+    assert!(
+        !broadcaster.is_initialized(),
+        "single-window launch must not eagerly allocate the multi-window broadcast ring buffer"
+    );
+
+    let mut got_convs = false;
+    let mut got_prefs = false;
+    let mut got_presets = false;
+    let mut got_providers = false;
+    let mut got_cost = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(got_convs && got_prefs && got_presets && got_providers && got_cost) {
+            match rx.recv().await.expect("engine channel open") {
+                CoreEvent::ConversationsLoaded { .. } => got_convs = true,
+                CoreEvent::PreferencesLoaded { .. } => got_prefs = true,
+                CoreEvent::PresetsUpdated { .. } => got_presets = true,
+                CoreEvent::ProvidersUpdated { .. } => got_providers = true,
+                CoreEvent::CostSummaryUpdated { .. } => got_cost = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bootstrap completed");
+
+    // Allow the post-cost release_idle_memory blocking call to finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while store.open_read_connections() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        store.open_read_connections(),
+        0,
+        "empty-DB bootstrap must trim idle SQLite read-pool connections once settled"
+    );
+    assert!(
+        !broadcaster.is_initialized(),
+        "broadcaster must stay unallocated until a secondary window subscribes"
+    );
+
+    // Subscribing lazily materializes the broadcaster and delivers subsequent events.
+    let mut sub_rx = broadcaster.subscribe();
+    assert!(broadcaster.is_initialized());
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Secondary Broadcast Check".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("send CreateConversation");
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match sub_rx.recv().await {
+                Ok(CoreEvent::ConversationLoaded { tree, .. })
+                    if tree.conversation().title == "Secondary Broadcast Check" =>
+                {
+                    break true;
+                }
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .expect("secondary broadcast timed out");
+    assert!(seen);
+
+    handle.shutdown();
 }

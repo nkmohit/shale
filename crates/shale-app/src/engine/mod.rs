@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use shale_core::{
@@ -63,8 +63,79 @@ use self::scheduler::{
 use self::streaming::StreamRegistry;
 use self::tree_cache::TreeCache;
 
-/// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
-const EVENT_BROADCAST_CAPACITY: usize = 2048;
+/// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel
+/// (lazily allocated only when a secondary window subscribes).
+const EVENT_BROADCAST_CAPACITY: usize = 512;
+
+/// Number of Tokio async worker threads allocated for the desktop engine.
+pub const ENGINE_WORKER_THREADS: usize = 2;
+
+/// Upper bound on Tokio blocking pool threads for SQLite and local I/O work.
+pub const ENGINE_MAX_BLOCKING_THREADS: usize = 8;
+
+/// Idle keep-alive timeout for transient Tokio blocking pool threads so startup
+/// burst threads release their stacks promptly once the workspace settles.
+pub const ENGINE_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
+/// Builds the dedicated multi-thread Tokio runtime used by [`ShaleEngine`] with
+/// bounded worker and blocking-pool footprints for low idle RSS.
+pub fn build_engine_runtime() -> std::io::Result<Runtime> {
+    RuntimeBuilder::new_multi_thread()
+        .worker_threads(ENGINE_WORKER_THREADS)
+        .max_blocking_threads(ENGINE_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(ENGINE_BLOCKING_KEEP_ALIVE)
+        .thread_name("shale-engine")
+        .enable_all()
+        .build()
+}
+
+/// Lazily initialized multi-window [`CoreEvent`] broadcaster.
+///
+/// Single-window launches never allocate the broadcast ring buffer; the channel
+/// is materialized on first call to [`Self::subscribe`] or [`Self::sender`].
+#[derive(Clone, Default)]
+pub struct LazyEventBroadcaster {
+    inner: Arc<OnceLock<broadcast::Sender<CoreEvent>>>,
+}
+
+impl LazyEventBroadcaster {
+    #[must_use]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether the underlying broadcast channel has been materialized.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.inner.get().is_some()
+    }
+
+    /// Returns (initializing on demand) a cloned broadcast sender.
+    #[must_use]
+    pub fn sender(&self) -> broadcast::Sender<CoreEvent> {
+        self.inner
+            .get_or_init(|| {
+                let (tx, _rx) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+                tx
+            })
+            .clone()
+    }
+
+    /// Subscribes a secondary window consumer, lazily allocating the channel if
+    /// needed.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.sender().subscribe()
+    }
+
+    fn send_if_subscribed(&self, event: &CoreEvent) {
+        if let Some(tx) = self.inner.get()
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(event.clone());
+        }
+    }
+}
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
@@ -216,7 +287,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
-    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    event_broadcaster: LazyEventBroadcaster,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
@@ -241,14 +312,21 @@ impl EngineHandle {
     /// shared [`CoreEvent`] broadcast stream without duplicating engine tasks.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
-        self.event_broadcast_tx.subscribe()
+        self.event_broadcaster.subscribe()
     }
 
     /// Clones the [`CoreEvent`] broadcast sender so multi-window coordinators can
     /// subscribe newly spawned windows dynamically.
     #[must_use]
     pub fn event_broadcaster(&self) -> broadcast::Sender<CoreEvent> {
-        self.event_broadcast_tx.clone()
+        self.event_broadcaster.sender()
+    }
+
+    /// Returns a lazy multi-window [`CoreEvent`] broadcaster that defers
+    /// allocating the broadcast ring buffer until a secondary window opens.
+    #[must_use]
+    pub fn lazy_event_broadcaster(&self) -> LazyEventBroadcaster {
+        self.event_broadcaster.clone()
     }
 
     /// Returns a shared atomic holding the latest sampled process RSS in bytes.
@@ -373,7 +451,7 @@ struct EngineState {
     secrets: Arc<dyn SecretStore>,
     mcp: Arc<McpManager>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
-    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    event_broadcaster: LazyEventBroadcaster,
     config: EngineConfig,
     shutdown: CancellationToken,
     /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
@@ -413,11 +491,7 @@ impl ShaleEngine {
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
     ) -> anyhow::Result<(EngineHandle, mpsc::UnboundedReceiver<CoreEvent>)> {
-        let runtime = RuntimeBuilder::new_multi_thread()
-            .worker_threads(4)
-            .thread_name("shale-engine")
-            .enable_all()
-            .build()?;
+        let runtime = build_engine_runtime()?;
 
         let (mut handle, event_rx) = Self::spawn_on(runtime.handle(), store, secrets, config);
         handle.runtime = Some(runtime);
@@ -435,8 +509,7 @@ impl ShaleEngine {
     ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (event_broadcast_tx, _initial_broadcast_rx) =
-            broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let event_broadcaster = LazyEventBroadcaster::new();
         let shutdown = CancellationToken::new();
         let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
@@ -459,7 +532,7 @@ impl ShaleEngine {
             secrets,
             mcp: Arc::new(McpManager::new()),
             event_tx,
-            event_broadcast_tx: event_broadcast_tx.clone(),
+            event_broadcaster: event_broadcaster.clone(),
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
@@ -517,7 +590,7 @@ impl ShaleEngine {
 
         let handle = EngineHandle {
             cmd_tx,
-            event_broadcast_tx,
+            event_broadcaster,
             rss_bytes,
             active_arena_count,
             active_background_task_count,
@@ -531,9 +604,7 @@ impl ShaleEngine {
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
-        if self.event_broadcast_tx.receiver_count() > 0 {
-            let _ = self.event_broadcast_tx.send(event.clone());
-        }
+        self.event_broadcaster.send_if_subscribed(&event);
         if !self.event_tx.is_closed() {
             let _ = self.event_tx.send(event);
         }

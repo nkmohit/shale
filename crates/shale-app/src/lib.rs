@@ -15,7 +15,8 @@ pub use cli::{
 pub use demo::seed_demo_data;
 pub use engine::{
     DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL, DEFAULT_STREAM_PERSIST_INTERVAL,
-    EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
+    ENGINE_BLOCKING_KEEP_ALIVE, ENGINE_MAX_BLOCKING_THREADS, ENGINE_WORKER_THREADS, EngineConfig,
+    EngineHandle, LazyEventBroadcaster, ShaleEngine, build_engine_runtime, resolve_secret_store,
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,

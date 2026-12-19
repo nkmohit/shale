@@ -600,10 +600,10 @@ fn command_palette_clears_query_on_reopen_and_shows_no_match_feedback_on_enter(
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let pal_input = view.read(cx).palette_input().clone();
 
         // Open, type a query, dismiss with Escape -> query clears.
         window.press(&mod_shortcut("k"), cx);
+        let pal_input = view.read(cx).palette_input().clone();
         pal_input.update(cx, |s, cx| s.set_value("alpha", window, cx));
         window.render_frame(cx);
         window.press("escape", cx);

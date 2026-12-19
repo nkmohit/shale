@@ -258,8 +258,8 @@ impl ShaleRootView {
                                 this.state.creating_folder = !this.state.creating_folder;
                                 this.state.bump_sidebar_generation();
                                 if this.state.creating_folder {
-                                    this.new_folder_input
-                                        .update(cx, |s, cx| s.focus(window, cx));
+                                    let input = this.ensure_new_folder_input(window, cx);
+                                    input.update(cx, |s, cx| s.focus(window, cx));
                                 }
                                 cx.notify();
                             })),
@@ -423,7 +423,9 @@ fn render_sidebar_row(
 
     match row {
         SidebarDisplayRow::CreateFolderInput => {
-            let new_folder_input = root.new_folder_input.clone();
+            let Some(new_folder_input) = root.new_folder_input.clone() else {
+                return div().into_any_element();
+            };
             let view_confirm = view.clone();
             let view_cancel = view.clone();
             h_flex()
@@ -514,8 +516,8 @@ fn render_sidebar_row(
                             view_add.update(cx, |this, cx| {
                                 this.state.creating_folder = true;
                                 this.state.bump_sidebar_generation();
-                                this.new_folder_input
-                                    .update(cx, |s, cx| s.focus(window, cx));
+                                let input = this.ensure_new_folder_input(window, cx);
+                                input.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
                             });
                         }),
@@ -538,7 +540,7 @@ fn render_sidebar_row(
             let is_renaming_folder = root.state.renaming_folder_id == Some(folder_id);
             let rename_input = root.rename_input.clone();
 
-            if is_renaming_folder {
+            if is_renaming_folder && let Some(rename_input) = rename_input {
                 let view_confirm = view.clone();
                 return h_flex()
                     .mx(px(6.))
@@ -671,7 +673,8 @@ fn render_sidebar_row(
                                     view_rename.update(cx, |this, cx| {
                                         this.state.renaming_conversation_id = None;
                                         this.state.renaming_folder_id = Some(folder_id);
-                                        this.rename_input.update(cx, |s, cx| {
+                                        let input = this.ensure_rename_input(window, cx);
+                                        input.update(cx, |s, cx| {
                                             s.set_value(folder_name_for_rename, window, cx);
                                             s.focus(window, cx);
                                         });
@@ -793,7 +796,7 @@ fn render_sidebar_row(
                 Vec::new()
             };
 
-            let row_main = if is_renaming {
+            let row_main = if is_renaming && let Some(rename_input) = rename_input {
                 let view_confirm = view.clone();
                 let view_cancel = view.clone();
                 h_flex()
@@ -1070,7 +1073,8 @@ fn render_sidebar_row(
                                 view_rename.update(cx, |this, cx| {
                                     this.state.renaming_folder_id = None;
                                     this.state.renaming_conversation_id = Some(conv_id);
-                                    this.rename_input.update(cx, |s, cx| {
+                                    let input = this.ensure_rename_input(window, cx);
+                                    input.update(cx, |s, cx| {
                                         s.set_value(title_for_rename, window, cx);
                                         s.focus(window, cx);
                                     });

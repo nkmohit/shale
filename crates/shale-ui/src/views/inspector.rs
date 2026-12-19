@@ -216,10 +216,14 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(90.)).child(
-                            Input::new(&self.max_tokens_input)
-                                .id("inspector-max-tokens")
-                                .small()
-                                .aria_label("Max output tokens"),
+                            Input::new(
+                                self.max_tokens_input
+                                    .as_ref()
+                                    .expect("max_tokens_input initialized for visible inspector"),
+                            )
+                            .id("inspector-max-tokens")
+                            .small()
+                            .aria_label("Max output tokens"),
                         ),
                     ),
             )
@@ -349,8 +353,12 @@ impl ShaleRootView {
                                         ),
                                 )
                                 .child(
-                                    Textarea::new(&self.inspector_system_prompt_input)
-                                        .aria_label("Active thread system prompt"),
+                                    Textarea::new(
+                                        self.inspector_system_prompt_input.as_ref().expect(
+                                            "inspector_system_prompt_input initialized when open",
+                                        ),
+                                    )
+                                    .aria_label("Active thread system prompt"),
                                 )
                                 .child(
                                     h_flex()

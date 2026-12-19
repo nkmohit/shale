@@ -11,13 +11,12 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, build_engine_runtime,
+    help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
-use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::mpsc;
 
 use crate::app_lifecycle::{
@@ -82,11 +81,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         }
     }
 
-    let runtime = RuntimeBuilder::new_multi_thread()
-        .worker_threads(4)
-        .thread_name("shale-engine")
-        .enable_all()
-        .build()?;
+    let runtime = build_engine_runtime()?;
 
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
@@ -96,7 +91,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
 
-    let event_broadcaster = engine_handle.event_broadcaster();
+    let event_broadcaster = engine_handle.lazy_event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
         if let Err(err) = cmd_tx.send(cmd) {

@@ -1326,9 +1326,13 @@ impl ShaleRootView {
                     .items_end()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Textarea::new(&self.arena_composer_input)
-                                .appearance(false)
-                                .aria_label("Arena prompt"),
+                            Textarea::new(
+                                self.arena_composer_input
+                                    .as_ref()
+                                    .expect("arena_composer_input initialized in Arena mode"),
+                            )
+                            .appearance(false)
+                            .aria_label("Arena prompt"),
                         ),
                     )
                     .when(is_arena_streaming, |this| {

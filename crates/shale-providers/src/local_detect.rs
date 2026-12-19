@@ -12,7 +12,8 @@ use shale_core::provider::{ModelInfo, ProviderKind};
 
 use crate::catalog::local_model;
 use crate::http::{
-    HardenedClient, HostClass, HttpSendError, MAX_JSON_BODY_BYTES, join_url, read_body_capped,
+    CONNECT_TIMEOUT, DnsPolicy, HardenedClient, HostClass, HttpSendError, MAX_JSON_BODY_BYTES,
+    build_client, is_local_network_discovery_client_initialized, join_url, read_body_capped,
     shared_local_network_discovery_client, validate_base_url,
 };
 
@@ -50,10 +51,40 @@ impl LocalDetectionReport {
     }
 }
 
+async fn loopback_port_reachable(addr: &str, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
 /// Concurrently probes default local Ollama and LM Studio endpoints with a
 /// 300 ms timeout and proxy bypass. Never sends any `Authorization` header.
+///
+/// When the shared HTTP discovery client has not yet been initialized, performs
+/// a fast non-blocking TCP reachability pre-check on `127.0.0.1:11434` and
+/// `127.0.0.1:1234` first so an empty desktop launch with no local inference
+/// servers avoids allocating `reqwest` / `hyper` / `rustls` state at startup.
 pub async fn detect_local_servers() -> LocalDetectionReport {
+    if !is_local_network_discovery_client_initialized() {
+        let (ollama_open, lm_open) = tokio::join!(
+            loopback_port_reachable("127.0.0.1:11434", LOCAL_PROBE_TIMEOUT),
+            loopback_port_reachable("127.0.0.1:1234", LOCAL_PROBE_TIMEOUT),
+        );
+        if !ollama_open && !lm_open {
+            return LocalDetectionReport {
+                ollama: offline(ProviderKind::Ollama, OLLAMA_PROBE_BASE),
+                lm_studio: offline(ProviderKind::LmStudio, LM_STUDIO_PROBE_BASE),
+            };
+        }
+    }
     detect_local_servers_at(OLLAMA_PROBE_BASE, LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT).await
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 /// Concurrently probes custom Ollama and LM Studio base URLs with `timeout`.
@@ -62,15 +93,33 @@ pub async fn detect_local_servers_at(
     lm_studio_base: &str,
     timeout: Duration,
 ) -> LocalDetectionReport {
-    let client = match shared_local_network_discovery_client() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!(error = %e, "local probe client build failed");
-            return LocalDetectionReport {
-                ollama: offline(ProviderKind::Ollama, ollama_base),
-                lm_studio: offline(ProviderKind::LmStudio, lm_studio_base),
-            };
+    let owned_tls_client = if is_https_url(ollama_base) || is_https_url(lm_studio_base) {
+        match build_client(true, None, CONNECT_TIMEOUT, DnsPolicy::LocalNetwork) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::debug!(error = %e, "local HTTPS probe client build failed");
+                return LocalDetectionReport {
+                    ollama: offline(ProviderKind::Ollama, ollama_base),
+                    lm_studio: offline(ProviderKind::LmStudio, lm_studio_base),
+                };
+            }
         }
+    } else {
+        None
+    };
+
+    let client: &HardenedClient = match owned_tls_client.as_ref() {
+        Some(c) => c,
+        None => match shared_local_network_discovery_client() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(error = %e, "local probe client build failed");
+                return LocalDetectionReport {
+                    ollama: offline(ProviderKind::Ollama, ollama_base),
+                    lm_studio: offline(ProviderKind::LmStudio, lm_studio_base),
+                };
+            }
+        },
     };
     let (ollama, lm_studio) = tokio::join!(
         probe_ollama(client, ollama_base, timeout),

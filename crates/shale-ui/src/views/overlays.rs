@@ -192,7 +192,11 @@ fn rank_and_group_palette_matches(
 
 impl ShaleRootView {
     pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
-        let query_str = self.palette_input.read(cx).value().trim().to_lowercase();
+        let query_str = self
+            .palette_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_lowercase())
+            .unwrap_or_else(|| self.state.command_palette_query.trim().to_lowercase());
         let query = PaletteQuery::new(&query_str);
         let is_empty_query = query.raw.is_empty();
         let limit = if is_empty_query { 10 } else { 20 };
@@ -548,7 +552,9 @@ impl ShaleRootView {
     ) {
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
-            self.state.command_palette_query = self.palette_input.read(cx).value().to_string();
+            if let Some(input) = &self.palette_input {
+                self.state.command_palette_query = input.read(cx).value().to_string();
+            }
             self.state.command_palette_no_match_feedback = true;
             cx.notify();
             return;
@@ -638,7 +644,9 @@ impl ShaleRootView {
 
         if filtered.is_empty() {
             let no_match_feedback = self.state.command_palette_no_match_feedback
-                && self.palette_input.read(cx).value().as_ref() == self.state.command_palette_query;
+                && self.palette_input.as_ref().is_some_and(|i| {
+                    i.read(cx).value().as_ref() == self.state.command_palette_query
+                });
             list = list.child(if no_match_feedback {
                 v_flex()
                     .id("palette-no-match-feedback")
@@ -845,10 +853,14 @@ impl ShaleRootView {
                             )
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.palette_input)
-                                        .id("palette-search-input")
-                                        .appearance(false)
-                                        .aria_label("Type a command or search"),
+                                    Input::new(
+                                        self.palette_input
+                                            .as_ref()
+                                            .expect("palette_input initialized when palette open"),
+                                    )
+                                    .id("palette-search-input")
+                                    .appearance(false)
+                                    .aria_label("Type a command or search"),
                                 ),
                             )
                             .child(kbd_chip("Esc", cx)),
@@ -926,7 +938,11 @@ impl ShaleRootView {
             .state
             .model_picker_target
             .unwrap_or(ModelPickerTarget::ActiveChat);
-        let query = self.model_picker_input.read(cx).value().to_string();
+        let query = self
+            .model_picker_input
+            .as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_else(|| self.state.model_picker_query.clone());
         let filtered = self.state.filtered_model_picker_options(&query);
         let selected_idx = if filtered.is_empty() {
             0
@@ -1197,10 +1213,12 @@ impl ShaleRootView {
                             )
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.model_picker_input)
-                                        .id("model-picker-search-input")
-                                        .appearance(false)
-                                        .aria_label("Filter models or providers"),
+                                    Input::new(self.model_picker_input.as_ref().expect(
+                                        "model_picker_input initialized when model picker open",
+                                    ))
+                                    .id("model-picker-search-input")
+                                    .appearance(false)
+                                    .aria_label("Filter models or providers"),
                                 ),
                             )
                             .child(kbd_chip("Esc", cx)),
@@ -1576,10 +1594,12 @@ impl ShaleRootView {
                             .child(Icon::new(IconName::Search).small().text_color(p.primary))
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.global_search_input)
-                                        .id("global-search-input")
-                                        .appearance(false)
-                                        .aria_label("Search all conversations"),
+                                    Input::new(self.global_search_input.as_ref().expect(
+                                        "global_search_input initialized when global search open",
+                                    ))
+                                    .id("global-search-input")
+                                    .appearance(false)
+                                    .aria_label("Search all conversations"),
                                 ),
                             )
                             .child(

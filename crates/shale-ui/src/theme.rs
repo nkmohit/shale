@@ -384,6 +384,18 @@ pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
     apply_typography_settings(14.0, 13.0, scale, cx);
 }
 
+/// Tracks the most recently applied theme tokens and clamped typography so
+/// repeated startup calls with identical defaults skip redundant JSON parsing,
+/// `HighlightTheme` rebuilding, and GPUI global theme invalidations.
+#[derive(Debug, Clone, PartialEq)]
+struct AppliedThemeSignature {
+    tokens: ShaleThemeTokens,
+    font_size_bits: u32,
+    mono_size_bits: u32,
+}
+
+impl gpui_kit::Global for AppliedThemeSignature {}
+
 /// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
 pub fn apply_typography_settings(
     prose_size_px: f32,
@@ -412,6 +424,11 @@ pub fn apply_typography_settings(
         theme.font_size = px(prose);
         theme.mono_font_size = px(mono);
     });
+    if cx.has_global::<AppliedThemeSignature>() {
+        let sig = cx.global_mut::<AppliedThemeSignature>();
+        sig.font_size_bits = prose.to_bits();
+        sig.mono_size_bits = mono.to_bits();
+    }
 }
 
 /// Applies any [`ShaleThemeTokens`] (built-in or Zed-imported) atomically to GPUI's global [`Theme`].
@@ -441,12 +458,39 @@ pub fn apply_shale_theme_with_typography(
     code_size_px: f32,
     cx: &mut App,
 ) {
+    let clamped_scale = if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(0.85, 1.40)
+    } else {
+        1.0
+    };
+    let base_prose = if prose_size_px.is_finite() {
+        prose_size_px.clamp(12.0, 20.0)
+    } else {
+        14.0
+    };
+    let base_code = if code_size_px.is_finite() {
+        code_size_px.clamp(11.0, 18.0)
+    } else {
+        13.0
+    };
+    let prose_px = (base_prose * clamped_scale).clamp(11.0, 28.0);
+    let mono_px = (base_code * clamped_scale).clamp(10.0, 25.0);
     let is_dark = tokens.appearance == ThemeAppearance::Dark;
     let mode = if is_dark {
         ThemeMode::Dark
     } else {
         ThemeMode::Light
     };
+
+    if let Some(prev) = cx.try_global::<AppliedThemeSignature>()
+        && prev.font_size_bits == prose_px.to_bits()
+        && prev.mono_size_bits == mono_px.to_bits()
+        && prev.tokens == *tokens
+        && cx.theme().mode == mode
+    {
+        set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
+        return;
+    }
 
     Theme::change(mode, None, cx);
     set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
@@ -637,23 +681,8 @@ pub fn apply_shale_theme_with_typography(
     let highlight_theme = build_highlight_theme(tokens, mode);
     let sans_font = SharedString::from(tokens.typography.sans_font.clone());
     let mono_font = SharedString::from(tokens.typography.mono_font.clone());
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
-    let base_prose = if prose_size_px.is_finite() {
-        prose_size_px.clamp(12.0, 20.0)
-    } else {
-        14.0
-    };
-    let base_code = if code_size_px.is_finite() {
-        code_size_px.clamp(11.0, 18.0)
-    } else {
-        13.0
-    };
-    let font_size = px((base_prose * clamped_scale).clamp(11.0, 28.0));
-    let mono_size = px((base_code * clamped_scale).clamp(10.0, 25.0));
+    let font_size = px(prose_px);
+    let mono_size = px(mono_px);
 
     Theme::update(cx, |theme| {
         theme.colors = colors;
@@ -667,6 +696,11 @@ pub fn apply_shale_theme_with_typography(
         if let Some(hl) = highlight_theme {
             theme.highlight_theme = hl;
         }
+    });
+    cx.set_global(AppliedThemeSignature {
+        tokens: tokens.clone(),
+        font_size_bits: prose_px.to_bits(),
+        mono_size_bits: mono_px.to_bits(),
     });
 }
 

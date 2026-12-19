@@ -188,11 +188,16 @@ pub(super) fn spawn_bootstrap(
     }
 
     // 2. Load and emit persisted user preferences (`ui.preferences.v1`) on the Preferences lane.
+    // Non-keychain SQLite bootstrap lanes are chained sequentially so an empty or small
+    // workspace executes them on a single blocking worker and a single lazy SQLite reader
+    // instead of spawning 6+ simultaneous OS threads and warming all 4 read-pool slots.
+    let (prefs_done_tx, prefs_done_rx) = watch::channel(false);
     {
         let pref_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
         state.enqueue_lane(LaneKey::Preferences, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
+                let _ = prefs_done_tx.send(true);
                 return;
             }
             let store = Arc::clone(&pref_state.store);
@@ -227,26 +232,17 @@ pub(super) fn spawn_bootstrap(
                     );
                 }
             }
+            let _ = prefs_done_tx.send(true);
         });
     }
 
     // 3. Emit presets, providers (keychain-backed), knowledge folders, and imported themes
     // on their respective FIFO lanes so slow keychain probes never stall the command loop.
-    {
-        let preset_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
-        state.enqueue_lane(LaneKey::Presets, async move {
-            if !wait_for_bootstrap_signal(&mut ready_rx, &preset_state.shutdown).await {
-                return;
-            }
-            preset_state.emit_presets_updated().await;
-            preset_state.emit_prompt_templates_updated().await;
-        });
-    }
-
+    // `LaneKey::Providers` remains independent of the local SQLite chain because OS keychain
+    // probes may block on external IPC.
     {
         let provider_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
+        let mut ready_rx = convs_ready_rx;
         state.enqueue_lane(LaneKey::Providers, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &provider_state.shutdown).await {
                 return;
@@ -255,22 +251,42 @@ pub(super) fn spawn_bootstrap(
         });
     }
 
+    let (presets_done_tx, presets_done_rx) = watch::channel(false);
     {
-        let knowledge_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
-        state.enqueue_lane(LaneKey::Knowledge, async move {
-            if !wait_for_bootstrap_signal(&mut ready_rx, &knowledge_state.shutdown).await {
+        let preset_state = Arc::clone(state);
+        let mut ready_rx = prefs_done_rx;
+        state.enqueue_lane(LaneKey::Presets, async move {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &preset_state.shutdown).await {
+                let _ = presets_done_tx.send(true);
                 return;
             }
-            knowledge_state.emit_knowledge_folders_updated().await;
+            preset_state.emit_presets_updated().await;
+            preset_state.emit_prompt_templates_updated().await;
+            let _ = presets_done_tx.send(true);
         });
     }
 
+    let (knowledge_done_tx, knowledge_done_rx) = watch::channel(false);
+    {
+        let knowledge_state = Arc::clone(state);
+        let mut ready_rx = presets_done_rx;
+        state.enqueue_lane(LaneKey::Knowledge, async move {
+            if !wait_for_bootstrap_signal(&mut ready_rx, &knowledge_state.shutdown).await {
+                let _ = knowledge_done_tx.send(true);
+                return;
+            }
+            knowledge_state.emit_knowledge_folders_updated().await;
+            let _ = knowledge_done_tx.send(true);
+        });
+    }
+
+    let (themes_done_tx, themes_done_rx) = watch::channel(false);
     {
         let theme_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
+        let mut ready_rx = knowledge_done_rx;
         state.enqueue_lane(LaneKey::Themes, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &theme_state.shutdown).await {
+                let _ = themes_done_tx.send(true);
                 return;
             }
             let store = Arc::clone(&theme_state.store);
@@ -298,6 +314,7 @@ pub(super) fn spawn_bootstrap(
                     );
                 }
             }
+            let _ = themes_done_tx.send(true);
         });
     }
 
@@ -337,51 +354,59 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    if !state.config.quick_ask_mode {
+    let cost_ready_rx = if !state.config.quick_ask_mode {
+        let (mcp_done_tx, mcp_done_rx) = watch::channel(false);
         let mcp_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
+        let mut ready_rx = themes_done_rx;
         state.enqueue_lane(LaneKey::Mcp, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
+                let _ = mcp_done_tx.send(true);
                 return;
             }
             let store = Arc::clone(&mcp_state.store);
             match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
                 Ok(Ok(servers)) => {
                     if mcp_state.shutdown.is_cancelled() {
+                        let _ = mcp_done_tx.send(true);
                         return;
                     }
+                    let has_enabled = servers.iter().any(|cfg| cfg.enabled);
                     for cfg in servers {
                         if mcp_state.shutdown.is_cancelled() {
+                            let _ = mcp_done_tx.send(true);
                             return;
                         }
                         mcp_state.mcp.upsert_server(cfg).await;
                     }
                     if mcp_state.shutdown.is_cancelled() {
+                        let _ = mcp_done_tx.send(true);
                         return;
                     }
                     mcp_state.emit_mcp_snapshot();
 
-                    let connect_state = Arc::clone(&mcp_state);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = connect_state.shutdown.cancelled() => {}
-                            errors = connect_state.mcp.connect_all_enabled() => {
-                                if connect_state.shutdown.is_cancelled() {
-                                    return;
+                    if has_enabled {
+                        let connect_state = Arc::clone(&mcp_state);
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = connect_state.shutdown.cancelled() => {}
+                                errors = connect_state.mcp.connect_all_enabled() => {
+                                    if connect_state.shutdown.is_cancelled() {
+                                        return;
+                                    }
+                                    for (server_id, err) in errors {
+                                        tracing::warn!(
+                                            server_id = %server_id,
+                                            error = %err,
+                                            "MCP server failed to connect"
+                                        );
+                                    }
+                                    connect_state.sync_saved_always_allow_to_mcp();
+                                    connect_state.emit_mcp_snapshot();
                                 }
-                                for (server_id, err) in errors {
-                                    tracing::warn!(
-                                        server_id = %server_id,
-                                        error = %err,
-                                        "MCP server failed to connect"
-                                    );
-                                }
-                                connect_state.sync_saved_always_allow_to_mcp();
-                                connect_state.emit_mcp_snapshot();
                             }
-                        }
-                    });
+                        });
+                    }
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(
@@ -396,18 +421,27 @@ pub(super) fn spawn_bootstrap(
                     );
                 }
             }
+            let _ = mcp_done_tx.send(true);
         });
-    }
+        mcp_done_rx
+    } else {
+        themes_done_rx
+    };
 
-    // 5. Emit persisted cost analytics in a tracked background task.
+    // 5. Emit persisted cost analytics in a tracked background task, then release
+    // idle SQLite page caches and lazy read-pool connections warmed during bootstrap.
     {
         let cost_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx;
+        let mut ready_rx = cost_ready_rx;
         tasks.push(tokio::spawn(async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
             }
             cost_state.emit_cost_summary().await;
+            if !cost_state.shutdown.is_cancelled() {
+                let store = Arc::clone(&cost_state.store);
+                let _ = tokio::task::spawn_blocking(move || store.release_idle_memory()).await;
+            }
         }));
     }
 
