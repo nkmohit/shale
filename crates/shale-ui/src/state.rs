@@ -1051,7 +1051,7 @@ pub enum SidebarDisplayRow {
     Folder {
         folder_index: usize,
         folder_id: FolderId,
-        name: String,
+        name: Arc<str>,
         item_count: usize,
         collapsed: bool,
     },
@@ -1063,7 +1063,7 @@ pub enum SidebarDisplayRow {
         flat_index: usize,
         is_today: bool,
         in_folder: bool,
-        relative_time: String,
+        relative_time: Arc<str>,
     },
 }
 
@@ -1149,7 +1149,7 @@ impl SidebarCache {
                 flat_index,
                 is_today,
                 in_folder,
-                relative_time: relative_time_short_at(conv.updated_at, now),
+                relative_time: Arc::from(relative_time_short_at(conv.updated_at, now)),
             });
         };
 
@@ -1179,7 +1179,7 @@ impl SidebarCache {
                 rows.push(SidebarDisplayRow::Folder {
                     folder_index,
                     folder_id: folder.id,
-                    name: folder.name.clone(),
+                    name: Arc::from(folder.name.as_str()),
                     item_count: items.len(),
                     collapsed,
                 });
@@ -1354,6 +1354,159 @@ impl BranchMapCache {
         self.limit = limit;
         self.nodes = Arc::new(nodes);
         self.fork_count = forks;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+    }
+}
+
+/// Pre-indexed lookup from `(ProviderKind, model_id)` to unique provider display names
+/// whose `models_by_provider_id` catalog includes that model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderNamesByModelIndex {
+    by_kind: HashMap<ProviderKind, HashMap<String, Vec<Arc<str>>>>,
+}
+
+impl ProviderNamesByModelIndex {
+    /// Returns the ordered unique provider display names offering `(kind, model_id)`.
+    #[must_use]
+    pub fn get(&self, kind: ProviderKind, model_id: &str) -> &[Arc<str>] {
+        self.by_kind
+            .get(&kind)
+            .and_then(|models| models.get(model_id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns `true` when no provider-to-model entries are indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_kind.is_empty()
+    }
+}
+
+#[inline]
+fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn providers_fingerprint(providers: &[ProviderConfig]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    hash = fnv1a_extend(hash, &(providers.len() as u64).to_le_bytes());
+    for cfg in providers {
+        hash = fnv1a_extend(hash, cfg.id.as_uuid().as_bytes());
+        hash = fnv1a_extend(hash, &(cfg.display_name.len() as u64).to_le_bytes());
+        hash = fnv1a_extend(hash, cfg.display_name.as_bytes());
+    }
+    splitmix64(hash)
+}
+
+fn models_by_provider_fingerprint(map: &HashMap<ProviderId, Vec<ModelInfo>>) -> (u64, u64) {
+    let mut acc_sum = 0_u64;
+    let mut acc_xor = 0_u64;
+    for (pid, list) in map {
+        let mut h1 = 0xCBF2_9CE4_8422_2325_u64;
+        let mut h2 = 0x517C_C1B7_2722_0A95_u64;
+        let pid_uuid = pid.as_uuid();
+        let pid_bytes = pid_uuid.as_bytes();
+        let list_len = list.len() as u64;
+        h1 = fnv1a_extend(h1, pid_bytes);
+        h1 = fnv1a_extend(h1, &list_len.to_le_bytes());
+        h2 = splitmix64(h2 ^ fnv1a_extend(0x8422_2325_CBF2_9CE4_u64, pid_bytes));
+        h2 = splitmix64(h2 ^ list_len);
+        for model in list {
+            let kind_bytes = model.provider_kind.display_name().as_bytes();
+            let id_bytes = model.id.as_bytes();
+            h1 = fnv1a_extend(h1, &(kind_bytes.len() as u64).to_le_bytes());
+            h1 = fnv1a_extend(h1, kind_bytes);
+            h1 = fnv1a_extend(h1, &(id_bytes.len() as u64).to_le_bytes());
+            h1 = fnv1a_extend(h1, id_bytes);
+
+            let mh = fnv1a_extend(
+                fnv1a_extend(0xCBF2_9CE4_8422_2325_u64, kind_bytes),
+                id_bytes,
+            ) ^ ((kind_bytes.len() as u64) << 32)
+                ^ (id_bytes.len() as u64);
+            h2 = splitmix64(h2 ^ mh);
+        }
+        // Order-independent accumulation across HashMap iteration order.
+        let m1 = splitmix64(h1);
+        let m2 = splitmix64(h2 ^ m1.rotate_left(23));
+        acc_sum = acc_sum.wrapping_add(m1);
+        acc_xor ^= m2;
+    }
+    (acc_sum, acc_xor)
+}
+
+/// Cached [`ProviderNamesByModelIndex`] rebuilt only when `providers` or
+/// `models_by_provider_id` changes, eliminating per-render `HashMap` allocations
+/// in the command palette.
+#[derive(Debug, Clone, Default)]
+struct ProviderNamesByModelCache {
+    valid: bool,
+    generation: u64,
+    providers_len: usize,
+    providers_fingerprint: u64,
+    models_by_provider_id_len: usize,
+    models_by_provider_id_fingerprint: (u64, u64),
+    index: Arc<ProviderNamesByModelIndex>,
+    rebuild_count: u64,
+}
+
+impl ProviderNamesByModelCache {
+    fn get_or_rebuild(&mut self, state: &ShaleUiState) -> Arc<ProviderNamesByModelIndex> {
+        let providers_fp = providers_fingerprint(&state.providers);
+        let models_fp = models_by_provider_fingerprint(&state.models_by_provider_id);
+        let is_fresh = self.valid
+            && self.generation == state.provider_names_generation
+            && self.providers_len == state.providers.len()
+            && self.models_by_provider_id_len == state.models_by_provider_id.len()
+            && self.providers_fingerprint == providers_fp
+            && self.models_by_provider_id_fingerprint == models_fp;
+
+        if !is_fresh {
+            self.rebuild_from(state, providers_fp, models_fp);
+        }
+        Arc::clone(&self.index)
+    }
+
+    fn rebuild_from(&mut self, state: &ShaleUiState, providers_fp: u64, models_fp: (u64, u64)) {
+        let mut by_kind: HashMap<ProviderKind, HashMap<String, Vec<Arc<str>>>> = HashMap::new();
+        for cfg in &state.providers {
+            if let Some(list) = state.models_by_provider_id.get(&cfg.id) {
+                let provider_name: Arc<str> = Arc::from(cfg.display_name.as_str());
+                for m in list {
+                    let names = by_kind
+                        .entry(m.provider_kind)
+                        .or_default()
+                        .entry(m.id.clone())
+                        .or_default();
+                    if !names
+                        .iter()
+                        .any(|existing| existing.as_ref() == provider_name.as_ref())
+                    {
+                        names.push(Arc::clone(&provider_name));
+                    }
+                }
+            }
+        }
+
+        self.valid = true;
+        self.generation = state.provider_names_generation;
+        self.providers_len = state.providers.len();
+        self.providers_fingerprint = providers_fp;
+        self.models_by_provider_id_len = state.models_by_provider_id.len();
+        self.models_by_provider_id_fingerprint = models_fp;
+        self.index = Arc::new(ProviderNamesByModelIndex { by_kind });
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -1639,11 +1792,13 @@ pub struct ShaleUiState {
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
+    provider_names_generation: u64,
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
     message_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
+    provider_names_cache: RefCell<ProviderNamesByModelCache>,
 }
 
 impl Default for ShaleUiState {
@@ -1790,11 +1945,13 @@ impl Default for ShaleUiState {
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
+            provider_names_generation: 1,
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
             message_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
+            provider_names_cache: RefCell::new(ProviderNamesByModelCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -2008,6 +2165,27 @@ impl ShaleUiState {
     #[must_use]
     pub fn branch_map_cache_rebuilds(&self) -> u64 {
         self.branch_map_cache.borrow().rebuild_count
+    }
+
+    /// Increments the provider-names generation counter and marks the cached
+    /// `(ProviderKind, model_id) -> provider display names` index dirty.
+    pub fn invalidate_provider_names_cache(&mut self) {
+        self.provider_names_generation = self.provider_names_generation.saturating_add(1);
+        self.provider_names_cache.get_mut().valid = false;
+    }
+
+    /// Returns the cached [`ProviderNamesByModelIndex`] without rebuilding or reallocating
+    /// on cache hits, refreshing whenever `providers` or `models_by_provider_id` changes
+    /// (via core events or direct public-field mutations).
+    #[must_use]
+    pub fn provider_names_by_model(&self) -> Arc<ProviderNamesByModelIndex> {
+        self.provider_names_cache.borrow_mut().get_or_rebuild(self)
+    }
+
+    /// Returns how many times the `provider_names_by_model` lookup cache has been rebuilt.
+    #[must_use]
+    pub fn provider_names_cache_rebuilds(&self) -> u64 {
+        self.provider_names_cache.borrow().rebuild_count
     }
 
     fn ensure_active_path_cache(&self) {
@@ -2993,6 +3171,7 @@ impl ShaleUiState {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
+                    self.invalidate_provider_names_cache();
                 }
                 if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
                     for model in models {
@@ -3022,6 +3201,7 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.invalidate_provider_names_cache();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -9080,5 +9260,377 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn provider_names_by_model_cache_hits_without_rebuilding_and_updates_on_model_changes() {
+        let mut state = ShaleUiState::default();
+        let groq_id = ProviderId::new();
+        let together_id = ProviderId::new();
+
+        let groq_cfg = ProviderConfig {
+            id: groq_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Groq".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            enabled: true,
+            keychain_account: "provider:groq".into(),
+        };
+        let together_cfg = ProviderConfig {
+            id: together_id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Together AI".into(),
+            base_url: "https://api.together.xyz/v1".into(),
+            enabled: true,
+            keychain_account: "provider:together".into(),
+        };
+
+        state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: vec![groq_cfg, together_cfg],
+            configured_keys: vec![ProviderKind::OpenAiCompatible],
+            configured_provider_ids: vec![groq_id, together_id],
+        });
+
+        let llama = ModelInfo {
+            id: "llama-3.3-70b".into(),
+            display_name: "Llama 3.3 70B".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+        let qwen = ModelInfo {
+            id: "qwen-2.5-72b".into(),
+            display_name: "Qwen 2.5 72B".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+
+        // Populate models for Groq (including a duplicate model entry to verify deduplication).
+        state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(groq_id),
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![llama.clone(), llama.clone()],
+        });
+
+        let first = state.provider_names_by_model();
+        let rebuilds_after_first = state.provider_names_cache_rebuilds();
+        assert_eq!(rebuilds_after_first, 1);
+        let names: Vec<&str> = first
+            .get(ProviderKind::OpenAiCompatible, "llama-3.3-70b")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(names, vec!["Groq"]);
+
+        // Repeated reads while unchanged must hit the cache and share the exact Arc.
+        let second = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds_after_first);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Adding models for Together AI invalidates and rebuilds the cache with both providers.
+        state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(together_id),
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![llama, qwen.clone()],
+        });
+
+        let after_together = state.provider_names_by_model();
+        assert_eq!(
+            state.provider_names_cache_rebuilds(),
+            rebuilds_after_first + 1
+        );
+        let llama_names: Vec<&str> = after_together
+            .get(ProviderKind::OpenAiCompatible, "llama-3.3-70b")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        let qwen_names: Vec<&str> = after_together
+            .get(ProviderKind::OpenAiCompatible, "qwen-2.5-72b")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(llama_names, vec!["Groq", "Together AI"]);
+        assert_eq!(qwen_names, vec!["Together AI"]);
+
+        // Replacing Groq's models with only Qwen updates the index cleanly.
+        state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(groq_id),
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![qwen],
+        });
+        let after_replace = state.provider_names_by_model();
+        assert_eq!(
+            state.provider_names_cache_rebuilds(),
+            rebuilds_after_first + 2
+        );
+        let llama_names: Vec<&str> = after_replace
+            .get(ProviderKind::OpenAiCompatible, "llama-3.3-70b")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        let qwen_names: Vec<&str> = after_replace
+            .get(ProviderKind::OpenAiCompatible, "qwen-2.5-72b")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(llama_names, vec!["Together AI"]);
+        assert_eq!(qwen_names, vec!["Groq", "Together AI"]);
+    }
+
+    #[test]
+    fn provider_names_by_model_cache_updates_on_provider_rename_reorder_removal_and_direct_mutation()
+     {
+        let mut state = ShaleUiState::default();
+        let p1 = ProviderId::new();
+        let p2 = ProviderId::new();
+
+        let cfg1 = ProviderConfig {
+            id: p1,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Alpha Proxy".into(),
+            base_url: "https://alpha.example/v1".into(),
+            enabled: true,
+            keychain_account: "provider:alpha".into(),
+        };
+        let cfg2 = ProviderConfig {
+            id: p2,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Beta Proxy".into(),
+            base_url: "https://beta.example/v1".into(),
+            enabled: true,
+            keychain_account: "provider:beta".into(),
+        };
+        let shared_model = ModelInfo {
+            id: "deepseek-r1".into(),
+            display_name: "DeepSeek R1".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            context_window: 64_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: true,
+            pricing: None,
+        };
+
+        state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: vec![cfg1.clone(), cfg2.clone()],
+            configured_keys: vec![],
+            configured_provider_ids: vec![],
+        });
+        state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(p1),
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![shared_model.clone()],
+        });
+        state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(p2),
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![shared_model.clone()],
+        });
+
+        let initial = state.provider_names_by_model();
+        let names: Vec<&str> = initial
+            .get(ProviderKind::OpenAiCompatible, "deepseek-r1")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(names, vec!["Alpha Proxy", "Beta Proxy"]);
+        let rebuilds = state.provider_names_cache_rebuilds();
+
+        // Renaming and reordering via ProvidersUpdated refreshes order and display names.
+        let mut renamed_cfg1 = cfg1;
+        renamed_cfg1.display_name = "Alpha Renamed".into();
+        state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: vec![cfg2, renamed_cfg1.clone()],
+            configured_keys: vec![],
+            configured_provider_ids: vec![],
+        });
+        let after_rename = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 1);
+        let names: Vec<&str> = after_rename
+            .get(ProviderKind::OpenAiCompatible, "deepseek-r1")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(names, vec!["Beta Proxy", "Alpha Renamed"]);
+
+        // Removing a provider drops its name from the cached lookup.
+        state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: vec![renamed_cfg1],
+            configured_keys: vec![],
+            configured_provider_ids: vec![],
+        });
+        let after_remove = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 2);
+        let names: Vec<&str> = after_remove
+            .get(ProviderKind::OpenAiCompatible, "deepseek-r1")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(names, vec!["Alpha Renamed"]);
+
+        // Direct field mutations (e.g. in tests or local UI edits) also refresh via structural guards.
+        state.providers[0].display_name = "Alpha Direct".into();
+        let after_direct_provider = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 3);
+        let names: Vec<&str> = after_direct_provider
+            .get(ProviderKind::OpenAiCompatible, "deepseek-r1")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(names, vec!["Alpha Direct"]);
+
+        let replacement_model = ModelInfo {
+            id: "mistral-large".into(),
+            display_name: "Mistral Large".into(),
+            ..shared_model
+        };
+        state
+            .models_by_provider_id
+            .insert(p1, vec![replacement_model]);
+        let after_direct_model = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 4);
+        assert!(
+            after_direct_model
+                .get(ProviderKind::OpenAiCompatible, "deepseek-r1")
+                .is_empty()
+        );
+        let mistral_names: Vec<&str> = after_direct_model
+            .get(ProviderKind::OpenAiCompatible, "mistral-large")
+            .iter()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(mistral_names, vec!["Alpha Direct"]);
+    }
+
+    #[test]
+    fn provider_names_by_model_cache_detects_interior_direct_mutations() {
+        let mut state = ShaleUiState::default();
+        let pid = ProviderId::new();
+        state.providers.push(ProviderConfig {
+            id: pid,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "Custom Gateway".into(),
+            base_url: "https://gateway.example/v1".into(),
+            enabled: true,
+            keychain_account: "provider:gateway".into(),
+        });
+
+        let make_model = |id: &str, kind: ProviderKind| ModelInfo {
+            id: id.into(),
+            display_name: id.into(),
+            provider_kind: kind,
+            context_window: 64_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        };
+
+        // Warm the index with three models [A, B, C].
+        state.models_by_provider_id.insert(
+            pid,
+            vec![
+                make_model("model-a", ProviderKind::OpenAiCompatible),
+                make_model("model-b", ProviderKind::OpenAiCompatible),
+                make_model("model-c", ProviderKind::OpenAiCompatible),
+            ],
+        );
+
+        let warmed = state.provider_names_by_model();
+        let rebuilds = state.provider_names_cache_rebuilds();
+        assert_eq!(
+            warmed
+                .get(ProviderKind::OpenAiCompatible, "model-b")
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["Custom Gateway"]
+        );
+        assert!(
+            warmed
+                .get(ProviderKind::OpenAiCompatible, "model-d")
+                .is_empty()
+        );
+
+        // Replace interior element B with D in-place without changing endpoints [A, _, C],
+        // vector length, or provider_names_generation.
+        state
+            .models_by_provider_id
+            .get_mut(&pid)
+            .expect("provider models")[1] = make_model("model-d", ProviderKind::OpenAiCompatible);
+
+        let after_interior_replace = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 1);
+        assert!(
+            after_interior_replace
+                .get(ProviderKind::OpenAiCompatible, "model-b")
+                .is_empty(),
+            "replaced interior model B must be evicted from cached index"
+        );
+        assert_eq!(
+            after_interior_replace
+                .get(ProviderKind::OpenAiCompatible, "model-d")
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["Custom Gateway"],
+            "new interior model D must appear in cached index"
+        );
+        assert_eq!(
+            after_interior_replace
+                .get(ProviderKind::OpenAiCompatible, "model-a")
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["Custom Gateway"]
+        );
+        assert_eq!(
+            after_interior_replace
+                .get(ProviderKind::OpenAiCompatible, "model-c")
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["Custom Gateway"]
+        );
+
+        // Repeated read without further mutations hits the cache.
+        let cached_again = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 1);
+        assert!(Arc::ptr_eq(&after_interior_replace, &cached_again));
+
+        // Mutating an interior model's provider_kind while keeping its id and endpoints intact
+        // must also invalidate and rebuild.
+        state
+            .models_by_provider_id
+            .get_mut(&pid)
+            .expect("provider models")[1]
+            .provider_kind = ProviderKind::OpenAi;
+
+        let after_kind_change = state.provider_names_by_model();
+        assert_eq!(state.provider_names_cache_rebuilds(), rebuilds + 2);
+        assert!(
+            after_kind_change
+                .get(ProviderKind::OpenAiCompatible, "model-d")
+                .is_empty()
+        );
+        assert_eq!(
+            after_kind_change
+                .get(ProviderKind::OpenAi, "model-d")
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["Custom Gateway"]
+        );
     }
 }

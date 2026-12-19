@@ -277,38 +277,32 @@ impl ShaleRootView {
 
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
-        let preset_name = self
+        let preset_name: SharedString = self
             .state
             .active_preset()
-            .map(|pr| short_preset_label(&pr.name))
-            .unwrap_or_else(|| "General".into());
-        let preset_slot = self
-            .state
-            .active_preset()
-            .and_then(|pr| pr.hotkey_slot)
-            .map(|s| {
-                if cfg!(target_os = "macos") {
-                    format!("⌘{s}")
-                } else {
-                    format!("Ctrl+{s}")
-                }
-            });
-        let preset_tip = match &preset_slot {
-            Some(slot) => format!("{preset_name} ({slot})"),
+            .map(|pr| SharedString::from(short_preset_label(&pr.name)))
+            .unwrap_or_else(|| SharedString::new_static("General"));
+        let preset_slot = self.state.active_preset().and_then(|pr| pr.hotkey_slot);
+        let preset_tip: SharedString = match preset_slot {
+            Some(slot) if cfg!(target_os = "macos") => format!("{preset_name} (⌘{slot})").into(),
+            Some(slot) => format!("{preset_name} (Ctrl+{slot})").into(),
             None => preset_name.clone(),
         };
-        let send_hint = match self.state.send_mode {
-            SendMode::EnterSends => format!(
-                "↵ send  ·  ⇧↵ newline  ·  / commands  ·  @ context  ·  {} stop  ·  {} shortcuts",
-                platform_shortcut("⌘.", "Ctrl+."),
-                platform_shortcut("⌘/", "Ctrl+/"),
-            ),
-            SendMode::ModEnterSends => format!(
-                "{} send  ·  ↵ newline  ·  / commands  ·  @ context  ·  {} stop  ·  {} shortcuts",
-                platform_shortcut("⌘↵", "Ctrl+↵"),
-                platform_shortcut("⌘.", "Ctrl+."),
-                platform_shortcut("⌘/", "Ctrl+/"),
-            ),
+        let send_hint: &'static str = match self.state.send_mode {
+            SendMode::EnterSends => {
+                if cfg!(target_os = "macos") {
+                    "↵ send  ·  ⇧↵ newline  ·  / commands  ·  @ context  ·  ⌘. stop  ·  ⌘/ shortcuts"
+                } else {
+                    "↵ send  ·  ⇧↵ newline  ·  / commands  ·  @ context  ·  Ctrl+. stop  ·  Ctrl+/ shortcuts"
+                }
+            }
+            SendMode::ModEnterSends => {
+                if cfg!(target_os = "macos") {
+                    "⌘↵ send  ·  ↵ newline  ·  / commands  ·  @ context  ·  ⌘. stop  ·  ⌘/ shortcuts"
+                } else {
+                    "Ctrl+↵ send  ·  ↵ newline  ·  / commands  ·  @ context  ·  Ctrl+. stop  ·  Ctrl+/ shortcuts"
+                }
+            }
         };
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_enabled = self.state.mcp_enabled_in_composer;
@@ -321,9 +315,9 @@ impl ShaleRootView {
             .count();
         let attachments = &self.state.composer_attachments;
         let has_sendable = has_text || !attachments.is_empty();
-        let pending_urls = self.state.pending_url_fetches.clone();
+        let pending_urls = &self.state.pending_url_fetches;
         let preview_attachment_id = self.state.preview_attachment_id;
-        let knowledge_folders = self.state.knowledge_folders.clone();
+        let knowledge_folders = &self.state.knowledge_folders;
         let editing_id = self.state.editing_message_id;
 
         // Floating Slash Command Picker (`/`) grouped into PROMPTS and COMMANDS
@@ -347,7 +341,7 @@ impl ShaleRootView {
             let mut rendered_prompts_hdr = false;
             let mut rendered_commands_hdr = false;
 
-            for (idx, item) in slash_items.iter().enumerate() {
+            for (idx, item) in slash_items.into_iter().enumerate() {
                 let is_sel = idx == slash_selected;
                 let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
                 if is_prompt && !rendered_prompts_hdr {
@@ -377,28 +371,29 @@ impl ShaleRootView {
                 }
 
                 let (cmd_name, description, badge_label, var_count): (
-                    String,
-                    String,
-                    String,
+                    SharedString,
+                    SharedString,
+                    SharedString,
                     usize,
                 ) = match item {
                     SlashMenuItem::Prompt(tpl) => {
-                        let desc = if tpl.description.is_empty() {
-                            tpl.title.clone()
+                        let var_count = tpl.user_variables().len();
+                        let desc: SharedString = if tpl.description.is_empty() {
+                            tpl.title.into()
                         } else {
-                            tpl.description.clone()
+                            tpl.description.into()
                         };
-                        let badge = if tpl.use_count > 0 {
-                            format!("{} · {}×", tpl.category.label(), tpl.use_count)
+                        let badge: SharedString = if tpl.use_count > 0 {
+                            format!("{} · {}×", tpl.category.label(), tpl.use_count).into()
                         } else {
-                            tpl.category.label().to_owned()
+                            SharedString::new_static(tpl.category.label())
                         };
-                        (tpl.command.clone(), desc, badge, tpl.user_variables().len())
+                        (tpl.command.into(), desc, badge, var_count)
                     }
                     SlashMenuItem::Action(cmd) => (
-                        cmd.name.to_owned(),
-                        cmd.description.to_owned(),
-                        cmd.category.to_owned(),
+                        SharedString::new_static(cmd.name),
+                        SharedString::new_static(cmd.description),
+                        SharedString::new_static(cmd.category),
                         0,
                     ),
                 };
@@ -466,6 +461,7 @@ impl ShaleRootView {
                                 .gap(px(4.))
                                 .items_center()
                                 .flex_shrink_0()
+                                .font_family(mono.clone())
                                 .when(var_count > 0, |this| {
                                     this.child(
                                         div()
@@ -474,7 +470,6 @@ impl ShaleRootView {
                                             .rounded(px(4.))
                                             .bg(p.primary.opacity(0.12))
                                             .text_size(px(10.5))
-                                            .font_family(mono.clone())
                                             .text_color(p.primary)
                                             .whitespace_nowrap()
                                             .child(format!("{{{{{var_count}}}}}")),
@@ -490,7 +485,6 @@ impl ShaleRootView {
                                         .border_color(p.border_subtle)
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .font_family(mono.clone())
                                         .text_color(p.tertiary)
                                         .whitespace_nowrap()
                                         .flex_shrink_0()
@@ -584,9 +578,14 @@ impl ShaleRootView {
                         ),
                 );
             } else {
-                for (idx, entry) in mention_entries.iter().enumerate() {
+                for (idx, entry) in mention_entries.into_iter().enumerate() {
                     let is_sel = idx == mention_selected;
-                    let (icon_name, primary_label, secondary_label, badge) = match entry {
+                    let (icon_name, primary_label, secondary_label, badge): (
+                        IconName,
+                        SharedString,
+                        SharedString,
+                        SharedString,
+                    ) = match entry {
                         MentionEntry::SelectCategory(cat) => (
                             match cat {
                                 MentionCategory::File => IconName::FileText,
@@ -594,21 +593,21 @@ impl ShaleRootView {
                                 MentionCategory::Knowledge => IconName::BookOpen,
                                 MentionCategory::Url => IconName::Globe,
                             },
-                            cat.as_prefix().to_owned(),
-                            cat.description().to_owned(),
-                            cat.badge().to_owned(),
+                            SharedString::new_static(cat.as_prefix()),
+                            SharedString::new_static(cat.description()),
+                            SharedString::new_static(cat.badge()),
                         ),
                         MentionEntry::AttachIndexedFile(file) => (
                             IconName::FileText,
-                            file.relative_path.clone(),
-                            file.folder_name.clone(),
-                            format_bytes(file.size_bytes),
+                            file.relative_path.into(),
+                            file.folder_name.into(),
+                            format_bytes(file.size_bytes).into(),
                         ),
                         MentionEntry::BrowseFile => (
                             IconName::Plus,
-                            "Browse file…".to_owned(),
-                            "Open native OS file picker".to_owned(),
-                            platform_shortcut("⌘U", "Ctrl+U").to_owned(),
+                            SharedString::new_static("Browse file…"),
+                            SharedString::new_static("Open native OS file picker"),
+                            SharedString::new_static(platform_shortcut("⌘U", "Ctrl+U")),
                         ),
                         MentionEntry::AttachKnowledgeFolder {
                             name,
@@ -617,19 +616,19 @@ impl ShaleRootView {
                             ..
                         } => (
                             IconName::FolderOpen,
-                            format!("{name}/"),
-                            format!("{indexed_files} indexed files"),
-                            if *enabled {
-                                "Active".to_owned()
+                            format!("{name}/").into(),
+                            format!("{indexed_files} indexed files").into(),
+                            if enabled {
+                                SharedString::new_static("Active")
                             } else {
-                                "Folder".to_owned()
+                                SharedString::new_static("Folder")
                             },
                         ),
                         MentionEntry::AddLocalFolder => (
                             IconName::FolderOpen,
-                            "Add local folder…".to_owned(),
-                            "Index a local folder for offline RAG".to_owned(),
-                            "Index".to_owned(),
+                            SharedString::new_static("Add local folder…"),
+                            SharedString::new_static("Index a local folder for offline RAG"),
+                            SharedString::new_static("Index"),
                         ),
                         MentionEntry::AttachKnowledgePassage(hit) => {
                             let preview: String = hit
@@ -646,20 +645,23 @@ impl ShaleRootView {
                                 format!(
                                     "{}:{}-{}",
                                     hit.relative_path, hit.start_line, hit.end_line
-                                ),
-                                preview,
-                                hit.folder_name.clone(),
+                                )
+                                .into(),
+                                preview.into(),
+                                hit.folder_name.into(),
                             )
                         }
                         MentionEntry::FetchUrl(url) => (
                             IconName::Globe,
                             if url.is_empty() {
-                                "Type an https:// URL to fetch…".to_owned()
+                                SharedString::new_static("Type an https:// URL to fetch…")
                             } else {
-                                format!("Fetch {url}")
+                                format!("Fetch {url}").into()
                             },
-                            "SSRF-validated · 512 KiB max · HTML stripped".to_owned(),
-                            "Web".to_owned(),
+                            SharedString::new_static(
+                                "SSRF-validated · 512 KiB max · HTML stripped",
+                            ),
+                            SharedString::new_static("Web"),
                         ),
                     };
 
@@ -908,10 +910,10 @@ impl ShaleRootView {
         // Context chips: local knowledge folder pills + pending URL pills + attached files
         if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
-            for (idx, folder) in knowledge_folders.into_iter().enumerate() {
+            for (idx, folder) in knowledge_folders.iter().enumerate() {
                 let enabled = folder.enabled && rag_enabled;
-                let folder_id = folder.id.clone();
-                let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
+                let pill_text: SharedString =
+                    format!("{}/ · {} files", folder.name, folder.indexed_files).into();
                 let chip_focus = keyed_focus_handle(("focus-composer-knowledge", idx), window, cx);
                 chip_row =
                     chip_row.child(
@@ -945,9 +947,10 @@ impl ShaleRootView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
                                     f.enabled = !f.enabled;
+                                    let folder_id = f.id.clone();
                                     let next = f.enabled;
                                     this.emit_command(AppCommand::ToggleKnowledgeFolder {
-                                        folder_id: folder_id.clone(),
+                                        folder_id,
                                         enabled: next,
                                     });
                                 }
@@ -976,7 +979,7 @@ impl ShaleRootView {
                             ),
                     );
             }
-            for (idx, pending_url) in pending_urls.into_iter().enumerate() {
+            for (idx, pending_url) in pending_urls.iter().enumerate() {
                 let short_url: String = pending_url.chars().take(36).collect();
                 chip_row = chip_row.child(
                     h_flex()
@@ -1009,7 +1012,7 @@ impl ShaleRootView {
                 let att_tokens = estimate_attachment_tokens(att);
                 let size_str = format_bytes(att.size_bytes);
                 let tok_str = format!("~{} tok", format_number(att_tokens as u64));
-                let name = att.name.clone();
+                let name: SharedString = att.name.as_str().into();
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
                 let is_previewed = preview_attachment_id == Some(att_id);
@@ -1158,6 +1161,7 @@ impl ShaleRootView {
                     .border_1()
                     .border_color(p.border_subtle)
                     .gap(px(4.))
+                    .font_family(mono.clone())
                     .child(
                         h_flex()
                             .items_center()
@@ -1166,9 +1170,8 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(mono.clone())
                                     .text_color(p.muted_foreground)
-                                    .child(att.name.clone()),
+                                    .child(SharedString::from(att.name.as_str())),
                             )
                             .child(
                                 div()
@@ -1186,7 +1189,6 @@ impl ShaleRootView {
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .font_family(mono.clone())
                             .text_color(p.foreground)
                             .child(preview_body),
                     ),
@@ -1266,7 +1268,7 @@ impl ShaleRootView {
                             .text_color(p.primary)
                             .whitespace_nowrap()
                             .flex_shrink_0()
-                            .child(active_vars.template.command.clone()),
+                            .child(SharedString::from(active_vars.template.command.as_str())),
                     )
                     .child(fields_row)
                     .child(
@@ -1301,8 +1303,8 @@ impl ShaleRootView {
                 div()
                     .id("composer-input-wrap")
                     .test_support()
-                    .aria_label(send_hint.clone())
-                    .tooltip(text_tooltip(send_hint.clone()))
+                    .aria_label(send_hint)
+                    .tooltip(text_tooltip(send_hint))
                     .px_3()
                     .py_2()
                     .child(
@@ -1340,10 +1342,11 @@ impl ShaleRootView {
                                     .id("composer-attach-btn")
                                     .test_support()
                                     .aria_label("Attach file")
-                                    .tooltip(text_tooltip(format!(
-                                        "Attach file ({}) or type @ for context",
-                                        platform_shortcut("⌘U", "Ctrl+U")
-                                    )))
+                                    .tooltip(text_tooltip(if cfg!(target_os = "macos") {
+                                        "Attach file (⌘U) or type @ for context"
+                                    } else {
+                                        "Attach file (Ctrl+U) or type @ for context"
+                                    }))
                                     .track_focus(&attach_btn_focus)
                                     .tab_index(0)
                                     .cursor_pointer()
@@ -1716,10 +1719,11 @@ impl ShaleRootView {
                                         .focus_visible(|s| {
                                             s.border_color(p.primary).shadow(focus_ring_shadow(p))
                                         })
-                                        .tooltip(text_tooltip(format!(
-                                            "Summarize & compact active branch ({})",
-                                            platform_shortcut("⌘⇧M", "Ctrl+Shift+M")
-                                        )))
+                                        .tooltip(text_tooltip(if cfg!(target_os = "macos") {
+                                            "Summarize & compact active branch (⌘⇧M)"
+                                        } else {
+                                            "Summarize & compact active branch (Ctrl+Shift+M)"
+                                        }))
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
@@ -1820,7 +1824,8 @@ impl ShaleRootView {
                                     ),
                             )
                             .when(tok_est > 0, |this| {
-                                let label = format!("~{} tok", format_number(tok_est as u64));
+                                let label: SharedString =
+                                    format!("~{} tok", format_number(tok_est as u64)).into();
                                 this.child(
                                     div()
                                         .id("composer-token-estimate")
@@ -1851,10 +1856,11 @@ impl ShaleRootView {
                                     .hover(|s| s.opacity(0.88))
                                     .active(|s| s.opacity(0.72))
                                     .shale_focus_ring_shadow_only(p)
-                                    .tooltip(text_tooltip(format!(
-                                        "Stop generation ({})",
-                                        platform_shortcut("⌘.", "Ctrl+.")
-                                    )))
+                                    .tooltip(text_tooltip(if cfg!(target_os = "macos") {
+                                        "Stop generation (⌘.)"
+                                    } else {
+                                        "Stop generation (Ctrl+.)"
+                                    }))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1915,7 +1921,7 @@ impl ShaleRootView {
         // Floating Context Budget Breakdown popover
         let context_popover = self.state.context_budget_popover_open.then(|| {
             let b = next_budget.breakdown;
-            let row = |label: &'static str, value: String| {
+            let row = |label: &'static str, value: SharedString| {
                 h_flex()
                     .justify_between()
                     .items_center()
@@ -1937,10 +1943,10 @@ impl ShaleRootView {
                             .child(value),
                     )
             };
-            let cost_str = match next_turn_cost {
-                Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
-                Some(usd) => format!("~{}", format_usd(usd)),
-                None => "Unknown".to_owned(),
+            let cost_str: SharedString = match next_turn_cost {
+                Some(usd) if usd <= 0.0 => SharedString::new_static("Local ($0.00)"),
+                Some(usd) => format!("~{}", format_usd(usd)).into(),
+                None => SharedString::new_static("Unknown"),
             };
             v_flex()
                 .id("context-budget-popover")
@@ -1980,24 +1986,24 @@ impl ShaleRootView {
                 )
                 .child(row(
                     "System prompt",
-                    format!("{} tok", format_number(b.system_tokens as u64)),
+                    format!("{} tok", format_number(b.system_tokens as u64)).into(),
                 ))
                 .child(row(
                     "Conversation history",
-                    format!("{} tok", format_number(b.history_tokens as u64)),
+                    format!("{} tok", format_number(b.history_tokens as u64)).into(),
                 ))
                 .child(row(
                     "Attachments",
-                    format!("{} tok", format_number(b.attachment_tokens as u64)),
+                    format!("{} tok", format_number(b.attachment_tokens as u64)).into(),
                 ))
                 .child(row(
                     "Current draft",
-                    format!("{} tok", format_number(b.draft_tokens as u64)),
+                    format!("{} tok", format_number(b.draft_tokens as u64)).into(),
                 ))
                 .child(div().h(px(1.)).bg(p.border_subtle))
                 .child(row(
                     "Remaining headroom",
-                    format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
+                    format!("{} tok", format_number(next_budget.remaining_tokens as u64)).into(),
                 ))
                 .child(row("Est. next turn cost", cost_str))
                 .when(has_branch_messages, |this| {
