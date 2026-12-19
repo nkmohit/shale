@@ -15,6 +15,7 @@ pub mod error;
 pub mod export;
 pub mod import_chatgpt;
 pub mod importers;
+pub mod integrity;
 pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
@@ -30,6 +31,13 @@ pub use importers::{
     FORMAT_SNIFF_PREFIX_BYTES, ImportInput, ImportOptions, ImportReport as UniversalImportReport,
     ImportSourceFormat, MAX_IMPORT_BYTES, MAX_IMPORT_JSON_DEPTH, MAX_IMPORT_MESSAGES,
     detect_import_format, import_auto, import_auto_file, import_auto_reader,
+};
+pub use integrity::{
+    DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, IntegrityCheckCancel, IntegrityCheckOutcome,
+    LAST_INTEGRITY_CHECK_SETTING_KEY, WalCheckpointReport, checkpoint_store_wal,
+    is_corrupt_store_error, is_interrupted_store_error, is_locked_store_error,
+    quick_check_readonly_path, quick_check_store, repair_store_indexes,
+    run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
     CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
