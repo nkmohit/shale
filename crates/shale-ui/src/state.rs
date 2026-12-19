@@ -4,7 +4,7 @@
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -948,6 +948,96 @@ impl ArenaTextCache {
     }
 }
 
+/// Maximum number of message body `Arc<str>` snapshots retained per active conversation.
+/// Keeps visible and recently-scrolled rows zero-copy on 10k-message threads while bounding RSS.
+const MAX_CACHED_MESSAGE_TEXTS: usize = 256;
+
+/// Cached immutable `Arc<str>` snapshot for a single thread message body so repeated
+/// frames pass `SharedString` to `TextView::markdown` in O(1) without deep-cloning
+/// `Message::content` and hit `TextViewState::set_element_text`'s pointer-equality fast path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageTextEntry {
+    content: Arc<str>,
+    content_len: usize,
+    content_ptr: usize,
+    dirty: bool,
+}
+
+/// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MessageTextCache {
+    conversation_id: Option<ConversationId>,
+    entries: HashMap<MessageId, MessageTextEntry>,
+    order: VecDeque<MessageId>,
+    allocations: u64,
+}
+
+impl MessageTextCache {
+    fn clear(&mut self) {
+        self.conversation_id = None;
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn sync_conversation(&mut self, conv_id: Option<ConversationId>) {
+        if self.conversation_id != conv_id {
+            self.entries.clear();
+            self.order.clear();
+            self.conversation_id = conv_id;
+        }
+    }
+
+    fn mark_dirty(&mut self, msg_id: MessageId) {
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.dirty = true;
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> Arc<str> {
+        self.sync_conversation(conv_id);
+        let ptr = content.as_ptr() as usize;
+        let len = content.len();
+
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            if !entry.dirty && entry.content_len == len && entry.content_ptr == ptr {
+                return Arc::clone(&entry.content);
+            }
+            entry.content = Arc::from(content);
+            entry.content_len = len;
+            entry.content_ptr = ptr;
+            entry.dirty = false;
+            self.allocations = self.allocations.saturating_add(1);
+            return Arc::clone(&entry.content);
+        }
+
+        while self.entries.len() >= MAX_CACHED_MESSAGE_TEXTS {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+
+        let shared: Arc<str> = Arc::from(content);
+        self.entries.insert(
+            msg_id,
+            MessageTextEntry {
+                content: Arc::clone(&shared),
+                content_len: len,
+                content_ptr: ptr,
+                dirty: false,
+            },
+        );
+        self.order.push_back(msg_id);
+        self.allocations = self.allocations.saturating_add(1);
+        shared
+    }
+}
+
 /// A single flattened display row in the virtualized sidebar list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarDisplayRow {
@@ -1551,6 +1641,7 @@ pub struct ShaleUiState {
     branch_map_generation: u64,
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
+    message_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
 }
@@ -1701,6 +1792,7 @@ impl Default for ShaleUiState {
             branch_map_generation: 1,
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
+            message_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
         };
@@ -1710,6 +1802,31 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
+    /// Clears cached `Arc<str>` snapshots for thread message bodies.
+    pub fn invalidate_message_text_cache(&mut self) {
+        self.message_text_cache.get_mut().clear();
+    }
+
+    fn mark_message_text_dirty(&mut self, msg_id: MessageId) {
+        self.message_text_cache.get_mut().mark_dirty(msg_id);
+    }
+
+    /// Returns a cached `Arc<str>` snapshot for message `msg_id` on the active conversation
+    /// (O(1) clone with stable pointer across frames while unchanged).
+    #[must_use]
+    pub fn message_content_shared(&self, msg_id: MessageId, content: &str) -> Arc<str> {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
+    #[must_use]
+    pub fn message_content_cache_allocations(&self) -> u64 {
+        self.message_text_cache.borrow().allocations
+    }
+
     /// Clears cached `Arc<str>` snapshots for the active Arena session.
     pub fn invalidate_arena_text_cache(&mut self) {
         self.arena_text_cache.get_mut().clear();
@@ -2439,6 +2556,7 @@ impl ShaleUiState {
                 self.accept_initial_conversation = false;
                 self.awaiting_new_conversation = false;
                 self.active_tree = Some(*tree);
+                self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
                 if switched_conversation {
                     self.artifact_pane.reset_for_conversation_change();
@@ -2526,6 +2644,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
                     effect.reset_scroller = Some(0);
@@ -2588,6 +2707,9 @@ impl ShaleUiState {
                     matched_active = true;
                 }
                 if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    if !text_delta.is_empty() {
+                        self.mark_message_text_dirty(message_id);
+                    }
                     if let Some((before, after)) = token_delta {
                         let cache = self.active_path_cache.get_mut();
                         cache.history_tokens = cache
@@ -8829,5 +8951,134 @@ mod tests {
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
         );
+    }
+
+    #[test]
+    fn message_text_cache_reuses_arc_buffers_and_bounds_entries() {
+        let mut state = ShaleUiState::default();
+        let conv1 = Conversation::new("Thread 1");
+        let conv1_id = conv1.id;
+        let u1 = Message::user(conv1_id, None, "Hello plain markdown");
+        let u1_id = u1.id;
+        let a1 = Message::assistant(
+            conv1_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            DEFAULT_MODEL_ID,
+            "Initial reply",
+            MessageStatus::Streaming,
+        );
+        let a1_id = a1.id;
+        let tree1 = ConversationTree::from_messages(conv1, vec![u1, a1]).expect("tree1");
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree1),
+        });
+
+        let u1_first = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(u1_id))
+                .expect("u1");
+            state.message_content_shared(u1_id, &msg.content)
+        };
+        let a1_first = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(a1_id))
+                .expect("a1");
+            state.message_content_shared(a1_id, &msg.content)
+        };
+        assert_eq!(state.message_content_cache_allocations(), 2);
+
+        // Repeated frame reads reuse the exact same Arc<str> pointer with zero allocations.
+        let u1_second = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(u1_id))
+                .expect("u1");
+            state.message_content_shared(u1_id, &msg.content)
+        };
+        let a1_second = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(a1_id))
+                .expect("a1");
+            state.message_content_shared(a1_id, &msg.content)
+        };
+        assert!(Arc::ptr_eq(&u1_first, &u1_second));
+        assert!(Arc::ptr_eq(&a1_first, &a1_second));
+        assert_eq!(state.message_content_cache_allocations(), 2);
+
+        // Reasoning-only delta must not reallocate cached content Arc<str>.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv1_id,
+            message_id: a1_id,
+            text_delta: String::new(),
+            reasoning_delta: Some("thinking...".into()),
+        });
+        let a1_after_reasoning = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(a1_id))
+                .expect("a1");
+            state.message_content_shared(a1_id, &msg.content)
+        };
+        assert!(Arc::ptr_eq(&a1_first, &a1_after_reasoning));
+        assert_eq!(state.message_content_cache_allocations(), 2);
+
+        // Non-empty text delta reallocates only the streaming message; sibling stays cached.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv1_id,
+            message_id: a1_id,
+            text_delta: " with more tokens.".into(),
+            reasoning_delta: None,
+        });
+        let u1_after_delta = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(u1_id))
+                .expect("u1");
+            state.message_content_shared(u1_id, &msg.content)
+        };
+        let a1_after_delta = {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(a1_id))
+                .expect("a1");
+            state.message_content_shared(a1_id, &msg.content)
+        };
+        assert!(Arc::ptr_eq(&u1_first, &u1_after_delta));
+        assert!(!Arc::ptr_eq(&a1_first, &a1_after_delta));
+        assert_eq!(a1_after_delta.as_ref(), "Initial reply with more tokens.");
+        assert_eq!(state.message_content_cache_allocations(), 3);
+
+        // Bounded eviction caps retained entries at MAX_CACHED_MESSAGE_TEXTS on long threads.
+        for i in 0..(MAX_CACHED_MESSAGE_TEXTS + 32) {
+            let id = MessageId::new();
+            let text = format!("Plain message body {i}");
+            let _ = state.message_content_shared(id, &text);
+        }
+        assert!(
+            state.message_text_cache.borrow().entries.len() <= MAX_CACHED_MESSAGE_TEXTS,
+            "message text cache must stay bounded at MAX_CACHED_MESSAGE_TEXTS"
+        );
+
+        // Switching conversations clears the cache.
+        let conv2 = Conversation::new("Thread 2");
+        let conv2_id = conv2.id;
+        let u2 = Message::user(conv2_id, None, "Second conversation");
+        let tree2 = ConversationTree::from_messages(conv2, vec![u2]).expect("tree2");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree2),
+        });
+        assert!(state.message_text_cache.borrow().entries.is_empty());
     }
 }
