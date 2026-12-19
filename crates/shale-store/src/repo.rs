@@ -219,11 +219,8 @@ impl MessageRow {
 
 pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> StoreResult<bool> {
     Ok(conn
-        .query_row(
-            "SELECT 1 FROM conversations WHERE id = ?1",
-            params![id.to_string()],
-            |_| Ok(()),
-        )
+        .prepare_cached("SELECT 1 FROM conversations WHERE id = ?1")?
+        .query_row(params![id.to_string()], |_| Ok(()))
         .optional()?
         .is_some())
 }
@@ -317,19 +314,19 @@ pub(crate) fn upsert_preset_tx(
     preset: &AssistantPreset,
     sort_order: i64,
 ) -> StoreResult<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO presets (id, name, hotkey_slot, sort_order, data_json)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              name = excluded.name, hotkey_slot = excluded.hotkey_slot, data_json = excluded.data_json",
-        params![
-            preset.id.to_string(),
-            preset.name,
-            preset.hotkey_slot,
-            sort_order,
-            serde_json::to_string(preset)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        preset.id.to_string(),
+        preset.name,
+        preset.hotkey_slot,
+        sort_order,
+        serde_json::to_string(preset)?
+    ])?;
     Ok(())
 }
 
@@ -338,22 +335,22 @@ pub(crate) fn upsert_provider_config_tx(
     cfg: &ProviderConfig,
     sort_order: i64,
 ) -> StoreResult<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO provider_configs (id, kind, display_name, base_url, enabled, keychain_account, sort_order)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind, display_name = excluded.display_name, base_url = excluded.base_url,
              enabled = excluded.enabled, keychain_account = excluded.keychain_account",
-        params![
-            cfg.id.to_string(),
-            enum_to_string(&cfg.kind)?,
-            cfg.display_name,
-            cfg.base_url,
-            cfg.enabled,
-            cfg.keychain_account,
-            sort_order
-        ],
-    )?;
+    )?
+    .execute(params![
+        cfg.id.to_string(),
+        enum_to_string(&cfg.kind)?,
+        cfg.display_name,
+        cfg.base_url,
+        cfg.enabled,
+        cfg.keychain_account,
+        sort_order
+    ])?;
     Ok(())
 }
 
@@ -778,7 +775,7 @@ impl Store {
                  FROM conversations c {filter}
                  ORDER BY c.pinned DESC, c.updated_at DESC, c.id"
             );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let rows = match folder {
                 Some(Some(f)) => stmt
                     .query_map(params![f.to_string()], read_conversation_summary_row)?
@@ -973,7 +970,8 @@ fn build_conversation_summary(row: RawConversationSummaryRow) -> StoreResult<Con
 
 fn load_conversation(conn: &Connection, id: ConversationId) -> StoreResult<Conversation> {
     let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
-    conn.query_row(&sql, params![id.to_string()], ConversationRow::read)
+    conn.prepare_cached(&sql)?
+        .query_row(params![id.to_string()], ConversationRow::read)
         .optional()?
         .ok_or_else(|| StoreError::not_found("conversation", id))?
         .into_conversation()
@@ -1024,7 +1022,8 @@ impl Store {
     pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
         self.with_read_conn(|conn| {
             let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
-            conn.query_row(&sql, params![id.to_string()], MessageRow::read)
+            conn.prepare_cached(&sql)?
+                .query_row(params![id.to_string()], MessageRow::read)
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("message", id))?
                 .into_message()
@@ -1137,14 +1136,13 @@ impl Store {
     /// Updates a message's lifecycle status.
     pub fn update_message_status(&self, id: MessageId, status: &MessageStatus) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE messages SET status_json = ?2, status = ?3 WHERE id = ?1",
-                params![
+            let n = conn
+                .prepare_cached("UPDATE messages SET status_json = ?2, status = ?3 WHERE id = ?1")?
+                .execute(params![
                     id.to_string(),
                     serde_json::to_string(status)?,
                     message_status_kind(status),
-                ],
-            )?;
+                ])?;
             expect_one(n, "message", id)
         })
     }
@@ -1157,16 +1155,18 @@ impl Store {
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
-            let n = conn.execute(
-                "UPDATE messages
-                 SET usage_json = ?2,
-                     usage_input_tokens = ?3,
-                     usage_output_tokens = ?4,
-                     usage_reasoning_tokens = ?5,
-                     usage_cached_tokens = ?6,
-                     usage_cache_creation_tokens = ?7
-                 WHERE id = ?1",
-                params![
+            let n = conn
+                .prepare_cached(
+                    "UPDATE messages
+                     SET usage_json = ?2,
+                         usage_input_tokens = ?3,
+                         usage_output_tokens = ?4,
+                         usage_reasoning_tokens = ?5,
+                         usage_cached_tokens = ?6,
+                         usage_cache_creation_tokens = ?7
+                     WHERE id = ?1",
+                )?
+                .execute(params![
                     id.to_string(),
                     usage.map(serde_json::to_string).transpose()?,
                     in_tok,
@@ -1174,8 +1174,7 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
-                ],
-            )?;
+                ])?;
             expect_one(n, "message", id)
         })
     }
@@ -1187,13 +1186,12 @@ impl Store {
         latency: Option<&ResponseLatency>,
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE messages SET latency_json = ?2 WHERE id = ?1",
-                params![
+            let n = conn
+                .prepare_cached("UPDATE messages SET latency_json = ?2 WHERE id = ?1")?
+                .execute(params![
                     id.to_string(),
                     latency.map(serde_json::to_string).transpose()?
-                ],
-            )?;
+                ])?;
             expect_one(n, "message", id)
         })
     }
@@ -1205,10 +1203,9 @@ impl Store {
         tool_calls: &[ToolCallRecord],
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1",
-                params![id.to_string(), serde_json::to_string(tool_calls)?],
-            )?;
+            let n = conn
+                .prepare_cached("UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1")?
+                .execute(params![id.to_string(), serde_json::to_string(tool_calls)?])?;
             expect_one(n, "message", id)
         })
     }
@@ -1399,7 +1396,7 @@ pub(crate) fn upsert_prompt_template_tx(
         Utc::now().timestamp_millis()
     };
     let use_count = i64::try_from(template.use_count).unwrap_or(i64::MAX);
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO prompt_templates
             (id, slug, title, description, category, body, tags_json, is_global, is_builtin, use_count, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -1414,20 +1411,20 @@ pub(crate) fn upsert_prompt_template_tx(
             is_builtin = excluded.is_builtin,
             use_count = excluded.use_count,
             updated_at = excluded.updated_at",
-        params![
-            id,
-            slug,
-            template.title,
-            template.description,
-            template.category.to_string(),
-            template.body,
-            tags_json,
-            i64::from(template.is_global),
-            i64::from(template.is_builtin),
-            use_count,
-            updated_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        id,
+        slug,
+        template.title,
+        template.description,
+        template.category.to_string(),
+        template.body,
+        tags_json,
+        i64::from(template.is_global),
+        i64::from(template.is_builtin),
+        use_count,
+        updated_at,
+    ])?;
     Ok(())
 }
 
@@ -1465,7 +1462,7 @@ impl Store {
     /// Lists all persisted prompt templates ordered by `use_count DESC, slug ASC`.
     pub fn list_prompt_templates(&self) -> StoreResult<Vec<PromptTemplate>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, slug, title, description, category, body, tags_json,
                         is_global, is_builtin, use_count, updated_at
                  FROM prompt_templates
@@ -1487,7 +1484,7 @@ impl Store {
             .trim_start_matches('/')
             .to_ascii_lowercase();
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, slug, title, description, category, body, tags_json,
                         is_global, is_builtin, use_count, updated_at
                  FROM prompt_templates
@@ -1879,11 +1876,10 @@ impl Store {
     pub fn load_arena_session(&self, id: ArenaSessionId) -> StoreResult<ArenaSession> {
         self.with_read_conn(|conn| {
             let row = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions WHERE id = ?1",
-                    params![id.to_string()],
-                    arena_row,
-                )
+                )?
+                .query_row(params![id.to_string()], arena_row)
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("arena session", id))?;
             arena_from_row(row)
@@ -1893,7 +1889,7 @@ impl Store {
     /// Lists arena sessions, newest first, up to `limit`.
     pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;

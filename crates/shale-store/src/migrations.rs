@@ -392,6 +392,25 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: align sidebar conversation listing and arena session
+/// listing indexes with their full `ORDER BY` clauses (including the `id`
+/// tie-breaker and `folder_id` filter) so SQLite serves `list_conversations`,
+/// `list_conversations_in_folder`, and `list_arena_sessions` directly in index
+/// order without allocating a `TEMP B-TREE` sort.
+const V9_ORDERED_LISTING_INDEXES: &str = r#"
+DROP INDEX IF EXISTS idx_conversations_list;
+CREATE INDEX idx_conversations_list
+    ON conversations(pinned DESC, updated_at DESC, id ASC);
+
+DROP INDEX IF EXISTS idx_conversations_folder;
+CREATE INDEX idx_conversations_folder
+    ON conversations(folder_id, pinned DESC, updated_at DESC, id ASC);
+
+DROP INDEX IF EXISTS idx_arena_sessions_created;
+CREATE INDEX idx_arena_sessions_created
+    ON arena_sessions(created_at DESC, id ASC);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +452,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "ordered_listing_indexes",
+        sql: V9_ORDERED_LISTING_INDEXES,
     },
 ];
 
@@ -493,9 +517,16 @@ fn is_transient_busy(err: &rusqlite::Error) -> bool {
 /// opening the same database serialize cleanly via `busy_timeout` (plus bounded
 /// retry on transient `SQLITE_BUSY` / `SQLITE_LOCKED`) instead of racing on
 /// `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
+///
+/// # Blocking Invariant
+/// Synchronous DDL execution and busy-retry backoff may block the calling
+/// thread. Never call directly on a Tokio multi-threaded async worker thread;
+/// run on a dedicated blocking thread or inside `tokio::task::spawn_blocking`.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
     const MAX_BUSY_RETRIES: usize = 100;
     const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
+    crate::db::assert_not_tokio_async_worker("migrations::run");
 
     let latest = latest_version();
     let mut applied = {
@@ -507,7 +538,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
                     if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES =>
                 {
                     attempt += 1;
-                    std::thread::sleep(BUSY_BACKOFF);
+                    crate::db::sleep_for_sqlite_retry(BUSY_BACKOFF, "migrations::run");
                 }
                 Err(err) => return Err(err),
             }
@@ -564,7 +595,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
                 }
                 Err(err) if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES => {
                     attempt += 1;
-                    std::thread::sleep(BUSY_BACKOFF);
+                    crate::db::sleep_for_sqlite_retry(BUSY_BACKOFF, "migrations::run");
                 }
                 Err(err) => return Err(err.into()),
             }
