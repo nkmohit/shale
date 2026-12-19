@@ -19,11 +19,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::OptionalExtension;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shale_core::{
@@ -35,10 +37,10 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::export::{
-    EXPORT_FORMAT, MARKDOWN_EXPORT_MARKER, MARKDOWN_META_END, MARKDOWN_META_START,
-    parse_conversation_json,
+    EXPORT_FORMAT, JsonExportOwned, MARKDOWN_EXPORT_MARKER, MARKDOWN_META_END, MARKDOWN_META_START,
+    validate_export_header,
 };
-use crate::import_chatgpt::import_chatgpt_in_tx;
+use crate::import_chatgpt::{import_chatgpt_in_tx, import_chatgpt_reader_in_tx};
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
 /// Hard upper bound on total input bytes read during a single import (128 MiB).
@@ -359,8 +361,7 @@ pub fn import_auto<'a>(
                 }
             }
             let file = File::open(path)?;
-            let bytes = read_bounded(file, max_bytes)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_stream(store, file, &options, max_bytes, max_depth, max_messages)
         }
         ImportInput::Bytes(bytes) => {
             if bytes.len() > max_bytes {
@@ -372,8 +373,7 @@ pub fn import_auto<'a>(
             import_bytes(store, bytes, &options, max_depth, max_messages)
         }
         ImportInput::Reader(reader) => {
-            let bytes = read_bounded(reader, max_bytes)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_stream(store, reader, &options, max_bytes, max_depth, max_messages)
         }
     }
 }
@@ -407,6 +407,317 @@ fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> StoreResult<Vec<u8>> {
         )));
     }
     Ok(buf)
+}
+
+fn read_prefix_up_to<R: Read>(reader: &mut R, limit: usize) -> StoreResult<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+    let mut limited = reader.take(limit as u64);
+    limited.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&first) {
+        2
+    } else if (0xE0..=0xEF).contains(&first) {
+        3
+    } else if (0xF0..=0xF4).contains(&first) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Streaming [`Read`] adapter that incrementally enforces byte-size limits,
+/// UTF-8 validity, and JSON container nesting depth without buffering the full
+/// export in RAM.
+struct BoundedJsonReader<R> {
+    inner: R,
+    bytes_read: usize,
+    max_bytes: usize,
+    max_depth: Option<usize>,
+    in_string: bool,
+    escaped: bool,
+    depth: usize,
+    validate_utf8: bool,
+    utf8_pending: [u8; 4],
+    utf8_pending_len: usize,
+    error: Option<StoreError>,
+}
+
+impl<R> BoundedJsonReader<R> {
+    fn new(
+        inner: R,
+        initial_bytes_read: usize,
+        max_bytes: usize,
+        max_depth: Option<usize>,
+        validate_utf8: bool,
+    ) -> Self {
+        Self {
+            inner,
+            bytes_read: initial_bytes_read,
+            max_bytes,
+            max_depth,
+            in_string: false,
+            escaped: false,
+            depth: 0,
+            validate_utf8,
+            utf8_pending: [0; 4],
+            utf8_pending_len: 0,
+            error: None,
+        }
+    }
+
+    fn take_error(&mut self) -> Option<StoreError> {
+        self.error.take()
+    }
+
+    fn check_utf8_chunk(&mut self, chunk: &[u8]) -> Result<(), ()> {
+        let mut offset = 0usize;
+        if self.utf8_pending_len > 0 {
+            let expected = utf8_char_width(self.utf8_pending[0]);
+            let needed = expected.saturating_sub(self.utf8_pending_len);
+            let take = needed.min(chunk.len());
+            self.utf8_pending[self.utf8_pending_len..self.utf8_pending_len + take]
+                .copy_from_slice(&chunk[..take]);
+            self.utf8_pending_len += take;
+            offset = take;
+
+            if take < needed {
+                if let Err(e) = std::str::from_utf8(&self.utf8_pending[..self.utf8_pending_len])
+                    && e.error_len().is_some()
+                {
+                    self.error = Some(StoreError::Import(format!(
+                        "import input is not valid UTF-8: {e}"
+                    )));
+                    return Err(());
+                }
+                return Ok(());
+            }
+
+            if let Err(e) = std::str::from_utf8(&self.utf8_pending[..self.utf8_pending_len]) {
+                self.error = Some(StoreError::Import(format!(
+                    "import input is not valid UTF-8: {e}"
+                )));
+                return Err(());
+            }
+            self.utf8_pending_len = 0;
+        }
+
+        let rest = &chunk[offset..];
+        if let Err(e) = std::str::from_utf8(rest) {
+            if e.error_len().is_none() {
+                let rem = &rest[e.valid_up_to()..];
+                self.utf8_pending[..rem.len()].copy_from_slice(rem);
+                self.utf8_pending_len = rem.len();
+            } else {
+                self.error = Some(StoreError::Import(format!(
+                    "import input is not valid UTF-8: {e}"
+                )));
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_depth_chunk(&mut self, chunk: &[u8], max_depth: usize) -> Result<(), ()> {
+        for &b in chunk {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => {
+                    self.depth = self.depth.saturating_add(1);
+                    if self.depth > max_depth {
+                        self.error = Some(StoreError::Import(format!(
+                            "JSON nesting depth exceeds maximum allowed limit of {max_depth}"
+                        )));
+                        return Err(());
+                    }
+                }
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for BoundedJsonReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.error.is_some() {
+            return Err(std::io::Error::other("import stream aborted"));
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.validate_utf8 && self.utf8_pending_len > 0 {
+                self.error = Some(StoreError::Import(
+                    "import input is not valid UTF-8: unexpected end of input".to_owned(),
+                ));
+                return Err(std::io::Error::other("invalid utf-8"));
+            }
+            return Ok(0);
+        }
+
+        self.bytes_read = self.bytes_read.saturating_add(n);
+        if self.bytes_read > self.max_bytes {
+            self.error = Some(StoreError::Import(format!(
+                "input stream exceeds maximum allowed limit of {} bytes",
+                self.max_bytes
+            )));
+            return Err(std::io::Error::other("max bytes exceeded"));
+        }
+
+        let chunk = &buf[..n];
+        if self.validate_utf8 && self.check_utf8_chunk(chunk).is_err() {
+            return Err(std::io::Error::other("invalid utf-8"));
+        }
+        if let Some(max_depth) = self.max_depth
+            && self.check_depth_chunk(chunk, max_depth).is_err()
+        {
+            return Err(std::io::Error::other("max json depth exceeded"));
+        }
+        Ok(n)
+    }
+}
+
+/// Bounded transaction batcher for streaming imports with full rollback on error.
+///
+/// Conversations are materialized one-by-one and committed in bounded SQLite
+/// transactions so peak memory stays nearly constant while concurrent WAL
+/// readers and UI writes are never starved. If an error occurs mid-stream
+/// (such as exceeding `max_messages` or hitting truncated JSON), any already
+/// committed conversations from this import run are cleanly removed.
+const IMPORT_TX_BATCH_CONVERSATIONS: usize = 64;
+const IMPORT_TX_BATCH_MESSAGES: usize = 500;
+
+struct BatchPersister<'a> {
+    store: &'a Store,
+    format: ImportSourceFormat,
+    skip_existing: bool,
+    max_messages: usize,
+    cumulative_messages: usize,
+    pending: Vec<ConversationTree>,
+    pending_messages: usize,
+    committed_ids: Vec<ConversationId>,
+    report: ImportReport,
+}
+
+impl<'a> BatchPersister<'a> {
+    fn new(
+        store: &'a Store,
+        format: ImportSourceFormat,
+        skip_existing: bool,
+        max_messages: usize,
+    ) -> Self {
+        Self {
+            store,
+            format,
+            skip_existing,
+            max_messages,
+            cumulative_messages: 0,
+            pending: Vec::with_capacity(IMPORT_TX_BATCH_CONVERSATIONS),
+            pending_messages: 0,
+            committed_ids: Vec::new(),
+            report: ImportReport::new(format),
+        }
+    }
+
+    fn record_skipped(&mut self, warning: Option<String>) {
+        self.report.skipped += 1;
+        if let Some(msg) = warning {
+            self.report.push_warning(msg);
+        }
+    }
+
+    fn push_warning(&mut self, msg: impl Into<String>) {
+        self.report.push_warning(msg);
+    }
+
+    fn push_parsed(&mut self, parsed: ParsedConversation) -> StoreResult<()> {
+        let Some(tree) = materialize_conversation(self.format, parsed, &mut self.report) else {
+            self.report.skipped += 1;
+            return Ok(());
+        };
+        self.cumulative_messages = self.cumulative_messages.saturating_add(tree.len());
+        if self.cumulative_messages > self.max_messages {
+            return Err(StoreError::Import(format!(
+                "import exceeds maximum allowed message count of {}",
+                self.max_messages
+            )));
+        }
+        self.pending_messages = self.pending_messages.saturating_add(tree.len());
+        self.pending.push(tree);
+        if self.pending.len() >= IMPORT_TX_BATCH_CONVERSATIONS
+            || self.pending_messages >= IMPORT_TX_BATCH_MESSAGES
+        {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(&mut self) -> StoreResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending);
+        self.pending_messages = 0;
+        let mut inserted = Vec::with_capacity(batch.len());
+        let format = self.format;
+        let skip_existing = self.skip_existing;
+        let report = &mut self.report;
+        self.store.with_tx(|tx| {
+            for tree in batch {
+                if let Some(conv_id) = persist_tree_tx(tx, format, tree, skip_existing, report)? {
+                    inserted.push(conv_id);
+                }
+            }
+            Ok(())
+        })?;
+        self.committed_ids.extend(inserted);
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        self.pending.clear();
+        self.pending_messages = 0;
+        if self.committed_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.committed_ids);
+        for chunk in ids.chunks(IMPORT_TX_BATCH_CONVERSATIONS) {
+            let _ = self.store.with_tx(|tx| {
+                let mut stmt = tx.prepare_cached("DELETE FROM conversations WHERE id = ?1")?;
+                for conv_id in chunk {
+                    stmt.execute([conv_id.to_string()])?;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn finish(mut self, optimize_fts: bool) -> StoreResult<ImportReport> {
+        if let Err(err) = self.flush_batch() {
+            self.rollback();
+            return Err(err);
+        }
+        if self.report.messages_imported > 0 && optimize_fts {
+            self.store.optimize_fts()?;
+        }
+        Ok(self.report)
+    }
 }
 
 fn import_directory(
@@ -491,6 +802,185 @@ fn import_directory(
     Ok(report)
 }
 
+fn import_stream<R: Read>(
+    store: &Store,
+    mut reader: R,
+    options: &ImportOptions,
+    max_bytes: usize,
+    max_depth: usize,
+    max_messages: usize,
+) -> StoreResult<ImportReport> {
+    let sniff_cap = FORMAT_SNIFF_PREFIX_BYTES
+        .saturating_add(4)
+        .min(max_bytes.saturating_add(1));
+    let mut prefix = read_prefix_up_to(&mut reader, sniff_cap)?;
+    if prefix.len() > max_bytes {
+        return Err(StoreError::Import(format!(
+            "input stream exceeds maximum allowed limit of {max_bytes} bytes"
+        )));
+    }
+
+    let mut has_more = prefix.len() == sniff_cap;
+    let bom_len = if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut skipped_bytes = bom_len;
+    if bom_len > 0 {
+        prefix.drain(..bom_len);
+    }
+
+    // If the entire initial sniff window was ASCII whitespace, advance until
+    // we find non-whitespace or hit EOF / `max_bytes`.
+    while trim_leading_ws(&prefix).is_empty() {
+        if !has_more {
+            return Err(StoreError::Import("import input is empty".to_owned()));
+        }
+        skipped_bytes = skipped_bytes.saturating_add(prefix.len());
+        let remaining = max_bytes.saturating_sub(skipped_bytes);
+        let next_cap = FORMAT_SNIFF_PREFIX_BYTES
+            .saturating_add(4)
+            .min(remaining.saturating_add(1));
+        prefix = read_prefix_up_to(&mut reader, next_cap)?;
+        if skipped_bytes.saturating_add(prefix.len()) > max_bytes {
+            return Err(StoreError::Import(format!(
+                "input stream exceeds maximum allowed limit of {max_bytes} bytes"
+            )));
+        }
+        has_more = prefix.len() == next_cap;
+    }
+
+    let format = match options.format_override {
+        Some(fmt) => fmt,
+        None => detect_import_format_inner(&prefix, has_more)?,
+    };
+
+    let depth_limit = if matches!(
+        format,
+        ImportSourceFormat::ChatGpt
+            | ImportSourceFormat::Claude
+            | ImportSourceFormat::CherryStudio
+            | ImportSourceFormat::Chatbox
+            | ImportSourceFormat::OpenWebUi
+            | ImportSourceFormat::ShaleJson
+            | ImportSourceFormat::Jsonl
+    ) {
+        Some(max_depth)
+    } else {
+        None
+    };
+
+    let first_non_ws = trim_leading_ws(&prefix).first().copied();
+    let chained = Cursor::new(prefix).chain(reader);
+    let mut guarded = BoundedJsonReader::new(
+        chained,
+        skipped_bytes,
+        max_bytes,
+        depth_limit,
+        format != ImportSourceFormat::ChatGpt,
+    );
+
+    if format == ImportSourceFormat::ChatGpt {
+        let is_single_object = first_non_ws == Some(b'{');
+        let result = store.with_tx(|tx| {
+            let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+            let part = import_chatgpt_reader_in_tx(
+                tx,
+                buf_reader,
+                is_single_object,
+                options.skip_existing,
+                max_messages,
+                0,
+            )?;
+            let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+            report.conversations_imported = part.imported_conversations;
+            report.messages_imported = part.imported_messages;
+            report.skipped = part.skipped;
+            for w in part.warnings {
+                report.push_warning(w);
+            }
+            Ok(report)
+        });
+        let report = match result {
+            Ok(report) => report,
+            Err(err) => {
+                if let Some(guard_err) = guarded.take_error() {
+                    return Err(guard_err);
+                }
+                return Err(err);
+            }
+        };
+        if report.messages_imported > 0 && options.optimize_fts {
+            store.optimize_fts()?;
+        }
+        return Ok(report);
+    }
+
+    let mut persister = BatchPersister::new(store, format, options.skip_existing, max_messages);
+
+    let parse_result = match format {
+        ImportSourceFormat::Claude
+        | ImportSourceFormat::CherryStudio
+        | ImportSourceFormat::Chatbox
+        | ImportSourceFormat::OpenWebUi
+        | ImportSourceFormat::ShaleJson => {
+            let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+            let mut de = serde_json::Deserializer::from_reader(buf_reader);
+            stream_json_format(format, &mut de, &mut persister)
+        }
+        ImportSourceFormat::Jsonl => {
+            let buf_reader = BufReader::with_capacity(64 * 1024, &mut guarded);
+            stream_jsonl(buf_reader, options.default_title.as_deref(), &mut persister)
+        }
+        ImportSourceFormat::Markdown => {
+            let mut full = Vec::new();
+            match guarded.read_to_end(&mut full) {
+                Ok(_) => match std::str::from_utf8(&full) {
+                    Ok(text) => {
+                        match parse_markdown(
+                            text,
+                            options.default_title.as_deref(),
+                            &mut persister.report,
+                        ) {
+                            Ok(convs) => {
+                                let mut res = Ok(());
+                                for conv in convs {
+                                    if let Err(e) = persister.push_parsed(conv) {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                }
+                                res
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(StoreError::Import(format!(
+                        "import input is not valid UTF-8: {e}"
+                    ))),
+                },
+                Err(io_err) => Err(StoreError::Io(io_err)),
+            }
+        }
+        ImportSourceFormat::ChatGpt => unreachable!(),
+    };
+
+    if let Err(err) = parse_result {
+        persister.rollback();
+        if let Some(guard_err) = guarded.take_error() {
+            return Err(guard_err);
+        }
+        return Err(err);
+    }
+    if let Some(guard_err) = guarded.take_error() {
+        persister.rollback();
+        return Err(guard_err);
+    }
+
+    persister.finish(options.optimize_fts)
+}
+
 fn import_bytes(
     store: &Store,
     raw_bytes: &[u8],
@@ -542,71 +1032,50 @@ fn import_bytes(
     let text = std::str::from_utf8(bytes)
         .map_err(|e| StoreError::Import(format!("import input is not valid UTF-8: {e}")))?;
 
-    let mut report = ImportReport::new(format);
-    let parsed_conversations = match format {
-        ImportSourceFormat::Claude => parse_claude(text, &mut report)?,
-        ImportSourceFormat::CherryStudio => parse_cherry_studio(text, &mut report)?,
-        ImportSourceFormat::Chatbox => parse_chatbox(text, &mut report)?,
-        ImportSourceFormat::OpenWebUi => parse_open_webui(text, &mut report)?,
-        ImportSourceFormat::ShaleJson => parse_shale_json(text, &mut report)?,
+    let mut persister = BatchPersister::new(store, format, options.skip_existing, max_messages);
+
+    let parse_result = match format {
+        ImportSourceFormat::Claude
+        | ImportSourceFormat::CherryStudio
+        | ImportSourceFormat::Chatbox
+        | ImportSourceFormat::OpenWebUi
+        | ImportSourceFormat::ShaleJson => {
+            let mut de = serde_json::Deserializer::from_slice(bytes);
+            stream_json_format(format, &mut de, &mut persister)
+        }
         ImportSourceFormat::Markdown => {
-            parse_markdown(text, options.default_title.as_deref(), &mut report)?
+            match parse_markdown(
+                text,
+                options.default_title.as_deref(),
+                &mut persister.report,
+            ) {
+                Ok(convs) => {
+                    let mut res = Ok(());
+                    for conv in convs {
+                        if let Err(e) = persister.push_parsed(conv) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    res
+                }
+                Err(e) => Err(e),
+            }
         }
-        ImportSourceFormat::Jsonl => {
-            parse_jsonl(text, options.default_title.as_deref(), &mut report)?
-        }
-        ImportSourceFormat::ChatGpt => Vec::new(),
+        ImportSourceFormat::Jsonl => stream_jsonl(
+            Cursor::new(bytes),
+            options.default_title.as_deref(),
+            &mut persister,
+        ),
+        ImportSourceFormat::ChatGpt => unreachable!(),
     };
 
-    let mut trees: Vec<ConversationTree> = Vec::with_capacity(parsed_conversations.len());
-    let mut cumulative_messages: usize = 0;
-
-    for parsed in parsed_conversations {
-        let tree = match materialize_conversation(format, parsed, &mut report) {
-            Some(tree) => tree,
-            None => {
-                report.skipped += 1;
-                continue;
-            }
-        };
-        cumulative_messages = cumulative_messages.saturating_add(tree.len());
-        if cumulative_messages > max_messages {
-            return Err(StoreError::Import(format!(
-                "import exceeds maximum allowed message count of {max_messages}"
-            )));
-        }
-        trees.push(tree);
+    if let Err(err) = parse_result {
+        persister.rollback();
+        return Err(err);
     }
 
-    const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
-    const IMPORT_TX_BATCH_MESSAGES: usize = 500;
-
-    let mut iter = trees.into_iter().peekable();
-    while iter.peek().is_some() {
-        let mut batch = Vec::new();
-        let mut batch_messages = 0usize;
-        for tree in iter.by_ref() {
-            batch_messages = batch_messages.saturating_add(tree.len());
-            batch.push(tree);
-            if batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
-                || batch_messages >= IMPORT_TX_BATCH_MESSAGES
-            {
-                break;
-            }
-        }
-        store.with_tx(|tx| {
-            for tree in batch {
-                persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
-            }
-            Ok(())
-        })?;
-    }
-
-    if report.messages_imported > 0 && options.optimize_fts {
-        store.optimize_fts()?;
-    }
-
-    Ok(report)
+    persister.finish(options.optimize_fts)
 }
 
 // ---------------------------------------------------------------------------
@@ -618,6 +1087,13 @@ fn import_bytes(
 /// Inspects at most [`FORMAT_SNIFF_PREFIX_BYTES`] bytes so large exports can be
 /// classified without allocating or parsing the entire archive.
 pub fn detect_import_format(bytes: &[u8]) -> StoreResult<ImportSourceFormat> {
+    detect_import_format_inner(bytes, false)
+}
+
+fn detect_import_format_inner(
+    bytes: &[u8],
+    has_more_bytes: bool,
+) -> StoreResult<ImportSourceFormat> {
     let bytes = strip_utf8_bom(bytes);
     let trimmed = trim_leading_ws(bytes);
     if trimmed.is_empty() {
@@ -626,11 +1102,13 @@ pub fn detect_import_format(bytes: &[u8]) -> StoreResult<ImportSourceFormat> {
 
     let prefix_len = trimmed.len().min(FORMAT_SNIFF_PREFIX_BYTES);
     let prefix_bytes = &trimmed[..prefix_len];
-    let prefix = decode_utf8_prefix(prefix_bytes, prefix_len < trimmed.len())?;
+    let truncated = has_more_bytes || prefix_len < trimmed.len();
+    let prefix = decode_utf8_prefix(prefix_bytes, truncated)?;
+    let is_complete = !truncated;
 
     match trimmed.first().copied() {
-        Some(b'{') => detect_object_or_jsonl(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
-        Some(b'[') => detect_array(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
+        Some(b'{') => detect_object_or_jsonl(prefix, is_complete),
+        Some(b'[') => detect_array(prefix, is_complete),
         Some(_) => detect_markdown(prefix),
         None => Err(StoreError::Import("import input is empty".to_owned())),
     }
@@ -1558,13 +2036,13 @@ fn persist_tree_tx(
     mut tree: ConversationTree,
     skip_existing: bool,
     report: &mut ImportReport,
-) -> StoreResult<()> {
+) -> StoreResult<Option<ConversationId>> {
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;
     let needs_remap = if exists {
         if skip_existing {
             report.skipped += 1;
-            return Ok(());
+            return Ok(None);
         }
         true
     } else {
@@ -1619,7 +2097,7 @@ fn persist_tree_tx(
 
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
-    Ok(())
+    Ok(Some(conv.id))
 }
 
 fn remap_tree_ids(
@@ -1714,24 +2192,6 @@ fn infer_provider(
     default_provider
 }
 
-fn parse_timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    let val = value?;
-    match val {
-        Value::Null => None,
-        Value::String(s) => parse_timestamp_str(s),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                parse_unix_number(i as f64)
-            } else if let Some(u) = n.as_u64() {
-                parse_unix_number(u as f64)
-            } else {
-                n.as_f64().and_then(parse_unix_number)
-            }
-        }
-        _ => None,
-    }
-}
-
 fn parse_timestamp_str(raw: &str) -> Option<DateTime<Utc>> {
     let s = raw.trim();
     if s.is_empty() {
@@ -1778,286 +2238,1209 @@ fn parse_unix_number(num: f64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_micros(micros)
 }
 
-fn extract_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
-    for &key in keys {
-        if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+fn first_trimmed_non_empty<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
 }
 
-fn extract_model_name(val: Option<&Value>) -> Option<String> {
-    match val? {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Value::Object(o) => extract_str(o, &["id", "model", "name", "slug"]),
-        _ => None,
+// ---------------------------------------------------------------------------
+// Lenient typed deserialization primitives (zero full-file Value DOM)
+// ---------------------------------------------------------------------------
+
+/// Deserializes a JSON object into `Some(T)`, or consumes and discards any
+/// non-object JSON value (`null`, scalar, array) into `None` without failing
+/// the parent stream.
+struct OptionObject<T>(Option<T>);
+
+impl<T> Default for OptionObject<T> {
+    fn default() -> Self {
+        Self(None)
     }
 }
 
-/// Extracts text and optional reasoning from either a plain string or an array
-/// of structured content blocks (`text`, `main_text`, `thinking`, `reasoning`).
-fn extract_content_and_reasoning(value: Option<&Value>) -> (String, Option<String>) {
-    let Some(val) = value else {
-        return (String::new(), None);
-    };
-    match val {
-        Value::String(s) => (s.clone(), None),
-        Value::Array(parts) => {
-            let mut text_parts: Vec<String> = Vec::new();
-            let mut reasoning_parts: Vec<String> = Vec::new();
-            for part in parts {
-                match part {
-                    Value::String(s) if !s.is_empty() => text_parts.push(s.clone()),
-                    Value::Object(obj) => {
-                        let ptype = obj
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("text")
-                            .to_ascii_lowercase();
-                        match ptype.as_str() {
-                            "thinking" | "reasoning" | "thought" => {
-                                if let Some(t) = obj
-                                    .get("thinking")
-                                    .or_else(|| obj.get("text"))
-                                    .or_else(|| obj.get("content"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    reasoning_parts.push(t.to_owned());
-                                }
-                            }
-                            "text" | "main_text" | "output_text" | "input_text" | "markdown" => {
-                                if let Some(t) = obj
-                                    .get("text")
-                                    .or_else(|| obj.get("content"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    text_parts.push(t.to_owned());
-                                }
-                            }
-                            "image" | "image_url" => {
-                                text_parts.push("*[image omitted]*".to_owned());
-                            }
-                            _ => {}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptionObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptionObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for OptionObjectVisitor<T> {
+            type Value = OptionObject<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object or ignored non-object value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(|v| OptionObject(Some(v)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionObject(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionObject(None))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+
+        deserializer.deserialize_any(OptionObjectVisitor(PhantomData))
+    }
+}
+
+/// Deserializes a JSON string into `Some(String)` and discards any non-string
+/// value (`null`, number, bool, array, object) without allocating.
+#[derive(Default)]
+struct LenientOptString(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientOptString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = LenientOptString;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+        }
+
+        deserializer.deserialize_any(StrVisitor)
+    }
+}
+
+fn de_lenient_opt_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    LenientOptString::deserialize(deserializer).map(|v| v.0)
+}
+
+#[derive(Default)]
+struct LenientOptU64(Option<u64>);
+
+impl<'de> Deserialize<'de> for LenientOptU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U64Visitor;
+
+        impl<'de> Visitor<'de> for U64Visitor {
+            type Value = LenientOptU64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional unsigned integer")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(Some(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(u64::try_from(v).ok()))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptU64(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptU64(None))
+            }
+        }
+
+        deserializer.deserialize_any(U64Visitor)
+    }
+}
+
+fn de_lenient_opt_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    LenientOptU64::deserialize(deserializer).map(|v| v.0)
+}
+
+fn de_lenient_opt_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct OptVecVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for OptVecVisitor<T> {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional JSON array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element::<T>()? {
+                out.push(elem);
+            }
+            Ok(Some(out))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_any(OptVecVisitor(PhantomData))
+}
+
+fn de_lenient_opt_string_vec<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let raw: Option<Vec<LenientOptString>> = de_lenient_opt_vec(deserializer)?;
+    Ok(raw.map(|items| items.into_iter().filter_map(|s| s.0).collect()))
+}
+
+/// Deserializes ISO-8601 / RFC 3339 / numeric Unix timestamps directly without
+/// constructing an intermediate `serde_json::Value`.
+#[derive(Default)]
+struct RawTimestamp(Option<DateTime<Utc>>);
+
+impl<'de> Deserialize<'de> for RawTimestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TsVisitor;
+
+        impl<'de> Visitor<'de> for TsVisitor {
+            type Value = RawTimestamp;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a timestamp string or Unix number")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(parse_timestamp_str(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(parse_unix_number(v as f64)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(parse_unix_number(v as f64)))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(parse_unix_number(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawTimestamp(None))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawTimestamp(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RawTimestamp(None))
+            }
+        }
+
+        deserializer.deserialize_any(TsVisitor)
+    }
+}
+
+/// Deserializes a model identifier from either a plain string or an object
+/// carrying `id` / `model` / `name` / `slug`.
+#[derive(Default)]
+struct RawModelName(Option<String>);
+
+impl<'de> Deserialize<'de> for RawModelName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModelVisitor;
+
+        impl<'de> Visitor<'de> for ModelVisitor {
+            type Value = RawModelName;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a model name string or object")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                Ok(RawModelName(
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                ))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<String> = None;
+                let mut model: Option<String> = None;
+                let mut name: Option<String> = None;
+                let mut slug: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => id = map.next_value::<LenientOptString>()?.0,
+                        "model" => model = map.next_value::<LenientOptString>()?.0,
+                        "name" => name = map.next_value::<LenientOptString>()?.0,
+                        "slug" => slug = map.next_value::<LenientOptString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
-                    _ => {}
+                }
+                Ok(RawModelName(first_trimmed_non_empty([
+                    id.as_deref(),
+                    model.as_deref(),
+                    name.as_deref(),
+                    slug.as_deref(),
+                ])))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawModelName(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawModelName(None))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+
+        deserializer.deserialize_any(ModelVisitor)
+    }
+}
+
+/// Typed structured content block (`text`, `main_text`, `thinking`, `reasoning`,
+/// `image`, etc.), also reused for Cherry Studio `message_blocks`.
+#[derive(Deserialize, Default)]
+struct RawContentBlock {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(
+        default,
+        rename = "messageId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    message_id_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    message_id: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "de_lenient_opt_string")]
+    block_type: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    thinking: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    text: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    content: Option<String>,
+}
+
+impl RawContentBlock {
+    fn extract_into(&self, text_parts: &mut Vec<String>, reasoning_parts: &mut Vec<String>) {
+        let ptype = self
+            .block_type
+            .as_deref()
+            .unwrap_or("text")
+            .to_ascii_lowercase();
+        match ptype.as_str() {
+            "thinking" | "reasoning" | "thought" => {
+                if let Some(t) = self
+                    .thinking
+                    .as_deref()
+                    .or(self.text.as_deref())
+                    .or(self.content.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    reasoning_parts.push(t.to_owned());
                 }
             }
-            let reasoning = if reasoning_parts.is_empty() {
-                None
-            } else {
-                Some(reasoning_parts.join("\n\n"))
-            };
-            (text_parts.join("\n"), reasoning)
+            "text" | "main_text" | "output_text" | "input_text" | "markdown" => {
+                if let Some(t) = self
+                    .text
+                    .as_deref()
+                    .or(self.content.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    text_parts.push(t.to_owned());
+                }
+            }
+            "image" | "image_url" => {
+                text_parts.push("*[image omitted]*".to_owned());
+            }
+            _ => {}
         }
-        Value::Object(obj) => {
-            let text = obj
-                .get("text")
-                .or_else(|| obj.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            (text, None)
+    }
+}
+
+fn extract_blocks_content_and_reasoning<'a>(
+    blocks: impl IntoIterator<Item = &'a RawContentBlock>,
+) -> (String, Option<String>) {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    for block in blocks {
+        block.extract_into(&mut text_parts, &mut reasoning_parts);
+    }
+    let reasoning = if reasoning_parts.is_empty() {
+        None
+    } else {
+        Some(reasoning_parts.join("\n\n"))
+    };
+    (text_parts.join("\n"), reasoning)
+}
+
+enum RawContentPart {
+    Text(String),
+    Block(RawContentBlock),
+    Ignored,
+}
+
+impl<'de> Deserialize<'de> for RawContentPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartVisitor;
+
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = RawContentPart;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content part string or object")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Text(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Text(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                RawContentBlock::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RawContentPart::Block)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContentPart::Ignored)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
         }
-        _ => (String::new(), None),
+
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+/// Deserializes message content from a plain string, an array of content
+/// blocks, or a `{ text | content }` object directly into extracted text and
+/// optional reasoning without allocating a `serde_json::Value` tree.
+#[derive(Default)]
+enum RawContent {
+    #[default]
+    Empty,
+    Str(String),
+    Blocks {
+        text: String,
+        reasoning: Option<String>,
+    },
+    Obj(String),
+}
+
+impl RawContent {
+    fn into_content_and_reasoning(self) -> (String, Option<String>) {
+        match self {
+            Self::Empty => (String::new(), None),
+            Self::Str(s) | Self::Obj(s) => (s, None),
+            Self::Blocks { text, reasoning } => (text, reasoning),
+        }
+    }
+
+    fn into_plain_string(self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = RawContent;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("message content string, block array, or object")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawContent::Str(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut reasoning_parts: Vec<String> = Vec::new();
+                while let Some(part) = seq.next_element::<RawContentPart>()? {
+                    match part {
+                        RawContentPart::Text(s) if !s.is_empty() => text_parts.push(s),
+                        RawContentPart::Block(block) => {
+                            block.extract_into(&mut text_parts, &mut reasoning_parts);
+                        }
+                        RawContentPart::Text(_) | RawContentPart::Ignored => {}
+                    }
+                }
+                let reasoning = if reasoning_parts.is_empty() {
+                    None
+                } else {
+                    Some(reasoning_parts.join("\n\n"))
+                };
+                Ok(RawContent::Blocks {
+                    text: text_parts.join("\n"),
+                    reasoning,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut text: Option<String> = None;
+                let mut content: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "text" => text = map.next_value::<LenientOptString>()?.0,
+                        "content" => content = map.next_value::<LenientOptString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawContent::Obj(text.or(content).unwrap_or_default()))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContent::Empty)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+fn stream_json_format<'de, R: serde_json::de::Read<'de>>(
+    format: ImportSourceFormat,
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    match format {
+        ImportSourceFormat::Claude => stream_claude(de, persister),
+        ImportSourceFormat::CherryStudio => stream_cherry_studio(de, persister),
+        ImportSourceFormat::Chatbox => stream_chatbox(de, persister),
+        ImportSourceFormat::OpenWebUi => stream_open_webui(de, persister),
+        ImportSourceFormat::ShaleJson => stream_shale_json(de, persister),
+        _ => unreachable!("non-JSON format dispatched to stream_json_format"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Parser 1: Claude (`conversations.json`)
+// Parser 1: Claude (`conversations.json`) — streaming typed deserialization
 // ---------------------------------------------------------------------------
 
-fn parse_claude(text: &str, report: &mut ImportReport) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Claude export JSON: {e}")))?;
+#[derive(Deserialize, Default)]
+struct RawClaudeConversation {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    current_leaf_message_uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    chat_messages: Option<Vec<OptionObject<RawClaudeMessage>>>,
+}
 
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(obj) => {
-            if let Some(arr) = obj.get("conversations").and_then(Value::as_array) {
-                arr.iter().collect()
-            } else {
-                vec![&root]
-            }
-        }
-        _ => {
-            return Err(StoreError::Import(
-                "Claude export must be a JSON array or conversation object".to_owned(),
-            ));
-        }
+#[derive(Deserialize, Default)]
+struct RawClaudeMessage {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    parent_message_uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    parent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    sender: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    text: Option<String>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    attachments: Option<Vec<OptionObject<RawClaudeAttachment>>>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    files: Option<Vec<OptionObject<RawClaudeFile>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawClaudeAttachment {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    file_name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    file_type: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    mime_type: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_u64")]
+    file_size: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_u64")]
+    size: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawClaudeFile {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    file_name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    file_type: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    mime_type: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_u64")]
+    file_size: Option<u64>,
+}
+
+fn process_claude_conversation(
+    raw: RawClaudeConversation,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    let source_id = first_trimmed_non_empty([raw.uuid.as_deref(), raw.id.as_deref()]);
+    let title = first_trimmed_non_empty([raw.name.as_deref(), raw.title.as_deref()]);
+    let created_at = raw.created_at.0;
+    let updated_at = raw.updated_at.0;
+    let conv_model = raw.model.0;
+    let active_leaf = first_trimmed_non_empty([raw.current_leaf_message_uuid.as_deref()]);
+
+    let Some(raw_msgs) = raw.chat_messages else {
+        persister.record_skipped(Some(
+            "skipped Claude conversation missing chat_messages array".to_owned(),
+        ));
+        return Ok(());
     };
 
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            report.skipped += 1;
-            report.push_warning("skipped non-object entry in Claude export");
+    // Detect whether this Claude conversation carries valid parent_message_uuid links.
+    let mut msg_ids: HashSet<String> = HashSet::new();
+    for rm in &raw_msgs {
+        if let Some(ref m) = rm.0
+            && let Some(id) = first_trimmed_non_empty([m.uuid.as_deref(), m.id.as_deref()])
+        {
+            msg_ids.insert(id);
+        }
+    }
+    let has_tree_links = raw_msgs.iter().any(|rm| {
+        rm.0.as_ref()
+            .and_then(|m| {
+                first_trimmed_non_empty([m.parent_message_uuid.as_deref(), m.parent_id.as_deref()])
+            })
+            .is_some_and(|p| msg_ids.contains(&p))
+    });
+
+    let mut parsed_linear: Vec<ParsedMessage> = Vec::new();
+    let mut parsed_nodes: Vec<ParsedGraphNode> = Vec::new();
+    let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (idx, rm) in raw_msgs.into_iter().enumerate() {
+        let Some(m) = rm.0 else {
+            persister.push_warning("skipped malformed message in Claude conversation");
+            continue;
+        };
+        let role_raw = m.sender.as_deref().or(m.role.as_deref()).unwrap_or("");
+        let Some(role) = parse_role(role_raw) else {
+            persister.push_warning(format!(
+                "skipped Claude message with unknown sender {role_raw:?}"
+            ));
             continue;
         };
 
-        let source_id = extract_str(obj, &["uuid", "id"]);
-        let title = extract_str(obj, &["name", "title"]);
-        let created_at = parse_timestamp(obj.get("created_at"));
-        let updated_at = parse_timestamp(obj.get("updated_at"));
-        let conv_model = extract_model_name(obj.get("model"));
-
-        let Some(raw_msgs) = obj.get("chat_messages").and_then(Value::as_array) else {
-            report.skipped += 1;
-            report.push_warning("skipped Claude conversation missing chat_messages array");
-            continue;
+        let (content_from_blocks, reasoning) = m.content.map_or_else(
+            || (String::new(), None),
+            RawContent::into_content_and_reasoning,
+        );
+        let fallback_text = m.text.unwrap_or_default();
+        let content = if !content_from_blocks.trim().is_empty() {
+            content_from_blocks
+        } else {
+            fallback_text
         };
 
-        // Detect whether this Claude conversation carries valid parent_message_uuid links.
-        let mut msg_ids: HashSet<String> = HashSet::new();
-        for rm in raw_msgs {
-            if let Some(id) = rm.as_object().and_then(|m| extract_str(m, &["uuid", "id"])) {
-                msg_ids.insert(id);
-            }
-        }
-        let has_tree_links = raw_msgs.iter().any(|rm| {
-            rm.as_object()
-                .and_then(|m| extract_str(m, &["parent_message_uuid", "parent_id"]))
-                .is_some_and(|p| msg_ids.contains(&p))
-        });
+        let msg_source_id = first_trimmed_non_empty([m.uuid.as_deref(), m.id.as_deref()]);
+        let model_id = if role == Role::Assistant {
+            m.model.0.or_else(|| conv_model.clone())
+        } else {
+            None
+        };
+        let provider_id = infer_provider(role, model_id.as_deref(), Some(ProviderKind::Anthropic));
+        let msg_time = m.created_at.0.or(m.updated_at.0);
+        let attachments = parse_claude_attachments(
+            m.attachments.as_deref(),
+            m.files.as_deref(),
+            msg_source_id.as_deref(),
+            idx,
+        );
+        let parent_id_raw =
+            first_trimmed_non_empty([m.parent_message_uuid.as_deref(), m.parent_id.as_deref()]);
 
-        let mut parsed_linear: Vec<ParsedMessage> = Vec::new();
-        let mut parsed_nodes: Vec<ParsedGraphNode> = Vec::new();
-        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
-
-        for (idx, rm) in raw_msgs.iter().enumerate() {
-            let Some(mobj) = rm.as_object() else {
-                report.push_warning("skipped malformed message in Claude conversation");
-                continue;
-            };
-            let role_raw = mobj
-                .get("sender")
-                .or_else(|| mobj.get("role"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let Some(role) = parse_role(role_raw) else {
-                report.push_warning(format!(
-                    "skipped Claude message with unknown sender {role_raw:?}"
-                ));
-                continue;
-            };
-
-            let (content_from_blocks, reasoning) =
-                extract_content_and_reasoning(mobj.get("content"));
-            let fallback_text = mobj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let content = if !content_from_blocks.trim().is_empty() {
-                content_from_blocks
-            } else {
-                fallback_text
-            };
-
-            let msg_source_id = extract_str(mobj, &["uuid", "id"]);
-            let model_id = if role == Role::Assistant {
-                extract_model_name(mobj.get("model")).or_else(|| conv_model.clone())
-            } else {
-                None
-            };
-            let provider_id =
-                infer_provider(role, model_id.as_deref(), Some(ProviderKind::Anthropic));
-            let msg_time =
-                parse_timestamp(mobj.get("created_at").or_else(|| mobj.get("updated_at")));
-            let attachments = parse_claude_attachments(mobj, msg_source_id.as_deref(), idx);
-
-            let pm = ParsedMessage {
-                source_id: msg_source_id.clone(),
-                role,
-                content,
-                reasoning,
-                model_id,
-                provider_id,
-                created_at: msg_time,
-                attachments,
-            };
-
-            if has_tree_links {
-                let node_id = msg_source_id.unwrap_or_else(|| format!("claude-node-{idx}"));
-                let parent_id = extract_str(mobj, &["parent_message_uuid", "parent_id"])
-                    .filter(|p| msg_ids.contains(p));
-                if let Some(ref pid) = parent_id {
-                    children_map
-                        .entry(pid.clone())
-                        .or_default()
-                        .push(node_id.clone());
-                }
-                parsed_nodes.push(ParsedGraphNode {
-                    source_id: node_id,
-                    parent_source_id: parent_id,
-                    children_order: Vec::new(),
-                    message: Some(pm),
-                });
-            } else {
-                parsed_linear.push(pm);
-            }
-        }
+        let pm = ParsedMessage {
+            source_id: msg_source_id.clone(),
+            role,
+            content,
+            reasoning,
+            model_id,
+            provider_id,
+            created_at: msg_time,
+            attachments,
+        };
 
         if has_tree_links {
-            for node in &mut parsed_nodes {
-                if let Some(kids) = children_map.remove(&node.source_id) {
-                    node.children_order = kids;
-                }
+            let node_id = msg_source_id.unwrap_or_else(|| format!("claude-node-{idx}"));
+            let parent_id = parent_id_raw.filter(|p| msg_ids.contains(p));
+            if let Some(ref pid) = parent_id {
+                children_map
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(node_id.clone());
             }
-            let active_leaf = extract_str(obj, &["current_leaf_message_uuid"]);
-            out.push(ParsedConversation {
-                source_id,
-                title,
-                created_at,
-                updated_at,
-                body: ParsedBody::Graph {
-                    nodes: parsed_nodes,
-                    active_leaf_source_id: active_leaf,
-                },
+            parsed_nodes.push(ParsedGraphNode {
+                source_id: node_id,
+                parent_source_id: parent_id,
+                children_order: Vec::new(),
+                message: Some(pm),
             });
         } else {
-            out.push(ParsedConversation {
-                source_id,
-                title,
-                created_at,
-                updated_at,
-                body: ParsedBody::Linear(parsed_linear),
-            });
+            parsed_linear.push(pm);
         }
     }
 
-    Ok(out)
+    let conv = if has_tree_links {
+        for node in &mut parsed_nodes {
+            if let Some(kids) = children_map.remove(&node.source_id) {
+                node.children_order = kids;
+            }
+        }
+        ParsedConversation {
+            source_id,
+            title,
+            created_at,
+            updated_at,
+            body: ParsedBody::Graph {
+                nodes: parsed_nodes,
+                active_leaf_source_id: active_leaf,
+            },
+        }
+    } else {
+        ParsedConversation {
+            source_id,
+            title,
+            created_at,
+            updated_at,
+            body: ParsedBody::Linear(parsed_linear),
+        }
+    };
+
+    persister.push_parsed(conv)
+}
+
+fn stream_claude_array<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+    persister: &mut BatchPersister<'_>,
+    error: &mut Option<StoreError>,
+) -> Result<(), A::Error> {
+    while let Some(item) = seq.next_element::<OptionObject<RawClaudeConversation>>()? {
+        match item.0 {
+            Some(conv) => {
+                if let Err(e) = process_claude_conversation(conv, persister) {
+                    *error = Some(e);
+                    return Err(de::Error::custom("import aborted"));
+                }
+            }
+            None => {
+                persister
+                    .record_skipped(Some("skipped non-object entry in Claude export".to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stream_claude<'de, R: serde_json::de::Read<'de>>(
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    struct ClaudeConversationsSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        streamed: &'a mut bool,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ClaudeConversationsSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct ArrVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                streamed: &'a mut bool,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for ArrVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON array of Claude conversations")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    *self.streamed = true;
+                    stream_claude_array(seq, self.persister, self.error)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<(), D2::Error> {
+                    d.deserialize_any(self)
+                }
+            }
+            deserializer.deserialize_any(ArrVisitor {
+                persister: self.persister,
+                streamed: self.streamed,
+                error: self.error,
+            })
+        }
+    }
+
+    struct ClaudeRootSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ClaudeRootSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct RootVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                error: &'a mut Option<StoreError>,
+            }
+
+            impl<'de> Visitor<'de> for RootVisitor<'_, '_> {
+                type Value = ();
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Claude JSON array or conversation object")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    stream_claude_array(seq, self.persister, self.error)
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    let mut streamed_array = false;
+                    let mut single = RawClaudeConversation::default();
+
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "conversations" && !streamed_array {
+                            map.next_value_seed(ClaudeConversationsSeed {
+                                persister: self.persister,
+                                streamed: &mut streamed_array,
+                                error: self.error,
+                            })?;
+                            continue;
+                        }
+                        if streamed_array {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                        match key.as_str() {
+                            "uuid" => single.uuid = map.next_value::<LenientOptString>()?.0,
+                            "id" => single.id = map.next_value::<LenientOptString>()?.0,
+                            "name" => single.name = map.next_value::<LenientOptString>()?.0,
+                            "title" => single.title = map.next_value::<LenientOptString>()?.0,
+                            "created_at" => single.created_at = map.next_value()?,
+                            "updated_at" => single.updated_at = map.next_value()?,
+                            "model" => single.model = map.next_value()?,
+                            "current_leaf_message_uuid" => {
+                                single.current_leaf_message_uuid =
+                                    map.next_value::<LenientOptString>()?.0;
+                            }
+                            "chat_messages" => {
+                                #[derive(Deserialize)]
+                                struct Wrap(
+                                    #[serde(deserialize_with = "de_lenient_opt_vec")]
+                                    Option<Vec<OptionObject<RawClaudeMessage>>>,
+                                );
+                                single.chat_messages = map.next_value::<Wrap>()?.0;
+                            }
+                            _ => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+
+                    if !streamed_array
+                        && let Err(e) = process_claude_conversation(single, self.persister)
+                    {
+                        *self.error = Some(e);
+                        return Err(de::Error::custom("import aborted"));
+                    }
+                    Ok(())
+                }
+
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Claude export must be a JSON array or conversation object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+            }
+
+            deserializer.deserialize_any(RootVisitor {
+                persister: self.persister,
+                error: self.error,
+            })
+        }
+    }
+
+    let mut error: Option<StoreError> = None;
+    let res = ClaudeRootSeed {
+        persister,
+        error: &mut error,
+    }
+    .deserialize(&mut *de);
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|e| StoreError::Import(format!("invalid Claude export JSON: {e}")))?;
+    de.end()
+        .map_err(|e| StoreError::Import(format!("invalid Claude export JSON: {e}")))?;
+    Ok(())
 }
 
 fn parse_claude_attachments(
-    mobj: &serde_json::Map<String, Value>,
+    raw_attachments: Option<&[OptionObject<RawClaudeAttachment>]>,
+    raw_files: Option<&[OptionObject<RawClaudeFile>]>,
     msg_id: Option<&str>,
     msg_idx: usize,
 ) -> Vec<Attachment> {
     let mut attachments = Vec::new();
     let salt = msg_id.unwrap_or("msg");
 
-    if let Some(arr) = mobj.get("attachments").and_then(Value::as_array) {
+    if let Some(arr) = raw_attachments {
         for (i, a) in arr.iter().enumerate() {
-            if let Some(ao) = a.as_object() {
-                let name = extract_str(ao, &["file_name", "name"])
+            if let Some(ref ao) = a.0 {
+                let name = first_trimmed_non_empty([ao.file_name.as_deref(), ao.name.as_deref()])
                     .unwrap_or_else(|| "attachment".to_owned());
-                let mime_type = extract_str(ao, &["file_type", "mime_type"])
-                    .unwrap_or_else(|| "application/octet-stream".to_owned());
-                let size_bytes = ao
-                    .get("file_size")
-                    .or_else(|| ao.get("size"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let mime_type =
+                    first_trimmed_non_empty([ao.file_type.as_deref(), ao.mime_type.as_deref()])
+                        .unwrap_or_else(|| "application/octet-stream".to_owned());
+                let size_bytes = ao.file_size.or(ao.size).unwrap_or(0);
                 attachments.push(Attachment {
                     id: AttachmentId::from_uuid(derive_uuid(
                         "claude-attachment",
@@ -2079,13 +3462,15 @@ fn parse_claude_attachments(
         }
     }
 
-    if let Some(files) = mobj.get("files").and_then(Value::as_array) {
+    if let Some(files) = raw_files {
         for (i, f) in files.iter().enumerate() {
-            if let Some(fo) = f.as_object()
-                && let Some(name) = extract_str(fo, &["file_name", "name"])
+            if let Some(ref fo) = f.0
+                && let Some(name) =
+                    first_trimmed_non_empty([fo.file_name.as_deref(), fo.name.as_deref()])
             {
-                let mime_type = extract_str(fo, &["file_type", "mime_type"])
-                    .unwrap_or_else(|| guess_mime_from_name(&name).to_owned());
+                let mime_type =
+                    first_trimmed_non_empty([fo.file_type.as_deref(), fo.mime_type.as_deref()])
+                        .unwrap_or_else(|| guess_mime_from_name(&name).to_owned());
                 attachments.push(Attachment {
                     id: AttachmentId::from_uuid(derive_uuid(
                         "claude-file",
@@ -2099,7 +3484,7 @@ fn parse_claude_attachments(
                         AttachmentKind::File
                     },
                     mime_type,
-                    size_bytes: fo.get("file_size").and_then(Value::as_u64).unwrap_or(0),
+                    size_bytes: fo.file_size.unwrap_or(0),
                     path: None,
                     data_base64: None,
                 });
@@ -2131,256 +3516,460 @@ fn guess_mime_from_name(name: &str) -> &'static str {
 // Parser 2: Cherry Studio (`indexedDB` backup or flat `topics`/`conversations`)
 // ---------------------------------------------------------------------------
 
-fn parse_cherry_studio(
-    text: &str,
-    report: &mut ImportReport,
-) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Cherry Studio export JSON: {e}")))?;
-    let Some(root_obj) = root.as_object() else {
-        return Err(StoreError::Import(
-            "Cherry Studio export must be a JSON object".to_owned(),
-        ));
-    };
-
-    // Optional topic titles recovered from localStorage redux snapshot (best-effort).
-    let ls_topic_names = extract_cherry_localstorage_topic_names(root_obj);
-
-    if let Some(idb) = root_obj
-        .get("indexedDB")
-        .or_else(|| root_obj.get("indexeddb"))
-        .and_then(Value::as_object)
-    {
-        return parse_cherry_indexeddb(idb, &ls_topic_names, report);
-    }
-
-    let list = root_obj
-        .get("topics")
-        .or_else(|| root_obj.get("conversations"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            StoreError::Import(
-                "Cherry Studio export missing `indexedDB`, `topics`, or `conversations`".to_owned(),
-            )
-        })?;
-
-    let empty_blocks: HashMap<String, &Value> = HashMap::new();
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        if let Some(conv) =
-            parse_cherry_topic_entry(item, None, &empty_blocks, &ls_topic_names, report)
-        {
-            out.push(conv);
-        } else {
-            report.skipped += 1;
-        }
-    }
-    Ok(out)
+enum RawCherryBlockRef {
+    Id(String),
+    Inline(RawContentBlock),
+    Ignored,
 }
 
-fn parse_cherry_indexeddb(
-    idb: &serde_json::Map<String, Value>,
-    ls_topic_names: &HashMap<String, String>,
-    report: &mut ImportReport,
-) -> StoreResult<Vec<ParsedConversation>> {
-    // Index optional message_blocks by block id and by messageId.
-    let mut blocks_by_id: HashMap<String, &Value> = HashMap::new();
-    let mut blocks_by_msg: HashMap<String, Vec<&Value>> = HashMap::new();
-    if let Some(raw_blocks) = idb.get("message_blocks") {
-        match raw_blocks {
-            Value::Array(arr) => {
-                for b in arr {
-                    if let Some(bo) = b.as_object() {
-                        if let Some(id) = extract_str(bo, &["id"]) {
-                            blocks_by_id.insert(id, b);
-                        }
-                        if let Some(mid) = extract_str(bo, &["messageId", "message_id"]) {
-                            blocks_by_msg.entry(mid).or_default().push(b);
-                        }
+impl<'de> Deserialize<'de> for RawCherryBlockRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RefVisitor;
+        impl<'de> Visitor<'de> for RefVisitor {
+            type Value = RawCherryBlockRef;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a block id string or inline block object")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Id(v.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Id(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                RawContentBlock::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RawCherryBlockRef::Inline)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawCherryBlockRef::Ignored)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(RefVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryMessage {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(
+        default,
+        rename = "topicId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    topic_id_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    topic_id: Option<String>,
+    #[serde(
+        default,
+        rename = "conversationId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    conversation_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning_content: Option<String>,
+    #[serde(
+        default,
+        rename = "reasoningContent",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    reasoning_content_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    blocks: Option<Vec<RawCherryBlockRef>>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(
+        default,
+        rename = "modelId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    model_id_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    model_id: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryTopic {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(
+        default,
+        rename = "topicId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    topic_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default, rename = "updatedAt")]
+    updated_at_camel: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    messages: Option<Vec<OptionObject<RawCherryMessage>>>,
+}
+
+#[derive(Default)]
+struct CherryBlockIndex {
+    blocks: Vec<RawContentBlock>,
+    by_id: HashMap<String, usize>,
+    by_msg: HashMap<String, Vec<usize>>,
+}
+
+impl CherryBlockIndex {
+    fn insert(&mut self, map_key: Option<String>, block: RawContentBlock) {
+        let idx = self.blocks.len();
+        let id = map_key.or_else(|| first_trimmed_non_empty([block.id.as_deref()]));
+        let msg_id = first_trimmed_non_empty([
+            block.message_id_camel.as_deref(),
+            block.message_id.as_deref(),
+        ]);
+        self.blocks.push(block);
+        if let Some(id) = id {
+            self.by_id.insert(id, idx);
+        }
+        if let Some(mid) = msg_id {
+            self.by_msg.entry(mid).or_default().push(idx);
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CherryBlockIndex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlocksVisitor;
+        impl<'de> Visitor<'de> for BlocksVisitor {
+            type Value = CherryBlockIndex;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Cherry Studio message_blocks array or map")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut index = CherryBlockIndex::default();
+                while let Some(item) = seq.next_element::<OptionObject<RawContentBlock>>()? {
+                    if let Some(block) = item.0 {
+                        index.insert(None, block);
                     }
                 }
+                Ok(index)
             }
-            Value::Object(map) => {
-                for (k, b) in map {
-                    blocks_by_id.insert(k.clone(), b);
-                    if let Some(mid) = b
-                        .as_object()
-                        .and_then(|bo| extract_str(bo, &["messageId", "message_id"]))
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut index = CherryBlockIndex::default();
+                while let Some((k, item)) =
+                    map.next_entry::<String, OptionObject<RawContentBlock>>()?
+                {
+                    if let Some(block) = item.0 {
+                        index.insert(Some(k), block);
+                    }
+                }
+                Ok(index)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryBlockIndex::default())
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(BlocksVisitor)
+    }
+}
+
+#[derive(Default)]
+struct CherryMessagesByTopic {
+    by_topic: HashMap<String, Vec<OptionObject<RawCherryMessage>>>,
+    topic_order: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for CherryMessagesByTopic {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MsgsVisitor;
+        impl<'de> Visitor<'de> for MsgsVisitor {
+            type Value = CherryMessagesByTopic;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Cherry Studio indexedDB.messages array or map")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = CherryMessagesByTopic::default();
+                while let Some(item) = seq.next_element::<OptionObject<RawCherryMessage>>()? {
+                    if let Some(m) = item.0 {
+                        let tid = first_trimmed_non_empty([
+                            m.topic_id_camel.as_deref(),
+                            m.topic_id.as_deref(),
+                            m.conversation_id.as_deref(),
+                        ])
+                        .unwrap_or_else(|| "default-topic".to_owned());
+                        if !out.by_topic.contains_key(&tid) {
+                            out.topic_order.push(tid.clone());
+                        }
+                        out.by_topic
+                            .entry(tid)
+                            .or_default()
+                            .push(OptionObject(Some(m)));
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                struct OptMsgArr(
+                    #[serde(deserialize_with = "de_lenient_opt_vec")]
+                    Option<Vec<OptionObject<RawCherryMessage>>>,
+                );
+                let mut out = CherryMessagesByTopic::default();
+                while let Some((tid, arr)) = map.next_entry::<String, OptMsgArr>()? {
+                    if let Some(msgs) = arr.0 {
+                        if !out.by_topic.contains_key(&tid) {
+                            out.topic_order.push(tid.clone());
+                        }
+                        out.by_topic.entry(tid).or_default().extend(msgs);
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryMessagesByTopic::default())
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(MsgsVisitor)
+    }
+}
+
+#[derive(Default)]
+struct CherryTopicsList(Vec<OptionObject<RawCherryTopic>>);
+
+impl<'de> Deserialize<'de> for CherryTopicsList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TopicsVisitor;
+        impl<'de> Visitor<'de> for TopicsVisitor {
+            type Value = CherryTopicsList;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Cherry Studio indexedDB.topics array or map")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<OptionObject<RawCherryTopic>>()? {
+                    out.push(item);
+                }
+                Ok(CherryTopicsList(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some((_, item)) =
+                    map.next_entry::<IgnoredAny, OptionObject<RawCherryTopic>>()?
+                {
+                    out.push(item);
+                }
+                Ok(CherryTopicsList(out))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CherryTopicsList::default())
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(TopicsVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryIndexedDb {
+    #[serde(default)]
+    message_blocks: CherryBlockIndex,
+    #[serde(default)]
+    messages: CherryMessagesByTopic,
+    #[serde(default)]
+    topics: CherryTopicsList,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryLocalStorage {
+    #[serde(
+        default,
+        rename = "persist:cherry-studio",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    persist_cherry_studio: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryPersist {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    assistants: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryAssistantsState {
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    assistants: Option<Vec<OptionObject<RawCherryAssistant>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryAssistant {
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    topics: Option<Vec<OptionObject<RawCherryLocalTopic>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCherryLocalTopic {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+}
+
+fn extract_cherry_localstorage_topic_names(ls: &RawCherryLocalStorage) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let Some(persist_raw) = ls.persist_cherry_studio.as_deref() else {
+        return names;
+    };
+    let Ok(OptionObject(Some(persist))) =
+        serde_json::from_str::<OptionObject<RawCherryPersist>>(persist_raw)
+    else {
+        return names;
+    };
+    let Some(assistants_raw) = persist.assistants.as_deref() else {
+        return names;
+    };
+    let Ok(OptionObject(Some(assistants_obj))) =
+        serde_json::from_str::<OptionObject<RawCherryAssistantsState>>(assistants_raw)
+    else {
+        return names;
+    };
+    if let Some(assistants) = assistants_obj.assistants {
+        for assistant in assistants {
+            if let Some(asst) = assistant.0
+                && let Some(topics) = asst.topics
+            {
+                for topic in topics {
+                    if let Some(t) = topic.0
+                        && let (Some(id), Some(name)) = (
+                            first_trimmed_non_empty([t.id.as_deref()]),
+                            first_trimmed_non_empty([t.name.as_deref(), t.title.as_deref()]),
+                        )
                     {
-                        blocks_by_msg.entry(mid).or_default().push(b);
+                        names.insert(id, name);
                     }
                 }
             }
-            _ => {}
         }
     }
-
-    // Group separate `indexedDB.messages` records by topicId if present.
-    let mut messages_by_topic: HashMap<String, Vec<&Value>> = HashMap::new();
-    let mut topic_order_from_messages: Vec<String> = Vec::new();
-    if let Some(raw_msgs) = idb.get("messages") {
-        match raw_msgs {
-            Value::Array(arr) => {
-                for m in arr {
-                    if let Some(mo) = m.as_object() {
-                        let tid = extract_str(mo, &["topicId", "topic_id", "conversationId"])
-                            .unwrap_or_else(|| "default-topic".to_owned());
-                        if !messages_by_topic.contains_key(&tid) {
-                            topic_order_from_messages.push(tid.clone());
-                        }
-                        messages_by_topic.entry(tid).or_default().push(m);
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for (tid, val) in map {
-                    if let Some(arr) = val.as_array() {
-                        if !messages_by_topic.contains_key(tid) {
-                            topic_order_from_messages.push(tid.clone());
-                        }
-                        let entry = messages_by_topic.entry(tid.clone()).or_default();
-                        for m in arr {
-                            entry.push(m);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut handled_topics: HashSet<String> = HashSet::new();
-
-    if let Some(raw_topics) = idb.get("topics") {
-        let topic_items: Vec<&Value> = match raw_topics {
-            Value::Array(arr) => arr.iter().collect(),
-            Value::Object(map) => map.values().collect(),
-            _ => Vec::new(),
-        };
-        for item in topic_items {
-            let tid = item
-                .as_object()
-                .and_then(|o| extract_str(o, &["id", "topicId"]));
-            let extra_msgs = tid
-                .as_deref()
-                .and_then(|id| messages_by_topic.get(id))
-                .map(Vec::as_slice);
-            if let Some(ref id) = tid {
-                handled_topics.insert(id.clone());
-            }
-            if let Some(conv) = parse_cherry_topic_entry_with_block_index(
-                item,
-                extra_msgs,
-                &blocks_by_id,
-                &blocks_by_msg,
-                ls_topic_names,
-                report,
-            ) {
-                out.push(conv);
-            } else {
-                report.skipped += 1;
-            }
-        }
-    }
-
-    // Any topics present only in `indexedDB.messages` (without a `topics` row).
-    for tid in topic_order_from_messages {
-        if handled_topics.contains(&tid) {
-            continue;
-        }
-        if let Some(msgs) = messages_by_topic.get(&tid) {
-            let parsed_msgs = parse_cherry_messages(msgs, &blocks_by_id, &blocks_by_msg, report);
-            let title = ls_topic_names.get(&tid).cloned();
-            out.push(ParsedConversation {
-                source_id: Some(tid),
-                title,
-                created_at: None,
-                updated_at: None,
-                body: ParsedBody::Linear(parsed_msgs),
-            });
-        }
-    }
-
-    Ok(out)
+    names
 }
 
-fn parse_cherry_topic_entry(
-    item: &Value,
-    extra_msgs: Option<&[&Value]>,
-    blocks_by_id: &HashMap<String, &Value>,
-    ls_topic_names: &HashMap<String, String>,
-    report: &mut ImportReport,
-) -> Option<ParsedConversation> {
-    let empty_msg_blocks: HashMap<String, Vec<&Value>> = HashMap::new();
-    parse_cherry_topic_entry_with_block_index(
-        item,
-        extra_msgs,
-        blocks_by_id,
-        &empty_msg_blocks,
-        ls_topic_names,
-        report,
-    )
-}
-
-fn parse_cherry_topic_entry_with_block_index(
-    item: &Value,
-    extra_msgs: Option<&[&Value]>,
-    blocks_by_id: &HashMap<String, &Value>,
-    blocks_by_msg: &HashMap<String, Vec<&Value>>,
-    ls_topic_names: &HashMap<String, String>,
-    report: &mut ImportReport,
-) -> Option<ParsedConversation> {
-    let Some(obj) = item.as_object() else {
-        report.push_warning("skipped malformed Cherry Studio topic entry");
-        return None;
-    };
-    let source_id = extract_str(obj, &["id", "topicId", "uuid"]);
-    let title = extract_str(obj, &["name", "title"]).or_else(|| {
-        source_id
-            .as_deref()
-            .and_then(|id| ls_topic_names.get(id).cloned())
-    });
-    let created_at = parse_timestamp(obj.get("createdAt").or_else(|| obj.get("created_at")));
-    let updated_at = parse_timestamp(obj.get("updatedAt").or_else(|| obj.get("updated_at")));
-
-    let embedded: Vec<&Value> = obj
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-
-    let combined: Vec<&Value> = if !embedded.is_empty() {
-        embedded
-    } else if let Some(ext) = extra_msgs {
-        ext.to_vec()
-    } else {
-        Vec::new()
-    };
-
-    let parsed_msgs = parse_cherry_messages(&combined, blocks_by_id, blocks_by_msg, report);
-    Some(ParsedConversation {
-        source_id,
-        title,
-        created_at,
-        updated_at,
-        body: ParsedBody::Linear(parsed_msgs),
-    })
-}
-
-fn parse_cherry_messages(
-    raw_msgs: &[&Value],
-    blocks_by_id: &HashMap<String, &Value>,
-    blocks_by_msg: &HashMap<String, Vec<&Value>>,
+fn convert_cherry_messages(
+    raw_msgs: Vec<OptionObject<RawCherryMessage>>,
+    block_index: &CherryBlockIndex,
     report: &mut ImportReport,
 ) -> Vec<ParsedMessage> {
     let mut out = Vec::with_capacity(raw_msgs.len());
     for rm in raw_msgs {
-        let Some(mobj) = rm.as_object() else {
+        let Some(m) = rm.0 else {
             report.push_warning("skipped malformed Cherry Studio message");
             continue;
         };
-        let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+        let role_raw = m.role.as_deref().unwrap_or("");
         let Some(role) = parse_role(role_raw) else {
             report.push_warning(format!(
                 "skipped Cherry Studio message with unknown role {role_raw:?}"
@@ -2388,42 +3977,50 @@ fn parse_cherry_messages(
             continue;
         };
 
-        let msg_id = extract_str(mobj, &["id", "uuid"]);
-        let (mut content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+        let msg_id = first_trimmed_non_empty([m.id.as_deref(), m.uuid.as_deref()]);
+        let (mut content, mut reasoning) = m.content.map_or_else(
+            || (String::new(), None),
+            RawContent::into_content_and_reasoning,
+        );
 
-        if let Some(explicit_reasoning) = extract_str(
-            mobj,
-            &["reasoning_content", "reasoningContent", "reasoning"],
-        ) && reasoning.is_none()
-        {
-            reasoning = Some(explicit_reasoning);
+        if reasoning.is_none() {
+            reasoning = first_trimmed_non_empty([
+                m.reasoning_content.as_deref(),
+                m.reasoning_content_camel.as_deref(),
+                m.reasoning.as_deref(),
+            ]);
         }
 
         // Resolve Cherry Studio v1.2+ message blocks if content is empty or blocks are linked.
         if content.trim().is_empty() {
-            let mut block_values: Vec<&Value> = Vec::new();
-            if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
+            let mut resolved_blocks: Vec<&RawContentBlock> = Vec::new();
+            if let Some(ref block_refs) = m.blocks {
                 for br in block_refs {
                     match br {
-                        Value::String(bid) => {
-                            if let Some(&bv) = blocks_by_id.get(bid) {
-                                block_values.push(bv);
+                        RawCherryBlockRef::Id(bid) => {
+                            if let Some(&idx) = block_index.by_id.get(bid)
+                                && let Some(block) = block_index.blocks.get(idx)
+                            {
+                                resolved_blocks.push(block);
                             }
                         }
-                        Value::Object(_) => block_values.push(br),
-                        _ => {}
+                        RawCherryBlockRef::Inline(block) => resolved_blocks.push(block),
+                        RawCherryBlockRef::Ignored => {}
                     }
                 }
             }
-            if block_values.is_empty()
+            if resolved_blocks.is_empty()
                 && let Some(mid) = msg_id.as_deref()
-                && let Some(bvs) = blocks_by_msg.get(mid)
+                && let Some(indices) = block_index.by_msg.get(mid)
             {
-                block_values.extend(bvs.iter().copied());
+                for &idx in indices {
+                    if let Some(block) = block_index.blocks.get(idx) {
+                        resolved_blocks.push(block);
+                    }
+                }
             }
-            if !block_values.is_empty() {
-                let arr = Value::Array(block_values.into_iter().cloned().collect());
-                let (b_text, b_reasoning) = extract_content_and_reasoning(Some(&arr));
+            if !resolved_blocks.is_empty() {
+                let (b_text, b_reasoning) = extract_blocks_content_and_reasoning(resolved_blocks);
                 if !b_text.trim().is_empty() {
                     content = b_text;
                 }
@@ -2434,17 +4031,14 @@ fn parse_cherry_messages(
         }
 
         let model_id = if role == Role::Assistant {
-            extract_model_name(mobj.get("model"))
-                .or_else(|| extract_str(mobj, &["modelId", "model_id"]))
+            m.model.0.or_else(|| {
+                first_trimmed_non_empty([m.model_id_camel.as_deref(), m.model_id.as_deref()])
+            })
         } else {
             None
         };
         let provider_id = infer_provider(role, model_id.as_deref(), None);
-        let created_at = parse_timestamp(
-            mobj.get("createdAt")
-                .or_else(|| mobj.get("created_at"))
-                .or_else(|| mobj.get("timestamp")),
-        );
+        let created_at = m.created_at_camel.0.or(m.created_at.0).or(m.timestamp.0);
 
         out.push(ParsedMessage {
             source_id: msg_id,
@@ -2460,281 +4054,851 @@ fn parse_cherry_messages(
     out
 }
 
-fn extract_cherry_localstorage_topic_names(
-    root: &serde_json::Map<String, Value>,
-) -> HashMap<String, String> {
-    let mut names = HashMap::new();
-    let Some(ls) = root.get("localStorage").and_then(Value::as_object) else {
-        return names;
+fn convert_cherry_topic(
+    topic: RawCherryTopic,
+    extra_msgs: Option<Vec<OptionObject<RawCherryMessage>>>,
+    block_index: &CherryBlockIndex,
+    ls_topic_names: &HashMap<String, String>,
+    report: &mut ImportReport,
+) -> ParsedConversation {
+    let source_id = first_trimmed_non_empty([
+        topic.id.as_deref(),
+        topic.topic_id.as_deref(),
+        topic.uuid.as_deref(),
+    ]);
+    let title =
+        first_trimmed_non_empty([topic.name.as_deref(), topic.title.as_deref()]).or_else(|| {
+            source_id
+                .as_deref()
+                .and_then(|id| ls_topic_names.get(id).cloned())
+        });
+    let created_at = topic.created_at_camel.0.or(topic.created_at.0);
+    let updated_at = topic.updated_at_camel.0.or(topic.updated_at.0);
+
+    let embedded = topic.messages.unwrap_or_default();
+    let combined = if !embedded.is_empty() {
+        embedded
+    } else {
+        extra_msgs.unwrap_or_default()
     };
-    let Some(persist_raw) = ls.get("persist:cherry-studio").and_then(Value::as_str) else {
-        return names;
-    };
-    let Ok(Value::Object(persist)) = serde_json::from_str::<Value>(persist_raw) else {
-        return names;
-    };
-    let Some(assistants_raw) = persist.get("assistants").and_then(Value::as_str) else {
-        return names;
-    };
-    let Ok(Value::Object(assistants_obj)) = serde_json::from_str::<Value>(assistants_raw) else {
-        return names;
-    };
-    if let Some(assistants) = assistants_obj.get("assistants").and_then(Value::as_array) {
-        for assistant in assistants {
-            if let Some(topics) = assistant.get("topics").and_then(Value::as_array) {
-                for topic in topics {
-                    if let Some(to) = topic.as_object()
-                        && let (Some(id), Some(name)) = (
-                            extract_str(to, &["id"]),
-                            extract_str(to, &["name", "title"]),
-                        )
-                    {
-                        names.insert(id, name);
+
+    let parsed_msgs = convert_cherry_messages(combined, block_index, report);
+    ParsedConversation {
+        source_id,
+        title,
+        created_at,
+        updated_at,
+        body: ParsedBody::Linear(parsed_msgs),
+    }
+}
+
+fn stream_cherry_studio<'de, R: serde_json::de::Read<'de>>(
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    struct FlatTopicsSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        ls_topic_names: &'a HashMap<String, String>,
+        streamed: &'a mut bool,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for FlatTopicsSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct ArrVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                ls_topic_names: &'a HashMap<String, String>,
+                streamed: &'a mut bool,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for ArrVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Cherry Studio topics/conversations array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    *self.streamed = true;
+                    let empty_blocks = CherryBlockIndex::default();
+                    while let Some(item) = seq.next_element::<OptionObject<RawCherryTopic>>()? {
+                        match item.0 {
+                            Some(topic) => {
+                                let conv = convert_cherry_topic(
+                                    topic,
+                                    None,
+                                    &empty_blocks,
+                                    self.ls_topic_names,
+                                    &mut self.persister.report,
+                                );
+                                if let Err(e) = self.persister.push_parsed(conv) {
+                                    *self.error = Some(e);
+                                    return Err(de::Error::custom("import aborted"));
+                                }
+                            }
+                            None => {
+                                self.persister.record_skipped(Some(
+                                    "skipped malformed Cherry Studio topic entry".to_owned(),
+                                ));
+                            }
+                        }
                     }
+                    Ok(())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<(), D2::Error> {
+                    d.deserialize_any(self)
                 }
             }
+            deserializer.deserialize_any(ArrVisitor {
+                persister: self.persister,
+                ls_topic_names: self.ls_topic_names,
+                streamed: self.streamed,
+                error: self.error,
+            })
         }
     }
-    names
+
+    struct CherryRootSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for CherryRootSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct RootVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for RootVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Cherry Studio export JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    let mut ls_topic_names: HashMap<String, String> = HashMap::new();
+                    let mut idb_primary: Option<RawCherryIndexedDb> = None;
+                    let mut idb_fallback: Option<RawCherryIndexedDb> = None;
+                    let mut streamed_flat = false;
+
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "localStorage" => {
+                                if let Some(ls) =
+                                    map.next_value::<OptionObject<RawCherryLocalStorage>>()?.0
+                                {
+                                    ls_topic_names = extract_cherry_localstorage_topic_names(&ls);
+                                }
+                            }
+                            "indexedDB" => {
+                                if let Some(idb) =
+                                    map.next_value::<OptionObject<RawCherryIndexedDb>>()?.0
+                                {
+                                    idb_primary = Some(idb);
+                                }
+                            }
+                            "indexeddb" if idb_primary.is_none() => {
+                                if let Some(idb) =
+                                    map.next_value::<OptionObject<RawCherryIndexedDb>>()?.0
+                                {
+                                    idb_fallback = Some(idb);
+                                }
+                            }
+                            "topics" | "conversations"
+                                if idb_primary.is_none()
+                                    && idb_fallback.is_none()
+                                    && !streamed_flat =>
+                            {
+                                map.next_value_seed(FlatTopicsSeed {
+                                    persister: self.persister,
+                                    ls_topic_names: &ls_topic_names,
+                                    streamed: &mut streamed_flat,
+                                    error: self.error,
+                                })?;
+                            }
+                            _ => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+
+                    if let Some(mut idb) = idb_primary.or(idb_fallback) {
+                        let mut handled_topics: HashSet<String> = HashSet::new();
+                        for item in idb.topics.0 {
+                            match item.0 {
+                                Some(topic) => {
+                                    let tid = first_trimmed_non_empty([
+                                        topic.id.as_deref(),
+                                        topic.topic_id.as_deref(),
+                                    ]);
+                                    let extra_msgs = tid
+                                        .as_deref()
+                                        .and_then(|id| idb.messages.by_topic.remove(id));
+                                    if let Some(ref id) = tid {
+                                        handled_topics.insert(id.clone());
+                                    }
+                                    let conv = convert_cherry_topic(
+                                        topic,
+                                        extra_msgs,
+                                        &idb.message_blocks,
+                                        &ls_topic_names,
+                                        &mut self.persister.report,
+                                    );
+                                    if let Err(e) = self.persister.push_parsed(conv) {
+                                        *self.error = Some(e);
+                                        return Err(de::Error::custom("import aborted"));
+                                    }
+                                }
+                                None => {
+                                    self.persister.record_skipped(Some(
+                                        "skipped malformed Cherry Studio topic entry".to_owned(),
+                                    ));
+                                }
+                            }
+                        }
+
+                        for tid in idb.messages.topic_order {
+                            if handled_topics.contains(&tid) {
+                                continue;
+                            }
+                            if let Some(msgs) = idb.messages.by_topic.remove(&tid) {
+                                let parsed_msgs = convert_cherry_messages(
+                                    msgs,
+                                    &idb.message_blocks,
+                                    &mut self.persister.report,
+                                );
+                                let title = ls_topic_names.get(&tid).cloned();
+                                let conv = ParsedConversation {
+                                    source_id: Some(tid),
+                                    title,
+                                    created_at: None,
+                                    updated_at: None,
+                                    body: ParsedBody::Linear(parsed_msgs),
+                                };
+                                if let Err(e) = self.persister.push_parsed(conv) {
+                                    *self.error = Some(e);
+                                    return Err(de::Error::custom("import aborted"));
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+
+                    if !streamed_flat {
+                        *self.error = Some(StoreError::Import(
+                            "Cherry Studio export missing `indexedDB`, `topics`, or `conversations`"
+                                .to_owned(),
+                        ));
+                        return Err(de::Error::custom("missing cherry studio root keys"));
+                    }
+                    Ok(())
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Cherry Studio export must be a JSON object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+            }
+
+            deserializer.deserialize_any(RootVisitor {
+                persister: self.persister,
+                error: self.error,
+            })
+        }
+    }
+
+    let mut error: Option<StoreError> = None;
+    let res = CherryRootSeed {
+        persister,
+        error: &mut error,
+    }
+    .deserialize(&mut *de);
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|e| StoreError::Import(format!("invalid Cherry Studio export JSON: {e}")))?;
+    de.end()
+        .map_err(|e| StoreError::Import(format!("invalid Cherry Studio export JSON: {e}")))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Parser 3: Chatbox (`chat-sessions`)
+// Parser 3: Chatbox (`chat-sessions`) — streaming typed deserialization
 // ---------------------------------------------------------------------------
 
-fn parse_chatbox(text: &str, report: &mut ImportReport) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Chatbox export JSON: {e}")))?;
+#[derive(Deserialize, Default)]
+struct RawChatboxSession {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default, rename = "updatedAt")]
+    updated_at_camel: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    messages: Option<Vec<OptionObject<RawChatboxMessage>>>,
+}
 
-    // Note: Intentionally ignore any `settings` section so API keys are never touched.
-    let sessions: &[Value] = match &root {
-        Value::Object(obj) => obj
-            .get("chat-sessions")
-            .or_else(|| obj.get("chatSessions"))
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .ok_or_else(|| {
-                StoreError::Import("Chatbox export missing `chat-sessions` array".to_owned())
-            })?,
-        Value::Array(arr) => arr.as_slice(),
-        _ => {
-            return Err(StoreError::Import(
-                "Chatbox export must be a JSON object or array".to_owned(),
-            ));
-        }
+#[derive(Deserialize, Default)]
+struct RawChatboxMessage {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default, rename = "contentParts")]
+    content_parts: Option<RawContent>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(
+        default,
+        rename = "reasoningContent",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    reasoning_content_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning: Option<String>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+}
+
+fn process_chatbox_session(
+    session: RawChatboxSession,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    let source_id = first_trimmed_non_empty([session.id.as_deref(), session.uuid.as_deref()]);
+    let title = first_trimmed_non_empty([session.name.as_deref(), session.title.as_deref()]);
+    let created_at = session.created_at_camel.0.or(session.created_at.0);
+    let updated_at = session.updated_at_camel.0.or(session.updated_at.0);
+
+    let Some(raw_msgs) = session.messages else {
+        persister.record_skipped(Some(
+            "skipped Chatbox session missing messages array".to_owned(),
+        ));
+        return Ok(());
     };
 
-    let mut out = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        let Some(sobj) = session.as_object() else {
-            report.skipped += 1;
-            report.push_warning("skipped malformed Chatbox session entry");
+    let mut parsed_msgs = Vec::with_capacity(raw_msgs.len());
+    for rm in raw_msgs {
+        let Some(m) = rm.0 else {
+            persister.push_warning("skipped malformed message in Chatbox session");
+            continue;
+        };
+        let role_raw = m.role.as_deref().unwrap_or("");
+        let Some(role) = parse_role(role_raw) else {
+            persister.push_warning(format!(
+                "skipped Chatbox message with unknown role {role_raw:?}"
+            ));
             continue;
         };
 
-        let source_id = extract_str(sobj, &["id", "uuid"]);
-        let title = extract_str(sobj, &["name", "title"]);
-        let created_at = parse_timestamp(sobj.get("createdAt").or_else(|| sobj.get("created_at")));
-        let updated_at = parse_timestamp(sobj.get("updatedAt").or_else(|| sobj.get("updated_at")));
-
-        let Some(raw_msgs) = sobj.get("messages").and_then(Value::as_array) else {
-            report.skipped += 1;
-            report.push_warning("skipped Chatbox session missing messages array");
-            continue;
-        };
-
-        let mut parsed_msgs = Vec::with_capacity(raw_msgs.len());
-        for rm in raw_msgs {
-            let Some(mobj) = rm.as_object() else {
-                report.push_warning("skipped malformed message in Chatbox session");
-                continue;
-            };
-            let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
-            let Some(role) = parse_role(role_raw) else {
-                report.push_warning(format!(
-                    "skipped Chatbox message with unknown role {role_raw:?}"
-                ));
-                continue;
-            };
-
-            let (mut content, mut reasoning) = extract_content_and_reasoning(
-                mobj.get("contentParts").or_else(|| mobj.get("content")),
-            );
-            if content.trim().is_empty()
-                && let Some(c) = mobj.get("content").and_then(Value::as_str)
+        let (mut content, mut reasoning) = if let Some(parts) = m.content_parts {
+            let (mut c, r) = parts.into_content_and_reasoning();
+            if c.trim().is_empty()
+                && let Some(plain) = m.content.and_then(RawContent::into_plain_string)
             {
-                content = c.to_owned();
+                c = plain;
             }
-            if reasoning.is_none() {
-                reasoning = extract_str(
-                    mobj,
-                    &["reasoningContent", "reasoning_content", "reasoning"],
-                );
-            }
+            (c, r)
+        } else if let Some(raw_content) = m.content {
+            raw_content.into_content_and_reasoning()
+        } else {
+            (String::new(), None)
+        };
 
-            let model_id = if role == Role::Assistant {
-                extract_model_name(mobj.get("model"))
-            } else {
-                None
-            };
-            let provider_id = infer_provider(role, model_id.as_deref(), None);
-            let msg_time = parse_timestamp(
-                mobj.get("timestamp")
-                    .or_else(|| mobj.get("createdAt"))
-                    .or_else(|| mobj.get("created_at")),
-            );
-
-            parsed_msgs.push(ParsedMessage {
-                source_id: extract_str(mobj, &["id", "uuid"]),
-                role,
-                content,
-                reasoning,
-                model_id,
-                provider_id,
-                created_at: msg_time,
-                attachments: Vec::new(),
-            });
+        if content.trim().is_empty() {
+            // Preserve empty content so `materialize_conversation` filters it out consistently.
+            content.clear();
+        }
+        if reasoning.is_none() {
+            reasoning = first_trimmed_non_empty([
+                m.reasoning_content_camel.as_deref(),
+                m.reasoning_content.as_deref(),
+                m.reasoning.as_deref(),
+            ]);
         }
 
-        out.push(ParsedConversation {
-            source_id,
-            title,
-            created_at,
-            updated_at,
-            body: ParsedBody::Linear(parsed_msgs),
+        let model_id = if role == Role::Assistant {
+            m.model.0
+        } else {
+            None
+        };
+        let provider_id = infer_provider(role, model_id.as_deref(), None);
+        let msg_time = m.timestamp.0.or(m.created_at_camel.0).or(m.created_at.0);
+
+        parsed_msgs.push(ParsedMessage {
+            source_id: first_trimmed_non_empty([m.id.as_deref(), m.uuid.as_deref()]),
+            role,
+            content,
+            reasoning,
+            model_id,
+            provider_id,
+            created_at: msg_time,
+            attachments: Vec::new(),
         });
     }
 
-    Ok(out)
+    persister.push_parsed(ParsedConversation {
+        source_id,
+        title,
+        created_at,
+        updated_at,
+        body: ParsedBody::Linear(parsed_msgs),
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Parser 4: Open WebUI (with full branch tree preservation)
-// ---------------------------------------------------------------------------
-
-fn parse_open_webui(text: &str, report: &mut ImportReport) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Open WebUI export JSON: {e}")))?;
-
-    let entries: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![&root],
-        _ => {
-            return Err(StoreError::Import(
-                "Open WebUI export must be a JSON array or object".to_owned(),
-            ));
-        }
-    };
-
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(eobj) = entry.as_object() else {
-            report.skipped += 1;
-            report.push_warning("skipped non-object entry in Open WebUI export");
-            continue;
-        };
-
-        let chat_obj = eobj.get("chat").and_then(Value::as_object).unwrap_or(eobj);
-
-        let source_id = extract_str(eobj, &["id"]).or_else(|| extract_str(chat_obj, &["id"]));
-        let title = extract_str(eobj, &["title"]).or_else(|| extract_str(chat_obj, &["title"]));
-        let created_at = parse_timestamp(
-            eobj.get("created_at")
-                .or_else(|| chat_obj.get("timestamp"))
-                .or_else(|| chat_obj.get("created_at")),
-        );
-        let updated_at = parse_timestamp(
-            eobj.get("updated_at")
-                .or_else(|| chat_obj.get("updated_at")),
-        );
-        let default_model = chat_obj
-            .get("models")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|v| extract_model_name(Some(v)));
-
-        // Prefer `chat.history.messages` map so branching trees are preserved.
-        if let Some(history) = chat_obj.get("history").and_then(Value::as_object)
-            && let Some(msg_map) = history.get("messages").and_then(Value::as_object)
-            && !msg_map.is_empty()
-        {
-            let active_leaf = extract_str(history, &["currentId", "current_id"]);
-            let mut nodes = Vec::with_capacity(msg_map.len());
-            for (map_key, mval) in msg_map {
-                let Some(mobj) = mval.as_object() else {
-                    report.push_warning("skipped malformed Open WebUI history node");
-                    continue;
-                };
-                let node_id = extract_str(mobj, &["id"]).unwrap_or_else(|| map_key.clone());
-                let parent_id = extract_str(mobj, &["parentId", "parent_id"]);
-                let children_order: Vec<String> = mobj
-                    .get("childrenIds")
-                    .or_else(|| mobj.get("children_ids"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let parsed_msg = parse_open_webui_message(mobj, default_model.as_deref(), report);
-                nodes.push(ParsedGraphNode {
-                    source_id: node_id,
-                    parent_source_id: parent_id,
-                    children_order,
-                    message: parsed_msg,
-                });
-            }
-
-            out.push(ParsedConversation {
-                source_id,
-                title,
-                created_at,
-                updated_at,
-                body: ParsedBody::Graph {
-                    nodes,
-                    active_leaf_source_id: active_leaf,
-                },
-            });
-            continue;
-        }
-
-        // Fall back to flat `chat.messages` array.
-        if let Some(raw_msgs) = chat_obj.get("messages").and_then(Value::as_array) {
-            let mut linear = Vec::with_capacity(raw_msgs.len());
-            for rm in raw_msgs {
-                let Some(mobj) = rm.as_object() else {
-                    report.push_warning("skipped malformed Open WebUI message");
-                    continue;
-                };
-                if let Some(pm) = parse_open_webui_message(mobj, default_model.as_deref(), report) {
-                    linear.push(pm);
+fn stream_chatbox_sessions<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+    persister: &mut BatchPersister<'_>,
+    error: &mut Option<StoreError>,
+) -> Result<(), A::Error> {
+    while let Some(item) = seq.next_element::<OptionObject<RawChatboxSession>>()? {
+        match item.0 {
+            Some(session) => {
+                if let Err(e) = process_chatbox_session(session, persister) {
+                    *error = Some(e);
+                    return Err(de::Error::custom("import aborted"));
                 }
             }
-            out.push(ParsedConversation {
-                source_id,
-                title,
-                created_at,
-                updated_at,
-                body: ParsedBody::Linear(linear),
-            });
-        } else {
-            report.skipped += 1;
-            report.push_warning("skipped Open WebUI entry with neither history nor messages");
+            None => {
+                persister
+                    .record_skipped(Some("skipped malformed Chatbox session entry".to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stream_chatbox<'de, R: serde_json::de::Read<'de>>(
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    struct SessionsArraySeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        streamed: &'a mut bool,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for SessionsArraySeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct ArrVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                streamed: &'a mut bool,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for ArrVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Chatbox chat-sessions array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    *self.streamed = true;
+                    stream_chatbox_sessions(seq, self.persister, self.error)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<(), D2::Error> {
+                    d.deserialize_any(self)
+                }
+            }
+            deserializer.deserialize_any(ArrVisitor {
+                persister: self.persister,
+                streamed: self.streamed,
+                error: self.error,
+            })
         }
     }
 
-    Ok(out)
+    struct ChatboxRootSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ChatboxRootSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct RootVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for RootVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Chatbox JSON object or array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    stream_chatbox_sessions(seq, self.persister, self.error)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    // Intentionally skip any `settings` section via `IgnoredAny` so API keys
+                    // are never allocated or read.
+                    let mut streamed = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !streamed && (key == "chat-sessions" || key == "chatSessions") {
+                            map.next_value_seed(SessionsArraySeed {
+                                persister: self.persister,
+                                streamed: &mut streamed,
+                                error: self.error,
+                            })?;
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    if !streamed {
+                        *self.error = Some(StoreError::Import(
+                            "Chatbox export missing `chat-sessions` array".to_owned(),
+                        ));
+                        return Err(de::Error::custom("missing chat-sessions"));
+                    }
+                    Ok(())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Chatbox export must be a JSON object or array".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+            }
+            deserializer.deserialize_any(RootVisitor {
+                persister: self.persister,
+                error: self.error,
+            })
+        }
+    }
+
+    let mut error: Option<StoreError> = None;
+    let res = ChatboxRootSeed {
+        persister,
+        error: &mut error,
+    }
+    .deserialize(&mut *de);
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|e| StoreError::Import(format!("invalid Chatbox export JSON: {e}")))?;
+    de.end()
+        .map_err(|e| StoreError::Import(format!("invalid Chatbox export JSON: {e}")))?;
+    Ok(())
 }
 
-fn parse_open_webui_message(
-    mobj: &serde_json::Map<String, Value>,
+// ---------------------------------------------------------------------------
+// Parser 4: Open WebUI (streaming typed deserialization + branch tree)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct RawOpenWebUiEntry {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+    #[serde(default)]
+    chat: OptionObject<RawOpenWebUiChat>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    models: Option<Vec<RawModelName>>,
+    #[serde(default)]
+    history: OptionObject<RawOpenWebUiHistory>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    messages: Option<Vec<OptionObject<RawOpenWebUiMessage>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawOpenWebUiChat {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default)]
+    updated_at: RawTimestamp,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    models: Option<Vec<RawModelName>>,
+    #[serde(default)]
+    history: OptionObject<RawOpenWebUiHistory>,
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    messages: Option<Vec<OptionObject<RawOpenWebUiMessage>>>,
+}
+
+#[derive(Default)]
+struct OpenWebUiHistoryMap(Option<Vec<(String, OptionObject<RawOpenWebUiMessage>)>>);
+
+impl<'de> Deserialize<'de> for OpenWebUiHistoryMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = OpenWebUiHistoryMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional Open WebUI history.messages map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((k, v)) =
+                    map.next_entry::<String, OptionObject<RawOpenWebUiMessage>>()?
+                {
+                    entries.push((k, v));
+                }
+                Ok(OpenWebUiHistoryMap(Some(entries)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OpenWebUiHistoryMap(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(MapVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawOpenWebUiHistory {
+    #[serde(
+        default,
+        rename = "currentId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    current_id_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    current_id: Option<String>,
+    #[serde(default)]
+    messages: OpenWebUiHistoryMap,
+}
+
+#[derive(Deserialize, Default)]
+struct RawOpenWebUiMessage {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(
+        default,
+        rename = "parentId",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    parent_id_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    parent_id: Option<String>,
+    #[serde(
+        default,
+        rename = "childrenIds",
+        deserialize_with = "de_lenient_opt_string_vec"
+    )]
+    children_ids_camel: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string_vec")]
+    children_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    thinking: Option<String>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(
+        default,
+        rename = "modelName",
+        deserialize_with = "de_lenient_opt_string"
+    )]
+    model_name_camel: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    model_name: Option<String>,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+}
+
+fn convert_open_webui_message(
+    m: RawOpenWebUiMessage,
     default_model: Option<&str>,
     report: &mut ImportReport,
 ) -> Option<ParsedMessage> {
-    let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+    let role_raw = m.role.as_deref().unwrap_or("");
     let Some(role) = parse_role(role_raw) else {
         report.push_warning(format!(
             "skipped Open WebUI message with unknown role {role_raw:?}"
@@ -2742,27 +4906,33 @@ fn parse_open_webui_message(
         return None;
     };
 
-    let (content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+    let (content, mut reasoning) = m.content.map_or_else(
+        || (String::new(), None),
+        RawContent::into_content_and_reasoning,
+    );
     if reasoning.is_none() {
-        reasoning = extract_str(mobj, &["reasoning", "reasoning_content", "thinking"]);
+        reasoning = first_trimmed_non_empty([
+            m.reasoning.as_deref(),
+            m.reasoning_content.as_deref(),
+            m.thinking.as_deref(),
+        ]);
     }
 
     let model_id = if role == Role::Assistant {
-        extract_model_name(mobj.get("model"))
-            .or_else(|| extract_str(mobj, &["modelName", "model_name"]))
+        m.model
+            .0
+            .or_else(|| {
+                first_trimmed_non_empty([m.model_name_camel.as_deref(), m.model_name.as_deref()])
+            })
             .or_else(|| default_model.map(str::to_owned))
     } else {
         None
     };
     let provider_id = infer_provider(role, model_id.as_deref(), None);
-    let created_at = parse_timestamp(
-        mobj.get("timestamp")
-            .or_else(|| mobj.get("created_at"))
-            .or_else(|| mobj.get("createdAt")),
-    );
+    let created_at = m.timestamp.0.or(m.created_at.0).or(m.created_at_camel.0);
 
     Some(ParsedMessage {
-        source_id: extract_str(mobj, &["id"]),
+        source_id: first_trimmed_non_empty([m.id.as_deref()]),
         role,
         content,
         reasoning,
@@ -2773,46 +4943,496 @@ fn parse_open_webui_message(
     })
 }
 
+fn process_open_webui_entry(
+    entry: RawOpenWebUiEntry,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    let (source_id, title, created_at, updated_at, models, history, flat_messages) =
+        if let Some(chat) = entry.chat.0 {
+            (
+                first_trimmed_non_empty([entry.id.as_deref(), chat.id.as_deref()]),
+                first_trimmed_non_empty([entry.title.as_deref(), chat.title.as_deref()]),
+                entry
+                    .created_at
+                    .0
+                    .or(chat.timestamp.0)
+                    .or(chat.created_at.0),
+                entry.updated_at.0.or(chat.updated_at.0),
+                chat.models,
+                chat.history.0,
+                chat.messages,
+            )
+        } else {
+            (
+                first_trimmed_non_empty([entry.id.as_deref()]),
+                first_trimmed_non_empty([entry.title.as_deref()]),
+                entry.created_at.0.or(entry.timestamp.0),
+                entry.updated_at.0,
+                entry.models,
+                entry.history.0,
+                entry.messages,
+            )
+        };
+
+    let default_model = models
+        .and_then(|arr| arr.into_iter().next())
+        .and_then(|m| m.0);
+
+    // Prefer `chat.history.messages` map so branching trees are preserved.
+    if let Some(history) = history
+        && let Some(msg_map) = history.messages.0
+        && !msg_map.is_empty()
+    {
+        let active_leaf = first_trimmed_non_empty([
+            history.current_id_camel.as_deref(),
+            history.current_id.as_deref(),
+        ]);
+        let mut nodes = Vec::with_capacity(msg_map.len());
+        for (map_key, mval) in msg_map {
+            let Some(m) = mval.0 else {
+                persister.push_warning("skipped malformed Open WebUI history node");
+                continue;
+            };
+            let node_id = first_trimmed_non_empty([m.id.as_deref()]).unwrap_or(map_key);
+            let parent_id =
+                first_trimmed_non_empty([m.parent_id_camel.as_deref(), m.parent_id.as_deref()]);
+            let children_order = m
+                .children_ids_camel
+                .clone()
+                .or_else(|| m.children_ids.clone())
+                .unwrap_or_default();
+
+            let parsed_msg =
+                convert_open_webui_message(m, default_model.as_deref(), &mut persister.report);
+            nodes.push(ParsedGraphNode {
+                source_id: node_id,
+                parent_source_id: parent_id,
+                children_order,
+                message: parsed_msg,
+            });
+        }
+
+        return persister.push_parsed(ParsedConversation {
+            source_id,
+            title,
+            created_at,
+            updated_at,
+            body: ParsedBody::Graph {
+                nodes,
+                active_leaf_source_id: active_leaf,
+            },
+        });
+    }
+
+    // Fall back to flat `chat.messages` array.
+    if let Some(raw_msgs) = flat_messages {
+        let mut linear = Vec::with_capacity(raw_msgs.len());
+        for rm in raw_msgs {
+            let Some(m) = rm.0 else {
+                persister.push_warning("skipped malformed Open WebUI message");
+                continue;
+            };
+            if let Some(pm) =
+                convert_open_webui_message(m, default_model.as_deref(), &mut persister.report)
+            {
+                linear.push(pm);
+            }
+        }
+        return persister.push_parsed(ParsedConversation {
+            source_id,
+            title,
+            created_at,
+            updated_at,
+            body: ParsedBody::Linear(linear),
+        });
+    }
+
+    persister.record_skipped(Some(
+        "skipped Open WebUI entry with neither history nor messages".to_owned(),
+    ));
+    Ok(())
+}
+
+fn stream_open_webui<'de, R: serde_json::de::Read<'de>>(
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    struct OpenWebUiRootSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for OpenWebUiRootSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct RootVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for RootVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an Open WebUI JSON array or object")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    while let Some(item) = seq.next_element::<OptionObject<RawOpenWebUiEntry>>()? {
+                        match item.0 {
+                            Some(entry) => {
+                                if let Err(e) = process_open_webui_entry(entry, self.persister) {
+                                    *self.error = Some(e);
+                                    return Err(de::Error::custom("import aborted"));
+                                }
+                            }
+                            None => {
+                                self.persister.record_skipped(Some(
+                                    "skipped non-object entry in Open WebUI export".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+                    let entry =
+                        RawOpenWebUiEntry::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                    if let Err(e) = process_open_webui_entry(entry, self.persister) {
+                        *self.error = Some(e);
+                        return Err(de::Error::custom("import aborted"));
+                    }
+                    Ok(())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                    *self.error = Some(StoreError::Import(
+                        "Open WebUI export must be a JSON array or object".to_owned(),
+                    ));
+                    Err(de::Error::custom("invalid root type"))
+                }
+            }
+            deserializer.deserialize_any(RootVisitor {
+                persister: self.persister,
+                error: self.error,
+            })
+        }
+    }
+
+    let mut error: Option<StoreError> = None;
+    let res = OpenWebUiRootSeed {
+        persister,
+        error: &mut error,
+    }
+    .deserialize(&mut *de);
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|e| StoreError::Import(format!("invalid Open WebUI export JSON: {e}")))?;
+    de.end()
+        .map_err(|e| StoreError::Import(format!("invalid Open WebUI export JSON: {e}")))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Parser 5: Shale Native JSON (`export_conversation_json` round-trip)
 // ---------------------------------------------------------------------------
 
-fn parse_shale_json(text: &str, report: &mut ImportReport) -> StoreResult<Vec<ParsedConversation>> {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('[') {
-        let arr: Vec<Value> = serde_json::from_str(trimmed)
-            .map_err(|e| StoreError::Import(format!("invalid Shale JSON array: {e}")))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let item_str = serde_json::to_string(&item)?;
-            match parse_conversation_json(&item_str) {
-                Ok(tree) => out.push(ParsedConversation {
-                    source_id: Some(tree.conversation().id.to_string()),
-                    title: Some(tree.conversation().title.clone()),
-                    created_at: Some(tree.conversation().created_at),
-                    updated_at: Some(tree.conversation().updated_at),
-                    body: ParsedBody::NativeTree(tree),
-                }),
-                Err(err) => {
-                    report.skipped += 1;
-                    report.push_warning(format!("skipped invalid Shale JSON entry: {err}"));
+fn native_tree_to_parsed(tree: ConversationTree) -> ParsedConversation {
+    ParsedConversation {
+        source_id: Some(tree.conversation().id.to_string()),
+        title: Some(tree.conversation().title.clone()),
+        created_at: Some(tree.conversation().created_at),
+        updated_at: Some(tree.conversation().updated_at),
+        body: ParsedBody::NativeTree(tree),
+    }
+}
+
+/// Lenient per-element deserializer for bulk Shale JSON arrays that validates
+/// header fields early and skips invalid or unsupported-version entries without
+/// buffering a full-file `serde_json::Value` DOM or re-serializing to `String`.
+struct RawShaleExportEntry(Result<ConversationTree, String>);
+
+impl<'de> Deserialize<'de> for RawShaleExportEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = RawShaleExportEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Shale JSON export object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut format: Option<String> = None;
+                let mut version: Option<u32> = None;
+                let mut conversation: Option<Conversation> = None;
+                let mut messages: Option<Vec<Message>> = None;
+                let mut invalid_reason: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if invalid_reason.is_some() {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    match key.as_str() {
+                        "format" => {
+                            let val = map.next_value::<LenientOptString>()?.0;
+                            match val {
+                                Some(f) => {
+                                    if f != EXPORT_FORMAT {
+                                        invalid_reason =
+                                            Some(format!("unrecognised export format {f:?}"));
+                                    } else {
+                                        format = Some(f);
+                                    }
+                                }
+                                None => {
+                                    invalid_reason =
+                                        Some("missing or non-string `format` field".to_owned());
+                                }
+                            }
+                        }
+                        "version" => {
+                            let val = map.next_value::<LenientOptU64>()?.0;
+                            match val.and_then(|v| u32::try_from(v).ok()) {
+                                Some(v) => {
+                                    if let Err(err) = validate_export_header(EXPORT_FORMAT, v) {
+                                        invalid_reason = Some(err.to_string());
+                                    } else {
+                                        version = Some(v);
+                                    }
+                                }
+                                None => {
+                                    invalid_reason =
+                                        Some("missing or invalid `version` field".to_owned());
+                                }
+                            }
+                        }
+                        "conversation" => {
+                            conversation = Some(map.next_value::<Conversation>()?);
+                        }
+                        "messages" => {
+                            messages = Some(map.next_value::<Vec<Message>>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if let Some(reason) = invalid_reason {
+                    return Ok(RawShaleExportEntry(Err(reason)));
+                }
+                let Some(format) = format else {
+                    return Ok(RawShaleExportEntry(
+                        Err("missing `format` field".to_owned()),
+                    ));
+                };
+                let Some(version) = version else {
+                    return Ok(RawShaleExportEntry(Err(
+                        "missing `version` field".to_owned()
+                    )));
+                };
+                let Some(conversation) = conversation else {
+                    return Ok(RawShaleExportEntry(Err(
+                        "missing `conversation` field".to_owned()
+                    )));
+                };
+                let Some(messages) = messages else {
+                    return Ok(RawShaleExportEntry(Err(
+                        "missing `messages` field".to_owned()
+                    )));
+                };
+
+                let export = JsonExportOwned {
+                    format,
+                    version,
+                    conversation,
+                    messages,
+                };
+                match export.into_tree() {
+                    Ok(tree) => Ok(RawShaleExportEntry(Ok(tree))),
+                    Err(err) => Ok(RawShaleExportEntry(Err(err.to_string()))),
                 }
             }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawShaleExportEntry(Err(
+                    "expected Shale JSON export object".to_owned(),
+                )))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
         }
-        Ok(out)
-    } else {
-        let tree = parse_conversation_json(trimmed).map_err(|e| match e {
-            StoreError::Json(je) => StoreError::Import(format!("invalid Shale JSON export: {je}")),
-            other => other,
-        })?;
-        Ok(vec![ParsedConversation {
-            source_id: Some(tree.conversation().id.to_string()),
-            title: Some(tree.conversation().title.clone()),
-            created_at: Some(tree.conversation().created_at),
-            updated_at: Some(tree.conversation().updated_at),
-            body: ParsedBody::NativeTree(tree),
-        }])
+
+        deserializer.deserialize_any(EntryVisitor)
     }
+}
+
+fn stream_shale_json<'de, R: serde_json::de::Read<'de>>(
+    de: &mut serde_json::Deserializer<R>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
+    struct ShaleRootSeed<'a, 's> {
+        persister: &'a mut BatchPersister<'s>,
+        is_array: &'a mut bool,
+        error: &'a mut Option<StoreError>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ShaleRootSeed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct RootVisitor<'a, 's> {
+                persister: &'a mut BatchPersister<'s>,
+                is_array: &'a mut bool,
+                error: &'a mut Option<StoreError>,
+            }
+            impl<'de> Visitor<'de> for RootVisitor<'_, '_> {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a Shale JSON export object or array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                    *self.is_array = true;
+                    while let Some(entry) = seq.next_element::<RawShaleExportEntry>()? {
+                        match entry.0 {
+                            Ok(tree) => {
+                                if let Err(e) =
+                                    self.persister.push_parsed(native_tree_to_parsed(tree))
+                                {
+                                    *self.error = Some(e);
+                                    return Err(de::Error::custom("import aborted"));
+                                }
+                            }
+                            Err(reason) => {
+                                self.persister.record_skipped(Some(format!(
+                                    "skipped invalid Shale JSON entry: {reason}"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+                    let export =
+                        JsonExportOwned::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                    match export.into_tree() {
+                        Ok(tree) => {
+                            if let Err(e) = self.persister.push_parsed(native_tree_to_parsed(tree))
+                            {
+                                *self.error = Some(e);
+                                return Err(de::Error::custom("import aborted"));
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            *self.error = Some(e);
+                            Err(de::Error::custom("invalid shale export"))
+                        }
+                    }
+                }
+            }
+            deserializer.deserialize_any(RootVisitor {
+                persister: self.persister,
+                is_array: self.is_array,
+                error: self.error,
+            })
+        }
+    }
+
+    let mut is_array = false;
+    let mut error: Option<StoreError> = None;
+    let res = ShaleRootSeed {
+        persister,
+        is_array: &mut is_array,
+        error: &mut error,
+    }
+    .deserialize(&mut *de);
+    if let Some(err) = error {
+        return Err(err);
+    }
+    let label = if is_array {
+        "invalid Shale JSON array"
+    } else {
+        "invalid Shale JSON export"
+    };
+    res.map_err(|e| StoreError::Import(format!("{label}: {e}")))?;
+    de.end()
+        .map_err(|e| StoreError::Import(format!("{label}: {e}")))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3246,92 +5866,265 @@ fn parse_markdown(
 // Parser 7: JSONL (turn-per-line and OpenAI fine-tuning `{ messages: [...] }`)
 // ---------------------------------------------------------------------------
 
-fn parse_jsonl(
-    text: &str,
-    default_title: Option<&str>,
+#[derive(Deserialize, Default)]
+struct RawJsonlMessage {
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    sender: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default)]
+    text: Option<RawContent>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    thinking: Option<String>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+}
+
+#[derive(Deserialize, Default)]
+struct RawJsonlLine {
+    #[serde(default, deserialize_with = "de_lenient_opt_vec")]
+    messages: Option<Vec<OptionObject<RawJsonlMessage>>>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    conversation_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    uuid: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    chat_id: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    conversation_title: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    sender: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default)]
+    text: Option<RawContent>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_string")]
+    thinking: Option<String>,
+    #[serde(default)]
+    model: RawModelName,
+    #[serde(default)]
+    created_at: RawTimestamp,
+    #[serde(default, rename = "createdAt")]
+    created_at_camel: RawTimestamp,
+    #[serde(default)]
+    timestamp: RawTimestamp,
+}
+
+fn convert_jsonl_message(
+    msg: RawJsonlMessage,
+    default_model: Option<&str>,
     report: &mut ImportReport,
-) -> StoreResult<Vec<ParsedConversation>> {
-    let mut conversations: Vec<ParsedConversation> = Vec::new();
+) -> Option<ParsedMessage> {
+    let role_raw = msg.role.as_deref().or(msg.sender.as_deref()).unwrap_or("");
+    let Some(role) = parse_role(role_raw) else {
+        report.push_warning(format!(
+            "skipped JSONL message with unknown role {role_raw:?}"
+        ));
+        return None;
+    };
+
+    let (content, mut reasoning) = msg.content.or(msg.text).map_or_else(
+        || (String::new(), None),
+        RawContent::into_content_and_reasoning,
+    );
+    if reasoning.is_none() {
+        reasoning = first_trimmed_non_empty([
+            msg.reasoning.as_deref(),
+            msg.reasoning_content.as_deref(),
+            msg.thinking.as_deref(),
+        ]);
+    }
+    if content.trim().is_empty() {
+        report.push_warning("skipped JSONL message with empty content");
+        return None;
+    }
+
+    let model_id = if role == Role::Assistant {
+        msg.model.0.or_else(|| default_model.map(str::to_owned))
+    } else {
+        None
+    };
+    let provider_id = infer_provider(role, model_id.as_deref(), None);
+    let created_at = msg
+        .created_at
+        .0
+        .or(msg.created_at_camel.0)
+        .or(msg.timestamp.0);
+
+    Some(ParsedMessage {
+        source_id: first_trimmed_non_empty([msg.id.as_deref(), msg.uuid.as_deref()]),
+        role,
+        content,
+        reasoning,
+        model_id,
+        provider_id,
+        created_at,
+        attachments: Vec::new(),
+    })
+}
+
+fn stream_jsonl<R: BufRead>(
+    mut reader: R,
+    default_title: Option<&str>,
+    persister: &mut BatchPersister<'_>,
+) -> StoreResult<()> {
     let mut grouped_order: Vec<String> = Vec::new();
     let mut grouped_msgs: HashMap<String, (Option<String>, Vec<ParsedMessage>)> = HashMap::new();
     let mut ungrouped_msgs: Vec<ParsedMessage> = Vec::new();
+    let mut buffered_turn_messages: usize = 0;
     let mut valid_lines: usize = 0;
     let mut parse_errors: usize = 0;
 
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
+    let mut line_buf = String::new();
+    let mut line_idx: usize = 0;
+    loop {
+        line_buf.clear();
+        let read = reader.read_line(&mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        let current_line_no = line_idx + 1;
+        line_idx += 1;
+        let line = line_buf.trim();
         if line.is_empty() {
             continue;
         }
-        let val: Value = match serde_json::from_str(line) {
+
+        let parsed_line: OptionObject<RawJsonlLine> = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
                 parse_errors += 1;
-                report.skipped += 1;
-                report.push_warning(format!(
-                    "skipped malformed JSONL line {}: {err}",
-                    line_idx + 1
-                ));
+                persister.record_skipped(Some(format!(
+                    "skipped malformed JSONL line {current_line_no}: {err}"
+                )));
                 continue;
             }
         };
-        let Some(obj) = val.as_object() else {
+        let Some(obj) = parsed_line.0 else {
             parse_errors += 1;
-            report.skipped += 1;
-            report.push_warning(format!("skipped non-object JSONL line {}", line_idx + 1));
+            persister.record_skipped(Some(format!(
+                "skipped non-object JSONL line {current_line_no}"
+            )));
             continue;
         };
 
         // Shape A: OpenAI fine-tuning record `{ "messages": [ { "role": ..., "content": ... } ] }`
-        if let Some(arr) = obj.get("messages").and_then(Value::as_array) {
-            let record_model = extract_model_name(obj.get("model"));
-            let record_time = parse_timestamp(
-                obj.get("created_at")
-                    .or_else(|| obj.get("createdAt"))
-                    .or_else(|| obj.get("timestamp")),
-            );
+        if let Some(arr) = obj.messages {
+            let record_model = obj.model.0;
+            let record_time = obj
+                .created_at
+                .0
+                .or(obj.created_at_camel.0)
+                .or(obj.timestamp.0);
             let mut msgs = Vec::with_capacity(arr.len());
             for item in arr {
-                if let Some(mo) = item.as_object()
-                    && let Some(pm) = parse_jsonl_message(mo, record_model.as_deref(), report)
+                if let Some(mo) = item.0
+                    && let Some(pm) =
+                        convert_jsonl_message(mo, record_model.as_deref(), &mut persister.report)
                 {
                     msgs.push(pm);
                 }
             }
             valid_lines += 1;
-            let source_id = extract_str(obj, &["id", "conversation_id", "uuid"])
-                .or_else(|| Some(format!("jsonl-line-{}", line_idx + 1)));
-            let title = extract_str(obj, &["title", "name"]);
-            conversations.push(ParsedConversation {
+            let source_id = first_trimmed_non_empty([
+                obj.id.as_deref(),
+                obj.conversation_id.as_deref(),
+                obj.uuid.as_deref(),
+            ])
+            .or_else(|| Some(format!("jsonl-line-{current_line_no}")));
+            let title = first_trimmed_non_empty([obj.title.as_deref(), obj.name.as_deref()]);
+            persister.push_parsed(ParsedConversation {
                 source_id,
                 title,
                 created_at: record_time,
                 updated_at: None,
                 body: ParsedBody::Linear(msgs),
-            });
+            })?;
             continue;
         }
 
         // Shape B: Per-line message `{ "role": ..., "content": ..., "model"?, "created_at"? }`
-        if let Some(pm) = parse_jsonl_message(obj, None, report) {
+        let cid = first_trimmed_non_empty([
+            obj.conversation_id.as_deref(),
+            obj.session_id.as_deref(),
+            obj.chat_id.as_deref(),
+        ]);
+        let conv_title =
+            first_trimmed_non_empty([obj.title.as_deref(), obj.conversation_title.as_deref()]);
+        let msg = RawJsonlMessage {
+            id: obj.id,
+            uuid: obj.uuid,
+            role: obj.role,
+            sender: obj.sender,
+            content: obj.content,
+            text: obj.text,
+            reasoning: obj.reasoning,
+            reasoning_content: obj.reasoning_content,
+            thinking: obj.thinking,
+            model: obj.model,
+            created_at: obj.created_at,
+            created_at_camel: obj.created_at_camel,
+            timestamp: obj.timestamp,
+        };
+        if let Some(pm) = convert_jsonl_message(msg, None, &mut persister.report) {
             valid_lines += 1;
-            if let Some(cid) = extract_str(obj, &["conversation_id", "session_id", "chat_id"]) {
-                let title = extract_str(obj, &["title", "conversation_title"]);
+            buffered_turn_messages = buffered_turn_messages.saturating_add(1);
+            if persister
+                .cumulative_messages
+                .saturating_add(buffered_turn_messages)
+                > persister.max_messages
+            {
+                return Err(StoreError::Import(format!(
+                    "import exceeds maximum allowed message count of {}",
+                    persister.max_messages
+                )));
+            }
+            if let Some(cid) = cid {
                 if !grouped_msgs.contains_key(&cid) {
                     grouped_order.push(cid.clone());
                 }
                 let entry = grouped_msgs
                     .entry(cid)
                     .or_insert_with(|| (None, Vec::new()));
-                if entry.0.is_none() && title.is_some() {
-                    entry.0 = title;
+                if entry.0.is_none() && conv_title.is_some() {
+                    entry.0 = conv_title;
                 }
                 entry.1.push(pm);
             } else {
                 ungrouped_msgs.push(pm);
             }
         } else {
-            report.skipped += 1;
+            persister.record_skipped(None);
         }
     }
 
@@ -3344,18 +6137,18 @@ fn parse_jsonl(
 
     for cid in grouped_order {
         if let Some((title, msgs)) = grouped_msgs.remove(&cid) {
-            conversations.push(ParsedConversation {
+            persister.push_parsed(ParsedConversation {
                 source_id: Some(cid),
                 title,
                 created_at: None,
                 updated_at: None,
                 body: ParsedBody::Linear(msgs),
-            });
+            })?;
         }
     }
 
     if !ungrouped_msgs.is_empty() {
-        conversations.push(ParsedConversation {
+        persister.push_parsed(ParsedConversation {
             source_id: None,
             title: default_title
                 .map(str::trim)
@@ -3364,59 +6157,8 @@ fn parse_jsonl(
             created_at: None,
             updated_at: None,
             body: ParsedBody::Linear(ungrouped_msgs),
-        });
+        })?;
     }
 
-    Ok(conversations)
-}
-
-fn parse_jsonl_message(
-    obj: &serde_json::Map<String, Value>,
-    default_model: Option<&str>,
-    report: &mut ImportReport,
-) -> Option<ParsedMessage> {
-    let role_raw = obj
-        .get("role")
-        .or_else(|| obj.get("sender"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let Some(role) = parse_role(role_raw) else {
-        report.push_warning(format!(
-            "skipped JSONL message with unknown role {role_raw:?}"
-        ));
-        return None;
-    };
-
-    let (content, mut reasoning) =
-        extract_content_and_reasoning(obj.get("content").or_else(|| obj.get("text")));
-    if reasoning.is_none() {
-        reasoning = extract_str(obj, &["reasoning", "reasoning_content", "thinking"]);
-    }
-    if content.trim().is_empty() {
-        report.push_warning("skipped JSONL message with empty content");
-        return None;
-    }
-
-    let model_id = if role == Role::Assistant {
-        extract_model_name(obj.get("model")).or_else(|| default_model.map(str::to_owned))
-    } else {
-        None
-    };
-    let provider_id = infer_provider(role, model_id.as_deref(), None);
-    let created_at = parse_timestamp(
-        obj.get("created_at")
-            .or_else(|| obj.get("createdAt"))
-            .or_else(|| obj.get("timestamp")),
-    );
-
-    Some(ParsedMessage {
-        source_id: extract_str(obj, &["id", "uuid"]),
-        role,
-        content,
-        reasoning,
-        model_id,
-        provider_id,
-        created_at,
-        attachments: Vec::new(),
-    })
+    Ok(())
 }

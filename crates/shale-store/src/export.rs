@@ -33,11 +33,40 @@ struct JsonExportRef<'a> {
 }
 
 #[derive(Deserialize)]
-struct JsonExportOwned {
-    format: String,
-    version: u32,
-    conversation: Conversation,
-    messages: Vec<Message>,
+pub(crate) struct JsonExportOwned {
+    pub(crate) format: String,
+    pub(crate) version: u32,
+    pub(crate) conversation: Conversation,
+    pub(crate) messages: Vec<Message>,
+}
+
+pub(crate) fn validate_export_header(format: &str, version: u32) -> StoreResult<()> {
+    if format != EXPORT_FORMAT {
+        return Err(StoreError::Import(format!(
+            "unrecognised export format {format:?}"
+        )));
+    }
+    if version == 0 {
+        return Err(StoreError::Import(
+            "export version 0 is invalid; minimum supported version is 1".into(),
+        ));
+    }
+    if version > EXPORT_VERSION {
+        return Err(StoreError::Import(format!(
+            "export version {version} is newer than supported version {EXPORT_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+impl JsonExportOwned {
+    pub(crate) fn into_tree(self) -> StoreResult<ConversationTree> {
+        validate_export_header(&self.format, self.version)?;
+        Ok(ConversationTree::from_messages(
+            self.conversation,
+            self.messages,
+        )?)
+    }
 }
 
 fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
@@ -62,27 +91,7 @@ pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
 pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
     let parsed: JsonExportOwned = serde_json::from_str(json)?;
-    if parsed.format != EXPORT_FORMAT {
-        return Err(StoreError::Import(format!(
-            "unrecognised export format {:?}",
-            parsed.format
-        )));
-    }
-    if parsed.version == 0 {
-        return Err(StoreError::Import(
-            "export version 0 is invalid; minimum supported version is 1".into(),
-        ));
-    }
-    if parsed.version > EXPORT_VERSION {
-        return Err(StoreError::Import(format!(
-            "export version {} is newer than supported version {EXPORT_VERSION}",
-            parsed.version
-        )));
-    }
-    Ok(ConversationTree::from_messages(
-        parsed.conversation,
-        parsed.messages,
-    )?)
+    parsed.into_tree()
 }
 
 fn role_heading(role: Role) -> &'static str {

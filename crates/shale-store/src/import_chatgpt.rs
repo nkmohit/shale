@@ -748,6 +748,32 @@ pub(crate) fn import_chatgpt_in_tx(
     max_messages: usize,
     existing_messages: u64,
 ) -> StoreResult<ChatGptTxReport> {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &bytes[idx..]);
+    let is_single_object = trimmed.first() == Some(&b'{');
+    import_chatgpt_reader_in_tx(
+        tx,
+        trimmed,
+        is_single_object,
+        skip_existing,
+        max_messages,
+        existing_messages,
+    )
+}
+
+/// Streams a ChatGPT JSON export reader inside an existing SQLite transaction
+/// with a hard cumulative message bound so oversized or truncated exports roll
+/// back atomically.
+pub(crate) fn import_chatgpt_reader_in_tx<R: Read>(
+    tx: &rusqlite::Transaction<'_>,
+    reader: R,
+    is_single_object: bool,
+    skip_existing: bool,
+    max_messages: usize,
+    existing_messages: u64,
+) -> StoreResult<ChatGptTxReport> {
     const MAX_WARNINGS: usize = 256;
 
     let mut report = ChatGptTxReport {
@@ -857,16 +883,15 @@ pub(crate) fn import_chatgpt_in_tx(
         Ok(())
     };
 
-    let trimmed = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map_or(&[][..], |idx| &bytes[idx..]);
-    if trimmed.first() == Some(&b'{') {
-        let single: RawConversation = serde_json::from_slice(trimmed)
+    if is_single_object {
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        let single = RawConversation::deserialize(&mut de)
+            .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
+        de.end()
             .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
         process_raw(Some(single))?;
     } else {
-        stream_conversations(trimmed, None, process_raw)?;
+        stream_conversations(reader, None, process_raw)?;
     }
 
     Ok(report)
