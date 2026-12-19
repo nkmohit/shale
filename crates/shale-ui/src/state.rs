@@ -3012,7 +3012,33 @@ impl ShaleUiState {
                         excerpt: c.excerpt,
                     })
                     .collect();
+                const MAX_CACHED_MESSAGE_CITATIONS: usize = 256;
                 self.message_citations.insert(message_id, mapped);
+                while self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS {
+                    let evict_id = self
+                        .message_citations
+                        .keys()
+                        .copied()
+                        .filter(|&id| {
+                            id != message_id
+                                && !self
+                                    .active_tree
+                                    .as_ref()
+                                    .is_some_and(|tree| tree.get(id).is_some())
+                        })
+                        .min()
+                        .or_else(|| {
+                            self.message_citations
+                                .keys()
+                                .copied()
+                                .filter(|&id| id != message_id)
+                                .min()
+                        });
+                    let Some(victim) = evict_id else {
+                        break;
+                    };
+                    self.message_citations.remove(&victim);
+                }
                 if self
                     .active_tree
                     .as_ref()
@@ -8828,6 +8854,62 @@ mod tests {
         assert!(
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
+        );
+    }
+
+    #[test]
+    fn knowledge_citations_cache_stays_bounded_and_preserves_active_thread() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Active RAG Thread");
+        let conv_id = conv.id;
+        let u1 = Message::user(conv_id, None, "Summarize WAL checkpointing.");
+        let a1 = Message::assistant(
+            conv_id,
+            Some(u1.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "WAL truncates cleanly.",
+            MessageStatus::Complete,
+        );
+        let active_msg_id = a1.id;
+        let tree = ConversationTree::from_messages(conv, vec![u1, a1]).expect("tree");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        let make_citation = |idx: usize| shale_core::KnowledgeCitation {
+            citation_index: 1,
+            folder_id: "kb-1".into(),
+            relative_path: format!("docs/note_{idx}.md"),
+            start_line: 1,
+            end_line: 5,
+            excerpt: "Bounded citation excerpt.".into(),
+            score: 1.0,
+        };
+
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: active_msg_id,
+            citations: vec![make_citation(0)],
+        });
+
+        let other_conv_id = ConversationId::new();
+        for idx in 1..=350 {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: other_conv_id,
+                message_id: MessageId::new(),
+                citations: vec![make_citation(idx)],
+            });
+        }
+
+        assert!(
+            state.message_citations.len() <= 256,
+            "message_citations must stay bounded at <= 256, got {}",
+            state.message_citations.len()
+        );
+        assert!(
+            state.message_citations.contains_key(&active_msg_id),
+            "active conversation message citation should be preserved over off-thread entries"
         );
     }
 }
