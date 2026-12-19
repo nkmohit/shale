@@ -1,0 +1,176 @@
+//! Parser for Open WebUI exports with full branch tree preservation.
+
+use serde_json::Value;
+use shale_core::Role;
+
+use crate::error::{StoreError, StoreResult};
+
+use super::common::{
+    ParsedBody, ParsedConversation, ParsedGraphNode, ParsedMessage, extract_content_and_reasoning,
+    extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
+};
+use super::types::ImportReport;
+
+pub(super) fn parse_open_webui(
+    text: &str,
+    report: &mut ImportReport,
+) -> StoreResult<Vec<ParsedConversation>> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| StoreError::Import(format!("invalid Open WebUI export JSON: {e}")))?;
+
+    let entries: Vec<&Value> = match &root {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&root],
+        _ => {
+            return Err(StoreError::Import(
+                "Open WebUI export must be a JSON array or object".to_owned(),
+            ));
+        }
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(eobj) = entry.as_object() else {
+            report.skipped += 1;
+            report.push_warning("skipped non-object entry in Open WebUI export");
+            continue;
+        };
+
+        let chat_obj = eobj.get("chat").and_then(Value::as_object).unwrap_or(eobj);
+
+        let source_id = extract_str(eobj, &["id"]).or_else(|| extract_str(chat_obj, &["id"]));
+        let title = extract_str(eobj, &["title"]).or_else(|| extract_str(chat_obj, &["title"]));
+        let created_at = parse_timestamp(
+            eobj.get("created_at")
+                .or_else(|| chat_obj.get("timestamp"))
+                .or_else(|| chat_obj.get("created_at")),
+        );
+        let updated_at = parse_timestamp(
+            eobj.get("updated_at")
+                .or_else(|| chat_obj.get("updated_at")),
+        );
+        let default_model = chat_obj
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|v| extract_model_name(Some(v)));
+
+        // Prefer `chat.history.messages` map so branching trees are preserved.
+        if let Some(history) = chat_obj.get("history").and_then(Value::as_object)
+            && let Some(msg_map) = history.get("messages").and_then(Value::as_object)
+            && !msg_map.is_empty()
+        {
+            let active_leaf = extract_str(history, &["currentId", "current_id"]);
+            let mut nodes = Vec::with_capacity(msg_map.len());
+            for (map_key, mval) in msg_map {
+                let Some(mobj) = mval.as_object() else {
+                    report.push_warning("skipped malformed Open WebUI history node");
+                    continue;
+                };
+                let node_id = extract_str(mobj, &["id"]).unwrap_or_else(|| map_key.clone());
+                let parent_id = extract_str(mobj, &["parentId", "parent_id"]);
+                let children_order: Vec<String> = mobj
+                    .get("childrenIds")
+                    .or_else(|| mobj.get("children_ids"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let parsed_msg = parse_open_webui_message(mobj, default_model.as_deref(), report);
+                nodes.push(ParsedGraphNode {
+                    source_id: node_id,
+                    parent_source_id: parent_id,
+                    children_order,
+                    message: parsed_msg,
+                });
+            }
+
+            out.push(ParsedConversation {
+                source_id,
+                title,
+                created_at,
+                updated_at,
+                body: ParsedBody::Graph {
+                    nodes,
+                    active_leaf_source_id: active_leaf,
+                },
+            });
+            continue;
+        }
+
+        // Fall back to flat `chat.messages` array.
+        if let Some(raw_msgs) = chat_obj.get("messages").and_then(Value::as_array) {
+            let mut linear = Vec::with_capacity(raw_msgs.len());
+            for rm in raw_msgs {
+                let Some(mobj) = rm.as_object() else {
+                    report.push_warning("skipped malformed Open WebUI message");
+                    continue;
+                };
+                if let Some(pm) = parse_open_webui_message(mobj, default_model.as_deref(), report) {
+                    linear.push(pm);
+                }
+            }
+            out.push(ParsedConversation {
+                source_id,
+                title,
+                created_at,
+                updated_at,
+                body: ParsedBody::Linear(linear),
+            });
+        } else {
+            report.skipped += 1;
+            report.push_warning("skipped Open WebUI entry with neither history nor messages");
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_open_webui_message(
+    mobj: &serde_json::Map<String, Value>,
+    default_model: Option<&str>,
+    report: &mut ImportReport,
+) -> Option<ParsedMessage> {
+    let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+    let Some(role) = parse_role(role_raw) else {
+        report.push_warning(format!(
+            "skipped Open WebUI message with unknown role {role_raw:?}"
+        ));
+        return None;
+    };
+
+    let (content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+    if reasoning.is_none() {
+        reasoning = extract_str(mobj, &["reasoning", "reasoning_content", "thinking"]);
+    }
+
+    let model_id = if role == Role::Assistant {
+        extract_model_name(mobj.get("model"))
+            .or_else(|| extract_str(mobj, &["modelName", "model_name"]))
+            .or_else(|| default_model.map(str::to_owned))
+    } else {
+        None
+    };
+    let provider_id = infer_provider(role, model_id.as_deref(), None);
+    let created_at = parse_timestamp(
+        mobj.get("timestamp")
+            .or_else(|| mobj.get("created_at"))
+            .or_else(|| mobj.get("createdAt")),
+    );
+
+    Some(ParsedMessage {
+        source_id: extract_str(mobj, &["id"]),
+        role,
+        content,
+        reasoning,
+        model_id,
+        provider_id,
+        created_at,
+        attachments: Vec::new(),
+    })
+}

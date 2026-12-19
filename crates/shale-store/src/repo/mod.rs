@@ -1,0 +1,186 @@
+//! Repository layer: CRUD for every persisted entity plus cost analytics.
+
+mod analytics;
+mod arena;
+mod conversations;
+mod folders;
+mod mcp;
+mod messages;
+mod presets;
+mod prompts;
+mod providers;
+mod settings;
+
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use shale_core::{ConversationId, CoreError, MessageId};
+
+use crate::error::{StoreError, StoreResult};
+
+pub use conversations::DeletedUsageEntry;
+pub use mcp::{mcp_env_account, mcp_header_account, mcp_url_query_account};
+
+pub(crate) use conversations::{conversation_exists_tx, insert_conversation_tx};
+pub(crate) use messages::insert_message_tx;
+pub(crate) use presets::upsert_preset_tx;
+pub(crate) use prompts::upsert_prompt_template_tx;
+pub(crate) use providers::upsert_provider_config_tx;
+pub(crate) use settings::{get_setting_tx, set_setting_tx};
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn to_micros(dt: DateTime<Utc>) -> i64 {
+    dt.timestamp_micros()
+}
+
+pub(crate) fn from_micros(ctx: &'static str, micros: i64) -> StoreResult<DateTime<Utc>> {
+    DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| StoreError::corrupt(ctx, format!("timestamp out of range: {micros}")))
+}
+
+/// Serializes a unit-variant enum to its bare string form (e.g. `"assistant"`).
+pub(crate) fn enum_to_string<T: Serialize>(value: &T) -> StoreResult<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(StoreError::corrupt(
+            "enum encoding",
+            format!("expected string variant, got {other}"),
+        )),
+    }
+}
+
+pub(crate) fn enum_from_string<T: DeserializeOwned>(
+    ctx: &'static str,
+    value: &str,
+) -> StoreResult<T> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|e| StoreError::corrupt(ctx, e))
+}
+
+pub(super) fn parse_id<T: FromStr<Err = uuid::Error>>(
+    ctx: &'static str,
+    s: &str,
+) -> StoreResult<T> {
+    s.parse::<T>()
+        .map_err(|e| StoreError::corrupt(ctx, format!("invalid id {s:?}: {e}")))
+}
+
+pub(super) fn parse_opt_id<T: FromStr<Err = uuid::Error>>(
+    ctx: &'static str,
+    s: Option<String>,
+) -> StoreResult<Option<T>> {
+    s.map(|s| parse_id::<T>(ctx, &s)).transpose()
+}
+
+pub(super) fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
+    serde_json::from_str(s).map_err(|e| StoreError::corrupt(ctx, e))
+}
+
+pub(super) fn parse_opt_json<T: DeserializeOwned>(
+    ctx: &'static str,
+    s: Option<String>,
+) -> StoreResult<Option<T>> {
+    s.map(|s| parse_json(ctx, &s)).transpose()
+}
+
+pub(super) fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<String>> {
+    v.as_ref()
+        .map(|v| serde_json::to_string(v).map_err(StoreError::from))
+        .transpose()
+}
+
+// ---------------------------------------------------------------------------
+// Shared transaction helpers
+// ---------------------------------------------------------------------------
+
+pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
+    let sql = format!("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table}");
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+pub(super) fn bump_updated_at(
+    conn: &Connection,
+    id: ConversationId,
+    at: DateTime<Utc>,
+) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1")?
+        .execute(params![id.to_string(), to_micros(at)])?;
+    Ok(())
+}
+
+pub(super) fn expect_one(
+    changed: usize,
+    entity: &'static str,
+    id: impl ToString,
+) -> StoreResult<()> {
+    if changed == 0 {
+        Err(StoreError::not_found(entity, id))
+    } else {
+        Ok(())
+    }
+}
+
+/// Ensures `parent_id` is not `message_id` itself, exists in `messages`, and
+/// belongs to `conversation_id`.
+pub(super) fn validate_parent_in_conversation(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    parent_id: MessageId,
+) -> StoreResult<()> {
+    if parent_id == message_id {
+        return Err(StoreError::Core(CoreError::CycleDetected(message_id)));
+    }
+    let parent_conv: Option<String> = conn
+        .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+        .query_row(params![parent_id.to_string()], |r| r.get(0))
+        .optional()?;
+    match parent_conv {
+        None => Err(StoreError::Core(CoreError::ParentNotFound(parent_id))),
+        Some(actual_str) => {
+            let actual: ConversationId = parse_id("message conversation", &actual_str)?;
+            if actual != conversation_id {
+                Err(StoreError::Core(CoreError::ConversationMismatch {
+                    message_id: parent_id,
+                    expected: conversation_id,
+                    actual,
+                }))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Ensures `message_id` exists in `messages` and belongs to `conversation_id`.
+pub(super) fn validate_message_in_conversation(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) -> StoreResult<()> {
+    let msg_conv: Option<String> = conn
+        .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+        .query_row(params![message_id.to_string()], |r| r.get(0))
+        .optional()?;
+    match msg_conv {
+        None => Err(StoreError::Core(CoreError::MessageNotFound(message_id))),
+        Some(actual_str) => {
+            let actual: ConversationId = parse_id("message conversation", &actual_str)?;
+            if actual != conversation_id {
+                Err(StoreError::Core(CoreError::ConversationMismatch {
+                    message_id,
+                    expected: conversation_id,
+                    actual,
+                }))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}

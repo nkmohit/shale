@@ -1,0 +1,431 @@
+//! Shared intermediate representation, input safety guards, and normalization helpers.
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::Value;
+use shale_core::{
+    Attachment, ConversationId, ConversationTree, Message, MessageId, ProviderKind, Role,
+};
+use uuid::Uuid;
+
+use crate::error::{StoreError, StoreResult};
+
+use super::types::ImportSourceFormat;
+
+// ---------------------------------------------------------------------------
+// Input safety guards
+// ---------------------------------------------------------------------------
+
+pub(super) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+pub(super) fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(idx) => &bytes[idx..],
+        None => &[],
+    }
+}
+
+/// Verifies that raw JSON/JSONL bytes never exceed `max_depth` nested containers.
+pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return Err(StoreError::Import(format!(
+                        "JSON nesting depth exceeds maximum allowed limit of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Intermediate representation
+// ---------------------------------------------------------------------------
+
+pub(super) struct ParsedConversation {
+    pub(super) source_id: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) created_at: Option<DateTime<Utc>>,
+    pub(super) updated_at: Option<DateTime<Utc>>,
+    pub(super) body: ParsedBody,
+}
+
+pub(super) enum ParsedBody {
+    Linear(Vec<ParsedMessage>),
+    Graph {
+        nodes: Vec<ParsedGraphNode>,
+        active_leaf_source_id: Option<String>,
+    },
+    NativeTree(ConversationTree),
+}
+
+pub(super) struct ParsedMessage {
+    pub(super) source_id: Option<String>,
+    pub(super) role: Role,
+    pub(super) content: String,
+    pub(super) reasoning: Option<String>,
+    pub(super) model_id: Option<String>,
+    pub(super) provider_id: Option<ProviderKind>,
+    pub(super) created_at: Option<DateTime<Utc>>,
+    pub(super) attachments: Vec<Attachment>,
+}
+
+pub(super) struct ParsedGraphNode {
+    pub(super) source_id: String,
+    pub(super) parent_source_id: Option<String>,
+    pub(super) children_order: Vec<String>,
+    pub(super) message: Option<ParsedMessage>,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic IDs, titles, and fingerprints
+// ---------------------------------------------------------------------------
+
+pub(super) fn format_namespace(format: ImportSourceFormat) -> &'static str {
+    match format {
+        ImportSourceFormat::ChatGpt => "chatgpt",
+        ImportSourceFormat::Claude => "claude",
+        ImportSourceFormat::CherryStudio => "cherrystudio",
+        ImportSourceFormat::Chatbox => "chatbox",
+        ImportSourceFormat::OpenWebUi => "openwebui",
+        ImportSourceFormat::ShaleJson => "shale",
+        ImportSourceFormat::Markdown => "markdown",
+        ImportSourceFormat::Jsonl => "jsonl",
+    }
+}
+
+/// Derives a deterministic UUID from `(kind, a, b)` using 128-bit FNV-1a.
+pub(super) fn derive_uuid(kind: &str, a: &str, b: &str) -> Uuid {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h: u128 = OFFSET;
+    for byte in kind
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(a.bytes())
+        .chain(std::iter::once(0))
+        .chain(b.bytes())
+    {
+        h ^= u128::from(byte);
+        h = h.wrapping_mul(PRIME);
+    }
+    h ^= h >> 67;
+    h = h.wrapping_mul(PRIME);
+    h ^= h >> 59;
+    uuid::Builder::from_custom_bytes(h.to_be_bytes()).into_uuid()
+}
+
+pub(super) fn resolve_conversation_id(
+    format: ImportSourceFormat,
+    source_id: Option<&str>,
+    fallback_fingerprint: &str,
+) -> ConversationId {
+    let ns = format!("{}-conversation", format_namespace(format));
+    if let Some(id) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(uuid) = Uuid::parse_str(id) {
+            return ConversationId::from_uuid(uuid);
+        }
+        return ConversationId::from_uuid(derive_uuid(&ns, id, ""));
+    }
+    ConversationId::from_uuid(derive_uuid(&ns, fallback_fingerprint, ""))
+}
+
+pub(super) fn resolve_message_id(
+    format: ImportSourceFormat,
+    conv_id: ConversationId,
+    source_id: Option<&str>,
+    index: usize,
+    force_derived: bool,
+) -> MessageId {
+    let ns = format!("{}-message", format_namespace(format));
+    let conv_key = conv_id.to_string();
+    if let Some(id) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !force_derived && let Ok(uuid) = Uuid::parse_str(id) {
+            return MessageId::from_uuid(uuid);
+        }
+        return MessageId::from_uuid(derive_uuid(&ns, &conv_key, id));
+    }
+    MessageId::from_uuid(derive_uuid(&ns, &conv_key, &format!("idx:{index}")))
+}
+
+pub(super) fn truncate_title(text: &str) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
+pub(super) fn derive_title(explicit: Option<&str>, messages: &[Message]) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            messages
+                .iter()
+                .find(|m| m.role == Role::User)
+                .or_else(|| messages.first())
+                .map(|m| truncate_title(&m.content))
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or_else(|| "Untitled".to_owned())
+}
+
+pub(super) fn compute_fingerprint(title: Option<&str>, messages: &[ParsedMessage]) -> String {
+    let mut fp = String::new();
+    if let Some(t) = title {
+        fp.push_str(t.trim());
+    }
+    fp.push('\0');
+    for msg in messages.iter().take(6) {
+        fp.push_str(match msg.role {
+            Role::System => "s:",
+            Role::User => "u:",
+            Role::Assistant => "a:",
+            Role::Tool => "t:",
+        });
+        for ch in msg.content.chars().take(128) {
+            fp.push(ch);
+        }
+        fp.push('\0');
+    }
+    fp.push_str(&messages.len().to_string());
+    fp
+}
+
+// ---------------------------------------------------------------------------
+// Shared normalization helpers
+// ---------------------------------------------------------------------------
+
+pub(super) fn micros_to_dt(micros: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(micros).unwrap_or(DateTime::UNIX_EPOCH)
+}
+
+pub(super) fn parse_role(raw: &str) -> Option<Role> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" | "human" | "you" | "prompt" => Some(Role::User),
+        "assistant" | "ai" | "bot" | "model" | "claude" | "chatgpt" | "gpt" | "gemini" => {
+            Some(Role::Assistant)
+        }
+        "system" | "developer" => Some(Role::System),
+        "tool" | "function" => Some(Role::Tool),
+        _ => None,
+    }
+}
+
+pub(super) fn infer_provider(
+    role: Role,
+    model_id: Option<&str>,
+    default_provider: Option<ProviderKind>,
+) -> Option<ProviderKind> {
+    if role != Role::Assistant {
+        return None;
+    }
+    if let Some(model) = model_id.map(str::trim).filter(|m| !m.is_empty()) {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains('/') {
+            return Some(ProviderKind::OpenRouter);
+        }
+        if lower.starts_with("claude") {
+            return Some(ProviderKind::Anthropic);
+        }
+        if lower.starts_with("gpt")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+            || lower.starts_with("chatgpt")
+        {
+            return Some(ProviderKind::OpenAi);
+        }
+        if lower.starts_with("gemini") || lower.starts_with("gemma") {
+            return Some(ProviderKind::Google);
+        }
+    }
+    default_provider
+}
+
+pub(super) fn parse_timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    let val = value?;
+    match val {
+        Value::Null => None,
+        Value::String(s) => parse_timestamp_str(s),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                parse_unix_number(i as f64)
+            } else if let Some(u) = n.as_u64() {
+                parse_unix_number(u as f64)
+            } else {
+                n.as_f64().and_then(parse_unix_number)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse_timestamp_str(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f UTC",
+        "%Y-%m-%d %H:%M UTC",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+        }
+    }
+    if let Ok(num) = s.parse::<f64>() {
+        return parse_unix_number(num);
+    }
+    None
+}
+
+fn parse_unix_number(num: f64) -> Option<DateTime<Utc>> {
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    // Seconds (0 .. 1e11), milliseconds (1e11 .. 1e14), microseconds (1e14 .. 1e17), nanoseconds (1e17 .. 1e20)
+    let micros = if num < 1.0e11 {
+        (num * 1_000_000.0).round() as i64
+    } else if num < 1.0e14 {
+        (num * 1_000.0).round() as i64
+    } else if num < 1.0e17 {
+        num.round() as i64
+    } else if num < 1.0e20 {
+        (num / 1_000.0).round() as i64
+    } else {
+        return None;
+    };
+    DateTime::from_timestamp_micros(micros)
+}
+
+pub(super) fn extract_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn extract_model_name(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(o) => extract_str(o, &["id", "model", "name", "slug"]),
+        _ => None,
+    }
+}
+
+/// Extracts text and optional reasoning from either a plain string or an array
+/// of structured content blocks (`text`, `main_text`, `thinking`, `reasoning`).
+pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, Option<String>) {
+    let Some(val) = value else {
+        return (String::new(), None);
+    };
+    match val {
+        Value::String(s) => (s.clone(), None),
+        Value::Array(parts) => {
+            let mut text_parts: Vec<String> = Vec::new();
+            let mut reasoning_parts: Vec<String> = Vec::new();
+            for part in parts {
+                match part {
+                    Value::String(s) if !s.is_empty() => text_parts.push(s.clone()),
+                    Value::Object(obj) => {
+                        let ptype = obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("text")
+                            .to_ascii_lowercase();
+                        match ptype.as_str() {
+                            "thinking" | "reasoning" | "thought" => {
+                                if let Some(t) = obj
+                                    .get("thinking")
+                                    .or_else(|| obj.get("text"))
+                                    .or_else(|| obj.get("content"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    reasoning_parts.push(t.to_owned());
+                                }
+                            }
+                            "text" | "main_text" | "output_text" | "input_text" | "markdown" => {
+                                if let Some(t) = obj
+                                    .get("text")
+                                    .or_else(|| obj.get("content"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    text_parts.push(t.to_owned());
+                                }
+                            }
+                            "image" | "image_url" => {
+                                text_parts.push("*[image omitted]*".to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let reasoning = if reasoning_parts.is_empty() {
+                None
+            } else {
+                Some(reasoning_parts.join("\n\n"))
+            };
+            (text_parts.join("\n"), reasoning)
+        }
+        Value::Object(obj) => {
+            let text = obj
+                .get("text")
+                .or_else(|| obj.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (text, None)
+        }
+        _ => (String::new(), None),
+    }
+}

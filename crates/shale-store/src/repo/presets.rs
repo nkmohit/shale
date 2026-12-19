@@ -1,0 +1,75 @@
+//! Assistant preset CRUD.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use shale_core::{AssistantPreset, PresetId};
+
+use crate::db::Store;
+use crate::error::{StoreError, StoreResult};
+
+use super::{next_sort, parse_json};
+
+pub(crate) fn upsert_preset_tx(
+    conn: &Connection,
+    preset: &AssistantPreset,
+    sort_order: i64,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO presets (id, name, hotkey_slot, sort_order, data_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name, hotkey_slot = excluded.hotkey_slot, data_json = excluded.data_json",
+        params![
+            preset.id.to_string(),
+            preset.name,
+            preset.hotkey_slot,
+            sort_order,
+            serde_json::to_string(preset)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Presets.
+impl Store {
+    /// Lists presets in display order.
+    pub fn list_presets(&self) -> StoreResult<Vec<AssistantPreset>> {
+        self.with_read_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT data_json FROM presets ORDER BY sort_order, name, id")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.iter().map(|j| parse_json("preset", j)).collect()
+        })
+    }
+
+    /// Loads one preset.
+    pub fn get_preset(&self, id: PresetId) -> StoreResult<AssistantPreset> {
+        self.with_read_conn(|conn| {
+            let json: String = conn
+                .query_row(
+                    "SELECT data_json FROM presets WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("preset", id))?;
+            parse_json("preset", &json)
+        })
+    }
+
+    /// Inserts or updates a preset (new presets are appended to the end).
+    pub fn upsert_preset(&self, preset: &AssistantPreset) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let order = next_sort(tx, "presets")?;
+            upsert_preset_tx(tx, preset, order)
+        })
+    }
+
+    /// Deletes a preset. Returns `false` if absent.
+    pub fn delete_preset(&self, id: PresetId) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM presets WHERE id = ?1", params![id.to_string()])? > 0)
+        })
+    }
+}
