@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, ArenaTarget, CoreError, CoreEvent, CoreResult, MessageStatus, ModelParams,
     ProviderConfig, ProviderKind, SecretKey, SecretStore,
@@ -17,7 +17,6 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
 /// SecretStore wrapper that counts `get()` calls separately from `has()` checks.
 struct CountingSecretStore {
@@ -209,11 +208,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -229,7 +224,7 @@ where
     .expect("timed out waiting for expected CoreEvent")
 }
 
-async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -249,7 +244,7 @@ async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
 
 async fn setup_provider(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     base_url: String,
     api_key: &str,
 ) -> ProviderConfig {
@@ -285,7 +280,7 @@ async fn setup_provider(
 
 async fn send_turn_and_wait_status(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     conversation_id: shale_core::ConversationId,
     provider_id: Option<shale_core::ProviderId>,
     text: &str,

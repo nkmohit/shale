@@ -213,3 +213,39 @@ fn windows_worker_unregister_and_failed_post_cleanup() {
     assert_eq!(unregistered, vec![21]);
     reply_rx.try_recv().expect("unregister reply");
 }
+
+#[test]
+fn hotkey_event_sink_drops_excess_events_without_blocking_when_full() {
+    let (sink, mut rx) = HotkeyEventSink::channel_with_capacity(4);
+    let shortcut = GlobalShortcut::default_quick_ask();
+
+    for i in 0..4u64 {
+        assert!(sink.emit(HotkeyEvent::Triggered {
+            id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+            action: HotkeyAction::ToggleQuickAsk,
+            shortcut,
+            backend: BackendKind::Mock,
+            timestamp_ms: Some(i),
+        }));
+    }
+
+    // Channel is now full: subsequent emits must return false immediately without blocking.
+    assert!(!sink.emit(HotkeyEvent::Triggered {
+        id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+        action: HotkeyAction::ToggleQuickAsk,
+        shortcut,
+        backend: BackendKind::Mock,
+        timestamp_ms: Some(99),
+    }));
+
+    for expected in 0..4u64 {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HotkeyEvent::Triggered {
+                timestamp_ms: Some(ts),
+                ..
+            }) if ts == expected
+        ));
+    }
+    assert!(rx.try_recv().is_err());
+}

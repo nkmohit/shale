@@ -58,9 +58,9 @@ pub use registry::{DaemonStartOutcome, DaemonState, HotkeyDaemon};
 pub use shortcut::{GlobalShortcut, ShortcutParseError, parse_shortcut, parse_xdg_trigger};
 pub use status::probe_default_hotkey_status;
 pub use types::{
-    BackendAvailability, BackendKind, ConflictReport, HotkeyAction, HotkeyBackend, HotkeyError,
-    HotkeyEvent, HotkeyEventSink, RegisteredShortcut, RegistrationFailureReason, ShortcutBinding,
-    hotkey_event_to_core_event,
+    BackendAvailability, BackendKind, ConflictReport, HOTKEY_EVENT_CHANNEL_CAPACITY, HotkeyAction,
+    HotkeyBackend, HotkeyError, HotkeyEvent, HotkeyEventSink, RegisteredShortcut,
+    RegistrationFailureReason, ShortcutBinding, hotkey_event_to_core_event,
 };
 pub use wayland::{
     LinuxDbusPortalTransport, LinuxSessionKind, PortalSignal, PortalSignalCallback,

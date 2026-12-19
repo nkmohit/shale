@@ -11,7 +11,7 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{HotkeyEvent, hotkey_event_to_core_event};
+use shale_app::{CoreEventReceiver, HotkeyEvent, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -29,7 +29,7 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
-    pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    pub(crate) new_window_rx: mpsc::Receiver<Option<ConversationId>>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
@@ -43,8 +43,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
-    pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
-    pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub(crate) event_rx: CoreEventReceiver,
+    pub(crate) hotkey_rx: mpsc::Receiver<HotkeyEvent>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) integrity_store: Weak<Store>,
@@ -303,6 +303,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
+    let primary_resync_cmd = Arc::clone(&on_command);
     let options = primary_window_options(quick_ask, cx);
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
@@ -510,9 +511,10 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         })
         .detach();
 
-        // Stream CoreEvents from the primary unbounded mpsc channel (created prior
-        // to startup bootstrap so no early bootstrap events are missed, and dropped
-        // cleanly if this window closes while secondary windows stay open).
+        // Stream CoreEvents from the primary bounded, delta-coalescing channel
+        // (created prior to startup bootstrap so no early bootstrap events are
+        // missed, and dropped cleanly if this window closes while secondary
+        // windows stay open).
         let bridge_stop = shutdown.ui_stop_token();
         loop {
             let first_event = tokio::select! {
@@ -544,6 +546,27 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             });
             if updated.is_err() {
                 break;
+            }
+
+            let dropped = event_rx.take_dropped_count();
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped,
+                    "primary CoreEvent receiver shed non-critical/overflow delta events under backpressure; resyncing workspace state"
+                );
+                let _ = (primary_resync_cmd)(AppCommand::SyncWindowState);
+                let active_conv = window_handle.update(cx, |_, _, cx| {
+                    view.read(cx).state().active_conversation_id()
+                });
+                match active_conv {
+                    Ok(Some(conv_id)) => {
+                        let _ = (primary_resync_cmd)(AppCommand::SelectConversation {
+                            conversation_id: conv_id,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
             }
         }
     })

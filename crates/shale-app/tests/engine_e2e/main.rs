@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use std::time::Duration;
 
-use shale_app::{EngineConfig, ShaleEngine, seed_demo_data};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine, seed_demo_data};
 
 use shale_bench::{
     DEFAULT_SEED, MOCK_ARENA_MODELS, MockServerConfig, SeedConfig, expected_response_tokens,
@@ -23,8 +23,6 @@ use shale_core::{
 };
 
 use shale_store::{MemorySecretStore, Store};
-
-use tokio::sync::mpsc;
 
 mod arena_and_quick_ask;
 mod cancellation;

@@ -249,25 +249,44 @@ pub fn hotkey_event_to_core_event(event: HotkeyEvent) -> Option<CoreEvent> {
     }
 }
 
+/// Bounded capacity for global hotkey event forwarding.
+pub const HOTKEY_EVENT_CHANNEL_CAPACITY: usize = 64;
+
 /// Non-blocking, thread-safe event sink delivering [`HotkeyEvent`]s without polling.
 #[derive(Clone, Debug)]
 pub struct HotkeyEventSink {
-    tx: mpsc::UnboundedSender<HotkeyEvent>,
+    tx: mpsc::Sender<HotkeyEvent>,
 }
 
 impl HotkeyEventSink {
-    /// Creates a connected sink and receiver pair.
+    /// Creates a connected bounded sink and receiver pair.
     #[must_use]
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn channel() -> (Self, mpsc::Receiver<HotkeyEvent>) {
+        Self::channel_with_capacity(HOTKEY_EVENT_CHANNEL_CAPACITY)
+    }
+
+    /// Creates a connected bounded sink and receiver pair with an explicit capacity.
+    #[must_use]
+    pub fn channel_with_capacity(capacity: usize) -> (Self, mpsc::Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
         (Self { tx }, rx)
     }
 
-    /// Emits an event into the receiver queue without blocking.
+    /// Emits an event into the bounded receiver queue without blocking.
     ///
-    /// Returns `false` if the receiver has been dropped.
+    /// Returns `false` if the receiver has been dropped or the queue is full.
     pub fn emit(&self, event: HotkeyEvent) -> bool {
-        self.tx.send(event).is_ok()
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    capacity = self.tx.max_capacity(),
+                    "hotkey event channel full; dropping hotkey event"
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
 

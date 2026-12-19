@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, HotkeyDaemon, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, ENGINE_COMMAND_CHANNEL_CAPACITY, EngineConfig, HotkeyDaemon, ShaleEngine,
+    help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -27,6 +27,9 @@ use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
 };
+
+/// Bounded capacity for GPUI secondary-window spawn requests.
+const NEW_WINDOW_CHANNEL_CAPACITY: usize = 32;
 
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
@@ -98,18 +101,36 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
-    let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-        if let Err(err) = cmd_tx.send(cmd) {
-            tracing::warn!(error = %err, "engine command channel closed");
+    let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| match cmd_tx.try_send(cmd) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                capacity = ENGINE_COMMAND_CHANNEL_CAPACITY,
+                "engine command channel full; dropping UI command to keep GPUI thread non-blocking"
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!("engine command channel closed");
         }
     });
 
-    let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
-    let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-        if let Err(err) = new_window_tx.send(conv_id) {
-            tracing::warn!(error = %err, "new-window channel closed");
-        }
-    });
+    let (new_window_tx, new_window_rx) =
+        mpsc::channel::<Option<ConversationId>>(NEW_WINDOW_CHANNEL_CAPACITY);
+    let on_new_window: NewWindowCallback =
+        Arc::new(
+            move |conv_id: Option<ConversationId>| match new_window_tx.try_send(conv_id) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        capacity = NEW_WINDOW_CHANNEL_CAPACITY,
+                        "new-window channel full; dropping request to keep GPUI thread non-blocking"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!("new-window channel closed");
+                }
+            },
+        );
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
