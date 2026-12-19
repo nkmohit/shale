@@ -877,6 +877,52 @@ impl Drop for BackgroundTaskGuard {
         self.state.finish_background_task(self.key, self.generation);
     }
 }
+/// Completed branch compaction metadata retained briefly so queued ordinary follow-ups
+/// that snapshotted the pre-compaction leaf can re-parent onto the new summary branch.
+#[derive(Debug, Clone, Copy)]
+struct CompletedBranchCompaction {
+    seq: u64,
+    compacted_leaf: MessageId,
+    summary_message_id: MessageId,
+}
+
+const MAX_TRACKED_COMPACTIONS_PER_CONVERSATION: usize = 8;
+
+/// Per-conversation tracking for queued/in-flight and recently completed branch compactions.
+#[derive(Debug, Default)]
+struct ConversationCompactionState {
+    in_flight_count: usize,
+    next_seq: u64,
+    completed: VecDeque<CompletedBranchCompaction>,
+}
+
+/// RAII cleanup guard ensuring every queued [`AppCommand::CompactBranch`] always decrements
+/// `in_flight_count` on completion, early return, cancellation, or panic.
+struct BranchCompactionGuard {
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    completed: bool,
+}
+
+impl BranchCompactionGuard {
+    fn complete(mut self, compacted_leaf: MessageId, summary_message_id: MessageId) {
+        self.completed = true;
+        self.state.finish_branch_compaction(
+            self.conversation_id,
+            Some((compacted_leaf, summary_message_id)),
+        );
+    }
+}
+
+impl Drop for BranchCompactionGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.state
+                .finish_branch_compaction(self.conversation_id, None);
+        }
+    }
+}
+
 /// Shared internal state owned by the background Tokio engine loop.
 struct EngineState {
     store: Arc<Store>,
@@ -891,6 +937,7 @@ struct EngineState {
     streams: Mutex<StreamRegistry>,
     tree_cache: Mutex<TreeCache>,
     lanes: Arc<KeyedLaneMap>,
+    branch_compactions: Mutex<HashMap<ConversationId, ConversationCompactionState>>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
     search: SearchCoordinator,
@@ -1045,6 +1092,7 @@ impl ShaleEngine {
             streams: Mutex::new(StreamRegistry::new()),
             tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
             lanes: Arc::new(KeyedLaneMap::new()),
+            branch_compactions: Mutex::new(HashMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),
@@ -1195,6 +1243,85 @@ impl EngineState {
         F: Future<Output = ()> + Send + 'static,
     {
         self.enqueue_lane(LaneKey::Conversation(conversation_id), fut);
+    }
+
+    fn begin_branch_compaction(
+        self: &Arc<Self>,
+        conversation_id: ConversationId,
+    ) -> BranchCompactionGuard {
+        if let Ok(mut map) = self.branch_compactions.lock() {
+            let entry = map.entry(conversation_id).or_default();
+            entry.in_flight_count = entry.in_flight_count.saturating_add(1);
+        }
+        BranchCompactionGuard {
+            state: Arc::clone(self),
+            conversation_id,
+            completed: false,
+        }
+    }
+
+    fn finish_branch_compaction(
+        &self,
+        conversation_id: ConversationId,
+        outcome: Option<(MessageId, MessageId)>,
+    ) {
+        if let Ok(mut map) = self.branch_compactions.lock()
+            && let Some(entry) = map.get_mut(&conversation_id)
+        {
+            entry.in_flight_count = entry.in_flight_count.saturating_sub(1);
+            if let Some((compacted_leaf, summary_message_id)) = outcome {
+                entry.next_seq = entry.next_seq.saturating_add(1);
+                entry.completed.push_back(CompletedBranchCompaction {
+                    seq: entry.next_seq,
+                    compacted_leaf,
+                    summary_message_id,
+                });
+                while entry.completed.len() > MAX_TRACKED_COMPACTIONS_PER_CONVERSATION {
+                    entry.completed.pop_front();
+                }
+            }
+            if entry.in_flight_count == 0 && entry.completed.is_empty() {
+                map.remove(&conversation_id);
+            }
+        }
+    }
+
+    fn compaction_seq_if_in_flight(&self, conversation_id: ConversationId) -> Option<u64> {
+        self.branch_compactions.lock().ok().and_then(|map| {
+            map.get(&conversation_id)
+                .filter(|entry| entry.in_flight_count > 0)
+                .map(|entry| entry.next_seq)
+        })
+    }
+
+    fn completed_compactions_since(
+        &self,
+        conversation_id: ConversationId,
+        before_seq: u64,
+    ) -> Option<(Vec<MessageId>, MessageId)> {
+        self.branch_compactions.lock().ok().and_then(|map| {
+            let entry = map.get(&conversation_id)?;
+            let mut compacted_leaves = Vec::new();
+            let mut latest_summary = None;
+            for item in &entry.completed {
+                if item.seq > before_seq {
+                    compacted_leaves.push(item.compacted_leaf);
+                    latest_summary = Some(item.summary_message_id);
+                }
+            }
+            latest_summary.map(|summary_id| (compacted_leaves, summary_id))
+        })
+    }
+
+    fn clear_branch_compaction_state(&self, conversation_id: ConversationId) {
+        if let Ok(mut map) = self.branch_compactions.lock()
+            && let Some(entry) = map.get_mut(&conversation_id)
+        {
+            entry.completed.clear();
+            if entry.in_flight_count == 0 {
+                map.remove(&conversation_id);
+            }
+        }
     }
 
     /// Spawns a tracked single-flight background task for `key`.
@@ -3386,12 +3513,14 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
             use_knowledge,
         } => {
+            let queued_during_compaction = state.compaction_seq_if_in_flight(conversation_id);
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     conversation_id,
                     parent_id,
+                    queued_during_compaction,
                     content,
                     attachments,
                     provider_id,
@@ -4173,6 +4302,7 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             params,
         } => {
+            let compaction_guard = state.begin_branch_compaction(conversation_id);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
                 handle_compact_branch(
@@ -4183,6 +4313,7 @@ fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     provider,
                     model_id,
                     params,
+                    compaction_guard,
                 )
                 .await;
             });
@@ -4351,6 +4482,7 @@ async fn handle_delete_conversation(state: &Arc<EngineState>, conversation_id: C
     {
         Ok(Ok((_deleted, removed_usage))) => {
             state.invalidate_cached_tree(conversation_id);
+            state.clear_branch_compaction_state(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
             state.remove_incremental_cost(&removed_usage).await;
         }
@@ -4811,6 +4943,7 @@ async fn handle_send_message(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     parent_id: Option<MessageId>,
+    queued_during_compaction: Option<u64>,
     content: String,
     attachments: Vec<Attachment>,
     provider_id: Option<ProviderId>,
@@ -4828,6 +4961,8 @@ async fn handle_send_message(
         )
         .await;
 
+    let compaction_redirect = queued_during_compaction
+        .and_then(|before_seq| state.completed_compactions_since(conversation_id, before_seq));
     let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let content_clone = content.clone();
@@ -4860,8 +4995,29 @@ async fn handle_send_message(
         }
         let effective_parent = if created_conversation {
             None
+        } else if let Some(explicit_parent) = parent_id {
+            // If this send was queued while a branch compaction was in flight and carried the
+            // stale pre-compaction leaf as its parent, follow the newly compacted active branch
+            // instead of reactivating the uncompacted history. Explicit non-leaf parents or
+            // explicit branch switches remain untouched.
+            let redirect_to_compacted_leaf =
+                compaction_redirect
+                    .as_ref()
+                    .is_some_and(|(compacted_leaves, summary_root)| {
+                        compacted_leaves.contains(&explicit_parent)
+                            && tree.conversation().active_leaf.is_some_and(|leaf| {
+                                tree.active_path(leaf)
+                                    .first()
+                                    .is_some_and(|root| root.id == *summary_root)
+                            })
+                    });
+            if redirect_to_compacted_leaf {
+                tree.conversation().active_leaf
+            } else {
+                Some(explicit_parent)
+            }
         } else {
-            parent_id.or(tree.conversation().active_leaf)
+            tree.conversation().active_leaf
         };
 
         let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
@@ -9550,6 +9706,7 @@ fn build_offline_compaction_summary(path: &[Message]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_compact_branch(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -9558,6 +9715,7 @@ async fn handle_compact_branch(
     provider: ProviderKind,
     model_id: String,
     params: ModelParams,
+    compaction_guard: BranchCompactionGuard,
 ) {
     if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
         if !state.shutdown.is_cancelled() {
@@ -9608,7 +9766,7 @@ async fn handle_compact_branch(
         }
     };
 
-    if snapshot.is_empty() {
+    let Some(compacted_leaf) = snapshot.last().map(|m| m.id) else {
         let reason = "The active branch has no messages to summarize.".to_owned();
         state.emit(CoreEvent::BranchCompactionFailed {
             conversation_id,
@@ -9616,7 +9774,7 @@ async fn handle_compact_branch(
         });
         state.notify(NotificationLevel::Info, "Nothing to Compact", reason);
         return;
-    }
+    };
 
     let path_refs: Vec<&Message> = snapshot.iter().collect();
     let tokens_before = estimate_context_usage(&path_refs, 0).used_tokens;
@@ -9683,6 +9841,7 @@ async fn handle_compact_branch(
             }
             let updated_conv = tree.conversation().clone();
             state.cache_tree_if_fresh(tree, epoch);
+            compaction_guard.complete(compacted_leaf, summary_message_id);
             // Use conversation-scoped incremental events instead of `ConversationLoaded` so
             // navigating to another conversation while compaction was in flight is not hijacked.
             state.emit(CoreEvent::MessageAdded {
@@ -9898,6 +10057,7 @@ mod tests {
             streams: Mutex::new(StreamRegistry::new()),
             tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
             lanes: Arc::new(KeyedLaneMap::new()),
+            branch_compactions: Mutex::new(HashMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::new(AtomicUsize::new(0)),
             search: SearchCoordinator::new(),

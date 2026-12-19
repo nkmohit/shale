@@ -1160,15 +1160,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
-                parent_id,
+                parent_id: None,
                 content: pending.content,
                 attachments: pending.attachments,
                 provider_id: pending.provider_id,
@@ -5134,10 +5128,11 @@ impl ShaleRootView {
         // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
