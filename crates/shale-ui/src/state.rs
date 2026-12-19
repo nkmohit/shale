@@ -740,6 +740,7 @@ pub struct CoreEventEffect {
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
     pub sync_provider_urls: bool,
+    pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
@@ -1687,6 +1688,7 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
+    pub secret_store_fallback_reason: Option<String>,
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
     sidebar_generation: u64,
@@ -1840,6 +1842,7 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
+            secret_store_fallback_reason: None,
             pending_send: None,
             next_toast_id: 1,
             sidebar_generation: 1,
@@ -3307,8 +3310,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+            CoreEvent::SecretStoreStatusChanged { volatile, reason } => {
+                if self.secret_store_volatile != volatile {
+                    effect.sync_secret_store_placeholders = true;
+                }
                 self.secret_store_volatile = volatile;
+                self.secret_store_fallback_reason = if volatile { reason } else { None };
             }
             CoreEvent::BudgetThresholdCrossed {
                 scope: _,
@@ -5139,6 +5146,105 @@ impl ShaleUiState {
             "Not configured".to_owned()
         }
     }
+
+    /// Subtitle displayed under the empty chat welcome hero.
+    #[must_use]
+    pub fn empty_state_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Local-first. Any model. OS keychain unavailable — keys stay in memory for this session only (cleared on restart)."
+        } else {
+            "Local-first. Any model. Your keys stay in the OS keychain."
+        }
+    }
+
+    /// Subtitle displayed under the `Settings → Providers` page heading.
+    #[must_use]
+    pub fn providers_settings_subtitle(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "OS keychain is unavailable — API keys are held in volatile memory for this session only (cleared on restart) and are never stored in the database."
+        } else {
+            "API keys live exclusively in your OS keychain and are never stored in the database."
+        }
+    }
+
+    /// Compact storage badge shown beside the API key label on each cloud provider card.
+    #[must_use]
+    pub fn provider_key_storage_label(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Session only (volatile memory)"
+        } else {
+            "Stored in OS Keychain"
+        }
+    }
+
+    /// Placeholder text shown in empty provider API key inputs.
+    #[must_use]
+    pub fn provider_api_key_placeholder(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Enter API key (session only — cleared on restart)"
+        } else {
+            "Enter API key (stored in OS keychain)"
+        }
+    }
+
+    /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_secrets_help(&self, is_editing: bool) -> &'static str {
+        match (self.secret_store_volatile, is_editing) {
+            (true, true) => {
+                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Leave a value blank to keep its current session secret; remove a row to delete it."
+            }
+            (true, false) => {
+                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite."
+            }
+            (false, true) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
+            }
+            (false, false) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+        }
+    }
+
+    /// Placeholder text shown in MCP masked secret value inputs.
+    #[must_use]
+    pub fn mcp_secret_value_placeholder(&self, is_existing: bool) -> &'static str {
+        mcp_secret_value_placeholder_for(self.secret_store_volatile, is_existing)
+    }
+
+    /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_import_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart)."
+        } else {
+            "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+        }
+    }
+
+    /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
+    #[must_use]
+    pub fn data_external_config_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart)."
+        } else {
+            "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+        }
+    }
+}
+
+/// Returns the placeholder text for an MCP masked secret value input for a given secret store mode.
+#[must_use]
+pub fn mcp_secret_value_placeholder_for(
+    secret_store_volatile: bool,
+    is_existing: bool,
+) -> &'static str {
+    match (secret_store_volatile, is_existing) {
+        (true, true) => "Leave blank to keep current session secret",
+        (true, false) => "Secret value (masked, session only)",
+        (false, true) => "Leave blank to keep existing secret",
+        (false, false) => "Secret value (masked)",
+    }
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -6888,6 +6994,105 @@ mod tests {
         assert_eq!(
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
+        );
+    }
+
+    #[test]
+    fn secret_store_copy_helpers_reflect_keychain_and_volatile_modes() {
+        let mut state = ShaleUiState::default();
+
+        // Keychain-backed default wording
+        assert!(state.empty_state_description().contains("OS keychain"));
+        assert!(state.providers_settings_subtitle().contains("OS keychain"));
+        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+        assert!(state.mcp_secrets_help(false).contains("OS keychain"));
+        assert!(state.mcp_secrets_help(true).contains("OS keychain"));
+        assert_eq!(
+            state.mcp_secret_value_placeholder(false),
+            "Secret value (masked)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(true),
+            "Leave blank to keep existing secret"
+        );
+        assert!(state.mcp_import_description().contains("OS keychain"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("OS keychain")
+        );
+
+        // Transitioning to volatile triggers placeholder sync and updates all copy honestly.
+        let eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no default keychain".into()),
+        });
+        assert!(eff.sync_secret_store_placeholders);
+        assert_eq!(
+            state.secret_store_fallback_reason.as_deref(),
+            Some("no default keychain")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("cleared on restart")
+        );
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("this session only")
+        );
+        assert_eq!(
+            state.provider_key_storage_label(),
+            "Session only (volatile memory)"
+        );
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (session only — cleared on restart)"
+        );
+        assert!(state.mcp_secrets_help(false).contains("this session only"));
+        assert!(state.mcp_secrets_help(true).contains("this session only"));
+        assert_eq!(
+            state.mcp_secret_value_placeholder(false),
+            "Secret value (masked, session only)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(true),
+            "Leave blank to keep current session secret"
+        );
+        assert!(state.mcp_import_description().contains("this session only"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("this session only")
+        );
+
+        // Redundant volatile event does not re-trigger placeholder sync.
+        let noop_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("still unavailable".into()),
+        });
+        assert!(!noop_eff.sync_secret_store_placeholders);
+
+        // Restoring keychain triggers placeholder sync and clears fallback reason.
+        let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert!(restore_eff.sync_secret_store_placeholders);
+        assert!(state.secret_store_fallback_reason.is_none());
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
         );
     }
 

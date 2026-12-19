@@ -535,11 +535,7 @@ impl ShaleRootView {
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
-                        let key_storage_label = if self.state.secret_store_volatile {
-                            "Session only (volatile memory)"
-                        } else {
-                            "Stored in OS Keychain"
-                        };
+                        let key_storage_label = self.state.provider_key_storage_label();
                         this.child(
                             v_flex()
                                 .gap(px(5.))
@@ -723,9 +719,11 @@ impl ShaleRootView {
                                     .xsmall()
                                     .label("Save")
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut saved_api_key = false;
                                         if let Some(input) = &key_input {
                                             let raw = input.read(cx).value().to_string();
                                             if !raw.trim().is_empty() {
+                                                saved_api_key = true;
                                                 this.emit_command(AppCommand::SaveApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
@@ -767,14 +765,25 @@ impl ShaleRootView {
                                         }
                                         this.state.sync_quick_ask_model();
                                         this.state.sync_default_arena_slots();
-                                        this.state.push_notification(
-                                            NotificationLevel::Success,
-                                            "Saved",
-                                            format!(
-                                                "Updated {} settings",
-                                                cfg_for_save.display_name
-                                            ),
-                                        );
+                                        if saved_api_key && this.state.secret_store_volatile {
+                                            this.state.push_notification(
+                                                NotificationLevel::Warning,
+                                                "Saved for this session only",
+                                                format!(
+                                                    "Updated {} settings. OS keychain is unavailable — this API key is held in volatile memory and cleared on restart.",
+                                                    cfg_for_save.display_name
+                                                ),
+                                            );
+                                        } else {
+                                            this.state.push_notification(
+                                                NotificationLevel::Success,
+                                                "Saved",
+                                                format!(
+                                                    "Updated {} settings",
+                                                    cfg_for_save.display_name
+                                                ),
+                                            );
+                                        }
                                         cx.notify();
                                     }))
                             }),
@@ -787,14 +796,34 @@ impl ShaleRootView {
             rows = rows.child(row);
         }
 
+        let providers_subtitle = self.state.providers_settings_subtitle();
         v_flex()
             .w_full()
             .gap(px(16.))
-            .child(settings_page_heading(
-                "Providers",
-                "API keys live exclusively in your OS keychain and are never stored in the database.",
-                p,
-            ))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Providers"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-providers-subtitle")
+                            .test_support()
+                            .aria_label(providers_subtitle)
+                            .text_size(px(12.5))
+                            .text_color(if self.state.secret_store_volatile {
+                                p.warning
+                            } else {
+                                p.muted_foreground
+                            })
+                            .child(providers_subtitle),
+                    ),
+            )
             .child(discovery_card)
             .child(
                 v_flex()
@@ -1108,11 +1137,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "Add variable",
             McpFormTransport::Http => "Add header",
         };
-        let secrets_help = if is_editing {
-            "Values are masked and never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
-        } else {
-            "Values are masked and stored in the OS keychain (or session memory if keychain is unavailable); never written to SQLite."
-        };
+        let secrets_help = self.state.mcp_secrets_help(is_editing);
 
         let mut secret_rows_col = v_flex()
             .id("settings-mcp-secrets-list")
@@ -1332,8 +1357,15 @@ impl ShaleRootView {
                     .child(secret_rows_col)
                     .child(
                         div()
+                            .id("settings-mcp-secrets-help")
+                            .test_support()
+                            .aria_label(secrets_help)
                             .text_size(px(11.))
-                            .text_color(p.tertiary)
+                            .text_color(if self.state.secret_store_volatile {
+                                p.warning
+                            } else {
+                                p.tertiary
+                            })
                             .child(secrets_help),
                     ),
             )
@@ -1376,6 +1408,7 @@ impl ShaleRootView {
 
         // 3. Direct Import from Claude Desktop / Cursor / VS Code / Zed
         let last_ext = self.state.last_external_config_import.clone();
+        let mcp_import_desc = self.state.mcp_import_description();
         let import_card = v_flex()
             .id("settings-mcp-import-card")
             .test_support()
@@ -1399,9 +1432,16 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
+                            .id("settings-mcp-import-desc")
+                            .test_support()
+                            .aria_label(mcp_import_desc)
                             .text_size(px(12.))
-                            .text_color(p.muted_foreground)
-                            .child("Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."),
+                            .text_color(if self.state.secret_store_volatile {
+                                p.warning
+                            } else {
+                                p.muted_foreground
+                            })
+                            .child(mcp_import_desc),
                     ),
             )
             .child(
@@ -5030,12 +5070,20 @@ impl ShaleRootView {
                     .text_color(p.foreground)
                     .child("Import External IDE / App Config"),
             )
-            .child(
+            .child({
+                let ext_config_desc = self.state.data_external_config_description();
                 div()
+                    .id("settings-external-config-desc")
+                    .test_support()
+                    .aria_label(ext_config_desc)
                     .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child("Import MCP servers and provider definitions from existing AI tools."),
-            )
+                    .text_color(if self.state.secret_store_volatile {
+                        p.warning
+                    } else {
+                        p.muted_foreground
+                    })
+                    .child(ext_config_desc)
+            })
             .child(format_pills(&[
                 "Claude Desktop",
                 "Cursor",

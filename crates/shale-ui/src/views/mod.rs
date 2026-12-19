@@ -56,7 +56,7 @@ use crate::actions::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    ShaleUiState, SlashMenuItem, mcp_secret_value_placeholder_for,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -103,6 +103,7 @@ pub(crate) enum McpExternalImportSource {
 pub(crate) struct McpSecretRowInput {
     pub(crate) key_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
+    pub(crate) is_existing: bool,
 }
 
 /// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
@@ -373,10 +374,11 @@ impl ShaleRootView {
 
         let mut provider_key_inputs = HashMap::new();
         let mut provider_url_inputs = HashMap::new();
+        let key_placeholder = state.provider_api_key_placeholder();
         for cfg in &state.providers {
             let key_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Enter API key (stored in OS keychain)")
+                    .placeholder(key_placeholder)
                     .masked(true)
             });
             provider_key_inputs.insert(cfg.id, key_input);
@@ -499,6 +501,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            state.secret_store_volatile,
             window,
             cx,
         )];
@@ -1152,6 +1155,9 @@ impl ShaleRootView {
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
         }
+        if effect.sync_secret_store_placeholders {
+            self.sync_secret_store_placeholders(window, cx);
+        }
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
         }
@@ -1791,14 +1797,20 @@ impl ShaleRootView {
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
 
+        let key_placeholder = self.state.provider_api_key_placeholder();
         for cfg in &self.state.providers {
-            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
-                cx.new(|cx| {
+            if let Some(key_input) = self.provider_key_inputs.get(&cfg.id) {
+                key_input.update(cx, |input, cx| {
+                    input.set_placeholder(key_placeholder, window, cx);
+                });
+            } else {
+                let key_input = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("Enter API key (stored in OS keychain)")
+                        .placeholder(key_placeholder)
                         .masked(true)
-                })
-            });
+                });
+                self.provider_key_inputs.insert(cfg.id, key_input);
+            }
 
             if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
                 let target_url = cfg.base_url.clone();
@@ -1817,6 +1829,27 @@ impl ShaleRootView {
                 });
                 self.provider_url_inputs.insert(cfg.id, url_input);
             }
+        }
+    }
+
+    /// Synchronizes credential input placeholders across Providers and MCP forms whenever the
+    /// active secret store switches between persistent OS keychain and volatile session memory.
+    pub(crate) fn sync_secret_store_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_placeholder = self.state.provider_api_key_placeholder();
+        for key_input in self.provider_key_inputs.values() {
+            key_input.update(cx, |input, cx| {
+                input.set_placeholder(key_placeholder, window, cx);
+            });
+        }
+        for row in &self.mcp_secret_rows {
+            let val_placeholder = self.state.mcp_secret_value_placeholder(row.is_existing);
+            row.value_input.update(cx, |input, cx| {
+                input.set_placeholder(val_placeholder, window, cx);
+            });
         }
     }
 
@@ -2620,6 +2653,7 @@ impl ShaleRootView {
         key: &str,
         transport: McpFormTransport,
         is_existing: bool,
+        secret_store_volatile: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
@@ -2627,11 +2661,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
             McpFormTransport::Http => "Header-Name (e.g. Authorization)",
         };
-        let val_placeholder = if is_existing {
-            "Leave blank to keep existing secret"
-        } else {
-            "Secret value (masked)"
-        };
+        let val_placeholder = mcp_secret_value_placeholder_for(secret_store_volatile, is_existing);
         let key_owned = key.to_owned();
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2646,12 +2676,20 @@ impl ShaleRootView {
         McpSecretRowInput {
             key_input,
             value_input,
+            is_existing,
         }
     }
 
     /// Appends a fresh empty key + masked-value row to the MCP secrets list.
     pub(crate) fn add_mcp_secret_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let row = Self::make_mcp_secret_row("", self.mcp_form_transport, false, window, cx);
+        let row = Self::make_mcp_secret_row(
+            "",
+            self.mcp_form_transport,
+            false,
+            self.state.secret_store_volatile,
+            window,
+            cx,
+        );
         self.mcp_secret_rows.push(row);
         cx.notify();
     }
@@ -2710,6 +2748,7 @@ impl ShaleRootView {
             return;
         };
 
+        let secret_store_volatile = self.state.secret_store_volatile;
         self.editing_mcp_server_id = Some(cfg.id.clone());
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
@@ -2734,13 +2773,21 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Stdio,
                         false,
+                        secret_store_volatile,
                         window,
                         cx,
                     )]
                 } else {
                     env.keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Stdio, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Stdio,
+                                true,
+                                secret_store_volatile,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
@@ -2756,6 +2803,7 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Http,
                         false,
+                        secret_store_volatile,
                         window,
                         cx,
                     )]
@@ -2763,7 +2811,14 @@ impl ShaleRootView {
                     headers
                         .keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Http, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Http,
+                                true,
+                                secret_store_volatile,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
@@ -2788,6 +2843,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            self.state.secret_store_volatile,
             window,
             cx,
         )];
@@ -2824,6 +2880,7 @@ impl ShaleRootView {
             .trim()
             .to_owned();
         let secrets = self.collect_mcp_secret_rows(cx);
+        let has_secrets = !secrets.is_empty();
 
         if name.is_empty() || raw_target.is_empty() {
             self.state.push_notification(
@@ -2959,6 +3016,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            self.state.secret_store_volatile,
             window,
             cx,
         )];
@@ -2977,8 +3035,26 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "MCP server updated (target changed)",
+                if self.state.secret_store_volatile {
+                    format!(
+                        "Saved \"{name}\". Existing session secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    )
+                } else {
+                    format!(
+                        "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    )
+                },
+            );
+        } else if has_secrets && self.state.secret_store_volatile {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                if is_edit {
+                    "MCP server updated (session-only secrets)"
+                } else {
+                    "MCP server added (session-only secrets)"
+                },
                 format!(
-                    "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    "Saved MCP server \"{name}\". OS keychain is unavailable — secrets are held in volatile memory for this session only and cleared on restart."
                 ),
             );
         } else {

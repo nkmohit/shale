@@ -340,13 +340,28 @@ impl ShaleRootView {
                                                                     )
                                                                     .child("What are we building?"),
                                                             )
-                                                            .description(
+                                                            .description({
+                                                                let empty_desc =
+                                                                    self.state.empty_state_description();
                                                                 EmptyDescription::new()
                                                                     .text_center()
                                                                     .child(
-                                                                        "Local-first. Any model. Your keys stay in the OS keychain.",
-                                                                    ),
-                                                            ),
+                                                                        div()
+                                                                            .id("empty-state-description")
+                                                                            .test_support()
+                                                                            .aria_label(empty_desc)
+                                                                            .when(
+                                                                                self.state
+                                                                                    .secret_store_volatile,
+                                                                                |d| {
+                                                                                    d.text_color(
+                                                                                        p.warning,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .child(empty_desc),
+                                                                    )
+                                                            }),
                                                     ),
                                             )
                                             .child(cards_row)

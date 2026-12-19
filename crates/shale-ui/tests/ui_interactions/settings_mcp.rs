@@ -624,3 +624,148 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. OS-keychain-active copy in Add mode.
+        assert_eq!(
+            window.find("settings-mcp-secrets-help").label(),
+            Some("Values are masked and stored in the OS keychain; never written to SQLite.")
+        );
+        assert_eq!(
+            window.find("settings-mcp-import-desc").label(),
+            Some(
+                "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked)")
+        );
+
+        // 2. Switching to volatile session-only fallback updates Add help, import description,
+        //    existing row placeholder, and newly added row placeholders immediately.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: true,
+                    reason: Some("no secret service daemon".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let volatile_add_help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_add_help.contains("this session only"));
+        assert!(volatile_add_help.contains("cleared on restart"));
+
+        let volatile_import_desc = window
+            .find("settings-mcp-import-desc")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_import_desc.contains("this session only"));
+        assert!(volatile_import_desc.contains("cleared on restart"));
+
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // Appending a second secret row while volatile also uses the session-only placeholder.
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-1").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // 3. Saving a synthetic MCP server with secrets while volatile emits a session-only
+        //    warning toast and resets the form with a session-only placeholder.
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("SynthMCP", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("npx -y synth-mcp", window, cx));
+        let k0 = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        let v0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        k0.update(cx, |s, cx| s.set_value("SYNTH_TOKEN", window, cx));
+        v0.update(cx, |s, cx| s.set_value("synth_value_123", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        let last_toast = view
+            .read(cx)
+            .state()
+            .notifications
+            .last()
+            .expect("MCP save toast");
+        assert_eq!(last_toast.level, shale_core::NotificationLevel::Warning);
+        assert_eq!(last_toast.title, "MCP server added (session-only secrets)");
+        assert!(last_toast.message.contains("cleared on restart"));
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // 4. Editing the saved server while volatile shows session-only Edit help & placeholder.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let volatile_edit_help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_edit_help.contains("this session only"));
+        assert!(volatile_edit_help.contains("current session secret"));
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep current session secret")
+        );
+
+        // 5. Restoring OS keychain while still editing updates Edit help, import desc, and
+        //    existing-secret placeholder back to OS keychain wording.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secrets-help").label(),
+            Some(
+                "Values are masked and stored in the OS keychain; never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-import-desc").label(),
+            Some(
+                "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep existing secret")
+        );
+    })
+    .unwrap();
+}
