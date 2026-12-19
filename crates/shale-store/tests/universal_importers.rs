@@ -1715,3 +1715,558 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
     assert_eq!(after_collide.total_usage.input_tokens, 1_000_000);
     assert!((after_collide.total_cost_usd - 2.5).abs() < 1e-9);
 }
+
+#[test]
+fn streaming_multi_megabyte_json_exports_import_with_exact_parity() {
+    use std::io::{BufWriter, Write};
+
+    let dir = tempdir().unwrap();
+    // ~4 KiB deterministic payload per message so 150+ conversations exceed 2–4 MiB
+    // and span multiple bounded transaction batches (batch size = 64 convs / 500 msgs).
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(90);
+    assert!(filler.len() > 4000);
+
+    // 1. Claude multi-megabyte export (150 conversations x 6 messages = 900 messages, >4 MiB)
+    {
+        let path = dir.path().join("claude_large.json");
+        let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+        w.write_all(b"[").unwrap();
+        let conv_count = 150usize;
+        for c in 0..conv_count {
+            if c > 0 {
+                w.write_all(b",").unwrap();
+            }
+            let mut msgs = Vec::with_capacity(6);
+            for m in 0..6usize {
+                let is_user = m % 2 == 0;
+                let sentinel = format!("claude_scale_c{c}_m{m}");
+                let blocks = if is_user {
+                    json!([
+                        { "type": "text", "text": format!("{sentinel} {filler}") }
+                    ])
+                } else {
+                    json!([
+                        { "type": "thinking", "thinking": format!("Reasoning for {sentinel}") },
+                        { "type": "text", "text": format!("Reply {sentinel} {filler}") }
+                    ])
+                };
+                msgs.push(json!({
+                    "uuid": format!("claude-msg-{c}-{m}"),
+                    "sender": if is_user { "human" } else { "assistant" },
+                    "content": blocks,
+                    "model": "claude-sonnet-4-20250514",
+                    "created_at": format!("2025-05-01T{:02}:{:02}:{:02}Z", c / 60, c % 60, m)
+                }));
+            }
+            serde_json::to_writer(
+                &mut w,
+                &json!({
+                    "uuid": format!("claude-conv-{c}"),
+                    "name": format!("Claude Scale Chat {c}"),
+                    "created_at": "2025-05-01T00:00:00Z",
+                    "chat_messages": msgs
+                }),
+            )
+            .unwrap();
+        }
+        w.write_all(b"]").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            file_len > 3 * 1024 * 1024,
+            "expected >3 MiB Claude fixture, got {file_len} bytes"
+        );
+
+        let store = mem_store();
+        let report = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.format, ImportSourceFormat::Claude);
+        assert_eq!(report.conversations_imported, conv_count as u64);
+        assert_eq!(report.messages_imported, (conv_count * 6) as u64);
+        assert_eq!(report.skipped, 0);
+
+        let (first_hits, _) = store.search_messages("claude_scale_c0_m5", 5).unwrap();
+        assert_eq!(first_hits.len(), 1);
+        let (last_hits, _) = store.search_messages("claude_scale_c149_m5", 5).unwrap();
+        assert_eq!(last_hits.len(), 1);
+
+        let last_tree = store.load_tree(last_hits[0].conversation_id).unwrap();
+        assert_eq!(last_tree.conversation().title, "Claude Scale Chat 149");
+        let last_path = last_tree.current_active_path();
+        assert_eq!(last_path.len(), 6);
+        assert_eq!(
+            last_path[5].reasoning.as_deref(),
+            Some("Reasoning for claude_scale_c149_m5")
+        );
+        assert_eq!(last_path[5].provider_id, Some(ProviderKind::Anthropic));
+    }
+
+    // 2. Cherry Studio multi-megabyte IndexedDB export (150 topics x 4 messages, >2 MiB)
+    {
+        let path = dir.path().join("cherry_large.json");
+        let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let topic_count = 150usize;
+        let ls_topics: Vec<_> = (0..topic_count)
+            .map(|c| json!({ "id": format!("cherry-topic-{c}"), "name": format!("Cherry Topic {c}") }))
+            .collect();
+        let persist_root = json!({
+            "assistants": json!({ "assistants": [{ "id": "a1", "topics": ls_topics }] }).to_string()
+        });
+
+        w.write_all(b"{\"version\":5,\"localStorage\":{\"persist:cherry-studio\":")
+            .unwrap();
+        serde_json::to_writer(&mut w, &persist_root.to_string()).unwrap();
+        w.write_all(b"},\"indexedDB\":{\"unused_blobs\":{\"huge\":\"")
+            .unwrap();
+        w.write_all(&vec![b'x'; 128 * 1024]).unwrap();
+        w.write_all(b"\"},\"topics\":[").unwrap();
+        for c in 0..topic_count {
+            if c > 0 {
+                w.write_all(b",").unwrap();
+            }
+            let msgs: Vec<_> = (0..4usize)
+                .map(|m| {
+                    json!({
+                        "id": format!("ch-m-{c}-{m}"),
+                        "role": if m % 2 == 0 { "user" } else { "assistant" },
+                        "blocks": [format!("ch-blk-{c}-{m}")],
+                        "model": { "id": "gemini-2.5-pro" },
+                        "createdAt": 1735689600000i64 + (c as i64 * 10_000) + (m as i64 * 1000)
+                    })
+                })
+                .collect();
+            serde_json::to_writer(
+                &mut w,
+                &json!({ "id": format!("cherry-topic-{c}"), "messages": msgs }),
+            )
+            .unwrap();
+        }
+        w.write_all(b"],\"message_blocks\":[").unwrap();
+        let mut first_blk = true;
+        for c in 0..topic_count {
+            for m in 0..4usize {
+                if !first_blk {
+                    w.write_all(b",").unwrap();
+                }
+                first_blk = false;
+                serde_json::to_writer(
+                    &mut w,
+                    &json!({
+                        "id": format!("ch-blk-{c}-{m}"),
+                        "messageId": format!("ch-m-{c}-{m}"),
+                        "type": "main_text",
+                        "content": format!("cherry_scale_c{c}_m{m} {filler}")
+                    }),
+                )
+                .unwrap();
+            }
+        }
+        w.write_all(b"]}}").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            file_len > 2 * 1024 * 1024,
+            "expected >2 MiB Cherry Studio fixture, got {file_len} bytes"
+        );
+
+        let store = mem_store();
+        let report = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.format, ImportSourceFormat::CherryStudio);
+        assert_eq!(report.conversations_imported, topic_count as u64);
+        assert_eq!(report.messages_imported, (topic_count * 4) as u64);
+        assert_eq!(report.skipped, 0);
+
+        let (hits, _) = store.search_messages("cherry_scale_c149_m3", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        let tree = store.load_tree(hits[0].conversation_id).unwrap();
+        assert_eq!(tree.conversation().title, "Cherry Topic 149");
+        assert_eq!(
+            tree.current_active_path()[3].provider_id,
+            Some(ProviderKind::Google)
+        );
+    }
+
+    // 3. Chatbox multi-megabyte export with large ignored settings/secrets block (>2 MiB)
+    {
+        let path = dir.path().join("chatbox_large.json");
+        let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let session_count = 150usize;
+        w.write_all(
+            b"{\"settings\":{\"openaiKey\":\"sk-secret-streaming-never-read\",\"padding\":\"",
+        )
+        .unwrap();
+        w.write_all(&vec![b'z'; 64 * 1024]).unwrap();
+        w.write_all(b"\"},\"chat-sessions\":[").unwrap();
+        for c in 0..session_count {
+            if c > 0 {
+                w.write_all(b",").unwrap();
+            }
+            let msgs: Vec<_> = (0..4usize)
+                .map(|m| {
+                    let is_user = m % 2 == 0;
+                    if is_user {
+                        json!({
+                            "id": format!("cb-m-{c}-{m}"),
+                            "role": "user",
+                            "content": format!("chatbox_scale_c{c}_m{m} {filler}"),
+                            "timestamp": 1735689600000i64 + (c as i64 * 10_000) + (m as i64 * 1000)
+                        })
+                    } else {
+                        json!({
+                            "id": format!("cb-m-{c}-{m}"),
+                            "role": "assistant",
+                            "contentParts": [
+                                { "type": "reasoning", "text": format!("Think cb {c}-{m}") },
+                                { "type": "text", "text": format!("chatbox_scale_c{c}_m{m} {filler}") }
+                            ],
+                            "model": "openai/gpt-4.1",
+                            "timestamp": 1735689600000i64 + (c as i64 * 10_000) + (m as i64 * 1000)
+                        })
+                    }
+                })
+                .collect();
+            serde_json::to_writer(
+                &mut w,
+                &json!({
+                    "id": format!("cb-sess-{c}"),
+                    "name": format!("Chatbox Scale {c}"),
+                    "messages": msgs
+                }),
+            )
+            .unwrap();
+        }
+        w.write_all(b"]}").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            file_len > 2 * 1024 * 1024,
+            "expected >2 MiB Chatbox fixture, got {file_len} bytes"
+        );
+
+        let store = mem_store();
+        let report = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.format, ImportSourceFormat::Chatbox);
+        assert_eq!(report.conversations_imported, session_count as u64);
+        assert_eq!(report.messages_imported, (session_count * 4) as u64);
+        assert_eq!(report.skipped, 0);
+
+        let (secret_hits, _) = store
+            .search_messages("sk-secret-streaming-never-read", 5)
+            .unwrap();
+        assert!(secret_hits.is_empty());
+        let (last_hits, _) = store.search_messages("chatbox_scale_c149_m3", 5).unwrap();
+        assert_eq!(last_hits.len(), 1);
+    }
+
+    // 4. Open WebUI multi-megabyte branching export (150 chats x 4 nodes = 600 messages, >2 MiB)
+    {
+        let path = dir.path().join("openwebui_large.json");
+        let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let conv_count = 150usize;
+        w.write_all(b"[").unwrap();
+        for c in 0..conv_count {
+            if c > 0 {
+                w.write_all(b",").unwrap();
+            }
+            let base_ts = 1735689600i64 + (c as i64 * 100);
+            serde_json::to_writer(
+                &mut w,
+                &json!({
+                    "id": format!("owui-scale-{c}"),
+                    "title": format!("OpenWebUI Scale {c}"),
+                    "created_at": base_ts,
+                    "chat": {
+                        "models": ["gpt-4.1"],
+                        "history": {
+                            "currentId": format!("ow-a2-{c}"),
+                            "messages": {
+                                format!("ow-u1-{c}"): {
+                                    "id": format!("ow-u1-{c}"),
+                                    "parentId": null,
+                                    "childrenIds": [format!("ow-a1-{c}"), format!("ow-a2-{c}"), format!("ow-a3-{c}")],
+                                    "role": "user",
+                                    "content": format!("owui_scale_c{c}_u1 {filler}"),
+                                    "timestamp": base_ts + 1
+                                },
+                                format!("ow-a1-{c}"): {
+                                    "id": format!("ow-a1-{c}"),
+                                    "parentId": format!("ow-u1-{c}"),
+                                    "childrenIds": [],
+                                    "role": "assistant",
+                                    "content": format!("owui_scale_c{c}_a1 {filler}"),
+                                    "timestamp": base_ts + 4
+                                },
+                                format!("ow-a2-{c}"): {
+                                    "id": format!("ow-a2-{c}"),
+                                    "parentId": format!("ow-u1-{c}"),
+                                    "childrenIds": [],
+                                    "role": "assistant",
+                                    "content": format!("owui_scale_c{c}_a2 {filler}"),
+                                    "reasoning": format!("OWUI reason {c}"),
+                                    "timestamp": base_ts + 2
+                                },
+                                format!("ow-a3-{c}"): {
+                                    "id": format!("ow-a3-{c}"),
+                                    "parentId": format!("ow-u1-{c}"),
+                                    "childrenIds": [],
+                                    "role": "assistant",
+                                    "content": format!("owui_scale_c{c}_a3 {filler}"),
+                                    "timestamp": base_ts + 3
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        w.write_all(b"]").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            file_len > 2 * 1024 * 1024,
+            "expected >2 MiB Open WebUI fixture, got {file_len} bytes"
+        );
+
+        let store = mem_store();
+        let report = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.format, ImportSourceFormat::OpenWebUi);
+        assert_eq!(report.conversations_imported, conv_count as u64);
+        assert_eq!(report.messages_imported, (conv_count * 4) as u64);
+        assert_eq!(report.skipped, 0);
+
+        let (hits, _) = store.search_messages("owui_scale_c149_a2", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        let tree = store.load_tree(hits[0].conversation_id).unwrap();
+        let active = tree.current_active_path();
+        assert_eq!(active.len(), 2);
+        assert!(active[1].content.contains("owui_scale_c149_a2"));
+        assert_eq!(active[1].reasoning.as_deref(), Some("OWUI reason 149"));
+        let (idx, total, _) = tree.siblings(active[1].id);
+        assert_eq!((idx, total), (1, 3));
+    }
+
+    // 5. Shale JSON multi-megabyte bulk array (150 conversations x 4 messages = 600 messages, >2 MiB)
+    {
+        let path = dir.path().join("shale_large.json");
+        let mut w = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let conv_count = 150usize;
+        let t0 = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap();
+        w.write_all(b"[").unwrap();
+        for c in 0..conv_count {
+            if c > 0 {
+                w.write_all(b",").unwrap();
+            }
+            let mut conv = Conversation::new(format!("Shale Bulk {c}"));
+            conv.created_at = t0 + Duration::seconds(c as i64 * 10);
+            conv.updated_at = conv.created_at + Duration::seconds(4);
+            let conv_id = conv.id;
+            let mut tree = ConversationTree::new(conv);
+            let mut parent = None;
+            for m in 0..4usize {
+                let mut msg = if m % 2 == 0 {
+                    Message::user(conv_id, parent, format!("shale_scale_c{c}_m{m} {filler}"))
+                } else {
+                    Message::assistant(
+                        conv_id,
+                        parent,
+                        ProviderKind::OpenAi,
+                        "gpt-4.1",
+                        format!("shale_scale_c{c}_m{m} {filler}"),
+                        MessageStatus::Complete,
+                    )
+                };
+                msg.created_at = t0 + Duration::seconds(c as i64 * 10 + m as i64);
+                parent = Some(tree.insert_message(msg).unwrap());
+            }
+            let exported = export_conversation_json(&tree).unwrap();
+            w.write_all(exported.as_bytes()).unwrap();
+        }
+        w.write_all(b"]").unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            file_len > 2 * 1024 * 1024,
+            "expected >2 MiB Shale JSON fixture, got {file_len} bytes"
+        );
+
+        let store = mem_store();
+        let report = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.format, ImportSourceFormat::ShaleJson);
+        assert_eq!(report.conversations_imported, conv_count as u64);
+        assert_eq!(report.messages_imported, (conv_count * 4) as u64);
+        assert_eq!(report.skipped, 0);
+
+        let (hits, _) = store.search_messages("shale_scale_c149_m3", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        let tree = store.load_tree(hits[0].conversation_id).unwrap();
+        assert_eq!(tree.conversation().title, "Shale Bulk 149");
+        assert_eq!(tree.len(), 4);
+    }
+}
+
+#[test]
+fn streaming_multi_batch_rollback_on_max_messages_truncation_depth_and_utf8() {
+    let dir = tempdir().unwrap();
+
+    // Build 100 Claude conversations x 4 messages = 400 messages (spans >1 batch of 64).
+    let build_claude_array = |count: usize, pad: &str| -> Vec<u8> {
+        let items: Vec<_> = (0..count)
+            .map(|c| {
+                json!({
+                    "uuid": format!("rb-conv-{c}"),
+                    "name": format!("Rollback Chat {c}"),
+                    "chat_messages": [
+                        { "uuid": format!("rb-m-{c}-0"), "sender": "human", "text": format!("rollback_tok_{c}_0 {pad}") },
+                        { "uuid": format!("rb-m-{c}-1"), "sender": "assistant", "text": format!("rollback_tok_{c}_1 {pad}") },
+                        { "uuid": format!("rb-m-{c}-2"), "sender": "human", "text": format!("rollback_tok_{c}_2 {pad}") },
+                        { "uuid": format!("rb-m-{c}-3"), "sender": "assistant", "text": format!("rollback_tok_{c}_3 {pad}") }
+                    ]
+                })
+            })
+            .collect();
+        serde_json::to_vec(&items).unwrap()
+    };
+
+    // 1. Exceeding max_messages AFTER batch 1 (64 conversations = 256 messages) was committed
+    //    rolls back all previously committed batches atomically.
+    {
+        let payload = build_claude_array(100, "hello");
+        let path = dir.path().join("rollback_max_msgs.json");
+        std::fs::write(&path, &payload).unwrap();
+
+        let store = mem_store();
+        let err = store
+            .import_auto_path(
+                &path,
+                ImportOptions {
+                    max_messages: 320,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Import(msg) if msg.contains("message count")));
+        assert!(store.list_conversations().unwrap().is_empty());
+        let (hits, _) = store.search_messages("rollback_tok_0_0", 5).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    // 2. Truncated JSON AFTER batch 1 was committed rolls back cleanly.
+    {
+        let mut payload = build_claude_array(100, "hello");
+        payload.truncate(payload.len() - 40);
+        let path = dir.path().join("rollback_truncated.json");
+        std::fs::write(&path, &payload).unwrap();
+
+        let store = mem_store();
+        let err = store
+            .import_auto_path(
+                &path,
+                ImportOptions {
+                    format_override: Some(ImportSourceFormat::Claude),
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Import(_)));
+        assert!(store.list_conversations().unwrap().is_empty());
+        let (hits, _) = store.search_messages("rollback_tok_0_0", 5).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    // 3. Invalid UTF-8 located beyond FORMAT_SNIFF_PREFIX_BYTES (256 KiB) is rejected
+    //    cleanly during streaming and rolls back any prior batches.
+    {
+        let pad = "a".repeat(1200);
+        let mut payload = build_claude_array(80, &pad);
+        assert!(payload.len() > FORMAT_SNIFF_PREFIX_BYTES);
+        // Corrupt a byte near the tail (well past the 256 KiB sniff prefix).
+        let idx = payload.len() - 25;
+        payload[idx] = 0xFF;
+        let path = dir.path().join("rollback_bad_utf8.json");
+        std::fs::write(&path, &payload).unwrap();
+
+        let store = mem_store();
+        let err = store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Import(msg) if msg.contains("UTF-8")));
+        assert!(store.list_conversations().unwrap().is_empty());
+    }
+
+    // 4. Excessive JSON nesting depth beyond the sniff prefix is rejected and rolled back.
+    {
+        let pad = "a".repeat(1200);
+        let mut payload = build_claude_array(80, &pad);
+        // Replace closing `]` with a deeply nested trailing entry.
+        payload.pop();
+        payload.extend_from_slice(b",{\"uuid\":\"deep\",\"chat_messages\":[],\"extra\":");
+        for _ in 0..24 {
+            payload.extend_from_slice(b"{\"a\":");
+        }
+        payload.push(b'1');
+        payload.extend(std::iter::repeat_n(b'}', 24));
+        payload.extend_from_slice(b"}]");
+        let path = dir.path().join("rollback_depth.json");
+        std::fs::write(&path, &payload).unwrap();
+
+        let store = mem_store();
+        let err = store
+            .import_auto_path(
+                &path,
+                ImportOptions {
+                    max_json_depth: 16,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Import(msg) if msg.contains("nesting depth")));
+        assert!(store.list_conversations().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shale_json_bulk_array_skips_invalid_and_future_version_entries_while_streaming() {
+    let store = mem_store();
+    let (_, j1) = sample_shale_tree_and_json();
+    let (_, j2) = sample_shale_tree_and_json();
+    let v1: serde_json::Value = serde_json::from_str(&j1).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&j2).unwrap();
+    let mut future = v1.clone();
+    future["version"] = json!(99);
+    let wrong_format = json!({
+        "format": "other.app",
+        "version": 1,
+        "conversation": {},
+        "messages": []
+    });
+
+    let bulk = serde_json::to_string(&json!([v1, future, 42, wrong_format, v2])).unwrap();
+    let report = store
+        .import_auto(bulk.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.format, ImportSourceFormat::ShaleJson);
+    assert_eq!(report.conversations_imported, 2);
+    assert_eq!(report.messages_imported, 6);
+    assert_eq!(report.skipped, 3);
+    assert_eq!(report.warnings.len(), 3);
+}
