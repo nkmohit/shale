@@ -104,7 +104,7 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     );
 
     // Verify shale-app engine handles all corresponding AppCommand variants.
-    let engine_rs = read_text(&root.join("crates/shale-app/src/engine.rs"));
+    let engine_dispatch_rs = read_text(&root.join("crates/shale-app/src/engine/dispatch.rs"));
     for cmd in [
         "AppCommand::ImportAuto",
         "AppCommand::ImportExternalConfig",
@@ -114,8 +114,8 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
         "AppCommand::ReindexKnowledgeFolder",
     ] {
         assert!(
-            engine_rs.contains(cmd),
-            "expected engine handler for `{cmd}` in crates/shale-app/src/engine.rs"
+            engine_dispatch_rs.contains(cmd),
+            "expected engine handler for `{cmd}` in crates/shale-app/src/engine/dispatch.rs"
         );
     }
 }

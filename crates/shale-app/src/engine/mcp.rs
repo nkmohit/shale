@@ -1,0 +1,705 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde_json::Value;
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::{
+    AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
+    NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+};
+use shale_mcp::DEFAULT_CALL_TIMEOUT;
+use shale_providers::ChatRequest;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+
+pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
+    if let Some(slot) = list.iter_mut().find(|existing| existing.id == record.id) {
+        *slot = record;
+    } else {
+        list.push(record);
+    }
+}
+
+pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+        Ok(Ok(_)) => {
+            state.mcp.remove_server(&server_id).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
+            state.emit_mcp_snapshot();
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete mcp server panicked"),
+    }
+}
+
+pub(super) struct RefusedToolCallParams<'a> {
+    pub(super) provider_call_id: String,
+    pub(super) server_id: String,
+    pub(super) tool_name: String,
+    pub(super) arguments: Value,
+    pub(super) provider_state: Option<Value>,
+    pub(super) round_span: (u32, usize, usize),
+    pub(super) reason: &'a str,
+}
+
+pub(super) async fn record_refused_tool_call(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    params: RefusedToolCallParams<'_>,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) -> ToolCallRecord {
+    let RefusedToolCallParams {
+        provider_call_id,
+        server_id,
+        tool_name,
+        arguments,
+        provider_state,
+        round_span,
+        reason,
+    } = params;
+    let mut record = ToolCallRecord::pending(server_id, tool_name, arguments);
+    record.provider_call_id = Some(provider_call_id);
+    record.provider_state = provider_state;
+    record.round_index = Some(round_span.0);
+    record.round_content_start = Some(round_span.1);
+    record.round_content_end = Some(round_span.2);
+    record.approval = ToolApprovalState::Denied {
+        reason: reason.to_owned(),
+    };
+    record.output = Some(ToolCallOutput {
+        content: reason.to_owned(),
+        is_error: true,
+        structured_content: None,
+    });
+    record.finished_at = Some(Utc::now());
+    assistant_msg.tool_calls.push(record.clone());
+    persist_tool_calls(
+        state,
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        &assistant_msg.tool_calls,
+        suppress_events,
+        persist_lock,
+    )
+    .await;
+    state.record_tool_call_and_emit(
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        record.clone(),
+        false,
+    );
+    record
+}
+
+pub(super) fn dispatch_approve_tool_call(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_call_id: shale_core::ToolCallId,
+) {
+    match state.mcp.approve(tool_call_id) {
+        Ok(record) => {
+            state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+        }
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Tool Approval",
+                format!("Could not approve tool call: {err}"),
+            );
+        }
+    }
+}
+
+pub(super) fn dispatch_deny_tool_call(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_call_id: shale_core::ToolCallId,
+    reason: String,
+) {
+    match state.mcp.deny(tool_call_id, reason) {
+        Ok(record) => {
+            state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+        }
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Tool Denial",
+                format!("Could not deny tool call: {err}"),
+            );
+        }
+    }
+}
+
+pub(super) struct PendingWireToolCall {
+    pub(super) provider_call_id: String,
+    pub(super) wire_name: String,
+    pub(super) arguments: Value,
+    pub(super) provider_state: Option<Value>,
+}
+
+pub(super) struct ToolRoundContext<'a> {
+    pub(super) conversation_id: ConversationId,
+    pub(super) message_id: MessageId,
+    pub(super) round_span: (u32, usize, usize),
+    pub(super) chat_req: &'a ChatRequest,
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) suppress_events: &'a AtomicBool,
+    pub(super) persist_lock: &'a AsyncMutex<()>,
+}
+
+/// Executes requested MCP tool calls for one assistant round behind the
+/// explicit Pending -> Approved/Denied approval gate.
+pub(super) async fn execute_round_tool_calls(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    pending_calls: Vec<PendingWireToolCall>,
+    ctx: &ToolRoundContext<'_>,
+) -> Vec<ToolCallRecord> {
+    let conversation_id = ctx.conversation_id;
+    let message_id = ctx.message_id;
+    let (round_index, round_content_start, round_content_end) = ctx.round_span;
+    let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
+
+    for call in pending_calls {
+        if ctx.cancel.is_cancelled() {
+            break;
+        }
+        let PendingWireToolCall {
+            provider_call_id,
+            wire_name,
+            arguments,
+            provider_state,
+        } = call;
+
+        if !arguments.is_object() {
+            let (server_id, tool_name) = match ctx.chat_req.resolve_tool(&wire_name) {
+                Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
+                None => ("unknown".to_owned(), wire_name),
+            };
+            let refused = record_refused_tool_call(
+                state,
+                assistant_msg,
+                RefusedToolCallParams {
+                    provider_call_id,
+                    server_id,
+                    tool_name,
+                    arguments,
+                    provider_state,
+                    round_span: ctx.round_span,
+                    reason: INVALID_TOOL_ARGUMENTS_REASON,
+                },
+                ctx.suppress_events,
+                ctx.persist_lock,
+            )
+            .await;
+            round_records.push(refused);
+            continue;
+        }
+
+        let Some(tool_ref) = ctx.chat_req.resolve_tool(&wire_name) else {
+            let mut failed = ToolCallRecord::pending("unknown", wire_name.clone(), arguments);
+            failed.provider_call_id = Some(provider_call_id);
+            failed.provider_state = provider_state;
+            failed.round_index = Some(round_index);
+            failed.round_content_start = Some(round_content_start);
+            failed.round_content_end = Some(round_content_end);
+            failed.approval = ToolApprovalState::Denied {
+                reason: format!("unknown tool `{wire_name}`"),
+            };
+            failed.output = Some(ToolCallOutput {
+                content: format!("Error: unknown tool `{wire_name}`"),
+                is_error: true,
+                structured_content: None,
+            });
+            failed.finished_at = Some(Utc::now());
+            assistant_msg.tool_calls.push(failed.clone());
+            persist_tool_calls(
+                state,
+                conversation_id,
+                message_id,
+                &assistant_msg.tool_calls,
+                ctx.suppress_events,
+                ctx.persist_lock,
+            )
+            .await;
+            round_records.push(failed.clone());
+            state.record_tool_call_and_emit(conversation_id, message_id, failed, false);
+            continue;
+        };
+
+        let mut record = ToolCallRecord::pending(
+            tool_ref.server_id.clone(),
+            tool_ref.tool_name.clone(),
+            arguments,
+        );
+        record.provider_call_id = Some(provider_call_id);
+        record.provider_state = provider_state;
+        record.round_index = Some(round_index);
+        record.round_content_start = Some(round_content_start);
+        record.round_content_end = Some(round_content_end);
+
+        match state
+            .mcp
+            .request_approval_for_conversation(conversation_id, record.clone())
+        {
+            Ok(tc_id) => {
+                let auto_approved = state
+                    .mcp
+                    .gate()
+                    .get(tc_id)
+                    .is_some_and(|r| r.approval == ToolApprovalState::Approved);
+                if auto_approved {
+                    record.approval = ToolApprovalState::Approved;
+                }
+                let idx = assistant_msg.tool_calls.len();
+                assistant_msg.tool_calls.push(record.clone());
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(
+                    conversation_id,
+                    message_id,
+                    record,
+                    !auto_approved,
+                );
+
+                // Stop can land during the persist above. Checking
+                // before `select!` keeps an auto-approved call off the
+                // wire: an unbiased select may poll `await_and_execute`
+                // first and dispatch `tools/call` after Stop.
+                if ctx.cancel.is_cancelled() {
+                    let _ = state.mcp.deny(tc_id, "generation stopped");
+                    state.mcp.discard_unstarted(tc_id);
+                    let stopped = generation_stopped_record(&assistant_msg.tool_calls[idx]);
+                    assistant_msg.tool_calls[idx] = stopped.clone();
+                    persist_tool_calls(
+                        state,
+                        conversation_id,
+                        message_id,
+                        &assistant_msg.tool_calls,
+                        ctx.suppress_events,
+                        ctx.persist_lock,
+                    )
+                    .await;
+                    state.record_tool_call_and_emit(
+                        conversation_id,
+                        message_id,
+                        stopped.clone(),
+                        false,
+                    );
+                    round_records.push(stopped);
+                    break;
+                }
+
+                let completed = tokio::select! {
+                    _ = ctx.cancel.cancelled() => {
+                        // Dropping `await_and_execute` already ran. If
+                        // `tools/call` was in flight, that drop notified
+                        // the server and stashed a Cancelled record.
+                        // Rewriting it as Denied would hide side effects.
+                        if let Some(cancelled_rec) =
+                            state.mcp.take_cancelled_after_start(tc_id)
+                        {
+                            cancelled_rec
+                        } else {
+                            let _ = state.mcp.deny(tc_id, "generation stopped");
+                            generation_stopped_record(&assistant_msg.tool_calls[idx])
+                        }
+                    }
+                    res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                        match res {
+                            Ok(finished) => finished,
+                            Err(err) => {
+                                let mut err_rec = assistant_msg.tool_calls[idx].clone();
+                                err_rec.output = Some(ToolCallOutput {
+                                    content: format!("Tool execution failed: {err}"),
+                                    is_error: true,
+                                    structured_content: None,
+                                });
+                                err_rec.finished_at = Some(Utc::now());
+                                err_rec
+                            }
+                        }
+                    }
+                };
+
+                assistant_msg.tool_calls[idx] = completed.clone();
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(
+                    conversation_id,
+                    message_id,
+                    completed.clone(),
+                    false,
+                );
+                round_records.push(completed);
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+            }
+            Err(err) => {
+                record.approval = ToolApprovalState::Denied {
+                    reason: err.to_string(),
+                };
+                record.output = Some(ToolCallOutput {
+                    content: format!("Tool call rejected: {err}"),
+                    is_error: true,
+                    structured_content: None,
+                });
+                record.finished_at = Some(Utc::now());
+                assistant_msg.tool_calls.push(record.clone());
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(conversation_id, message_id, record.clone(), false);
+                round_records.push(record);
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+            }
+        }
+    }
+
+    round_records
+}
+
+pub(super) static TOOL_PERSIST_PAUSE: LazyLock<Mutex<HashSet<ConversationId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(super) fn tool_persist_pause_armed(conversation_id: ConversationId) -> bool {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&conversation_id)
+}
+
+/// After a tool-call row is written, hold that persist for a short window.
+///
+/// Lets a test deliver Stop after the row is visible and before
+/// `await_and_execute` is polled. Production never arms this.
+pub fn pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(conversation_id);
+}
+
+/// Clears [`pause_after_tool_persist`] for one conversation.
+pub fn clear_pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&conversation_id);
+}
+
+pub(super) fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallRecord {
+    let mut stopped = record.clone();
+    stopped.approval = ToolApprovalState::Denied {
+        reason: "generation stopped".into(),
+    };
+    stopped.output = Some(ToolCallOutput {
+        content: "Generation stopped by user.".into(),
+        is_error: true,
+        structured_content: None,
+    });
+    stopped.finished_at = Some(Utc::now());
+    stopped
+}
+
+pub(super) async fn persist_tool_calls(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_calls: &[ToolCallRecord],
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) {
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let _persist_guard = persist_lock.lock().await;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let owned = tool_calls.to_vec();
+    match tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
+        .await
+    {
+        Ok(Ok(())) => {
+            state.update_cached_message_tool_calls(conversation_id, message_id, tool_calls);
+            if tool_persist_pause_armed(conversation_id) {
+                // Tests Stop during this await, after the row is visible and
+                // before the caller enters `select!`.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if suppress_events.load(Ordering::SeqCst)
+                || state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist tool call state", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Tool call persistence task failed", err);
+        }
+    }
+}
+
+pub(super) fn reconcile_mcp_always_allow_from_preferences(
+    state: &EngineState,
+    desired_keys: &[String],
+) {
+    let desired_set: HashSet<&str> = desired_keys.iter().map(String::as_str).collect();
+    if let Ok(mut saved) = state.saved_always_allow.lock() {
+        *saved = desired_keys.to_vec();
+    }
+    for active_key in state.mcp.always_allowed_canonical_keys() {
+        if !desired_set.contains(active_key.as_str())
+            && let Some((server_id, tool_name)) = parse_scoped_tool_key(&active_key)
+        {
+            state.mcp.revoke_always_allow(server_id, tool_name);
+        }
+    }
+    for key in desired_keys {
+        if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+            let _ = state.mcp.set_always_allow(server_id, tool_name, true);
+        }
+    }
+}
+
+pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
+    let changed = state
+        .saved_always_allow
+        .lock()
+        .map(|mut saved| {
+            let before = saved.len();
+            saved.retain(|key| parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid != server_id));
+            saved.len() != before
+        })
+        .unwrap_or(false);
+    if !changed {
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let sid = server_id.to_owned();
+    if let Ok(Ok(Some(prefs))) = tokio::task::spawn_blocking(move || {
+        let Some(mut prefs) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+        else {
+            return Ok::<_, shale_store::StoreError>(None);
+        };
+        let before = prefs.always_allow_tools.len();
+        prefs
+            .always_allow_tools
+            .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
+        if prefs.always_allow_tools.len() != before {
+            store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+            Ok(Some(prefs))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    {
+        state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+    }
+}
+
+pub(super) async fn handle_set_tool_always_allow(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+) {
+    let canonical = scoped_tool_key(&server_id, &tool_name);
+    if parse_scoped_tool_key(&canonical).is_none() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Tool Scope",
+            "Always-allow permissions require a valid (server_id, tool_name) scope.",
+        );
+        return;
+    }
+
+    if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, allowed) {
+        state.notify(
+            NotificationLevel::Warning,
+            "Always-Allow Update Failed",
+            format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
+        );
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let key_clone = canonical.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut prefs = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+            .unwrap_or_default();
+        prefs.sanitize();
+        if allowed {
+            if !prefs.always_allow_tools.contains(&key_clone) {
+                prefs.always_allow_tools.push(key_clone);
+            }
+        } else {
+            prefs.always_allow_tools.retain(|k| k != &key_clone);
+        }
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+        Ok::<_, shale_store::StoreError>(prefs)
+    })
+    .await
+    {
+        Ok(Ok(prefs)) => {
+            if let Ok(mut saved) = state.saved_always_allow.lock() {
+                saved.clone_from(&prefs.always_allow_tools);
+            }
+            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+        }
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist always-allow preference", err);
+        }
+        Err(err) => tracing::error!(error = %err, "set_tool_always_allow panicked"),
+    }
+}
+
+pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
+    let store = Arc::clone(&state.store);
+    let server_id = config.id.clone();
+    let cfg_for_store = config;
+    match tokio::task::spawn_blocking(move || {
+        store.upsert_mcp_server(&cfg_for_store)?;
+        store.get_mcp_server(&cfg_for_store.id)
+    })
+    .await
+    {
+        Ok(Ok(rehydrated)) => {
+            let should_connect = rehydrated.enabled;
+            state.mcp.upsert_server(rehydrated).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
+            state.emit_mcp_snapshot();
+
+            if should_connect {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save mcp server panicked"),
+    }
+}
+
+pub(super) async fn handle_set_mcp_server_enabled(
+    state: &Arc<EngineState>,
+    server_id: String,
+    enabled: bool,
+) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.set_mcp_server_enabled(&sid, enabled)).await {
+        Ok(Ok(rehydrated)) => {
+            if state.mcp.set_enabled(&server_id, enabled).await.is_err() {
+                state.mcp.upsert_server(rehydrated).await;
+            }
+            state.emit_mcp_snapshot();
+
+            if enabled {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    } else {
+                        s.sync_saved_always_allow_to_mcp();
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Toggle Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "set_mcp_server_enabled panicked"),
+    }
+}
+
+impl EngineState {
+    pub(super) fn emit_mcp_snapshot(&self) {
+        self.emit(CoreEvent::McpServersUpdated {
+            servers: self.mcp.servers(),
+            tools: self.mcp.tools(),
+        });
+    }
+
+    /// Re-applies persisted server-scoped `Always allow` keys onto connected MCP
+    /// servers, binding each grant to the live tool's `input_schema`.
+    pub(super) fn sync_saved_always_allow_to_mcp(&self) {
+        let desired: Vec<String> = self
+            .saved_always_allow
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        for key in &desired {
+            if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+                let _ = self.mcp.set_always_allow(server_id, tool_name, true);
+            }
+        }
+    }
+}
