@@ -792,3 +792,281 @@ fn artifact_pane_virtualizes_large_code_artifact_with_shift_click_and_scroll_res
     });
 }
 
+#[gpui_kit::test]
+fn artifact_pane_narrow_mixed_utf8_horizontal_scroll_reaches_last_ascii_char(
+    cx: &mut TestAppContext,
+) {
+    // Row 1: 100 `é` chars = 200 UTF-8 bytes (100 monospace columns).
+    // Row 2: 180 ASCII chars = 180 UTF-8 bytes (180 monospace columns) ending with 'Z'.
+    // Byte-length ranking would pick Row 1 and leave the tail of Row 2 unreachable.
+    let accented_row = "é".repeat(100);
+    let ascii_row = format!("{}Z", "x".repeat(179));
+    assert!(
+        accented_row.len() > ascii_row.len(),
+        "precondition: accented row must have more UTF-8 bytes than ASCII row"
+    );
+
+    // Revision 2: 100 wide emoji (200 columns) alongside 150 ASCII chars (150 columns).
+    let emoji_row = "😀".repeat(100);
+    let ascii_150_row = "x".repeat(150);
+
+    let mut tree = ConversationTree::new(Conversation::new("Mixed UTF-8 Horizontal Scroll"));
+    let conv_id = tree.conversation().id;
+    let u1 = tree
+        .insert_message(Message::user(conv_id, None, "Show mixed UTF-8 lines"))
+        .expect("u1");
+    let a1 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```text:mixed.txt\n{accented_row}\n{ascii_row}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("a1");
+    let u2 = tree
+        .insert_message(Message::user(conv_id, Some(a1), "Add wide emoji revision"))
+        .expect("u2");
+    let a2 = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```text:mixed.txt\n{emoji_row}\n{ascii_150_row}"),
+            MessageStatus::Streaming,
+        ))
+        .expect("a2");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state.artifact_pane.width_px = 360.0;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let cb: CommandCallback = Arc::new(|_| {});
+
+    // Mount at narrow 1024x700 viewport with a 360px Artifact Pane.
+    let mut content = None;
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+    // 1. Open v1 (100 `é` vs 180 ASCII `x...Z`) in the narrow pane.
+    let list_center = vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id("file:mixed.txt".to_owned(), Some(0), None, window, cx);
+        });
+        window.render_frame(cx);
+
+        let list_bounds = window
+            .try_find("artifact-code-scroll")
+            .expect("artifact-code-scroll must render")
+            .bounds();
+        let code_1_bounds = window
+            .try_find("artifact-line-code-1")
+            .expect("accented row code cell must render")
+            .bounds();
+        let code_2_bounds = window
+            .try_find("artifact-line-code-2")
+            .expect("ASCII row code cell must render")
+            .bounds();
+
+        assert!(
+            f32::from(list_bounds.size.width) < 400.0,
+            "pane must be narrow, got width={:?}",
+            list_bounds.size.width
+        );
+        assert!(
+            code_2_bounds.size.width > code_1_bounds.size.width,
+            "180 ASCII chars must render wider than 100 `é` chars (ascii={:?}, accented={:?})",
+            code_2_bounds.size.width,
+            code_1_bounds.size.width
+        );
+        assert!(
+            code_2_bounds.right() > list_bounds.right(),
+            "180 ASCII row must overflow narrow pane before horizontal scrolling"
+        );
+        list_bounds.center()
+    });
+
+    // 2. Scroll horizontally all the way right via a real pointer ScrollEvent.
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: list_center,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(-5_000.), px(0.))),
+        modifiers: gpui_kit::Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window
+            .try_find("artifact-code-scroll")
+            .expect("artifact-code-scroll must render")
+            .bounds();
+        let code_2_bounds = window
+            .try_find("artifact-line-code-2")
+            .expect("ASCII row code cell must remain mounted after horizontal scroll")
+            .bounds();
+        let offset_x: f32 = view
+            .read(cx)
+            .artifact_code_scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .offset()
+            .x
+            .into();
+        let max_offset_x: f32 = view
+            .read(cx)
+            .artifact_code_scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .max_offset()
+            .x
+            .into();
+
+        assert!(
+            offset_x < -100.0 && (offset_x.abs() - max_offset_x).abs() < 1.0,
+            "horizontal scroll should reach max_offset.x (offset_x={offset_x}, max_offset_x={max_offset_x})"
+        );
+        assert!(
+            f32::from(code_2_bounds.right()) <= f32::from(list_bounds.right()) + 0.5,
+            "last ASCII character must be reachable inside narrow viewport after horizontal scroll \
+             (code_2_right={:?}, viewport_right={:?}, max_offset_x={max_offset_x})",
+            code_2_bounds.right(),
+            list_bounds.right()
+        );
+        assert!(
+            f32::from(code_2_bounds.right()) >= f32::from(list_bounds.right()) - 24.0,
+            "horizontal scroll should stop near the end of the widest line without excessive void \
+             (code_2_right={:?}, viewport_right={:?})",
+            code_2_bounds.right(),
+            list_bounds.right()
+        );
+    });
+
+    // 3. Switch to v2 (100 wide emoji vs 150 ASCII) and verify wide glyphs are also fully reachable,
+    //    then stream an even longer line via CoreEvent::StreamDelta to exercise incremental cache updates.
+    vcx.update(|window, cx| {
+        window.click("artifact-version-next", cx);
+        window.render_frame(cx);
+
+        let code_1_bounds = window
+            .try_find("artifact-line-code-1")
+            .expect("emoji row must render")
+            .bounds();
+        let code_2_bounds = window
+            .try_find("artifact-line-code-2")
+            .expect("150-ASCII row must render")
+            .bounds();
+        assert!(
+            code_1_bounds.size.width > code_2_bounds.size.width,
+            "100 double-width emoji must render wider than 150 ASCII chars"
+        );
+    });
+
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: list_center,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(-5_000.), px(0.))),
+        modifiers: gpui_kit::Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window
+            .try_find("artifact-code-scroll")
+            .expect("artifact-code-scroll must render")
+            .bounds();
+        let code_1_bounds = window
+            .try_find("artifact-line-code-1")
+            .expect("emoji row must remain mounted")
+            .bounds();
+        assert!(
+            f32::from(code_1_bounds.right()) <= f32::from(list_bounds.right()) + 0.5,
+            "last wide emoji must be reachable inside narrow viewport \
+             (code_1_right={:?}, viewport_right={:?})",
+            code_1_bounds.right(),
+            list_bounds.right()
+        );
+
+        // Stream a 240-char ASCII line onto v2 -> incremental cache must widen max_offset.x.
+        let max_before: f32 = view
+            .read(cx)
+            .artifact_code_scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .max_offset()
+            .x
+            .into();
+        let streamed_tail = format!("\n{}!\n```", "y".repeat(239));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: a2,
+                    text_delta: streamed_tail,
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let max_after: f32 = view
+            .read(cx)
+            .artifact_code_scroll_handle()
+            .0
+            .borrow()
+            .base_handle
+            .max_offset()
+            .x
+            .into();
+        assert!(
+            max_after > max_before + 100.0,
+            "streaming a wider line must expand horizontal scroll extent (before={max_before}, after={max_after})"
+        );
+    });
+
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: list_center,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(-5_000.), px(0.))),
+        modifiers: gpui_kit::Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window
+            .try_find("artifact-code-scroll")
+            .expect("artifact-code-scroll must render")
+            .bounds();
+        let code_3_bounds = window
+            .try_find("artifact-line-code-3")
+            .expect("streamed 240-char ASCII row must render")
+            .bounds();
+        assert!(
+            f32::from(code_3_bounds.right()) <= f32::from(list_bounds.right()) + 0.5,
+            "last char of newly streamed wider line must be reachable \
+             (code_3_right={:?}, viewport_right={:?})",
+            code_3_bounds.right(),
+            list_bounds.right()
+        );
+    });
+}
