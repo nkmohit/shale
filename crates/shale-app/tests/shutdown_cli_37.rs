@@ -319,6 +319,7 @@ fn cli_db_validation_rejects_flags_whitespace_and_directories() {
             db_path: Some(PathBuf::from(":memory:")),
             quick_ask: false,
             demo_seed: false,
+            bench_latency_out: None,
         }))
     );
     let valid_file = dir.path().join("custom.db");
@@ -328,6 +329,7 @@ fn cli_db_validation_rejects_flags_whitespace_and_directories() {
             db_path: Some(valid_file),
             quick_ask: false,
             demo_seed: false,
+            bench_latency_out: None,
         }))
     );
     assert!(validate_db_path_arg("./-dashed.db").is_ok());

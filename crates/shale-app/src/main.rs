@@ -114,6 +114,17 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
     let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
+    let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
+        config.bench_latency_out.as_deref(),
+        std::env::var_os(shale_app::BENCH_LATENCY_OUT_ENV),
+    ) {
+        let raw_cfg = std::env::var(shale_app::BENCH_LATENCY_CONFIG_ENV).ok();
+        let latency_cfg = shale_app::parse_bench_latency_config(raw_cfg.as_deref())
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        Some((out_path, latency_cfg))
+    } else {
+        None
+    };
     let integrity_store = Arc::downgrade(&store);
     let integrity_db_path = db_path;
 
@@ -186,6 +197,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     quick_ask,
                     recovery_notice,
                     bench_ready_file,
+                    bench_latency,
                     on_command,
                     on_new_window,
                     event_rx: primary_event_rx,

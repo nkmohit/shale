@@ -7398,6 +7398,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "image",
+ "serde",
  "serde_json",
  "shale-core",
  "tracing",

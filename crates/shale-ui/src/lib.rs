@@ -6,12 +6,22 @@
 extern crate gpui_kit as gpui;
 
 pub mod actions;
+pub mod bench_probe;
 pub mod motion;
 pub mod state;
 pub mod theme;
 pub mod views;
 
 pub use actions::register_keybindings;
+pub use bench_probe::{
+    ActiveScrollStall, ContinuousScrollCapture, DEFAULT_CONTINUOUS_SCROLL_FRAMES,
+    DEFAULT_CONTINUOUS_SCROLL_PX_PER_FRAME, DEFAULT_DISCRETE_INPUT_GAP_MS,
+    DEFAULT_DISCRETE_SCROLL_STEPS, DEFAULT_KEYSTROKE_SAMPLES, DEFAULT_KEYSTROKE_WARMUP,
+    DEFAULT_MAX_WAIT_FRAMES_PER_INPUT, DEFAULT_SCROLL_WARMUP_STEPS, DEFAULT_STALL_THRESHOLD_MS,
+    NATIVE_LATENCY_SCHEMA_VERSION, NativeLatencyBenchConfig, NativeLatencyCapture,
+    NativeLatencyCompleteCallback, NativeLatencyProbe, NativeLatencySample,
+    dropped_frame_threshold_ms,
+};
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,

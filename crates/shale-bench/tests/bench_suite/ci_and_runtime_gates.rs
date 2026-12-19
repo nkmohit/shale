@@ -876,3 +876,277 @@ fn app_runtime_gates_partial_crash_mock_handles_non_ascii_directory() {
     fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII mock directory");
     assert_partial_crash_after_ready_in_dir(&non_ascii_dir);
 }
+
+fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture {
+    let keystroke_present: Vec<f64> = if passing {
+        vec![6.4, 7.2, 7.9, 8.3, 8.8, 9.1]
+    } else {
+        vec![21.5, 22.1, 23.8, 26.3, 22.4, 24.0]
+    };
+    let continuous_intervals: Vec<f64> = if passing {
+        vec![8.3, 8.3, 8.4, 8.3, 8.2, 8.3, 8.4, 8.3]
+    } else {
+        vec![8.3, 8.3, 18.9, 8.3, 25.1, 8.3, 8.4, 8.3]
+    };
+
+    let keystroke_samples: Vec<shale_ui::NativeLatencySample> = keystroke_present
+        .iter()
+        .enumerate()
+        .map(|(i, &present_ms)| shale_ui::NativeLatencySample {
+            index: i,
+            cpu_dispatch_ms: 0.14,
+            frame_cpu_ms: 0.88,
+            input_to_paint_ms: (present_ms - 4.0).max(0.6),
+            input_to_present_ms: present_ms,
+            skipped_unrelated_frames: usize::from(i == 0),
+            correlated: true,
+            detail: "s".to_owned(),
+        })
+        .collect();
+    let discrete_scroll_samples: Vec<shale_ui::NativeLatencySample> = (0..4)
+        .map(|i| shale_ui::NativeLatencySample {
+            index: i,
+            cpu_dispatch_ms: 0.22,
+            frame_cpu_ms: 1.35,
+            input_to_paint_ms: 3.1,
+            input_to_present_ms: 9.4,
+            skipped_unrelated_frames: 0,
+            correlated: true,
+            detail: format!("{}->{}", 9900 - i * 10, 9890 - i * 10),
+        })
+        .collect();
+    let active_stalls: Vec<shale_ui::ActiveScrollStall> = continuous_intervals
+        .iter()
+        .enumerate()
+        .filter(|(_, ms)| **ms > 12.0)
+        .map(|(idx, &ms)| shale_ui::ActiveScrollStall {
+            frame_index: idx,
+            interval_ms: ms,
+            frame_cpu_ms: 1.4,
+            scroll_top_item_ix: 5000 - idx * 2,
+        })
+        .collect();
+    let stalls_over = active_stalls.len();
+
+    shale_ui::NativeLatencyCapture {
+        schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
+        clock_domain: "std::time::Instant".to_owned(),
+        present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        build_profile: "release".to_owned(),
+        message_count: 10_000,
+        viewport_width_px: 1440.0,
+        viewport_height_px: 900.0,
+        display_refresh_interval_ms: Some(8.333),
+        display_refresh_hz: Some(120.0),
+        keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
+        scroll_dispatch_mode: "window_scroll_event".to_owned(),
+        config: shale_ui::NativeLatencyBenchConfig::default(),
+        expected_typed_text: "shales".to_owned(),
+        observed_typed_text: "shales".to_owned(),
+        characters_in_order: true,
+        keystroke_samples,
+        discrete_scroll_samples,
+        continuous_scroll: shale_ui::ContinuousScrollCapture {
+            frames_driven: continuous_intervals.len(),
+            frame_intervals_ms: continuous_intervals,
+            frame_cpu_ms: vec![1.1; 8],
+            stall_threshold_ms: 12.0,
+            dropped_frame_threshold_ms: 12.5,
+            stalls_over_threshold: stalls_over,
+            estimated_dropped_frames: stalls_over,
+            scroll_position_changes: 8,
+            active_stalls,
+        },
+    }
+}
+
+#[test]
+fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_capture() {
+    let dir = TempDir::new().expect("tempdir");
+    let fixture = build_fixture_native_capture(true);
+    let fixture_path = dir.path().join("fixture_capture.json");
+    fs::write(
+        &fixture_path,
+        serde_json::to_vec_pretty(&fixture).expect("serialize fixture"),
+    )
+    .expect("write fixture");
+
+    #[cfg(not(target_os = "windows"))]
+    let mock_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("mock_shale_latency.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -e\n[ -n \"$SHALE_BENCH_READY_FILE\" ]\n[ -n \"$SHALE_BENCH_LATENCY_OUT\" ]\n[ -n \"$SHALE_BENCH_LATENCY_CONFIG\" ]\nprintf 'ready\\n' > \"$SHALE_BENCH_READY_FILE\"\ncp '{}' \"$SHALE_BENCH_LATENCY_OUT\"\n",
+                fixture_path.display()
+            ),
+        )
+        .expect("write mock script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod +x");
+        script
+    };
+
+    #[cfg(target_os = "windows")]
+    let mock_bin = {
+        let script = dir.path().join("mock_shale_latency.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\nif \"%SHALE_BENCH_READY_FILE%\"==\"\" exit /b 2\r\nif \"%SHALE_BENCH_LATENCY_OUT%\"==\"\" exit /b 3\r\nif \"%SHALE_BENCH_LATENCY_CONFIG%\"==\"\" exit /b 4\r\necho ready> \"%SHALE_BENCH_READY_FILE%\"\r\ncopy /Y \"%~dp0fixture_capture.json\" \"%SHALE_BENCH_LATENCY_OUT%\" >nul\r\nexit /b 0\r\n",
+        )
+        .expect("write mock cmd");
+        script
+    };
+
+    let cfg = NativeLatencyHarnessConfig {
+        messages: 100,
+        per_chat: 100,
+        probe: shale_ui::NativeLatencyBenchConfig {
+            min_messages: 100,
+            ..Default::default()
+        },
+        timeout_ms: 10_000,
+        ..Default::default()
+    };
+
+    let report = run_native_latency_with_binary(&mock_bin, &cfg)
+        .expect("run native latency harness with mock binary");
+    assert!(report.evaluation.passed);
+    assert!(report.cold_start_first_frame_ms.is_some());
+    assert_eq!(report.capture.message_count, 10_000);
+    assert_eq!(report.metrics.keystroke_correlated, 6);
+    assert_eq!(report.metrics.discrete_scroll_correlated, 4);
+
+    let json = format_native_latency_json(&report).expect("json report");
+    let decoded: NativeLatencyReport = serde_json::from_str(&json).expect("decode json report");
+    assert_eq!(decoded.evaluation, report.evaluation);
+
+    let md = format_native_latency_markdown(&report);
+    assert!(md.contains("Keystroke -> Post-Present Boundary"));
+    assert!(md.contains("Continuous 10k Scroll Frame Interval (Active Only)"));
+    assert!(md.contains("CPU-Only Timing Breakdown (Strictly Separate from Presentation)"));
+}
+
+#[test]
+fn native_latency_harness_errors_honestly_when_capture_is_missing() {
+    let dir = TempDir::new().expect("tempdir");
+
+    #[cfg(not(target_os = "windows"))]
+    let mock_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("mock_shale_no_output.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write mock script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod +x");
+        script
+    };
+
+    #[cfg(target_os = "windows")]
+    let mock_bin = {
+        let script = dir.path().join("mock_shale_no_output.cmd");
+        fs::write(&script, "@echo off\r\nexit /b 0\r\n").expect("write mock cmd");
+        script
+    };
+
+    let cfg = NativeLatencyHarnessConfig {
+        messages: 20,
+        per_chat: 20,
+        probe: shale_ui::NativeLatencyBenchConfig {
+            min_messages: 20,
+            ..Default::default()
+        },
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+
+    let err = run_native_latency_with_binary(&mock_bin, &cfg)
+        .expect_err("missing capture file must return explicit error");
+    assert!(
+        err.to_string().contains("was not written"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn native_latency_cli_from_capture_writes_reports_and_enforces_budget() {
+    let dir = TempDir::new().expect("tempdir");
+    let bench_bin = PathBuf::from(env!("CARGO_BIN_EXE_shale-bench"));
+
+    // 1. Passing capture -> exits 0 and writes JSON + Markdown.
+    let pass_capture_path = dir.path().join("pass_capture.json");
+    fs::write(
+        &pass_capture_path,
+        serde_json::to_vec_pretty(&build_fixture_native_capture(true)).expect("serialize pass"),
+    )
+    .expect("write pass capture");
+    let pass_json = dir.path().join("reports").join("pass.json");
+    let pass_md = dir.path().join("reports").join("pass.md");
+
+    let pass_out = std::process::Command::new(&bench_bin)
+        .args(["native-latency", "--from-capture"])
+        .arg(&pass_capture_path)
+        .arg("--out-json")
+        .arg(&pass_json)
+        .arg("--out-md")
+        .arg(&pass_md)
+        .arg("--fail-on-budget")
+        .output()
+        .expect("run shale-bench native-latency pass");
+    assert!(
+        pass_out.status.success(),
+        "expected pass exit 0, stderr: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let parsed_pass: NativeLatencyReport =
+        serde_json::from_str(&fs::read_to_string(&pass_json).expect("read pass json"))
+            .expect("parse pass json");
+    assert!(parsed_pass.evaluation.passed);
+    let pass_md_text = fs::read_to_string(&pass_md).expect("read pass md");
+    assert!(pass_md_text.contains("Overall Hardware Target Verdict | **PASS**"));
+
+    // Offline library helper also loads and evaluates cleanly.
+    let loaded = load_and_evaluate_capture_file(&pass_capture_path, DesktopBudgets::default())
+        .expect("load_and_evaluate_capture_file");
+    assert!(loaded.evaluation.passed);
+
+    // 2. Failing capture -> exits non-zero with --fail-on-budget while still writing reports.
+    let fail_capture_path = dir.path().join("fail_capture.json");
+    fs::write(
+        &fail_capture_path,
+        serde_json::to_vec_pretty(&build_fixture_native_capture(false)).expect("serialize fail"),
+    )
+    .expect("write fail capture");
+    let fail_json = dir.path().join("reports").join("fail.json");
+    let fail_md = dir.path().join("reports").join("fail.md");
+
+    let fail_out = std::process::Command::new(&bench_bin)
+        .args(["native-latency", "--from-capture"])
+        .arg(&fail_capture_path)
+        .arg("--out-json")
+        .arg(&fail_json)
+        .arg("--out-md")
+        .arg(&fail_md)
+        .arg("--fail-on-budget")
+        .output()
+        .expect("run shale-bench native-latency fail");
+    assert!(
+        !fail_out.status.success(),
+        "expected non-zero exit for budget violation with --fail-on-budget"
+    );
+    let parsed_fail: NativeLatencyReport =
+        serde_json::from_str(&fs::read_to_string(&fail_json).expect("read fail json"))
+            .expect("parse fail json");
+    assert!(!parsed_fail.evaluation.passed);
+    assert_eq!(
+        parsed_fail.metrics.continuous_scroll_stalls_over_threshold,
+        2
+    );
+    let fail_md_text = fs::read_to_string(&fail_md).expect("read fail md");
+    assert!(fail_md_text.contains("Overall Hardware Target Verdict | **FAIL**"));
+    assert!(fail_md_text.contains("Active Continuous-Scroll Stalls"));
+}

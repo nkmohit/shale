@@ -9,7 +9,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
-    secret_store_status_event,
+    secret_store_status_event, write_bench_latency_capture,
 };
 use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
@@ -18,7 +18,9 @@ use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
 };
-use shale_ui::{CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState};
+use shale_ui::{
+    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, ShaleRootView, ShaleUiState,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +43,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) recovery_notice: Option<DbRecoveryNotice>,
     pub(crate) bench_ready_file: Option<PathBuf>,
+    /// Opt-in native-window latency probe output path & config (`None` in normal launches).
+    pub(crate) bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -282,6 +286,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         quick_ask,
         recovery_notice,
         bench_ready_file,
+        bench_latency,
         on_command,
         on_new_window,
         mut event_rx,
@@ -307,6 +312,13 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
+    let (bench_done_tx, bench_done_rx) = if bench_latency.is_some() {
+        let (tx, rx) = mpsc::unbounded_channel::<()>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let options = primary_window_options(quick_ask, cx);
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
@@ -328,6 +340,31 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 }
             });
         }
+        if let Some((out_path, latency_cfg)) = bench_latency {
+            // Ensure the benchmark window is active so GPUI runs at full foreground
+            // display refresh rate rather than inactive-window frame throttling.
+            cx.activate(true);
+            window.activate_window();
+            view.update(cx, |v, cx| {
+                v.attach_native_latency_probe(
+                    latency_cfg,
+                    Arc::new(move |capture| {
+                        if let Err(err) = write_bench_latency_capture(&out_path, &capture) {
+                            tracing::error!(
+                                path = %out_path.display(),
+                                error = %err,
+                                "failed to write native latency capture JSON"
+                            );
+                        }
+                        if let Some(tx) = &bench_done_tx {
+                            let _ = tx.send(());
+                        }
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        }
         if let Some(hotkey_starter) = deferred_hotkey_inline {
             window.on_next_frame(move |_window, app| {
                 app.spawn(async move |_cx| {
@@ -338,6 +375,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         }
         view
     });
+
+    if let Some(mut done_rx) = bench_done_rx {
+        let bench_shutdown = Arc::clone(&shutdown);
+        let bench_stop = shutdown.ui_stop_token();
+        cx.spawn(async move |cx| {
+            let completed = tokio::select! {
+                biased;
+                () = bench_stop.cancelled() => false,
+                res = done_rx.recv() => res.is_some(),
+            };
+            if completed {
+                bench_shutdown.begin_shutdown();
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    }
 
     // Bridge CoreEvents, off-thread keychain probe status, and 1-second
     // live RSS updates into the primary ShaleRootView without blocking the UI thread.

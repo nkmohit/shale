@@ -25,6 +25,10 @@ pub struct CliConfig {
     pub quick_ask: bool,
     /// Populate showcase demo conversations when starting up (`--demo-seed`).
     pub demo_seed: bool,
+    /// Opt-in path to write native keystroke/scroll presentation latency capture JSON
+    /// (`--bench-latency-out <path>`). When `None` and `SHALE_BENCH_LATENCY_OUT` is unset,
+    /// latency instrumentation is completely disabled with zero overhead.
+    pub bench_latency_out: Option<PathBuf>,
 }
 
 impl CliConfig {
@@ -65,11 +69,12 @@ pub fn help_text() -> String {
              shale [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-             --db <PATH>     Use a custom SQLite database file (or :memory:)\n\
-             --quick-ask     Launch the centered 680px Quick-Ask floating window\n\
-             --demo-seed     Seed showcase conversations if the database is empty\n\
-             -h, --help      Print this help message and exit\n\
-             -V, --version   Print version information and exit\n"
+             --db <PATH>                 Use a custom SQLite database file (or :memory:)\n\
+             --quick-ask                 Launch the centered 680px Quick-Ask floating window\n\
+             --demo-seed                 Seed showcase conversations if the database is empty\n\
+             --bench-latency-out <PATH>  Opt-in native keystroke/scroll latency capture JSON\n\
+             -h, --help                  Print this help message and exit\n\
+             -V, --version               Print version information and exit\n"
     )
 }
 
@@ -154,6 +159,37 @@ pub fn validate_db_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a raw `--bench-latency-out` file path argument.
+pub fn validate_bench_output_path_arg(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("empty path provided to --bench-latency-out".to_owned());
+    }
+    if raw.trim().is_empty() {
+        return Err("whitespace-only path provided to --bench-latency-out".to_owned());
+    }
+    if raw.contains('\0') {
+        return Err("invalid path provided to --bench-latency-out: contains NUL byte".to_owned());
+    }
+    if raw.starts_with('-') {
+        return Err(format!(
+            "invalid path `{raw}` provided to --bench-latency-out: looks like a CLI flag (prefix relative filenames with `./`)"
+        ));
+    }
+    if raw == "." || raw == ".." || raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(format!(
+            "invalid path `{raw}` provided to --bench-latency-out: expected a JSON file path, not a directory"
+        ));
+    }
+    let path = PathBuf::from(raw);
+    if path.is_dir() {
+        return Err(format!(
+            "invalid path `{}` provided to --bench-latency-out: existing directory",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
 where
@@ -181,6 +217,18 @@ where
                 let path = &other["--db=".len()..];
                 let validated = validate_db_path_arg(path)?;
                 cfg.db_path = Some(validated);
+            }
+            "--bench-latency-out" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing path value after --bench-latency-out".to_owned())?;
+                let validated = validate_bench_output_path_arg(value.as_ref())?;
+                cfg.bench_latency_out = Some(validated);
+            }
+            other if other.starts_with("--bench-latency-out=") => {
+                let path = &other["--bench-latency-out=".len()..];
+                let validated = validate_bench_output_path_arg(path)?;
+                cfg.bench_latency_out = Some(validated);
             }
             unknown => {
                 return Err(format!(
@@ -493,6 +541,72 @@ pub fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
     std::fs::write(path, b"ready\n")
 }
 
+/// Environment variable read by `shale` to opt into native-window keystroke-to-present
+/// and 10k-message scroll frame-presentation instrumentation and specify the output JSON path.
+pub const BENCH_LATENCY_OUT_ENV: &str = "SHALE_BENCH_LATENCY_OUT";
+
+/// Optional JSON configuration string overriding [`shale_ui::NativeLatencyBenchConfig`]
+/// when [`BENCH_LATENCY_OUT_ENV`] or `--bench-latency-out` is enabled.
+pub const BENCH_LATENCY_CONFIG_ENV: &str = "SHALE_BENCH_LATENCY_CONFIG";
+
+/// Resolves the opt-in native latency capture output path from CLI flags or environment.
+///
+/// Explicit `--bench-latency-out` takes precedence over `SHALE_BENCH_LATENCY_OUT`.
+/// Returns `None` when both are unset or blank so normal launches incur zero overhead.
+#[must_use]
+pub fn resolve_bench_latency_out(
+    cli_path: Option<&Path>,
+    env_value: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(path) = cli_path {
+        return Some(path.to_path_buf());
+    }
+    let value = env_value?;
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Parses an optional JSON override string from [`BENCH_LATENCY_CONFIG_ENV`] into a
+/// sanitized [`shale_ui::NativeLatencyBenchConfig`].
+pub fn parse_bench_latency_config(
+    raw: Option<&str>,
+) -> Result<shale_ui::NativeLatencyBenchConfig, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(shale_ui::NativeLatencyBenchConfig::default());
+    };
+    serde_json::from_str::<shale_ui::NativeLatencyBenchConfig>(text)
+        .map(shale_ui::NativeLatencyBenchConfig::sanitized)
+        .map_err(|err| format!("invalid {BENCH_LATENCY_CONFIG_ENV} JSON: {err}"))
+}
+
+/// Atomically writes a [`shale_ui::NativeLatencyCapture`] payload as pretty-printed JSON,
+/// creating missing parent directories if needed.
+pub fn write_bench_latency_capture(
+    path: &Path,
+    capture: &shale_ui::NativeLatencyCapture,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut payload = serde_json::to_vec_pretty(capture)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    payload.push(b'\n');
+
+    let tmp = append_path_suffix(path, &format!(".tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,20 +623,29 @@ mod tests {
         assert_eq!(parse_args(["-V"]), Ok(CliAction::PrintVersion));
 
         assert_eq!(
-            parse_args(["--db", "/tmp/test.db", "--quick-ask", "--demo-seed"]),
+            parse_args([
+                "--db",
+                "/tmp/test.db",
+                "--quick-ask",
+                "--demo-seed",
+                "--bench-latency-out",
+                "/tmp/latency.json",
+            ]),
             Ok(CliAction::Run(CliConfig {
                 db_path: Some(PathBuf::from("/tmp/test.db")),
                 quick_ask: true,
                 demo_seed: true,
+                bench_latency_out: Some(PathBuf::from("/tmp/latency.json")),
             }))
         );
 
         assert_eq!(
-            parse_args(["--db=:memory:"]),
+            parse_args(["--db=:memory:", "--bench-latency-out=/tmp/cap.json"]),
             Ok(CliAction::Run(CliConfig {
                 db_path: Some(PathBuf::from(":memory:")),
                 quick_ask: false,
                 demo_seed: false,
+                bench_latency_out: Some(PathBuf::from("/tmp/cap.json")),
             }))
         );
     }
@@ -540,6 +663,11 @@ mod tests {
         assert!(parse_args(["--db", "/tmp/some-dir/"]).is_err());
         assert!(parse_args(["--db", "."]).is_err());
         assert!(parse_args(["--db", ".."]).is_err());
+        assert!(parse_args(["--bench-latency-out"]).is_err());
+        assert!(parse_args(["--bench-latency-out="]).is_err());
+        assert!(parse_args(["--bench-latency-out", "   "]).is_err());
+        assert!(parse_args(["--bench-latency-out", "--quick-ask"]).is_err());
+        assert!(parse_args(["--bench-latency-out", "/tmp/dir/"]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
     }
 
@@ -555,5 +683,88 @@ mod tests {
         write_bench_ready_file(&ready).expect("write ready sentinel");
         let content = std::fs::read_to_string(&ready).expect("read ready sentinel");
         assert_eq!(content, "ready\n");
+    }
+
+    #[test]
+    fn resolve_and_parse_bench_latency_options_preserve_zero_overhead_default() {
+        assert_eq!(resolve_bench_latency_out(None, None), None);
+        assert_eq!(resolve_bench_latency_out(None, Some(OsString::new())), None);
+        assert_eq!(
+            resolve_bench_latency_out(None, Some(OsString::from("  \t\n"))),
+            None
+        );
+        assert_eq!(
+            resolve_bench_latency_out(None, Some(OsString::from("/tmp/env_cap.json"))),
+            Some(PathBuf::from("/tmp/env_cap.json"))
+        );
+        assert_eq!(
+            resolve_bench_latency_out(
+                Some(Path::new("/tmp/cli_cap.json")),
+                Some(OsString::from("/tmp/env_cap.json"))
+            ),
+            Some(PathBuf::from("/tmp/cli_cap.json"))
+        );
+
+        assert_eq!(
+            parse_bench_latency_config(None).expect("default config"),
+            shale_ui::NativeLatencyBenchConfig::default()
+        );
+        assert_eq!(
+            parse_bench_latency_config(Some("  ")).expect("blank config"),
+            shale_ui::NativeLatencyBenchConfig::default()
+        );
+        let parsed = parse_bench_latency_config(Some(
+            r#"{"keystroke_samples": 12, "discrete_scroll_steps": 15, "continuous_scroll_frames": 40, "min_messages": 10000}"#,
+        ))
+        .expect("custom JSON config");
+        assert_eq!(parsed.keystroke_samples, 12);
+        assert_eq!(parsed.discrete_scroll_steps, 15);
+        assert_eq!(parsed.continuous_scroll_frames, 40);
+        assert_eq!(parsed.min_messages, 10_000);
+        assert!(parse_bench_latency_config(Some("{invalid-json")).is_err());
+    }
+
+    #[test]
+    fn write_bench_latency_capture_writes_atomic_valid_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("nested").join("native_capture.json");
+        let capture = shale_ui::NativeLatencyCapture {
+            schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
+            clock_domain: "std::time::Instant".to_owned(),
+            present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            build_profile: "debug".to_owned(),
+            message_count: 10_000,
+            viewport_width_px: 1440.0,
+            viewport_height_px: 900.0,
+            display_refresh_interval_ms: Some(8.333),
+            display_refresh_hz: Some(120.0),
+            keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
+            scroll_dispatch_mode: "window_scroll_event".to_owned(),
+            config: shale_ui::NativeLatencyBenchConfig::default(),
+            expected_typed_text: "shale".to_owned(),
+            observed_typed_text: "shale".to_owned(),
+            characters_in_order: true,
+            keystroke_samples: Vec::new(),
+            discrete_scroll_samples: Vec::new(),
+            continuous_scroll: shale_ui::ContinuousScrollCapture {
+                frames_driven: 0,
+                frame_intervals_ms: Vec::new(),
+                frame_cpu_ms: Vec::new(),
+                stall_threshold_ms: 12.0,
+                dropped_frame_threshold_ms: 12.5,
+                stalls_over_threshold: 0,
+                estimated_dropped_frames: 0,
+                scroll_position_changes: 0,
+                active_stalls: Vec::new(),
+            },
+        };
+
+        write_bench_latency_capture(&out_path, &capture).expect("write capture json");
+        let raw = std::fs::read_to_string(&out_path).expect("read capture json");
+        let decoded: shale_ui::NativeLatencyCapture =
+            serde_json::from_str(&raw).expect("parse capture json");
+        assert_eq!(decoded, capture);
     }
 }

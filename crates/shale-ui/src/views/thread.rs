@@ -88,6 +88,20 @@ impl ShaleRootView {
                     .w_full()
                     .overflow_hidden()
                     .child(scroller)
+                    .when_some(self.latency_probe.as_ref(), |this, probe| {
+                        let probe = probe.clone_handle();
+                        this.child(
+                            div().absolute().inset_0().child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        probe.record_thread_viewport_bounds(bounds);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            ),
+                        )
+                    })
                     .when(self.state.in_chat_find_open, |this| {
                         this.child(self.render_in_chat_find_bar(window, cx))
                     }),
