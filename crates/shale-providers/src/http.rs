@@ -7,8 +7,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -520,11 +520,18 @@ impl HardenedRequest {
         self
     }
 
+    /// Sets a per-request total timeout covering both proxied DNS preflight
+    /// and the HTTP request/response lifecycle.
+    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
+        self.builder = self.builder.timeout(timeout);
+        self
+    }
+
     /// Builds the request, validates a proxied target, then sends it.
     ///
     /// # Errors
     /// Returns [`HttpSendError::Preflight`] when DNS policy rejects the target
-    /// or the lookup exceeds the client timeout, and
+    /// or the lookup exceeds the request/client timeout, and
     /// [`HttpSendError::Transport`] when reqwest fails.
     pub(crate) async fn send(self) -> Result<reqwest::Response, HttpSendError> {
         let request = self.builder.build().map_err(HttpSendError::Transport)?;
@@ -558,15 +565,82 @@ impl HardenedClient {
         self.guard.preflight(url, self.dns_timeout).await
     }
 
-    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, HttpSendError> {
-        self.preflight(request.url())
-            .await
-            .map_err(HttpSendError::Preflight)?;
+    /// Validates `url` with an explicit `timeout` when a proxy would resolve it
+    /// instead of this client.
+    ///
+    /// # Errors
+    /// Returns the validating resolver's error. Direct connections return `Ok`
+    /// and stay pinned by connect-time DNS.
+    pub(crate) async fn preflight_with_timeout(
+        &self,
+        url: &Url,
+        timeout: Duration,
+    ) -> Result<(), PreflightError> {
+        self.guard.preflight(url, timeout).await
+    }
+
+    async fn execute(
+        &self,
+        mut request: reqwest::Request,
+    ) -> Result<reqwest::Response, HttpSendError> {
+        if let Some(req_timeout) = request.timeout().copied() {
+            let started = tokio::time::Instant::now();
+            self.preflight_with_timeout(request.url(), req_timeout)
+                .await
+                .map_err(HttpSendError::Preflight)?;
+            let remaining = req_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() && !req_timeout.is_zero() {
+                return Err(HttpSendError::Preflight(PreflightError::TimedOut {
+                    timeout: req_timeout,
+                }));
+            }
+            *request.timeout_mut() = Some(remaining);
+        } else {
+            self.preflight(request.url())
+                .await
+                .map_err(HttpSendError::Preflight)?;
+        }
         self.client
             .execute(request)
             .await
             .map_err(HttpSendError::Transport)
     }
+}
+
+static LOOPBACK_DISCOVERY_CLIENT: OnceLock<HardenedClient> = OnceLock::new();
+static LOCAL_NETWORK_DISCOVERY_CLIENT: OnceLock<HardenedClient> = OnceLock::new();
+
+/// Returns a lazily initialized shared direct (`.no_proxy()`) [`HardenedClient`]
+/// for strict-loopback local-runtime discovery (`DnsPolicy::LoopbackOnly`).
+///
+/// The shared client has no fixed total timeout; callers must bound each probe
+/// with [`HardenedRequest::timeout`].
+pub(crate) fn shared_loopback_discovery_client() -> Result<&'static HardenedClient, ProviderError> {
+    shared_discovery_client(&LOOPBACK_DISCOVERY_CLIENT, DnsPolicy::LoopbackOnly)
+}
+
+/// Returns a lazily initialized shared direct (`.no_proxy()`) [`HardenedClient`]
+/// for local-network server auto-detection (`DnsPolicy::LocalNetwork`).
+///
+/// The shared client has no fixed total timeout; callers must bound each probe
+/// with [`HardenedRequest::timeout`].
+pub(crate) fn shared_local_network_discovery_client()
+-> Result<&'static HardenedClient, ProviderError> {
+    shared_discovery_client(&LOCAL_NETWORK_DISCOVERY_CLIENT, DnsPolicy::LocalNetwork)
+}
+
+fn shared_discovery_client(
+    slot: &'static OnceLock<HardenedClient>,
+    policy: DnsPolicy,
+) -> Result<&'static HardenedClient, ProviderError> {
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let built = build_client(true, None, CONNECT_TIMEOUT, policy)?;
+    let _ = slot.set(built);
+    slot.get().ok_or_else(|| {
+        ProviderError::InvalidConfig("failed to initialize shared discovery HTTP client".to_owned())
+    })
 }
 
 /// Builds a hardened `reqwest` client: connect timeout, connect-time DNS
@@ -2129,5 +2203,141 @@ mod tests {
         assert_eq!(seen, vec!["Bearer sk-first", "Bearer sk-second"]);
 
         server.abort();
+    }
+
+    #[test]
+    fn shared_discovery_clients_reuse_instance_and_segregate_dns_policies() {
+        let lb1 = shared_loopback_discovery_client().expect("loopback discovery client 1");
+        let lb2 = shared_loopback_discovery_client().expect("loopback discovery client 2");
+        assert!(
+            std::ptr::eq(lb1, lb2),
+            "repeated LoopbackOnly discovery calls must reuse the same HardenedClient instance"
+        );
+
+        let lan1 =
+            shared_local_network_discovery_client().expect("local-network discovery client 1");
+        let lan2 =
+            shared_local_network_discovery_client().expect("local-network discovery client 2");
+        assert!(
+            std::ptr::eq(lan1, lan2),
+            "repeated LocalNetwork discovery calls must reuse the same HardenedClient instance"
+        );
+
+        assert!(
+            !std::ptr::eq(lb1, lan1),
+            "LoopbackOnly and LocalNetwork discovery clients must remain distinct instances"
+        );
+    }
+
+    #[tokio::test]
+    async fn hardened_request_timeout_bounds_proxied_dns_preflight_and_transport() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Proxied DNS preflight respects per-request `.timeout(...)` even when the
+        //    shared client itself has no total timeout and a long connect timeout.
+        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
+            "",
+            "http://127.0.0.1:9",
+            "",
+            "",
+            false,
+        );
+        let proxied_client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            None,
+            CONNECT_TIMEOUT,
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(HangResolver)),
+        )
+        .expect("proxied client");
+
+        let started = tokio::time::Instant::now();
+        let err = proxied_client
+            .get("https://rebind.example.com/v1")
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .expect_err("stalled proxied DNS must respect per-request timeout");
+        assert!(
+            matches!(
+                err,
+                HttpSendError::Preflight(crate::proxy_dns::PreflightError::TimedOut { timeout })
+                    if timeout == Duration::from_millis(50)
+            ),
+            "expected preflight timeout with 50ms budget, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "per-request preflight timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Direct shared client (no client-level total timeout) enforces per-request
+        //    `.timeout(...)` on both stalled response headers and stalled response bodies.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let srv = tokio::spawn(async move {
+            // Request 1: stall before sending any response headers.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 512];
+                    let _ = sock.read(&mut req_buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+            // Request 2: send headers immediately, then stall mid-body.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 512];
+                    let _ = sock.read(&mut req_buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{\"partial\":")
+                        .await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let client = shared_loopback_discovery_client().expect("shared loopback client");
+        let url = format!("http://{addr}/probe");
+
+        let t0 = tokio::time::Instant::now();
+        let header_err = client
+            .get(&url)
+            .timeout(Duration::from_millis(60))
+            .send()
+            .await
+            .expect_err("stalled headers must time out");
+        assert!(
+            matches!(header_err, HttpSendError::Transport(ref e) if e.is_timeout()),
+            "expected transport timeout on stalled headers, got {header_err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stalled headers exceeded per-request timeout: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = tokio::time::Instant::now();
+        let resp = client
+            .get(&url)
+            .timeout(Duration::from_millis(80))
+            .send()
+            .await
+            .expect("headers arrive immediately");
+        let partial = read_body_capped(resp, 4096).await;
+        assert_eq!(partial, "{\"partial\":");
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "stalled body exceeded per-request timeout: {:?}",
+            t1.elapsed()
+        );
+
+        srv.abort();
     }
 }
