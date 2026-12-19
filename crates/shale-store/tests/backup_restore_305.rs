@@ -13,7 +13,8 @@ use std::thread;
 use rusqlite::{Connection, OpenFlags};
 use shale_core::{Conversation, Message, SecretStore};
 use shale_store::{
-    MemorySecretStore, Store, StoreError, restore_database_from_backup, verify_backup_file,
+    MemorySecretStore, Store, StoreError, backup_database_file, checkpoint_store_wal,
+    restore_database_from_backup, verify_backup_file,
 };
 use tempfile::tempdir;
 
@@ -470,4 +471,494 @@ fn restore_roundtrip_quarantines_existing_db_cleans_stale_sidecars_and_restores_
         ));
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
+}
+
+#[test]
+fn restore_from_pre_restore_safety_backup_preserves_wal_only_messages() {
+    let dir = tempdir().expect("create tempdir");
+    let seed_db = dir.path().join("seed.db");
+    let older_backup = dir.path().join("older_backup.db");
+    let target_db = dir.path().join("live.db");
+
+    // 1. Seed a database, checkpoint the schema + baseline message, and create an older backup.
+    let conv = Conversation::new("Safety Backup WAL Thread");
+    let baseline_msg = Message::user(conv.id, None, "checkpointed_baseline_message");
+    let mut wal_only_messages = Vec::new();
+    {
+        let store = Store::open(&seed_db, Arc::new(MemorySecretStore::new())).unwrap();
+        store.create_conversation(&conv).unwrap();
+        store.insert_message(&baseline_msg).unwrap();
+        checkpoint_store_wal(&store).unwrap();
+        store.backup_to_path(&older_backup).unwrap();
+
+        // 2. Pin WAL checkpointing so subsequent newer messages exist ONLY in `-wal`.
+        let pinner = Connection::open_with_flags(
+            &seed_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        pinner
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM conversations;")
+            .unwrap();
+
+        for i in 0..8 {
+            let msg = Message::user(conv.id, None, format!("newest_wal_only_message_{i}"));
+            wal_only_messages.push(msg.id);
+            store.insert_message(&msg).unwrap();
+        }
+        store
+            .set_setting("wal_only_setting", "committed_in_wal_only")
+            .unwrap();
+
+        // Snapshot the uncheckpointed main file + -wal + -shm to `target_db` (simulating a
+        // database with checkpointed schema and newer WAL-only committed frames).
+        let seed_wal = sidecar_path(&seed_db, "-wal");
+        let seed_shm = sidecar_path(&seed_db, "-shm");
+        assert!(fs::metadata(&seed_wal).unwrap().len() > 0);
+        fs::copy(&seed_db, &target_db).unwrap();
+        fs::copy(&seed_wal, sidecar_path(&target_db, "-wal")).unwrap();
+        if seed_shm.exists() {
+            fs::copy(&seed_shm, sidecar_path(&target_db, "-shm")).unwrap();
+        }
+
+        // Confirm that copying ONLY the main file without `-wal` would indeed lose the newest
+        // WAL-only rows while still passing SQLite structural verification.
+        let main_only_copy = dir.path().join("main_only_without_wal.db");
+        fs::copy(&target_db, &main_only_copy).unwrap();
+        verify_backup_file(&main_only_copy).expect("main-only copy is structurally valid");
+        let main_only_store =
+            Store::open(&main_only_copy, Arc::new(MemorySecretStore::new())).unwrap();
+        assert!(
+            main_only_store.get_message(wal_only_messages[0]).is_err(),
+            "test setup must ensure newest messages live exclusively in -wal"
+        );
+        drop(main_only_store);
+
+        pinner.execute_batch("COMMIT;").unwrap();
+    }
+
+    // `verify_backup_file` must reject non-standalone databases that still depend on `-wal`.
+    assert!(
+        matches!(verify_backup_file(&target_db), Err(StoreError::Io(_))),
+        "verify_backup_file must reject non-standalone inputs with WAL sidecars"
+    );
+
+    // 3. Restore the older backup over `target_db`, producing a `.pre-restore.*` safety backup
+    //    that holds the checkpointed main file plus the `-wal` containing the newest messages.
+    let first_restore =
+        restore_database_from_backup(&older_backup, &target_db).expect("first restore");
+    let safety_backup = first_restore
+        .previous_db_backup
+        .expect("previous DB must be quarantined to .pre-restore.*");
+    assert!(sidecar_path(&safety_backup, "-wal").exists());
+
+    // Confirm `target_db` currently has the older state without the WAL-only messages.
+    {
+        let older_reopened = Store::open(&target_db, Arc::new(MemorySecretStore::new())).unwrap();
+        assert!(older_reopened.get_message(baseline_msg.id).is_ok());
+        assert!(older_reopened.get_message(wal_only_messages[0]).is_err());
+    }
+
+    // 4. Restore the `.pre-restore.*` safety backup ITSELF back into `target_db` and confirm
+    //    every newest WAL-only message survived intact.
+    let safety_wal_before = fs::read(sidecar_path(&safety_backup, "-wal")).unwrap();
+    let safety_main_before = fs::read(&safety_backup).unwrap();
+
+    restore_database_from_backup(&safety_backup, &target_db)
+        .expect("restoring .pre-restore.* safety backup with WAL state must succeed");
+
+    // Source safety backup and its WAL must remain untouched.
+    assert_eq!(fs::read(&safety_backup).unwrap(), safety_main_before);
+    assert_eq!(
+        fs::read(sidecar_path(&safety_backup, "-wal")).unwrap(),
+        safety_wal_before
+    );
+
+    let recovered = Store::open(&target_db, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(
+        recovered.get_message(baseline_msg.id).unwrap().content,
+        "checkpointed_baseline_message"
+    );
+    assert_eq!(
+        recovered
+            .get_setting("wal_only_setting")
+            .unwrap()
+            .as_deref(),
+        Some("committed_in_wal_only")
+    );
+    for (i, id) in wal_only_messages.iter().enumerate() {
+        assert_eq!(
+            recovered.get_message(*id).unwrap().content,
+            format!("newest_wal_only_message_{i}"),
+            "WAL-only message {i} must not be dropped when restoring safety backup"
+        );
+    }
+    let (hits, _) = recovered
+        .search_messages("newest_wal_only_message_7", 10)
+        .expect("FTS5 search on restored WAL messages");
+    assert_eq!(hits.len(), 1);
+    drop(recovered);
+
+    // 5. Also confirm restoring a safety backup that has ONLY main + `-wal` (without `-shm`,
+    //    and with read-only permissions on Unix) preserves every newest WAL-only message.
+    let no_shm_backup = dir.path().join("no_shm_safety.db");
+    fs::write(&no_shm_backup, &safety_main_before).unwrap();
+    fs::write(sidecar_path(&no_shm_backup, "-wal"), &safety_wal_before).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&no_shm_backup, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(
+            sidecar_path(&no_shm_backup, "-wal"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+    }
+
+    let restored_no_shm = dir.path().join("restored_from_no_shm.db");
+    restore_database_from_backup(&no_shm_backup, &restored_no_shm)
+        .expect("restore from read-only main + -wal without -shm must succeed");
+    let reopened_no_shm =
+        Store::open(&restored_no_shm, Arc::new(MemorySecretStore::new())).unwrap();
+    for (i, id) in wal_only_messages.iter().enumerate() {
+        assert_eq!(
+            reopened_no_shm.get_message(*id).unwrap().content,
+            format!("newest_wal_only_message_{i}")
+        );
+    }
+}
+
+#[test]
+fn backup_and_restore_reject_live_sidecar_paths_and_unrelated_existing_sidecars() {
+    let dir = tempdir().expect("create tempdir");
+    let live_db = dir.path().join("shale.db");
+    let store = Store::open(&live_db, Arc::new(MemorySecretStore::new())).unwrap();
+
+    // Pin a reader so `-wal` and `-shm` exist with committed data.
+    let pinner = Connection::open_with_flags(
+        &live_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    pinner
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM conversations;")
+        .unwrap();
+    let conv = Conversation::new("Live Sidecar Guard");
+    let msg = Message::user(conv.id, None, "must_survive_sidecar_dest_rejection");
+    store.create_conversation(&conv).unwrap();
+    store.insert_message(&msg).unwrap();
+
+    let live_wal = sidecar_path(&live_db, "-wal");
+    let live_shm = sidecar_path(&live_db, "-shm");
+    let live_journal = sidecar_path(&live_db, "-journal");
+    assert!(live_wal.exists());
+    let wal_before = fs::read(&live_wal).unwrap();
+
+    // 1. Live Store::backup_to_path must reject all live SQLite sidecar paths
+    //    (both existing `-wal`/`-shm` and non-existent `-journal`, plus dot-relative forms).
+    for forbidden in [&live_db, &live_wal, &live_shm, &live_journal] {
+        let err = store.backup_to_path(forbidden).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(_)),
+            "expected Io InvalidInput for {}, got {err:?}",
+            forbidden.display()
+        );
+    }
+    let dotted_wal = dir.path().join(".").join("shale.db-wal");
+    assert!(matches!(
+        store.backup_to_path(&dotted_wal),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(
+        fs::read(&live_wal).unwrap(),
+        wal_before,
+        "rejected backup to live -wal must not modify live WAL"
+    );
+
+    // 2. Read-only backup_database_file must likewise reject live sidecar paths.
+    for forbidden in [&live_db, &live_wal, &live_shm, &live_journal] {
+        assert!(
+            matches!(
+                backup_database_file(&live_db, forbidden),
+                Err(StoreError::Io(_))
+            ),
+            "backup_database_file must reject {}",
+            forbidden.display()
+        );
+    }
+
+    // 3. Reject destinations that already have unrelated existing sidecars (-wal/-shm/-journal).
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let other_dest = dir
+            .path()
+            .join(format!("other_{}.db", suffix.trim_start_matches('-')));
+        fs::write(&other_dest, b"existing unrelated db").unwrap();
+        let unrelated_sidecar = sidecar_path(&other_dest, suffix);
+        fs::write(&unrelated_sidecar, b"unrelated sidecar bytes").unwrap();
+
+        assert!(
+            matches!(store.backup_to_path(&other_dest), Err(StoreError::Io(_))),
+            "Store::backup_to_path must reject destination with existing {suffix}"
+        );
+        assert!(
+            matches!(
+                backup_database_file(&live_db, &other_dest),
+                Err(StoreError::Io(_))
+            ),
+            "backup_database_file must reject destination with existing {suffix}"
+        );
+        assert_eq!(fs::read(&other_dest).unwrap(), b"existing unrelated db");
+        assert_eq!(
+            fs::read(&unrelated_sidecar).unwrap(),
+            b"unrelated sidecar bytes"
+        );
+    }
+
+    // Confirm live DB still has its committed WAL-only message intact.
+    assert_eq!(
+        store.get_message(msg.id).unwrap().content,
+        "must_survive_sidecar_dest_rejection"
+    );
+    pinner.execute_batch("COMMIT;").unwrap();
+    drop(pinner);
+    drop(store);
+
+    // 4. Restore must reject source/target collisions across main files and sidecars.
+    let valid_backup = dir.path().join("valid.db");
+    backup_database_file(&live_db, &valid_backup).unwrap();
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        // Target is a sidecar of backup_path (e.g. restore valid.db -> valid.db-wal).
+        let backup_sidecar = sidecar_path(&valid_backup, suffix);
+        assert!(
+            matches!(
+                restore_database_from_backup(&valid_backup, &backup_sidecar),
+                Err(StoreError::Io(_))
+            ),
+            "restore must reject target matching backup {suffix}"
+        );
+
+        // Source is a sidecar of target_db (e.g. restore target.db-wal -> target.db).
+        let target = dir
+            .path()
+            .join(format!("target_{}.db", suffix.trim_start_matches('-')));
+        let target_sidecar = sidecar_path(&target, suffix);
+        fs::copy(&valid_backup, &target_sidecar).unwrap();
+        assert!(
+            matches!(
+                restore_database_from_backup(&target_sidecar, &target),
+                Err(StoreError::Io(_))
+            ),
+            "restore must reject source matching target {suffix}"
+        );
+    }
+}
+
+#[test]
+fn backup_database_file_opens_readonly_and_rejects_empty_or_unrelated_sqlite_unchanged() {
+    let dir = tempdir().expect("create tempdir");
+
+    // 1. Existing 0-byte empty file must be rejected without modifying it.
+    let empty_file = dir.path().join("empty.db");
+    fs::write(&empty_file, b"").unwrap();
+    let dest_empty = dir.path().join("out_empty.db");
+    let err = backup_database_file(&empty_file, &dest_empty).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Corrupt {
+            context: "backup_header",
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&empty_file).unwrap(), b"");
+    assert!(!dest_empty.exists());
+
+    // 2. Non-SQLite text file must be rejected without modifying it.
+    let plaintext = dir.path().join("notes.txt");
+    fs::write(&plaintext, b"not a sqlite file at all").unwrap();
+    let dest_plain = dir.path().join("out_plain.db");
+    assert!(matches!(
+        backup_database_file(&plaintext, &dest_plain),
+        Err(StoreError::Corrupt {
+            context: "backup_header",
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&plaintext).unwrap(), b"not a sqlite file at all");
+    assert!(!dest_plain.exists());
+
+    // 3. Unrelated valid SQLite file must be rejected without adding Shale tables or altering bytes.
+    let unrelated = dir.path().join("unrelated.db");
+    {
+        let conn = Connection::open(&unrelated).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO app_notes (body) VALUES ('hello from another app');",
+        )
+        .unwrap();
+    }
+    let unrelated_before = fs::read(&unrelated).unwrap();
+    let dest_unrelated = dir
+        .path()
+        .join("nested_not_created")
+        .join("out_unrelated.db");
+    assert!(matches!(
+        backup_database_file(&unrelated, &dest_unrelated),
+        Err(StoreError::Corrupt {
+            context: "backup_schema",
+            ..
+        })
+    ));
+    assert_eq!(
+        fs::read(&unrelated).unwrap(),
+        unrelated_before,
+        "unrelated SQLite file must remain byte-for-byte unchanged"
+    );
+    assert!(!dest_unrelated.exists());
+    assert!(
+        !dir.path().join("nested_not_created").exists(),
+        "failed validation must not create destination parent directories"
+    );
+
+    // 4. Valid Shale DB with active uncheckpointed WAL frames backs up read-only with all rows.
+    let live_db = dir.path().join("live_shale.db");
+    let store = Store::open(&live_db, Arc::new(MemorySecretStore::new())).unwrap();
+    let pinner = Connection::open_with_flags(
+        &live_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    pinner
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM conversations;")
+        .unwrap();
+    let conv = Conversation::new("Read-Only Backup WAL Thread");
+    let msg = Message::user(conv.id, None, "readonly_wal_frame_payload");
+    store.create_conversation(&conv).unwrap();
+    store.insert_message(&msg).unwrap();
+
+    let backup_dest = dir.path().join("readonly_backup.db");
+    let report = backup_database_file(&live_db, &backup_dest).expect("read-only backup");
+    assert_eq!(report.destination, backup_dest);
+    verify_backup_file(&backup_dest).expect("backup must be standalone and valid");
+    let reopened = Store::open(&backup_dest, Arc::new(MemorySecretStore::new())).unwrap();
+    assert_eq!(
+        reopened.get_message(msg.id).unwrap().content,
+        "readonly_wal_frame_payload"
+    );
+
+    pinner.execute_batch("COMMIT;").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_and_backup_preserve_existing_parent_dir_permissions_and_use_private_staging() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir().expect("create tempdir");
+    let shared_dir = dir.path().join("shared_workdir");
+    fs::create_dir(&shared_dir).unwrap();
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let source_db = dir.path().join("source.db");
+    let backup_file = dir.path().join("good_backup.db");
+    {
+        let store = Store::open(&source_db, Arc::new(MemorySecretStore::new())).unwrap();
+        let conv = Conversation::new("Permission Preservation");
+        store.create_conversation(&conv).unwrap();
+        store.backup_to_path(&backup_file).unwrap();
+    }
+
+    // 1. Failing restore into an existing 0o755 directory (e.g. symlink target) must NOT chmod it.
+    let victim = dir.path().join("victim.db");
+    fs::write(&victim, b"untouched").unwrap();
+    let symlink_target = shared_dir.join("test.db");
+    symlink(&victim, &symlink_target).unwrap();
+    assert!(restore_database_from_backup(&backup_file, &symlink_target).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&shared_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "failed restore must not chmod existing parent directory"
+    );
+    fs::remove_file(&symlink_target).unwrap();
+
+    // 2. Failing restore with a corrupt backup must NOT chmod the existing parent directory.
+    let corrupt_backup = dir.path().join("corrupt.db");
+    fs::write(&corrupt_backup, b"not sqlite").unwrap();
+    let real_target = shared_dir.join("test.db");
+    assert!(restore_database_from_backup(&corrupt_backup, &real_target).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&shared_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "corrupt backup rejection must not chmod existing parent directory"
+    );
+
+    // 3. Successful restore into an existing 0o755 directory preserves 0o755 on parent while
+    //    setting 0o600 on the restored DB file and cleaning up the private staging directory.
+    restore_database_from_backup(&backup_file, &real_target).expect("restore into shared_dir");
+    assert_eq!(
+        fs::symlink_metadata(&shared_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "successful restore must preserve existing parent directory permissions"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&real_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "restored DB file must have 0o600 permissions"
+    );
+    let staging_leftovers: Vec<_> = fs::read_dir(&shared_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".shale-restore-")
+        })
+        .collect();
+    assert!(staging_leftovers.is_empty());
+
+    // 4. Backup into an existing 0o755 directory also preserves 0o755 on parent.
+    let backup_in_shared = shared_dir.join("exported_backup.db");
+    backup_database_file(&source_db, &backup_in_shared).expect("backup into shared_dir");
+    assert_eq!(
+        fs::symlink_metadata(&shared_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(&backup_in_shared)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 5. Restoring into a brand-new missing directory creates that new directory with 0o700.
+    let new_dir = dir.path().join("newly_created_private_dir");
+    let new_target = new_dir.join("shale.db");
+    restore_database_from_backup(&backup_file, &new_target).expect("restore into new dir");
+    assert_eq!(
+        fs::symlink_metadata(&new_dir).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "newly created parent directory should default to 0o700 on Unix"
+    );
 }

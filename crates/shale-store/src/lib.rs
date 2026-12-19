@@ -24,8 +24,8 @@ pub mod search;
 pub mod secrets;
 
 pub use db::{
-    BackupReport, RestoreReport, Store, restore_database_from_backup, verify_backup_file,
-    write_private_file, write_private_file_atomic,
+    BackupReport, RestoreReport, Store, backup_database_file, restore_database_from_backup,
+    verify_backup_file, write_private_file, write_private_file_atomic,
 };
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};

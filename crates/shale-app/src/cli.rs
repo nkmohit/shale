@@ -11,7 +11,8 @@ use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{
-    BackupReport, MemorySecretStore, RestoreReport, Store, StoreError, restore_database_from_backup,
+    BackupReport, RestoreReport, Store, StoreError, backup_database_file,
+    restore_database_from_backup,
 };
 
 /// Application version string reported by `--version`.
@@ -290,9 +291,10 @@ where
 /// Executes a quiescent, integrity-verified SQLite backup (`VACUUM INTO`) for
 /// the CLI `--backup-db` command.
 ///
-/// Uses [`MemorySecretStore`] so headless CLI backups never touch or prompt the
-/// OS keychain, and refuses to create a brand-new empty database if the source
-/// database path does not already exist.
+/// Opens the source database strictly read-only without running migrations,
+/// seeding defaults, or touching the OS keychain, and refuses to back up
+/// nonexistent, empty, non-SQLite, or unrelated SQLite files without modifying
+/// them.
 pub fn execute_backup_db(db_path: Option<&Path>, dest_path: &Path) -> anyhow::Result<BackupReport> {
     let source_db = resolve_db_path(db_path);
     validate_db_path(&source_db).map_err(|msg| anyhow::anyhow!("{msg}"))?;
@@ -320,16 +322,10 @@ pub fn execute_backup_db(db_path: Option<&Path>, dest_path: &Path) -> anyhow::Re
         );
     }
 
-    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let store = Store::open(&source_db, secrets).map_err(|err| {
+    let report = backup_database_file(&source_db, dest_path).map_err(|err| {
         anyhow::anyhow!(
-            "failed to open source database `{}` for backup: {err}",
-            source_db.display()
-        )
-    })?;
-    let report = store.backup_to_path(dest_path).map_err(|err| {
-        anyhow::anyhow!(
-            "failed to create verified backup at `{}`: {err}",
+            "failed to create verified backup from `{}` to `{}`: {err}",
+            source_db.display(),
             dest_path.display()
         )
     })?;
@@ -782,6 +778,8 @@ mod tests {
 
     #[test]
     fn execute_backup_and_restore_roundtrip_and_missing_source_rejection() {
+        use shale_store::MemorySecretStore;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let source_db = dir.path().join("live.db");
         let backup_file = dir.path().join("backup.db");
@@ -820,5 +818,98 @@ mod tests {
                 .content,
             "cli roundtrip payload"
         );
+    }
+
+    #[test]
+    fn execute_backup_db_rejects_empty_and_unrelated_sqlite_without_modifying_source() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Existing 0-byte empty file must be rejected without turning it into a Shale DB.
+        let empty_file = dir.path().join("empty.db");
+        std::fs::write(&empty_file, b"").expect("write empty file");
+        let empty_backup = dir.path().join("empty_backup.db");
+        assert!(
+            execute_backup_db(Some(&empty_file), &empty_backup).is_err(),
+            "empty file must be rejected by --backup-db"
+        );
+        assert_eq!(
+            std::fs::read(&empty_file).expect("read empty file"),
+            b"",
+            "empty source file must remain completely unchanged"
+        );
+        assert!(!empty_backup.exists());
+
+        // 2. Valid unrelated SQLite 3 database (1-page empty schema) must be rejected without
+        //    migrating, seeding, or modifying a single byte.
+        let mut unrelated_sqlite = vec![0u8; 4096];
+        unrelated_sqlite[0..16].copy_from_slice(b"SQLite format 3\0");
+        unrelated_sqlite[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        unrelated_sqlite[18] = 1;
+        unrelated_sqlite[19] = 1;
+        unrelated_sqlite[21] = 64;
+        unrelated_sqlite[22] = 32;
+        unrelated_sqlite[23] = 32;
+        unrelated_sqlite[24..28].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[28..32].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[44..48].copy_from_slice(&4u32.to_be_bytes());
+        unrelated_sqlite[56..60].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[92..96].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[96..100].copy_from_slice(&3_046_000u32.to_be_bytes());
+        unrelated_sqlite[100] = 0x0d; // empty leaf table B-tree page (sqlite_master)
+
+        let unrelated_db = dir.path().join("unrelated.db");
+        std::fs::write(&unrelated_db, &unrelated_sqlite).expect("write unrelated sqlite");
+        let unrelated_backup = dir.path().join("unrelated_backup.db");
+        assert!(
+            execute_backup_db(Some(&unrelated_db), &unrelated_backup).is_err(),
+            "unrelated SQLite file must be rejected by --backup-db"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated_db).expect("read unrelated db"),
+            unrelated_sqlite,
+            "unrelated SQLite file must remain byte-for-byte unchanged"
+        );
+        assert!(!unrelated_backup.exists());
+
+        // 3. Reject `--backup-db` targeting a live SQLite sidecar path (`shale.db-wal` / `-journal`).
+        let live_db = dir.path().join("shale.db");
+        let store =
+            Store::open(&live_db, Arc::new(MemorySecretStore::new())).expect("open live db");
+        let conv = shale_core::Conversation::new("CLI Sidecar Protection");
+        let msg = shale_core::Message::user(conv.id, None, "live_cli_wal_message");
+        store.create_conversation(&conv).expect("create conv");
+        store.insert_message(&msg).expect("insert msg");
+
+        let live_wal = append_path_suffix(&live_db, "-wal");
+        let live_journal = append_path_suffix(&live_db, "-journal");
+        let wal_before = std::fs::read(&live_wal).ok();
+        assert!(
+            execute_backup_db(Some(&live_db), &live_wal).is_err(),
+            "--backup-db targeting live -wal sidecar path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(&live_wal).ok(),
+            wal_before,
+            "rejected backup to live -wal must not modify live WAL"
+        );
+        assert!(
+            execute_backup_db(Some(&live_db), &live_journal).is_err(),
+            "--backup-db targeting live -journal sidecar path must be rejected"
+        );
+        assert!(!live_journal.exists());
+
+        // Valid backup of live WAL-mode DB via CLI helper captures all committed rows.
+        let valid_backup = dir.path().join("live_backup.db");
+        let report = execute_backup_db(Some(&live_db), &valid_backup).expect("live CLI backup");
+        assert_eq!(report.destination, valid_backup);
+        let reopened = Store::open(&valid_backup, Arc::new(MemorySecretStore::new()))
+            .expect("open CLI backup");
+        assert_eq!(
+            reopened.get_message(msg.id).expect("read msg").content,
+            "live_cli_wal_message"
+        );
+        drop(store);
     }
 }
