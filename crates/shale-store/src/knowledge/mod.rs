@@ -54,9 +54,9 @@ use ingestion::{
 };
 use retrieval::{
     CandidateChunk, FtsHitRow, count_eligible_chunks, count_eligible_semantic_chunks,
-    extract_cjk_query_terms, fetch_chunks_by_rowids, run_cjk_substring_candidates,
-    run_fts_candidates, sanitize_fts_or_query, scan_semantic_vector_candidates,
-    scan_vector_candidates,
+    extract_cjk_query_terms, extract_lexical_evidence_terms, fetch_chunks_by_rowids,
+    has_lexical_vector_evidence, run_cjk_substring_candidates, run_fts_candidates,
+    sanitize_fts_or_query, scan_semantic_vector_candidates, scan_vector_candidates,
 };
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
@@ -106,9 +106,9 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
-const MIN_VECTOR_SIMILARITY: f32 = 0.16;
+const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
-const MIN_SEMANTIC_SIMILARITY: f32 = 0.20;
+const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
@@ -1224,9 +1224,18 @@ impl Store {
                         .collect();
 
                     if !missing_rowids.is_empty() {
-                        let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, false)?;
-                        for (rowid, cand) in fetched {
-                            candidates.entry(rowid).or_insert(cand);
+                        let query_evidence_terms = extract_lexical_evidence_terms(query);
+                        if !query_evidence_terms.is_empty() {
+                            let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, false)?;
+                            for (rowid, cand) in fetched {
+                                if has_lexical_vector_evidence(
+                                    &query_evidence_terms,
+                                    &cand.relative_path,
+                                    &cand.content,
+                                ) {
+                                    candidates.entry(rowid).or_insert(cand);
+                                }
+                            }
                         }
                     }
                 }

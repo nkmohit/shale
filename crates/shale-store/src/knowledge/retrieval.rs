@@ -9,6 +9,7 @@ use crate::error::{StoreError, StoreResult};
 
 use super::embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, is_cjk, is_stop_word,
+    tokenize_with_identifiers,
 };
 use super::{EMBEDDING_DIM, MAX_OR_TERMS, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY};
 
@@ -548,4 +549,269 @@ pub(super) fn fetch_chunks_by_rowids(
             },
         )
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Lexical-evidence gate for pure lexical-vector candidates
+// ---------------------------------------------------------------------------
+
+pub(super) struct QueryLexicalTerm {
+    token: String,
+    chars: Vec<char>,
+    has_cjk: bool,
+    has_ascii_digit: bool,
+}
+
+/// Extracts deduplicated non-stop-word lexical tokens from `query` using the
+/// identifier-aware tokenizer (`camelCase`, `snake_case`, and CJK script runs)
+/// for gating pure lexical-vector hits.
+pub(super) fn extract_lexical_evidence_terms(query: &str) -> Vec<QueryLexicalTerm> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in tokenize_with_identifiers(query) {
+        if is_stop_word(&tok) || !seen.insert(tok.clone()) {
+            continue;
+        }
+        let chars: Vec<char> = tok.chars().collect();
+        let has_cjk = chars.iter().any(|&c| is_cjk(c));
+        let has_ascii_digit = chars.iter().any(char::is_ascii_digit);
+        terms.push(QueryLexicalTerm {
+            token: tok,
+            chars,
+            has_cjk,
+            has_ascii_digit,
+        });
+    }
+    terms
+}
+
+/// Returns `true` when at least one non-stop query token has direct lexical
+/// evidence in `relative_path` or `content`:
+/// - an exact identifier sub-token match (`camelCase`/`snake_case` splits),
+/// - a CJK bigram or single-character match,
+/// - a `>= 5`-char alphabetic prefix match covering at least half of the longer
+///   token (e.g. `"authenticat"` -> `"authentication"`), or
+/// - a bounded Optimal String Alignment (Damerau-Levenshtein) typo match
+///   (`<= 1` edit for `6..=8` chars, `<= 2` edits for `>= 9` chars, sharing the
+///   same leading character, e.g. `"quantizaton"` -> `"quantization"`).
+///
+/// This prevents 256-dim character-trigram hash collisions on unrelated prose
+/// from admitting false-positive citations on out-of-domain queries when FTS5
+/// returns zero matches.
+pub(super) fn has_lexical_vector_evidence(
+    query_terms: &[QueryLexicalTerm],
+    relative_path: &str,
+    content: &str,
+) -> bool {
+    if query_terms.is_empty() {
+        return false;
+    }
+
+    let mut seen_doc_tokens: HashSet<String> = HashSet::new();
+    for doc_tok in tokenize_with_identifiers(relative_path)
+        .into_iter()
+        .chain(tokenize_with_identifiers(content))
+    {
+        if is_stop_word(&doc_tok) || !seen_doc_tokens.insert(doc_tok.clone()) {
+            continue;
+        }
+        let doc_chars: Vec<char> = doc_tok.chars().collect();
+        let doc_has_cjk = doc_chars.iter().any(|&c| is_cjk(c));
+        let doc_has_ascii_digit = doc_chars.iter().any(char::is_ascii_digit);
+
+        if query_terms.iter().any(|q| {
+            lexical_token_matches(q, &doc_tok, &doc_chars, doc_has_cjk, doc_has_ascii_digit)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn lexical_token_matches(
+    q: &QueryLexicalTerm,
+    doc_tok: &str,
+    doc_chars: &[char],
+    doc_has_cjk: bool,
+    doc_has_ascii_digit: bool,
+) -> bool {
+    if q.token == doc_tok {
+        return true;
+    }
+
+    if q.has_cjk {
+        if !doc_has_cjk {
+            return false;
+        }
+        if q.chars.len() == 1 {
+            return doc_tok.contains(q.chars[0]);
+        }
+        if doc_tok.contains(q.token.as_str()) {
+            return true;
+        }
+        let mut bigram = String::with_capacity(8);
+        for win in q.chars.windows(2) {
+            bigram.clear();
+            bigram.push(win[0]);
+            bigram.push(win[1]);
+            if doc_tok.contains(bigram.as_str()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if doc_has_cjk {
+        return false;
+    }
+
+    // Avoid numeric prefix or fuzzy false positives (e.g. "2024" vs "20240").
+    if q.has_ascii_digit || doc_has_ascii_digit {
+        return false;
+    }
+
+    let q_len = q.chars.len();
+    let d_len = doc_chars.len();
+    let min_len = q_len.min(d_len);
+    let max_len = q_len.max(d_len);
+
+    // Prefix / morphological stem match (requires >= 5 chars and >= 50% length
+    // coverage so short generic words like "mode" do not match "modern").
+    if min_len >= 5
+        && min_len * 2 >= max_len
+        && (doc_tok.starts_with(q.token.as_str()) || q.token.starts_with(doc_tok))
+    {
+        return true;
+    }
+
+    // Bounded Optimal String Alignment (Damerau-Levenshtein) typo tolerance for
+    // longer words sharing the same initial character.
+    if min_len >= 6 && q.chars[0] == doc_chars[0] {
+        let max_edits = if min_len >= 9 { 2 } else { 1 };
+        if q_len.abs_diff(d_len) <= max_edits && osa_distance_within(&q.chars, doc_chars, max_edits)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when the Optimal String Alignment (restricted Damerau-Levenshtein)
+/// distance between `a` and `b` is at most `max_edits`.
+fn osa_distance_within(a: &[char], b: &[char], max_edits: usize) -> bool {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_edits {
+        return false;
+    }
+    if m == 0 || n == 0 {
+        return m.max(n) <= max_edits;
+    }
+
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+            row_min = row_min.min(best);
+        }
+        if row_min > max_edits {
+            return false;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+
+    prev1[n] <= max_edits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_evidence_accepts_subtokens_prefixes_typos_and_cjk() {
+        // camelCase sub-token match
+        let q = extract_lexical_evidence_terms("HybridScore");
+        assert!(has_lexical_vector_evidence(
+            &q,
+            "src/scorer.rs",
+            "pub fn computeHybridScore() {}"
+        ));
+
+        // Morphological / prefix match
+        let q = extract_lexical_evidence_terms("authenticat cryptograph");
+        assert!(has_lexical_vector_evidence(
+            &q,
+            "src/auth.rs",
+            "Cryptographic signature validation for authentication"
+        ));
+
+        // Single-char omission & adjacent transposition typos
+        let q = extract_lexical_evidence_terms("quantizaton");
+        assert!(has_lexical_vector_evidence(
+            &q,
+            "src/scorer.rs",
+            "Applies reciprocal rank fusion and trigram quantization"
+        ));
+        let q = extract_lexical_evidence_terms("keychian");
+        assert!(has_lexical_vector_evidence(
+            &q,
+            "docs/keychain_storage.md",
+            "OS Keychain credential storage"
+        ));
+
+        // CJK bigram match
+        let q = extract_lexical_evidence_terms("検索");
+        assert!(has_lexical_vector_evidence(
+            &q,
+            "i18n/ja_search.md",
+            "日本語フルテキスト検索ガイド"
+        ));
+    }
+
+    #[test]
+    fn lexical_evidence_rejects_unrelated_prose_and_suffix_collisions() {
+        let q1 =
+            extract_lexical_evidence_terms("sourdough bread fermentation hydration temperature");
+        assert!(!has_lexical_vector_evidence(
+            &q1,
+            "docs/ssrf_protection.md",
+            "Verification isolation architecture conversation notarization"
+        ));
+
+        // Suffix-sharing unrelated words ("descent" vs "quiescent") must not match.
+        let q2 = extract_lexical_evidence_terms("apollo lunar module descent propulsion telemetry");
+        assert!(!has_lexical_vector_evidence(
+            &q2,
+            "ops/backup_restore.md",
+            "Quiescent Profile Backup transactional integrity"
+        ));
+
+        // Short generic prefix ("mode" vs "modern") and numeric near-misses must not match.
+        let q3 = extract_lexical_evidence_terms("modern 100001");
+        assert!(!has_lexical_vector_evidence(
+            &q3,
+            "docs/sqlite_wal.md",
+            "SQLite WAL mode with busy_timeout 100000"
+        ));
+
+        // Stop-words-only queries carry no lexical evidence.
+        let q4 = extract_lexical_evidence_terms("how is the and of");
+        assert!(q4.is_empty());
+        assert!(!has_lexical_vector_evidence(
+            &q4,
+            "docs/sqlite_wal.md",
+            "how is the and of"
+        ));
+    }
 }
