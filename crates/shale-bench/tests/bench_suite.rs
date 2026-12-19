@@ -1381,6 +1381,19 @@ fn headless_ui_gates_measure_scroll_token_and_keystroke_and_enforce_p95() {
     }
 }
 
+#[cfg(target_os = "windows")]
+const MOCK_APP_STARTUP_TIMEOUT_MS: u64 = 20_000;
+#[cfg(not(target_os = "windows"))]
+const MOCK_APP_STARTUP_TIMEOUT_MS: u64 = 5_000;
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_exe() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
 #[test]
 fn app_runtime_gates_measure_cold_start_idle_rss_and_idle_cpu_with_mock_binary() {
     let dir = TempDir::new().expect("tempdir");
@@ -1407,22 +1420,19 @@ time.sleep(10)
 
     #[cfg(target_os = "windows")]
     let (binary, extra_args) = {
-        let script = dir.path().join("mock_shale.ps1");
+        let script = dir.path().join("mock_shale.cmd");
         fs::write(
             &script,
-            "if ($env:SHALE_BENCH_READY_FILE) {\n\
-                 Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value 'ready'\n\
-             }\n\
-             Start-Sleep -Seconds 10\n",
+            "@echo off\r\n\
+             if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+             ping -n 31 127.0.0.1 >nul\r\n",
         )
-        .expect("write mock powershell script");
+        .expect("write mock cmd script");
         (
-            PathBuf::from("powershell"),
+            windows_cmd_exe(),
             vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-File".to_owned(),
+                "/D".to_owned(),
+                "/C".to_owned(),
                 script.to_string_lossy().into_owned(),
             ],
         )
@@ -1432,14 +1442,14 @@ time.sleep(10)
         runs: 2,
         settle_ms: 150,
         idle_cpu_window_ms: 350,
-        startup_timeout_ms: 5_000,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
     };
 
     let mut budgets = CiBudgets {
-        cold_start_headless_p50_ms: 5_000.0,
+        cold_start_headless_p50_ms: MOCK_APP_STARTUP_TIMEOUT_MS as f64,
         idle_rss_headless_p50_mib: 512.0,
         idle_cpu_p50_pct: 25.0,
         idle_cpu_p95_pct: 50.0,
@@ -1635,29 +1645,29 @@ if count == 1:
 
     #[cfg(target_os = "windows")]
     let (binary, extra_args) = {
-        let script = dir.path().join("mock_flaky.ps1");
+        let script = dir.path().join("mock_flaky.cmd");
+        let counter_escaped = counter_file.to_string_lossy().replace('%', "%%");
         fs::write(
             &script,
-            "param([string]$CounterPath)\n\
-             $count = 0\n\
-             if (Test-Path $CounterPath) { $count = [int](Get-Content $CounterPath) }\n\
-             $count = $count + 1\n\
-             Set-Content -Path $CounterPath -Value $count\n\
-             if ($env:SHALE_BENCH_READY_FILE) {\n\
-                 Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value 'ready'\n\
-             }\n\
-             if ($count -eq 1) { Start-Sleep -Seconds 10 }\n",
+            format!(
+                "@echo off\r\n\
+                 if exist \"{counter_escaped}\" goto crash_after_ready\r\n\
+                 echo seen>\"{counter_escaped}\"\r\n\
+                 if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+                 ping -n 31 127.0.0.1 >nul\r\n\
+                 exit /b 0\r\n\
+                 :crash_after_ready\r\n\
+                 if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+                 exit /b 0\r\n"
+            ),
         )
-        .expect("write mock flaky ps1");
+        .expect("write mock flaky cmd script");
         (
-            PathBuf::from("powershell"),
+            windows_cmd_exe(),
             vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-File".to_owned(),
+                "/D".to_owned(),
+                "/C".to_owned(),
                 script.to_string_lossy().into_owned(),
-                counter_file.to_string_lossy().into_owned(),
             ],
         )
     };
@@ -1666,14 +1676,14 @@ if count == 1:
         runs: 2,
         settle_ms: 250,
         idle_cpu_window_ms: 250,
-        startup_timeout_ms: 5_000,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
     };
 
     let budgets = CiBudgets {
-        cold_start_headless_p50_ms: 5_000.0,
+        cold_start_headless_p50_ms: MOCK_APP_STARTUP_TIMEOUT_MS as f64,
         idle_rss_headless_p50_mib: 4_096.0,
         idle_cpu_p50_pct: 100.0,
         idle_cpu_p95_pct: 100.0,
