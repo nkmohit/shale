@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset,
-    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, run_ci_suite, run_comparison,
+    DEFAULT_SCALING_CHUNK_TIERS, DEFAULT_SEED, KnowledgeScalingBenchConfig, MockFaultInjection,
+    MockServerConfig, SeedConfig, SeedPreset, compare::apply_target_overrides, export_chatgpt_json,
+    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
+    format_compare_markdown, run_ci_suite, run_comparison, run_knowledge_scaling_bench,
     run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
@@ -43,6 +44,7 @@ async fn main() -> Result<()> {
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
+        "knowledge-scale" => cmd_knowledge_scale(&args[1..]),
         "working-set-probe" => cmd_working_set_probe(&args[1..]),
         other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
     }
@@ -611,6 +613,112 @@ fn parse_u64_radix(raw: &str) -> Result<u64> {
     }
 }
 
+fn cmd_knowledge_scale(args: &[String]) -> Result<()> {
+    let mut tiers: Vec<usize> = DEFAULT_SCALING_CHUNK_TIERS.to_vec();
+    let mut seed: u64 = DEFAULT_SEED;
+    let mut top_k: usize = 8;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_knowledge_scale_help();
+                return Ok(());
+            }
+            "--chunks" => {
+                let raw = next_arg(args, &mut i, "--chunks")?;
+                let parsed: Result<Vec<usize>> = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|part| {
+                        part.trim()
+                            .parse::<usize>()
+                            .with_context(|| format!("invalid chunk tier '{part}' in `--chunks`"))
+                    })
+                    .collect();
+                let list = parsed?;
+                if list.is_empty() {
+                    bail!("`--chunks` must specify at least one chunk tier");
+                }
+                tiers = list;
+            }
+            "--seed" => {
+                seed = parse_next_u64(args, &mut i, "--seed")?;
+            }
+            "--top-k" => {
+                top_k = parse_next_usize(args, &mut i, "--top-k")?.max(1);
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench knowledge-scale`"),
+        }
+        i += 1;
+    }
+
+    println!(
+        "Running Shale local RAG vector scaling benchmark (profile={}, seed=0x{:016X}, tiers={:?})...",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        seed,
+        tiers
+    );
+    println!();
+
+    for target_chunks in tiers {
+        let report = run_knowledge_scaling_bench(&KnowledgeScalingBenchConfig {
+            seed,
+            target_chunks,
+            top_k,
+        })?;
+        let cache_mib = (report.vector_cache_bytes as f64) / (1024.0 * 1024.0);
+        let db_mib = (report.db_bytes as f64) / (1024.0 * 1024.0);
+        let rss_delta_str = match (report.rss_before_kb, report.rss_after_cache_kb) {
+            (Some(before), Some(after)) => {
+                let delta_mib = (after as f64 - before as f64) / 1024.0;
+                format!("{delta_mib:+.2} MiB")
+            }
+            _ => "n/a".to_owned(),
+        };
+        println!(
+            "  [{} chunks ({} files)] index={:.1} ms | DB={:.2} MiB | cache={:.2} MiB (RSS delta {rss_delta_str})",
+            report.chunks_indexed, report.files_indexed, report.index_elapsed_ms, db_mib, cache_mib,
+        );
+        println!(
+            "    cold_query={:.2} ms | warm_hybrid p50={:.2} ms p95={:.2} ms p99={:.2} ms | pure_vector p50={:.2} ms p95={:.2} ms",
+            report.cold_query_ms,
+            report.warm_query_latency_ms.p50,
+            report.warm_query_latency_ms.p95,
+            report.warm_query_latency_ms.p99,
+            report.pure_vector_query_latency_ms.p50,
+            report.pure_vector_query_latency_ms.p95,
+        );
+        println!(
+            "    tail_recalled={} | truncated_queries={} | scanned={}/{} | cache_hits={} misses={}",
+            report.tail_chunk_recalled,
+            report.truncated_queries,
+            report.max_scanned_chunks,
+            report.eligible_chunks,
+            report.vector_cache_hits,
+            report.vector_cache_misses,
+        );
+    }
+
+    Ok(())
+}
+
+fn print_knowledge_scale_help() {
+    println!(
+        "USAGE:
+    shale-bench knowledge-scale [OPTIONS]
+
+OPTIONS:
+    --chunks <LIST>     Comma-separated target chunk counts [default: 10000,50000]
+    --top-k <K>         Top-K passages per query [default: 8]
+    --seed <U64>        Deterministic 64-bit PRNG seed"
+    );
+}
+
 fn print_top_help() {
     println!(
         "shale-bench — Reproducible performance benchmark suite for Shale
@@ -619,10 +727,11 @@ USAGE:
     shale-bench <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    ci            Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
-    seed          Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
-    mock-server   Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
-    compare       Run N cold launches & walk full child-process tree RSS/PSS across apps
+    ci               Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
+    seed             Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
+    mock-server      Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
+    compare          Run N cold launches & walk full child-process tree RSS/PSS across apps
+    knowledge-scale  Run 10k/50k-chunk local RAG vector scaling benchmark (latency + RAM)
 
 Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
     );

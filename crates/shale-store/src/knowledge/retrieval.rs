@@ -5,12 +5,11 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::StoreResult;
 
-use super::embeddings::{
-    cosine_similarity_f32_le, cosine_similarity_quantized, is_cjk, is_stop_word,
-};
-use super::{EMBEDDING_DIM, MAX_OR_TERMS, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY};
+use super::MAX_OR_TERMS;
+use super::embeddings::{is_cjk, is_stop_word};
+use super::vector_cache::{EnabledFolderMeta, FolderStamp};
 
 // ---------------------------------------------------------------------------
 // Safe FTS5 OR fallback sanitizer & SQL helpers
@@ -287,6 +286,47 @@ pub(super) fn run_cjk_substring_candidates(
         .collect())
 }
 
+pub(super) fn list_enabled_folders(
+    conn: &rusqlite::Connection,
+    folder_ids: Option<&[String]>,
+) -> StoreResult<Vec<EnabledFolderMeta>> {
+    let mut sql = String::from(
+        "SELECT id, chunk_count, last_indexed_at, chunk_revision
+         FROM knowledge_folders
+         WHERE enabled = 1",
+    );
+    let mut bind_values: Vec<SqlValue> = Vec::new();
+    if let Some(ids) = folder_ids {
+        sql.push_str(" AND id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let param_num = idx + 1;
+            sql.push('?');
+            sql.push_str(&param_num.to_string());
+            bind_values.push(SqlValue::Text(id.clone()));
+        }
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY id ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), |r| {
+            Ok(EnabledFolderMeta {
+                id: r.get(0)?,
+                stamp: FolderStamp {
+                    chunk_count: r.get(1)?,
+                    last_indexed_at: r.get(2)?,
+                    chunk_revision: r.get(3)?,
+                },
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub(super) fn count_eligible_chunks(
     conn: &rusqlite::Connection,
     folder_ids: Option<&[String]>,
@@ -309,6 +349,57 @@ pub(super) fn count_eligible_chunks(
         sql.push(')');
     }
     let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
+    Ok(total)
+}
+
+pub(super) fn has_eligible_semantic_chunk_for_folder(
+    conn: &rusqlite::Connection,
+    folder_id: &str,
+    model_id: &str,
+    expected_blob_len: usize,
+) -> StoreResult<bool> {
+    use rusqlite::OptionalExtension;
+
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM knowledge_chunks
+             WHERE folder_id = ?1
+               AND semantic_model = ?2
+               AND semantic_vector_blob IS NOT NULL
+               AND length(semantic_vector_blob) = ?3
+             LIMIT 1",
+            rusqlite::params![
+                folder_id,
+                model_id,
+                i64::try_from(expected_blob_len).unwrap_or(i64::MAX),
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+pub(super) fn count_eligible_semantic_chunks_for_folder(
+    conn: &rusqlite::Connection,
+    folder_id: &str,
+    model_id: &str,
+    expected_blob_len: usize,
+) -> StoreResult<i64> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM knowledge_chunks
+         WHERE folder_id = ?1
+           AND semantic_model = ?2
+           AND semantic_vector_blob IS NOT NULL
+           AND length(semantic_vector_blob) = ?3",
+        rusqlite::params![
+            folder_id,
+            model_id,
+            i64::try_from(expected_blob_len).unwrap_or(i64::MAX),
+        ],
+        |r| r.get(0),
+    )?;
     Ok(total)
 }
 
@@ -351,140 +442,6 @@ pub(super) fn count_eligible_semantic_chunks(
     }
     let total: i64 = conn.query_row(&sql, params_from_iter(bind_values), |r| r.get(0))?;
     Ok(total)
-}
-
-pub(super) fn scan_semantic_vector_candidates(
-    conn: &rusqlite::Connection,
-    query_unit: &[f32],
-    model_id: &str,
-    folder_ids: Option<&[String]>,
-    top_n: usize,
-    max_scan: i64,
-) -> StoreResult<Vec<(i64, f32)>> {
-    let mut sql = String::from(
-        "SELECT kc.seq, kc.semantic_vector_blob
-         FROM knowledge_chunks kc
-         JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1
-           AND kc.semantic_model = ?1
-           AND kc.semantic_vector_blob IS NOT NULL",
-    );
-    let mut bind_values: Vec<SqlValue> = Vec::new();
-    bind_values.push(SqlValue::Text(model_id.to_owned()));
-    if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
-        for (idx, id) in ids.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            let param_num = bind_values.len() + 1;
-            sql.push('?');
-            sql.push_str(&param_num.to_string());
-            bind_values.push(SqlValue::Text(id.clone()));
-        }
-        sql.push(')');
-    }
-    let limit_param = bind_values.len() + 1;
-    sql.push_str(" LIMIT ?");
-    sql.push_str(&limit_param.to_string());
-    bind_values.push(SqlValue::Integer(max_scan));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(bind_values))?;
-
-    let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
-    let mut min_kept = MIN_SEMANTIC_SIMILARITY;
-
-    while let Some(row) = rows.next()? {
-        let rowid: i64 = row.get(0)?;
-        let blob = row
-            .get_ref(1)?
-            .as_blob_or_null()
-            .map_err(|e| StoreError::corrupt("knowledge chunk semantic_vector_blob", e))?;
-        let Some(blob) = blob else { continue };
-        let Some(sim) = cosine_similarity_f32_le(query_unit, blob) else {
-            continue;
-        };
-        if sim < min_kept {
-            continue;
-        }
-        top.push((rowid, sim));
-        if top.len() > top_n.saturating_mul(2) {
-            top.sort_by(|a, b| b.1.total_cmp(&a.1));
-            top.truncate(top_n);
-            if let Some(&(_, lowest)) = top.last() {
-                min_kept = lowest.max(MIN_SEMANTIC_SIMILARITY);
-            }
-        }
-    }
-
-    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-    top.truncate(top_n);
-    Ok(top)
-}
-
-pub(super) fn scan_vector_candidates(
-    conn: &rusqlite::Connection,
-    query_vec: &[f32; EMBEDDING_DIM],
-    folder_ids: Option<&[String]>,
-    top_n: usize,
-    max_scan: i64,
-) -> StoreResult<Vec<(i64, f32)>> {
-    let mut sql = String::from(
-        "SELECT kc.seq, kc.vector_blob
-         FROM knowledge_chunks kc
-         JOIN knowledge_folders kf ON kf.id = kc.folder_id
-         WHERE kf.enabled = 1",
-    );
-    let mut bind_values: Vec<SqlValue> = Vec::new();
-    if let Some(ids) = folder_ids {
-        sql.push_str(" AND kc.folder_id IN (");
-        for (idx, id) in ids.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            let param_num = idx + 1;
-            sql.push('?');
-            sql.push_str(&param_num.to_string());
-            bind_values.push(SqlValue::Text(id.clone()));
-        }
-        sql.push(')');
-    }
-    let limit_param = bind_values.len() + 1;
-    sql.push_str(" LIMIT ?");
-    sql.push_str(&limit_param.to_string());
-    bind_values.push(SqlValue::Integer(max_scan));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(bind_values))?;
-
-    let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
-    let mut min_kept = MIN_VECTOR_SIMILARITY;
-
-    while let Some(row) = rows.next()? {
-        let rowid: i64 = row.get(0)?;
-        let blob = row
-            .get_ref(1)?
-            .as_blob_or_null()
-            .map_err(|e| StoreError::corrupt("knowledge chunk vector_blob", e))?;
-        let Some(blob) = blob else { continue };
-        let sim = cosine_similarity_quantized(query_vec, blob);
-        if sim < min_kept {
-            continue;
-        }
-        top.push((rowid, sim));
-        if top.len() > top_n.saturating_mul(2) {
-            top.sort_by(|a, b| b.1.total_cmp(&a.1));
-            top.truncate(top_n);
-            if let Some(&(_, lowest)) = top.last() {
-                min_kept = lowest.max(MIN_VECTOR_SIMILARITY);
-            }
-        }
-    }
-
-    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-    top.truncate(top_n);
-    Ok(top)
 }
 
 pub(super) fn fetch_chunks_by_rowids(

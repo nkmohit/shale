@@ -36,6 +36,7 @@ mod retrieval;
 mod security;
 #[cfg(test)]
 mod tests;
+mod vector_cache;
 
 pub use crate::pdf::extract_pdf_text;
 pub use chunking::chunk_document;
@@ -45,6 +46,8 @@ pub use embeddings::{
     normalize_f32_vector, quantize_embedding,
 };
 pub use security::{is_sensitive_file_name, redact_secrets};
+pub(crate) use vector_cache::VectorIndexCache;
+pub use vector_cache::{MAX_VECTOR_CACHE_BYTES, MAX_VECTOR_SCAN_CHUNKS, VectorCacheStats};
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
 /// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
@@ -98,10 +101,11 @@ const MIN_VECTOR_SIMILARITY: f32 = 0.16;
 const MIN_SEMANTIC_SIMILARITY: f32 = 0.20;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
-/// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
-const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
-/// Upper bound on rows scanned during pure-vector fallback for very large indexes.
-const MAX_VECTOR_FALLBACK_SCAN: i64 = 12_000;
+/// Automatically scan all enabled lexical vectors alongside FTS5 up to this chunk
+/// count (served from contiguous in-memory vector slabs). Above this threshold,
+/// Stage 2 lexical vector scanning runs automatically whenever FTS5 returns
+/// sparse hits, up to [`MAX_VECTOR_SCAN_CHUNKS`].
+const VECTOR_FULL_SCAN_THRESHOLD: usize = 64_000;
 /// Maximum terms included in the disjunctive FTS5 fallback query.
 const MAX_OR_TERMS: usize = 12;
 
@@ -216,6 +220,18 @@ pub struct KnowledgeSearchResult {
     /// built-in lexical BM25 + feature-hashed fallback.
     #[serde(default)]
     pub retrieval_mode: KnowledgeRetrievalMode,
+    /// `true` when Stage 2 vector scoring stopped early at the configured hard
+    /// chunk-scan safety bound rather than evaluating every eligible chunk.
+    #[serde(default)]
+    pub vector_scan_truncated: bool,
+    /// Number of eligible chunks evaluated during Stage 2 vector scoring
+    /// (`0` when Stage 2 vector scoring was skipped or no chunks were eligible).
+    #[serde(default)]
+    pub scanned_chunks: usize,
+    /// Total eligible chunks across queried enabled folders for the active
+    /// retrieval mode.
+    #[serde(default)]
+    pub eligible_chunks: usize,
 }
 
 /// One line-accurate chunk produced by [`chunk_document`].
@@ -379,7 +395,7 @@ impl Store {
     ///
     /// Returns `Ok(true)` if the folder existed and was deleted.
     pub fn remove_knowledge_folder(&self, folder_id: &str) -> StoreResult<bool> {
-        self.with_tx(|tx| {
+        let deleted = self.with_tx(|tx| {
             // Explicitly delete chunks before parents so external-content FTS5
             // DELETE triggers always run cleanly regardless of cascade behavior.
             tx.execute(
@@ -395,21 +411,40 @@ impl Store {
                 params![folder_id],
             )?;
             Ok(deleted > 0)
-        })
+        })?;
+        self.vector_cache().invalidate_folder(folder_id);
+        Ok(deleted)
     }
 
     /// Enables or disables a knowledge folder for search queries.
     pub fn toggle_knowledge_folder(&self, folder_id: &str, enabled: bool) -> StoreResult<()> {
         self.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE knowledge_folders SET enabled = ?1 WHERE id = ?2",
+                "UPDATE knowledge_folders
+                 SET enabled = ?1, chunk_revision = chunk_revision + 1
+                 WHERE id = ?2",
                 params![i64::from(enabled), folder_id],
             )?;
             if changed == 0 {
                 return Err(StoreError::not_found("knowledge folder", folder_id));
             }
             Ok(())
-        })
+        })?;
+        self.vector_cache().invalidate_folder(folder_id);
+        Ok(())
+    }
+
+    /// Returns a diagnostic snapshot of this [`Store`]'s in-memory knowledge
+    /// vector index cache (resident slabs, byte usage, limits, and hit/miss counts).
+    #[must_use]
+    pub fn knowledge_vector_cache_stats(&self) -> VectorCacheStats {
+        self.vector_cache().stats()
+    }
+
+    /// Evicts all lazily-loaded vector slabs from this [`Store`]'s in-memory
+    /// knowledge vector cache. Subsequent queries reload enabled folders on demand.
+    pub fn clear_knowledge_vector_cache(&self) {
+        self.vector_cache().clear();
     }
 }
 

@@ -392,6 +392,13 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: per-folder monotonic `chunk_revision` counter incremented
+/// inside every chunk-mutating transaction so WAL read snapshots can detect
+/// mid-reindex chunk changes and prevent stale vector-cache publication.
+const V9_KNOWLEDGE_FOLDER_CHUNK_REVISION: &str = r#"
+ALTER TABLE knowledge_folders ADD COLUMN chunk_revision INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +440,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "knowledge_folder_chunk_revision",
+        sql: V9_KNOWLEDGE_FOLDER_CHUNK_REVISION,
     },
 ];
 

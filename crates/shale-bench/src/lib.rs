@@ -29,8 +29,10 @@ pub use hardware::{
 };
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
-    KnowledgeBenchConfig, KnowledgeBenchDetail, KnowledgeCorpusSummary, KnowledgeDocKind,
-    generate_knowledge_corpus, run_knowledge_gate,
+    DEFAULT_SCALING_CHUNK_TIERS, KnowledgeBenchConfig, KnowledgeBenchDetail,
+    KnowledgeCorpusSummary, KnowledgeDocKind, KnowledgeScalingBenchConfig,
+    KnowledgeScalingBenchReport, generate_knowledge_corpus, generate_scaling_knowledge_corpus,
+    run_knowledge_gate, run_knowledge_scaling_bench,
 };
 pub use mock_server::{
     ArenaColumnStreamResult, ArenaThroughputReport, DEFAULT_BURST_SIZE, DEFAULT_JITTER_RATIO,

@@ -479,6 +479,7 @@ pub struct Store {
     secrets: Arc<dyn SecretStore>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
+    vector_cache: crate::knowledge::VectorIndexCache,
 }
 
 impl std::fmt::Debug for Store {
@@ -486,6 +487,7 @@ impl std::fmt::Debug for Store {
         f.debug_struct("Store")
             .field("path", &self.path)
             .field("read_pool_size", &self.read_pool_size())
+            .field("vector_cache_bytes", &self.vector_cache.approx_bytes())
             .finish()
     }
 }
@@ -560,6 +562,7 @@ impl Store {
             secrets,
             path,
             load_tree_calls: AtomicU64::new(0),
+            vector_cache: crate::knowledge::VectorIndexCache::default(),
         };
         store.seed_defaults()?;
         Ok(store)
@@ -592,6 +595,10 @@ impl Store {
 
     pub(crate) fn record_load_tree_call(&self) {
         self.load_tree_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn vector_cache(&self) -> &crate::knowledge::VectorIndexCache {
+        &self.vector_cache
     }
 
     /// Current schema version.
