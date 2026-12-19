@@ -1,0 +1,8 @@
+%PDF-1.4
+1 0 obj
+<< /Length 64 >>
+stream
+BT /F1 12 Tf (Hello (nested) \101) Tj [(Foo) -200 (Bar)] TJ ET
+endstream
+endobj
+%%EOF
