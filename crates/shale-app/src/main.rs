@@ -2,6 +2,7 @@
 
 extern crate gpui_kit as gpui;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,14 +12,17 @@ use std::thread;
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, WeakEntity, WindowBounds, WindowId, WindowOptions, px, size,
+};
 use shale_app::cli::{
     adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
     secret_store_status_event,
 };
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, EngineHandle, HotkeyDaemon, ShaleEngine, help_text,
-    hotkey_event_to_core_event, parse_args, seed_demo_data, version_text,
+    CliAction, CliConfig, EngineConfig, EngineHandle, HotkeyDaemon, RssDemandTracker,
+    RssTelemetryControl, ShaleEngine, help_text, hotkey_event_to_core_event, parse_args,
+    rss_bytes_to_mib, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
@@ -27,8 +31,8 @@ use shale_store::secrets::{
     IntegrityCheckOutcome, checkpoint_store_wal, run_throttled_integrity_check_weak,
 };
 use shale_ui::{
-    CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState, apply_shale_dark,
-    register_keybindings,
+    CommandCallback, NewWindowCallback, RssVisibilityCallback, ShaleRootView, ShaleUiState,
+    apply_shale_dark, register_keybindings,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{broadcast, mpsc};
@@ -77,6 +81,114 @@ fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
     }
     let _ = std::fs::remove_file(&tmp_path);
     std::fs::write(path, b"ready\n")
+}
+
+struct RssWindowEntry {
+    window_id: Option<WindowId>,
+    target: Option<(AnyWindowHandle, WeakEntity<ShaleRootView>)>,
+}
+
+struct RssWindowCoordinatorState {
+    demand: RssDemandTracker,
+    entries: HashMap<u64, RssWindowEntry>,
+}
+
+/// Coordinates live-RSS demand and snapshot delivery across all open GPUI windows
+/// using a single watch-driven fan-out task and zero per-window polling timers.
+struct RssWindowCoordinator {
+    inner: Mutex<RssWindowCoordinatorState>,
+}
+
+impl RssWindowCoordinator {
+    fn new(control: RssTelemetryControl) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(RssWindowCoordinatorState {
+                demand: RssDemandTracker::new(control),
+                entries: HashMap::new(),
+            }),
+        })
+    }
+
+    fn allocate_slot(&self) -> u64 {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = state.demand.allocate_slot();
+        state.entries.insert(
+            slot,
+            RssWindowEntry {
+                window_id: None,
+                target: None,
+            },
+        );
+        slot
+    }
+
+    fn visibility_callback(self: &Arc<Self>, slot: u64) -> RssVisibilityCallback {
+        let coordinator = Arc::clone(self);
+        Arc::new(move |visible| {
+            coordinator.set_slot_visible(slot, visible);
+        })
+    }
+
+    fn set_slot_visible(&self, slot: u64, visible: bool) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.contains_key(&slot) {
+            state.demand.set_slot_visible(slot, visible);
+        }
+    }
+
+    fn attach_window(
+        &self,
+        slot: u64,
+        window_handle: AnyWindowHandle,
+        view: WeakEntity<ShaleRootView>,
+    ) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get_mut(&slot) {
+            entry.window_id = Some(window_handle.window_id());
+            entry.target = Some((window_handle, view));
+            if state.demand.is_slot_visible(slot) {
+                state.demand.trigger_refresh_if_active();
+            }
+        }
+    }
+
+    fn unregister_window(&self, window_id: WindowId) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matching: Vec<u64> = state
+            .entries
+            .iter()
+            .filter_map(|(&slot, entry)| (entry.window_id == Some(window_id)).then_some(slot))
+            .collect();
+        for slot in matching {
+            state.entries.remove(&slot);
+            state.demand.remove_slot(slot);
+        }
+    }
+
+    fn remove_slots(&self, slots: &[u64]) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in slots {
+            state.entries.remove(&slot);
+            state.demand.remove_slot(slot);
+        }
+    }
+
+    fn visible_targets(&self) -> Vec<(u64, AnyWindowHandle, WeakEntity<ShaleRootView>)> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .entries
+            .iter()
+            .filter_map(|(&slot, entry)| {
+                if !state.demand.is_slot_visible(slot) {
+                    return None;
+                }
+                entry
+                    .target
+                    .as_ref()
+                    .map(|(handle, view)| (slot, *handle, view.clone()))
+            })
+            .collect()
+    }
 }
 
 struct ShutdownResources {
@@ -332,7 +444,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         .build()?;
 
     let engine_cfg = EngineConfig {
-        rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
         ..EngineConfig::default()
     };
@@ -355,6 +466,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     });
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
+    let rss_coordinator = RssWindowCoordinator::new(engine_handle.rss_telemetry_control());
+    let mut rss_update_rx = engine_handle.subscribe_rss();
     let quick_ask = config.quick_ask;
     let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
     let integrity_store = Arc::downgrade(&store);
@@ -378,7 +491,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             // Trigger clean engine shutdown and app exit immediately when the
             // last window closes (even when idle with no incoming CoreEvents).
             let close_shutdown = Arc::clone(&app_shutdown);
-            cx.on_window_closed(move |cx, _window_id| {
+            let close_rss_coordinator = Arc::clone(&rss_coordinator);
+            cx.on_window_closed(move |cx, window_id| {
+                close_rss_coordinator.unregister_window(window_id);
                 if cx.windows().is_empty() {
                     close_shutdown.begin_shutdown();
                     cx.quit();
@@ -397,15 +512,52 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             })
             .detach();
 
+            // Single watch-driven RSS fan-out task shared across all windows: zero GPUI
+            // timers and zero idle wakeups when paused or when RSS remains steady.
+            let fanout_coordinator = Arc::clone(&rss_coordinator);
+            let fanout_stop = app_shutdown.ui_stop_token();
+            cx.spawn(async move |cx| {
+                loop {
+                    let snapshot = tokio::select! {
+                        biased;
+                        () = fanout_stop.cancelled() => break,
+                        changed = rss_update_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            *rss_update_rx.borrow_and_update()
+                        }
+                    };
+                    if snapshot.bytes == 0 {
+                        continue;
+                    }
+                    let rss_mb = rss_bytes_to_mib(snapshot.bytes);
+                    let targets = fanout_coordinator.visible_targets();
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let mut closed_slots = Vec::new();
+                    for (slot_id, window_handle, weak_view) in targets {
+                        let updated = window_handle.update(cx, |_, window, cx| {
+                            let _ = weak_view.update(cx, |view, cx| {
+                                view.apply_rss_mb_if_visible(rss_mb, window, cx);
+                            });
+                        });
+                        if updated.is_err() {
+                            closed_slots.push(slot_id);
+                        }
+                    }
+                    if !closed_slots.is_empty() {
+                        fanout_coordinator.remove_slots(&closed_slots);
+                    }
+                }
+            })
+            .detach();
+
             let mut initial_state = ShaleUiState::default();
             initial_state.multi_window_scoped = true;
             initial_state.accept_initial_conversation = !quick_ask;
-            let initial_rss = rss_atomic.load(Ordering::Relaxed);
-            initial_state.perf.rss_mb = if initial_rss > 0 {
-                (initial_rss as f64 / (1024.0 * 1024.0)) as f32
-            } else {
-                0.0
-            };
+            initial_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
 
             if let Some(notice) = recovery_notice {
                 initial_state.push_notification(
@@ -436,6 +588,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
             let primary_on_command = Arc::clone(&on_command);
             let primary_on_new_window = Arc::clone(&on_new_window);
+            let primary_rss_slot = (!quick_ask).then(|| rss_coordinator.allocate_slot());
+            let primary_rss_cb =
+                primary_rss_slot.map(|slot| rss_coordinator.visibility_callback(slot));
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| {
                     if quick_ask {
@@ -446,8 +601,14 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                             cx,
                         )
                     } else {
-                        ShaleRootView::with_state(initial_state, primary_on_command, window, cx)
-                            .with_new_window_callback(primary_on_new_window)
+                        let view =
+                            ShaleRootView::with_state(initial_state, primary_on_command, window, cx)
+                                .with_new_window_callback(primary_on_new_window);
+                        if let Some(cb) = primary_rss_cb {
+                            view.with_rss_visibility_callback(cb)
+                        } else {
+                            view
+                        }
                     }
                 });
                 if let Some(ready_path) = bench_ready_file {
@@ -469,6 +630,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             let secondary_on_command = Arc::clone(&on_command);
             let secondary_on_new_window = Arc::clone(&on_new_window);
             let secondary_rss = Arc::clone(&rss_atomic);
+            let secondary_rss_coordinator = Arc::clone(&rss_coordinator);
             let secondary_secrets = Arc::clone(&deferred_secrets);
             let secondary_stop = app_shutdown.ui_stop_token();
             cx.spawn(async move |cx| {
@@ -492,13 +654,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     let mut win_state = ShaleUiState::default();
                     win_state.multi_window_scoped = true;
                     win_state.pending_conversation_id = target_conv;
-                    let cur_rss = win_rss.load(Ordering::Relaxed);
-                    win_state.perf.rss_mb = if cur_rss > 0 {
-                        (cur_rss as f64 / (1024.0 * 1024.0)) as f32
-                    } else {
-                        0.0
-                    };
+                    win_state.perf.rss_mb = rss_bytes_to_mib(win_rss.load(Ordering::Relaxed));
 
+                    let sec_rss_slot = secondary_rss_coordinator.allocate_slot();
+                    let sec_rss_cb = secondary_rss_coordinator.visibility_callback(sec_rss_slot);
                     let open_secondary = cx.update(|cx| {
                         let opts = WindowOptions {
                             window_bounds: Some(WindowBounds::centered(
@@ -513,14 +672,22 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                             cx.new(|cx| {
                                 ShaleRootView::with_state(win_state, win_cmd, window, cx)
                                     .with_new_window_callback(win_new_win)
+                                    .with_rss_visibility_callback(sec_rss_cb)
                             })
                         })
                     });
 
                     let Ok((win_handle, win_view)) = open_secondary.await else {
+                        secondary_rss_coordinator.remove_slots(&[sec_rss_slot]);
                         tracing::warn!("failed to open secondary Shale workspace window");
                         continue;
                     };
+
+                    secondary_rss_coordinator.attach_window(
+                        sec_rss_slot,
+                        win_handle,
+                        win_view.downgrade(),
+                    );
 
                     // Hydrate SecretStoreStatus on the secondary window without duplicating
                     // the startup warning notification toast.
@@ -548,40 +715,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                             conversation_id: conv_id,
                         });
                     }
-
-                    // Per-window 1s RSS updater.
-                    let rss_view = win_view.clone();
-                    let rss_stop = win_stop.clone();
-                    let rss_win = win_handle;
-                    cx.spawn(async move |cx| {
-                        loop {
-                            let stopped = tokio::select! {
-                                biased;
-                                () = rss_stop.cancelled() => true,
-                                () = cx.background_executor().timer(Duration::from_secs(1)) => false,
-                            };
-                            if stopped {
-                                break;
-                            }
-                            let bytes = win_rss.load(Ordering::Relaxed);
-                            if bytes == 0 {
-                                continue;
-                            }
-                            let rss_mb = (bytes as f64 / (1024.0 * 1024.0)) as f32;
-                            let updated = rss_win.update(cx, |_, _, cx| {
-                                rss_view.update(cx, |v, cx| {
-                                    if (v.state().perf.rss_mb - rss_mb).abs() >= 0.1 {
-                                        v.state_mut().perf.rss_mb = rss_mb;
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                            if updated.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
 
                     // Per-window broadcast CoreEvent consumer.
                     let resync_cmd = Arc::clone(&secondary_on_command);
@@ -661,20 +794,28 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             })
             .detach();
 
-            // Bridge CoreEvents, off-thread keychain probe status, and 1-second
-            // live RSS updates into the primary ShaleRootView without blocking the UI thread.
+            // Bridge CoreEvents and off-thread keychain probe status into the primary
+            // ShaleRootView without blocking the UI thread.
             let bridge_shutdown = Arc::clone(&app_shutdown);
+            let primary_rss_coordinator = Arc::clone(&rss_coordinator);
             let mut event_rx = primary_event_rx;
             cx.spawn(async move |cx| {
                 let (window_handle, view) = match open_task.await {
                     Ok(pair) => pair,
                     Err(err) => {
+                        if let Some(slot) = primary_rss_slot {
+                            primary_rss_coordinator.remove_slots(&[slot]);
+                        }
                         tracing::error!(error = %err, "failed to open Shale window");
                         bridge_shutdown.begin_shutdown();
                         cx.update(|cx| cx.quit());
                         return;
                     }
                 };
+
+                if let Some(slot) = primary_rss_slot {
+                    primary_rss_coordinator.attach_window(slot, window_handle, view.downgrade());
+                }
 
                 // Monitor background OS keychain probe, inform the UI of the
                 // resolved backend mode (keychain vs volatile session-only), and
@@ -782,40 +923,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                                 error = %err,
                                 "background SQLite integrity check skipped due to error"
                             );
-                        }
-                    }
-                })
-                .detach();
-
-                // Periodic 1s live RSS telemetry updater (reads atomic updated off-thread).
-                let rss_view = view.clone();
-                let rss_source = Arc::clone(&rss_atomic);
-                let rss_stop = bridge_shutdown.ui_stop_token();
-                cx.spawn(async move |cx| {
-                    loop {
-                        let stopped = tokio::select! {
-                            biased;
-                            () = rss_stop.cancelled() => true,
-                            () = cx.background_executor().timer(Duration::from_secs(1)) => false,
-                        };
-                        if stopped {
-                            break;
-                        }
-                        let bytes = rss_source.load(Ordering::Relaxed);
-                        if bytes == 0 {
-                            continue;
-                        }
-                        let rss_mb = (bytes as f64 / (1024.0 * 1024.0)) as f32;
-                        let updated = window_handle.update(cx, |_, _, cx| {
-                            rss_view.update(cx, |v, cx| {
-                                if (v.state().perf.rss_mb - rss_mb).abs() >= 0.1 {
-                                    v.state_mut().perf.rss_mb = rss_mb;
-                                    cx.notify();
-                                }
-                            });
-                        });
-                        if updated.is_err() {
-                            break;
                         }
                     }
                 })

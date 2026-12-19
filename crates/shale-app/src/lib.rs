@@ -26,5 +26,9 @@ pub use hotkey::{
     WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
     parse_xdg_trigger,
 };
-pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
+pub use rss::{
+    AdaptiveRssConfig, MAX_ADAPTIVE_RSS_POLL_INTERVAL, RSS_CHANGE_THRESHOLD_MIB, RssDemandTracker,
+    RssSnapshot, RssTelemetryControl, format_rss_mb, next_adaptive_rss_interval, rss_bytes_to_mib,
+    rss_mib_changed, sample_process_rss_bytes, sample_process_rss_mb,
+};
 pub use shale_mcp::ToolOutputBudget;
