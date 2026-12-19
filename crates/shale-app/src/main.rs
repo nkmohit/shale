@@ -17,8 +17,9 @@ use shale_app::cli::{
     secret_store_status_event,
 };
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, EngineHandle, HotkeyDaemon, ShaleEngine, help_text,
-    hotkey_event_to_core_event, parse_args, seed_demo_data, version_text,
+    CliAction, CliConfig, ENGINE_COMMAND_CHANNEL_CAPACITY, EngineConfig, EngineHandle,
+    HotkeyDaemon, ShaleEngine, help_text, hotkey_event_to_core_event, parse_args, seed_demo_data,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, SecretStore};
 use shale_store::Store;
@@ -36,6 +37,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Bounded capacity for GPUI secondary-window spawn requests.
+const NEW_WINDOW_CHANNEL_CAPACITY: usize = 32;
 
 /// Maximum grace period to wait for `run_engine_loop`, active streams, and MCP
 /// transports to drain before shutting down the Tokio runtime.
@@ -341,18 +345,36 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
-    let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-        if let Err(err) = cmd_tx.send(cmd) {
-            tracing::warn!(error = %err, "engine command channel closed");
+    let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| match cmd_tx.try_send(cmd) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                capacity = ENGINE_COMMAND_CHANNEL_CAPACITY,
+                "engine command channel full; dropping UI command to keep GPUI thread non-blocking"
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::warn!("engine command channel closed");
         }
     });
 
-    let (new_window_tx, mut new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
-    let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-        if let Err(err) = new_window_tx.send(conv_id) {
-            tracing::warn!(error = %err, "new-window channel closed");
-        }
-    });
+    let (new_window_tx, mut new_window_rx) =
+        mpsc::channel::<Option<ConversationId>>(NEW_WINDOW_CHANNEL_CAPACITY);
+    let on_new_window: NewWindowCallback =
+        Arc::new(
+            move |conv_id: Option<ConversationId>| match new_window_tx.try_send(conv_id) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        capacity = NEW_WINDOW_CHANNEL_CAPACITY,
+                        "new-window channel full; dropping request to keep GPUI thread non-blocking"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!("new-window channel closed");
+                }
+            },
+        );
 
     let rss_atomic = engine_handle.rss_bytes_atomic();
     let quick_ask = config.quick_ask;
@@ -664,6 +686,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             // Bridge CoreEvents, off-thread keychain probe status, and 1-second
             // live RSS updates into the primary ShaleRootView without blocking the UI thread.
             let bridge_shutdown = Arc::clone(&app_shutdown);
+            let primary_resync_cmd = Arc::clone(&on_command);
             let mut event_rx = primary_event_rx;
             cx.spawn(async move |cx| {
                 let (window_handle, view) = match open_task.await {
@@ -849,9 +872,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 })
                 .detach();
 
-                // Stream CoreEvents from the primary unbounded mpsc channel (created prior
-                // to startup bootstrap so no early bootstrap events are missed, and dropped
-                // cleanly if this window closes while secondary windows stay open).
+                // Stream CoreEvents from the primary bounded, delta-coalescing channel
+                // (created prior to startup bootstrap so no early bootstrap events are
+                // missed, and dropped cleanly if this window closes while secondary
+                // windows stay open).
                 let bridge_stop = bridge_shutdown.ui_stop_token();
                 loop {
                     let first_event = tokio::select! {
@@ -883,6 +907,27 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     });
                     if updated.is_err() {
                         break;
+                    }
+
+                    let dropped = event_rx.take_dropped_count();
+                    if dropped > 0 {
+                        tracing::warn!(
+                            dropped,
+                            "primary CoreEvent receiver shed non-critical/overflow delta events under backpressure; resyncing workspace state"
+                        );
+                        (primary_resync_cmd)(AppCommand::SyncWindowState);
+                        let active_conv = window_handle.update(cx, |_, _, cx| {
+                            view.read(cx).state().active_conversation_id()
+                        });
+                        match active_conv {
+                            Ok(Some(conv_id)) => {
+                                (primary_resync_cmd)(AppCommand::SelectConversation {
+                                    conversation_id: conv_id,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
+                        }
                     }
                 }
             })

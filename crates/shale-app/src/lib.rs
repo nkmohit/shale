@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod demo;
 pub mod engine;
+pub mod event_channel;
 pub mod hotkey;
 pub mod portal_dbus;
 pub mod rss;
@@ -15,14 +16,18 @@ pub use cli::{
 pub use demo::seed_demo_data;
 pub use engine::{
     DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL, DEFAULT_STREAM_PERSIST_INTERVAL,
-    EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
+    ENGINE_COMMAND_CHANNEL_CAPACITY, EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
+};
+pub use event_channel::{
+    CORE_EVENT_QUEUE_CAPACITY, CoreEventReceiver, MAX_COALESCED_DELTA_BYTES,
+    MAX_TOTAL_COALESCED_DELTA_BYTES,
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,
-    GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend, HotkeyDaemon, HotkeyError,
-    HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind, MockHotkeyBackend,
-    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut,
-    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    GlobalShortcut, HOTKEY_EVENT_CHANNEL_CAPACITY, HeadlessBackend, HotkeyAction, HotkeyBackend,
+    HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind,
+    MockHotkeyBackend, MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID,
+    RegisteredShortcut, RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
     WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
     parse_xdg_trigger,
 };

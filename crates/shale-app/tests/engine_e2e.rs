@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use shale_app::{EngineConfig, ShaleEngine, seed_demo_data};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine, seed_demo_data};
 use shale_bench::{
     DEFAULT_SEED, MOCK_ARENA_MODELS, MockServerConfig, SeedConfig, expected_response_tokens,
     export_chatgpt_json, spawn_mock_server,
@@ -17,13 +17,8 @@ use shale_core::{
     NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
 };
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc;
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -52,7 +47,7 @@ fn test_engine_config() -> EngineConfig {
 
 async fn configure_openai_compat_provider(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     base_url: String,
     kind: ProviderKind,
 ) {
@@ -73,7 +68,7 @@ async fn configure_openai_compat_provider(
     .await;
 }
 
-async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;

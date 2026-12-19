@@ -50,7 +50,15 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::APP_VERSION;
+pub use crate::event_channel::{
+    CORE_EVENT_QUEUE_CAPACITY, CoreEventReceiver, MAX_COALESCED_DELTA_BYTES,
+    MAX_TOTAL_COALESCED_DELTA_BYTES,
+};
+use crate::event_channel::{CoreEventSender, core_event_channel};
 use crate::rss::sample_process_rss_bytes;
+
+/// Capacity of the bounded UI -> Engine [`AppCommand`] channel.
+pub const ENGINE_COMMAND_CHANNEL_CAPACITY: usize = 512;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
@@ -204,7 +212,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
-    cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    cmd_tx: mpsc::Sender<AppCommand>,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
@@ -215,14 +223,14 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Enqueues a command for off-thread execution. Never blocks.
-    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
-        self.cmd_tx.send(cmd).map_err(Box::new)
+    /// Enqueues a command for off-thread execution without blocking the caller.
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
+        self.cmd_tx.try_send(cmd).map_err(Box::new)
     }
 
-    /// Clones the underlying unbounded command sender (for GPUI view callbacks).
+    /// Clones the underlying bounded command sender (for GPUI view callbacks).
     #[must_use]
-    pub fn command_sender(&self) -> mpsc::UnboundedSender<AppCommand> {
+    pub fn command_sender(&self) -> mpsc::Sender<AppCommand> {
         self.cmd_tx.clone()
     }
 
@@ -882,7 +890,7 @@ struct EngineState {
     store: Arc<Store>,
     secrets: Arc<dyn SecretStore>,
     mcp: Arc<McpManager>,
-    event_tx: mpsc::UnboundedSender<CoreEvent>,
+    event_tx: CoreEventSender,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     config: EngineConfig,
     shutdown: CancellationToken,
@@ -987,12 +995,12 @@ pub struct ShaleEngine;
 
 impl ShaleEngine {
     /// Spawns the engine on a dedicated multi-thread Tokio runtime, returning
-    /// `(EngineHandle, CoreEvent receiver)`.
+    /// `(EngineHandle, CoreEventReceiver)`.
     pub fn spawn_dedicated(
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
-    ) -> anyhow::Result<(EngineHandle, mpsc::UnboundedReceiver<CoreEvent>)> {
+    ) -> anyhow::Result<(EngineHandle, CoreEventReceiver)> {
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(4)
             .thread_name("shale-engine")
@@ -1012,9 +1020,9 @@ impl ShaleEngine {
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
-    ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    ) -> (EngineHandle, CoreEventReceiver) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(ENGINE_COMMAND_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = core_event_channel();
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
@@ -2915,7 +2923,7 @@ async fn run_search_worker(state: Arc<EngineState>) {
 
 async fn run_engine_loop(
     state: Arc<EngineState>,
-    mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
+    mut cmd_rx: mpsc::Receiver<AppCommand>,
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
@@ -9879,10 +9887,10 @@ mod tests {
         }
     }
 
-    fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    fn test_engine_state() -> (Arc<EngineState>, CoreEventReceiver) {
         let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
         let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = core_event_channel();
         let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
             crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
         ));
@@ -10224,5 +10232,148 @@ mod tests {
             }
             other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stalled_ui_consumer_high_rate_stream_stays_bounded_and_preserves_terminal_events() {
+        let (state, mut event_rx) = test_engine_state();
+        let conv = Conversation::new("Stalled UI High-Rate Stream");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let user_msg = Message::user(conv_id, None, "Stream lots of tokens");
+        let user_id = tree.insert_message(user_msg).expect("insert user");
+        let asst_streaming = Message::assistant(
+            conv_id,
+            Some(user_id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            MessageStatus::Streaming,
+        );
+        let asst_id = tree
+            .insert_message(asst_streaming.clone())
+            .expect("insert streaming assistant");
+        state.cache_tree(tree);
+
+        let suppress = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conv_id,
+            asst_id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress),
+            Arc::new(AsyncMutex::new(())),
+        );
+
+        let arena_id = ArenaSessionId::new();
+
+        // Simulate a completely stalled UI consumer while the engine emits 5,000 chat
+        // deltas + 20,000 Arena deltas across 4 parallel columns (25,000 raw events).
+        for i in 0..5_000usize {
+            assert!(state.record_stream_delta_and_emit(
+                conv_id,
+                asst_id,
+                format!("chunk-{i:04}-payload "),
+                None,
+            ));
+            for col in 0..4usize {
+                state.emit(CoreEvent::ArenaDelta {
+                    session_id: arena_id,
+                    column_index: col,
+                    text_delta: format!("a{col}-{i:04}-"),
+                    reasoning_delta: None,
+                });
+            }
+        }
+
+        // All 25,000 raw deltas must coalesce into just 5 queued entries (1 chat + 4 arena)
+        // with strictly bounded pending delta memory.
+        assert_eq!(
+            event_rx.len(),
+            5,
+            "25,000 raw deltas across 1 chat + 4 arena columns should coalesce into 5 slots"
+        );
+        assert!(event_rx.pending_delta_bytes() <= MAX_TOTAL_COALESCED_DELTA_BYTES);
+        assert!(event_rx.coalesced_count() >= 24_995);
+
+        // Emit a tool approval request + terminal StreamFinished + 4 ArenaColumnFinished
+        // while the UI is still stalled.
+        let approval_record =
+            ToolCallRecord::pending("srv", "run_cmd", serde_json::json!({ "cmd": "ls" }));
+        assert!(state.record_tool_call_and_emit(conv_id, asst_id, approval_record, true));
+
+        let mut terminal_snapshot = asst_streaming;
+        terminal_snapshot.status = MessageStatus::Complete;
+        assert!(state.finalize_stream_and_emit(
+            conv_id,
+            asst_id,
+            &suppress,
+            &terminal_snapshot,
+            CoreEvent::StreamFinished {
+                conversation_id: conv_id,
+                message_id: asst_id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Complete,
+            },
+        ));
+        for col in 0..4usize {
+            state.emit(CoreEvent::ArenaColumnFinished {
+                session_id: arena_id,
+                column_index: col,
+                usage: None,
+                latency: None,
+                cost_usd: None,
+                status: MessageStatus::Complete,
+            });
+        }
+
+        // Now wake up the UI consumer and drain all events.
+        let mut saw_chat_delta_len = 0usize;
+        let mut saw_tool_approval = false;
+        let mut saw_stream_finished = false;
+        let mut finished_cols = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                CoreEvent::StreamDelta {
+                    conversation_id,
+                    message_id,
+                    text_delta,
+                    ..
+                } if conversation_id == conv_id && message_id == asst_id => {
+                    saw_chat_delta_len += text_delta.len();
+                }
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    ..
+                } if conversation_id == conv_id && message_id == asst_id => {
+                    saw_tool_approval = true;
+                }
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id,
+                    status: MessageStatus::Complete,
+                    ..
+                } if conversation_id == conv_id && message_id == asst_id => {
+                    saw_stream_finished = true;
+                }
+                CoreEvent::ArenaColumnFinished {
+                    session_id,
+                    column_index,
+                    status: MessageStatus::Complete,
+                    ..
+                } if session_id == arena_id => {
+                    finished_cols.push(column_index);
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_chat_delta_len > 0);
+        assert!(saw_tool_approval, "ToolApprovalRequested must be delivered");
+        assert!(saw_stream_finished, "StreamFinished must be delivered");
+        assert_eq!(finished_cols, vec![0, 1, 2, 3]);
     }
 }

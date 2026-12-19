@@ -1383,25 +1383,44 @@ pub fn hotkey_event_to_core_event(event: HotkeyEvent) -> Option<CoreEvent> {
     }
 }
 
+/// Bounded capacity for global hotkey event forwarding.
+pub const HOTKEY_EVENT_CHANNEL_CAPACITY: usize = 64;
+
 /// Non-blocking, thread-safe event sink delivering [`HotkeyEvent`]s without polling.
 #[derive(Clone, Debug)]
 pub struct HotkeyEventSink {
-    tx: mpsc::UnboundedSender<HotkeyEvent>,
+    tx: mpsc::Sender<HotkeyEvent>,
 }
 
 impl HotkeyEventSink {
-    /// Creates a connected sink and receiver pair.
+    /// Creates a connected bounded sink and receiver pair.
     #[must_use]
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn channel() -> (Self, mpsc::Receiver<HotkeyEvent>) {
+        Self::channel_with_capacity(HOTKEY_EVENT_CHANNEL_CAPACITY)
+    }
+
+    /// Creates a connected bounded sink and receiver pair with an explicit capacity.
+    #[must_use]
+    pub fn channel_with_capacity(capacity: usize) -> (Self, mpsc::Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
         (Self { tx }, rx)
     }
 
-    /// Emits an event into the receiver queue without blocking.
+    /// Emits an event into the bounded receiver queue without blocking.
     ///
-    /// Returns `false` if the receiver has been dropped.
+    /// Returns `false` if the receiver has been dropped or the queue is full.
     pub fn emit(&self, event: HotkeyEvent) -> bool {
-        self.tx.send(event).is_ok()
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    capacity = self.tx.max_capacity(),
+                    "hotkey event channel full; dropping hotkey event"
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
 
@@ -1601,9 +1620,9 @@ pub struct HotkeyDaemon {
 
 impl HotkeyDaemon {
     /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
-    /// non-blocking [`HotkeyEvent`] receiver.
+    /// bounded non-blocking [`HotkeyEvent`] receiver.
     #[must_use]
-    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::Receiver<HotkeyEvent>) {
         let (sink, rx) = HotkeyEventSink::channel();
         let daemon = Self {
             backend,
@@ -1618,7 +1637,7 @@ impl HotkeyDaemon {
     /// Creates a [`HotkeyDaemon`] using the auto-detected backend for the
     /// current operating system and desktop session.
     #[must_use]
-    pub fn with_default_backend() -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn with_default_backend() -> (Self, mpsc::Receiver<HotkeyEvent>) {
         Self::new(select_default_backend())
     }
 
@@ -5939,5 +5958,41 @@ mod tests {
         drain_commands(&shared, |_, _| Ok(()), |atom_id| unregistered.push(atom_id));
         assert_eq!(unregistered, vec![21]);
         reply_rx.try_recv().expect("unregister reply");
+    }
+
+    #[test]
+    fn hotkey_event_sink_drops_excess_events_without_blocking_when_full() {
+        let (sink, mut rx) = HotkeyEventSink::channel_with_capacity(4);
+        let shortcut = GlobalShortcut::default_quick_ask();
+
+        for i in 0..4u64 {
+            assert!(sink.emit(HotkeyEvent::Triggered {
+                id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+                action: HotkeyAction::ToggleQuickAsk,
+                shortcut,
+                backend: BackendKind::Mock,
+                timestamp_ms: Some(i),
+            }));
+        }
+
+        // Channel is now full: subsequent emits must return false immediately without blocking.
+        assert!(!sink.emit(HotkeyEvent::Triggered {
+            id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+            action: HotkeyAction::ToggleQuickAsk,
+            shortcut,
+            backend: BackendKind::Mock,
+            timestamp_ms: Some(99),
+        }));
+
+        for expected in 0..4u64 {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(HotkeyEvent::Triggered {
+                    timestamp_ms: Some(ts),
+                    ..
+                }) if ts == expected
+            ));
+        }
+        assert!(rx.try_recv().is_err());
     }
 }
