@@ -1445,3 +1445,58 @@ fn pdf_tj_kerning_array_inserts_word_spaces() {
     assert_eq!(hits.passages.len(), 1);
     assert_eq!(hits.passages[0].relative_path, "kerning.pdf");
 }
+
+#[test]
+fn issue_294_out_of_domain_queries_rejected_while_preserving_vector_recall() {
+    let dir = tempdir().unwrap();
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    fs::write(
+        docs_dir.join("ssrf_protection.md"),
+        "# SSRF Verification & Redirect Isolation\n\nValidate resolved DNS addresses before connecting to prevent cloud metadata leaks.\n",
+    )
+    .unwrap();
+    fs::write(
+        docs_dir.join("backup_restore.md"),
+        "# Quiescent Profile Backup\n\nClose Shale before copying shale.db to preserve transactional integrity.\n",
+    )
+    .unwrap();
+    fs::write(
+        docs_dir.join("scorer.rs"),
+        "pub fn computeHybridScore(rank: usize, cosine: f32) -> f32 {\n    // Cryptographic authentication and trigram quantization\n    1.0 / (60.0 + rank as f32) + cosine\n}\n",
+    )
+    .unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Precision", &docs_dir).unwrap();
+    store.index_knowledge_folder(&folder.id).unwrap();
+
+    // Out-of-domain queries that share common English character trigrams
+    // (-ation, -ent, -er, -ure) must return zero false-positive citations.
+    for negative in [
+        "sourdough bread fermentation hydration temperature",
+        "kubernetes helm chart ingress controller tls",
+        "apollo lunar module descent propulsion telemetry",
+        "medieval gothic cathedral flying buttress limestone",
+    ] {
+        let res = store.query_knowledge(None, negative, 5).unwrap();
+        assert!(
+            res.passages.is_empty(),
+            "out-of-domain query {negative:?} should be rejected, got {:?}",
+            res.passages
+        );
+    }
+
+    // Legitimate pure lexical-vector queries (camelCase sub-token & partial stem)
+    // still retrieve the exact target document even without FTS5 exact token hits.
+    let camel = store.query_knowledge(None, "HybridScore", 5).unwrap();
+    assert_eq!(camel.passages.len(), 1);
+    assert_eq!(camel.passages[0].relative_path, "scorer.rs");
+
+    let morph = store
+        .query_knowledge(None, "authenticat cryptograph", 5)
+        .unwrap();
+    assert_eq!(morph.passages.len(), 1);
+    assert_eq!(morph.passages[0].relative_path, "scorer.rs");
+}
