@@ -398,7 +398,7 @@ struct EngineState {
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
-    hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
+    hotkey_daemon: Arc<Mutex<Option<crate::hotkey::HotkeyDaemon>>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -438,7 +438,9 @@ impl ShaleEngine {
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
-        let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
+        // Initialized to 0 on the cold-start thread; the background RSS sampler
+        // below immediately captures the first sample on tick 0 off the UI thread.
+        let rss_bytes = Arc::new(AtomicU64::new(0));
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
@@ -453,7 +455,6 @@ impl ShaleEngine {
             }
         };
 
-        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -482,7 +483,7 @@ impl ShaleEngine {
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
-            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
+            hotkey_daemon: Arc::new(Mutex::new(None)),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 

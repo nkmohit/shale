@@ -216,7 +216,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(90.)).child(
-                            Input::new(&self.max_tokens_input)
+                            Input::new(self.max_tokens_input())
                                 .id("inspector-max-tokens")
                                 .small()
                                 .aria_label("Max output tokens"),
@@ -349,7 +349,7 @@ impl ShaleRootView {
                                         ),
                                 )
                                 .child(
-                                    Textarea::new(&self.inspector_system_prompt_input)
+                                    Textarea::new(self.inspector_system_prompt_input())
                                         .aria_label("Active thread system prompt"),
                                 )
                                 .child(

@@ -1326,7 +1326,7 @@ impl ShaleRootView {
                     .items_end()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Textarea::new(&self.arena_composer_input)
+                            Textarea::new(self.arena_composer_input())
                                 .appearance(false)
                                 .aria_label("Arena prompt"),
                         ),

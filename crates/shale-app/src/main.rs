@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, StartupTracer,
+    help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -29,6 +29,8 @@ use crate::window_bridge::{
 };
 
 fn main() -> ExitCode {
+    let startup_trace = StartupTracer::from_env();
+
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
@@ -55,8 +57,9 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    startup_trace.mark("cli_and_tracing");
 
-    if let Err(err) = run_app(config) {
+    if let Err(err) = run_app(config, startup_trace) {
         eprintln!("shale failed to start: {err}");
         return ExitCode::FAILURE;
     }
@@ -64,11 +67,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_app(config: CliConfig) -> anyhow::Result<()> {
+fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()> {
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+    startup_trace.mark("secret_probe_spawn");
 
     let db_path = config.resolved_db_path();
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
@@ -81,12 +85,14 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             tracing::info!(seeded, "seeded demo conversations into local database");
         }
     }
+    startup_trace.mark("store_open");
 
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(4)
         .thread_name("shale-engine")
         .enable_all()
         .build()?;
+    startup_trace.mark("tokio_runtime");
 
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
@@ -134,6 +140,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
     #[cfg(not(target_os = "macos"))]
     let deferred_hotkey_inline = None;
+    startup_trace.mark("engine_spawn");
 
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
@@ -141,9 +148,12 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            startup_trace.mark("gpui_app_enter");
             gpui_kit::init(cx);
+            startup_trace.mark("gpui_kit_init");
             register_keybindings(cx);
             apply_shale_dark(cx);
+            startup_trace.mark("keybindings_and_theme");
 
             // Trigger clean engine shutdown and app exit immediately when the
             // last window closes (even when idle with no incoming CoreEvents).
@@ -167,35 +177,38 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             })
             .detach();
 
-            spawn_secondary_window_loop(
-                cx,
-                SecondaryWindowBridgeConfig {
-                    event_broadcaster,
-                    new_window_rx,
-                    on_command: Arc::clone(&on_command),
-                    on_new_window: Arc::clone(&on_new_window),
-                    rss_atomic: Arc::clone(&rss_atomic),
-                    deferred_secrets: Arc::clone(&deferred_secrets),
-                    ui_stop: app_shutdown.ui_stop_token(),
-                },
-            );
-
+            // Open the primary window before queueing secondary-window listeners
+            // so the first rendered frame is never delayed behind auxiliary tasks.
             spawn_primary_window_bridge(
                 cx,
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
                     bench_ready_file,
-                    on_command,
-                    on_new_window,
+                    startup_trace,
+                    on_command: Arc::clone(&on_command),
+                    on_new_window: Arc::clone(&on_new_window),
                     event_rx: primary_event_rx,
                     hotkey_rx,
                     deferred_hotkey_inline,
-                    deferred_secrets,
-                    rss_atomic,
+                    deferred_secrets: Arc::clone(&deferred_secrets),
+                    rss_atomic: Arc::clone(&rss_atomic),
                     integrity_store,
                     integrity_db_path,
-                    shutdown: app_shutdown,
+                    shutdown: Arc::clone(&app_shutdown),
+                },
+            );
+
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    event_broadcaster,
+                    new_window_rx,
+                    on_command,
+                    on_new_window,
+                    rss_atomic,
+                    deferred_secrets,
+                    ui_stop: app_shutdown.ui_stop_token(),
                 },
             );
         });

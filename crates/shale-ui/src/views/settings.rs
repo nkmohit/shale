@@ -99,11 +99,12 @@ impl ShaleRootView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this.state.settings_tab != tab {
                             this.state.recording_global_shortcut = false;
                         }
                         this.state.settings_tab = tab;
+                        this.ensure_settings_tab_inputs(tab, window, cx);
                         cx.notify();
                     }))
                     .when(selected, |this| {
@@ -1252,7 +1253,7 @@ impl ShaleRootView {
                     .items_center()
                     .child(
                         div().w(px(180.)).child(
-                            Input::new(&self.new_mcp_name_input)
+                            Input::new(self.new_mcp_name_input())
                                 .id("settings-mcp-name-input")
                                 .small()
                                 .aria_label("MCP server name"),
@@ -1260,7 +1261,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.new_mcp_cmd_input)
+                            Input::new(self.new_mcp_cmd_input())
                                 .id("settings-mcp-cmd-input")
                                 .small()
                                 .aria_label(match transport_mode {
@@ -1272,7 +1273,7 @@ impl ShaleRootView {
             )
             .when(transport_mode == McpFormTransport::Stdio, |this| {
                 this.child(
-                    Input::new(&self.new_mcp_args_input)
+                    Input::new(self.new_mcp_args_input())
                         .id("settings-mcp-args-input")
                         .small()
                         .aria_label("MCP stdio arguments"),
@@ -1287,7 +1288,7 @@ impl ShaleRootView {
                         div()
                             .w(px(180.))
                             .child(
-                                Input::new(&self.new_mcp_timeout_input)
+                                Input::new(self.new_mcp_timeout_input())
                                     .id("settings-mcp-timeout-input")
                                     .small()
                                     .aria_label("MCP tool timeout in seconds"),
@@ -1469,7 +1470,7 @@ impl ShaleRootView {
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.external_config_path_input)
+                            Input::new(self.external_config_path_input())
                                 .id("settings-mcp-import-path-input")
                                 .small()
                                 .aria_label("Custom external MCP config file path"),
@@ -2064,7 +2065,7 @@ impl ShaleRootView {
                             ),
                     )
                     .child(
-                        Textarea::new(&self.zed_theme_input)
+                        Textarea::new(self.zed_theme_input())
                             .aria_label("Zed theme JSON"),
                     )
                     .child(
@@ -2075,7 +2076,11 @@ impl ShaleRootView {
                                 .icon(IconName::Palette)
                                 .label("Apply Zed Theme")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let raw = this.zed_theme_input.read(cx).value().to_string();
+                                    let raw = this
+                                        .zed_theme_input
+                                        .as_ref()
+                                        .map(|input| input.read(cx).value().to_string())
+                                        .unwrap_or_default();
                                     match apply_zed_theme_json(&raw, cx) {
                                         Ok(themes) => {
                                             if let Some(first) = themes.first() {
@@ -2614,7 +2619,7 @@ impl ShaleRootView {
                                     .items_center()
                                     .child(
                                         div().w(px(104.)).child(
-                                            Input::new(&self.monthly_budget_input)
+                                            Input::new(self.monthly_budget_input())
                                                 .id("cost-monthly-budget-input")
                                                 .small()
                                                 .aria_label("Monthly budget in USD"),
@@ -2626,8 +2631,11 @@ impl ShaleRootView {
                                             .xsmall()
                                             .label("Save budget")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let raw =
-                                                    this.monthly_budget_input.read(cx).value();
+                                                let raw = this
+                                                    .monthly_budget_input
+                                                    .as_ref()
+                                                    .map(|input| input.read(cx).value())
+                                                    .unwrap_or_default();
                                                 if let Ok(parsed) = raw.trim().parse::<f64>()
                                                     && parsed.is_finite()
                                                     && parsed >= 0.0
@@ -3091,6 +3099,11 @@ impl ShaleRootView {
             "Create Custom Preset"
         };
 
+        let preset_inputs = self
+            .preset_editor_inputs
+            .as_ref()
+            .expect("preset_editor_inputs initialized when Presets tab is active");
+
         let create_card = v_flex()
             .id("settings-preset-editor-card")
             .test_support()
@@ -3155,7 +3168,7 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div().w(px(200.)).child(
-                            Input::new(&self.new_preset_name_input)
+                            Input::new(&preset_inputs.name)
                                 .id("settings-preset-name-input")
                                 .small()
                                 .aria_label("Preset name"),
@@ -3163,7 +3176,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.new_preset_desc_input)
+                            Input::new(&preset_inputs.desc)
                                 .id("settings-preset-desc-input")
                                 .small()
                                 .aria_label("Preset description"),
@@ -3171,7 +3184,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(130.)).child(
-                            Input::new(&self.new_preset_icon_input)
+                            Input::new(&preset_inputs.icon)
                                 .id("settings-preset-icon-input")
                                 .small()
                                 .aria_label("Preset icon"),
@@ -3204,7 +3217,7 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.new_preset_model_input)
+                            Input::new(&preset_inputs.model)
                                 .id("settings-preset-model-input")
                                 .small()
                                 .aria_label("Default model ID"),
@@ -3212,7 +3225,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(100.)).child(
-                            Input::new(&self.new_preset_temp_input)
+                            Input::new(&preset_inputs.temp)
                                 .id("settings-preset-temp-input")
                                 .small()
                                 .aria_label("Default temperature"),
@@ -3220,7 +3233,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(100.)).child(
-                            Input::new(&self.new_preset_top_p_input)
+                            Input::new(&preset_inputs.top_p)
                                 .id("settings-preset-top-p-input")
                                 .small()
                                 .aria_label("Default top-p"),
@@ -3228,7 +3241,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(100.)).child(
-                            Input::new(&self.new_preset_max_tokens_input)
+                            Input::new(&preset_inputs.max_tokens)
                                 .id("settings-preset-max-tokens-input")
                                 .small()
                                 .aria_label("Default max tokens"),
@@ -3237,7 +3250,7 @@ impl ShaleRootView {
             )
             .child(effort_row)
             .when_some(mcp_binding_row, |this, row| this.child(row))
-            .child(Textarea::new(&self.new_preset_prompt_input).aria_label("Preset system prompt"));
+            .child(Textarea::new(&preset_inputs.prompt).aria_label("Preset system prompt"));
 
         v_flex()
             .w_full()
@@ -3265,8 +3278,11 @@ impl ShaleRootView {
                                     .label("New Preset")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_preset_editor(window, cx);
-                                        this.new_preset_name_input
-                                            .update(cx, |s, cx| s.focus(window, cx));
+                                        let name_in = this
+                                            .ensure_preset_editor_inputs(window, cx)
+                                            .name
+                                            .clone();
+                                        name_in.update(cx, |s, cx| s.focus(window, cx));
                                     })),
                             )
                             .child(
@@ -3444,8 +3460,13 @@ impl ShaleRootView {
             );
         }
 
+        let prompt_inputs = self
+            .prompt_editor_inputs
+            .as_ref()
+            .expect("prompt_editor_inputs initialized when Prompts tab is active");
+
         // Live variable preview for the prompt body being edited
-        let draft_body = self.prompt_body_input.read(cx).value();
+        let draft_body = prompt_inputs.body.read(cx).value();
         let detected_vars = discover_template_variables(&draft_body);
 
         let mut cat_row = h_flex().gap(px(4.)).items_center().flex_wrap().child(
@@ -3541,7 +3562,7 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div().w(px(160.)).child(
-                            Input::new(&self.prompt_cmd_input)
+                            Input::new(&prompt_inputs.cmd)
                                 .id("settings-prompt-cmd-input")
                                 .small()
                                 .aria_label("Slash command slug"),
@@ -3549,7 +3570,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().w(px(200.)).child(
-                            Input::new(&self.prompt_title_input)
+                            Input::new(&prompt_inputs.title)
                                 .id("settings-prompt-title-input")
                                 .small()
                                 .aria_label("Prompt template title"),
@@ -3557,7 +3578,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.prompt_desc_input)
+                            Input::new(&prompt_inputs.desc)
                                 .id("settings-prompt-desc-input")
                                 .small()
                                 .aria_label("Prompt template description"),
@@ -3565,7 +3586,7 @@ impl ShaleRootView {
                     ),
             )
             .child(cat_row)
-            .child(Textarea::new(&self.prompt_body_input).aria_label("Prompt template body"))
+            .child(Textarea::new(&prompt_inputs.body).aria_label("Prompt template body"))
             .when(!detected_vars.is_empty(), |this| {
                 let mut row = h_flex().gap(px(6.)).items_center().flex_wrap().child(
                     div()
@@ -3669,9 +3690,7 @@ impl ShaleRootView {
                             ),
                     ),
             )
-            .child(
-                Textarea::new(&self.prompt_json_io_input).aria_label("Prompt library JSON payload"),
-            );
+            .child(Textarea::new(&prompt_inputs.json_io).aria_label("Prompt library JSON payload"));
 
         v_flex()
             .w_full()
@@ -4648,7 +4667,7 @@ impl ShaleRootView {
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.knowledge_folder_input)
+                            Input::new(self.knowledge_folder_input())
                                 .id("settings-knowledge-path-input")
                                 .small()
                                 .aria_label("Local knowledge folder path"),
@@ -4846,18 +4865,14 @@ impl ShaleRootView {
                             .label("Semantic")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.knowledge_embeddings.enabled = *checked;
-                                this.state.knowledge_embeddings.endpoint_url = this
-                                    .knowledge_embed_endpoint_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_owned();
-                                this.state.knowledge_embeddings.model = this
-                                    .knowledge_embed_model_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_owned();
+                                if let Some(endpoint_input) = &this.knowledge_embed_endpoint_input {
+                                    this.state.knowledge_embeddings.endpoint_url =
+                                        endpoint_input.read(cx).value().trim().to_owned();
+                                }
+                                if let Some(model_input) = &this.knowledge_embed_model_input {
+                                    this.state.knowledge_embeddings.model =
+                                        model_input.read(cx).value().trim().to_owned();
+                                }
                                 this.state.knowledge_embeddings.sanitize();
                                 this.persist_preferences();
                                 cx.notify();
@@ -4865,6 +4880,14 @@ impl ShaleRootView {
                     ),
             )
             .when(semantic_enabled, |this| {
+                let endpoint_input = self
+                    .knowledge_embed_endpoint_input
+                    .as_ref()
+                    .expect("knowledge_embed_endpoint_input initialized when Data tab is active");
+                let model_input = self
+                    .knowledge_embed_model_input
+                    .as_ref()
+                    .expect("knowledge_embed_model_input initialized when Data tab is active");
                 this.child(
                     h_flex()
                         .w_full()
@@ -4872,7 +4895,7 @@ impl ShaleRootView {
                         .items_center()
                         .child(
                             div().flex_1().min_w_0().child(
-                                Input::new(&self.knowledge_embed_endpoint_input)
+                                Input::new(endpoint_input)
                                     .id("settings-knowledge-embed-endpoint-input")
                                     .small()
                                     .aria_label("Semantic embeddings endpoint URL"),
@@ -4880,7 +4903,7 @@ impl ShaleRootView {
                         )
                         .child(
                             div().w(px(180.)).child(
-                                Input::new(&self.knowledge_embed_model_input)
+                                Input::new(model_input)
                                     .id("settings-knowledge-embed-model-input")
                                     .small()
                                     .aria_label("Semantic embeddings model name"),
@@ -4965,7 +4988,7 @@ impl ShaleRootView {
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.import_path_input)
+                            Input::new(self.import_path_input())
                                 .id("settings-import-auto-input")
                                 .small()
                                 .aria_label("Chat export file path"),
@@ -5050,7 +5073,7 @@ impl ShaleRootView {
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.external_config_path_input)
+                            Input::new(self.external_config_path_input())
                                 .id("settings-import-config-input")
                                 .small()
                                 .aria_label("External config file path"),
@@ -5118,7 +5141,7 @@ impl ShaleRootView {
                     )),
             )
             .child(
-                Input::new(&self.export_path_input)
+                Input::new(self.export_path_input())
                     .id("settings-export-path-input")
                     .small()
                     .aria_label("Custom export destination path"),
@@ -5135,7 +5158,11 @@ impl ShaleRootView {
                             .disabled(active_id.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(cid) = active_id {
-                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
+                                    let custom = this
+                                        .export_path_input
+                                        .as_ref()
+                                        .map(|input| input.read(cx).value().trim().to_owned())
+                                        .unwrap_or_default();
                                     let destination_path = if custom.is_empty() {
                                         default_md_for_click.clone()
                                     } else {
@@ -5158,7 +5185,11 @@ impl ShaleRootView {
                             .disabled(active_id.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(cid) = active_id {
-                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
+                                    let custom = this
+                                        .export_path_input
+                                        .as_ref()
+                                        .map(|input| input.read(cx).value().trim().to_owned())
+                                        .unwrap_or_default();
                                     let destination_path = if custom.is_empty() {
                                         default_json_for_click.clone()
                                     } else {

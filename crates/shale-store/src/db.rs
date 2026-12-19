@@ -357,9 +357,13 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     Ok(())
 }
 
-/// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
+/// Pragmas applied before `journal_mode = WAL` so transient lock contention
+/// waits cleanly and first-run WAL creation avoids an unnecessary FULL fsync.
+const PRE_WAL_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;";
+
+/// Non-journal pragmas applied after `journal_mode = WAL`.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
 PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
@@ -382,13 +386,13 @@ PRAGMA mmap_size = 268435456;";
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
-/// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
-/// transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors (SQLite can return
-/// `SQLITE_BUSY` immediately without invoking the busy handler when multiple
-/// connections simultaneously attempt a `DELETE -> WAL` journal transition on
-/// a brand-new database file).
+/// Sets `busy_timeout` and `synchronous = NORMAL` first, then retries
+/// `PRAGMA journal_mode = WAL` on transient `SQLITE_BUSY` / `SQLITE_LOCKED`
+/// errors (SQLite can return `SQLITE_BUSY` immediately without invoking the
+/// busy handler when multiple connections simultaneously attempt a
+/// `DELETE -> WAL` journal transition on a brand-new database file).
 fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch(PRE_WAL_PRAGMAS)?;
 
     const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
@@ -410,50 +414,98 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
-/// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
+/// Fixed-capacity pool of read-only SQLite connections for concurrent WAL reads.
 ///
-/// Checkout starts at a round-robin slot and scans for an uncontended
-/// connection via `try_lock` before falling back to a blocking `lock`, so a
-/// single slow FTS5 or vector scan does not stall fast sidebar/tree reads.
+/// Connections are opened lazily on demand so cold startup never pays to open
+/// and configure `READ_POOL_SIZE` read-only handles before the first UI frame.
+/// Checkout prefers an already-open uncontended slot first, then lazily opens
+/// an uninitialized slot when concurrent readers arrive, and falls back to a
+/// blocking lock only when all slots are busy.
 struct ReadPool {
-    conns: Vec<Mutex<Connection>>,
+    path: PathBuf,
+    slots: Vec<Mutex<Option<Connection>>>,
+    open_count: AtomicUsize,
     next: AtomicUsize,
 }
 
 impl ReadPool {
-    fn open(path: &Path, size: usize) -> StoreResult<Self> {
+    fn new(path: PathBuf, size: usize) -> Self {
         let count = size.max(1);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conns = Vec::with_capacity(count);
+        let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
-            let conn = Connection::open_with_flags(path, flags)?;
-            conn.execute_batch(READ_ONLY_PRAGMAS)?;
-            conns.push(Mutex::new(conn));
+            slots.push(Mutex::new(None));
         }
-        Ok(Self {
-            conns,
+        Self {
+            path,
+            slots,
+            open_count: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
-        })
+        }
+    }
+
+    fn open_connection(&self) -> StoreResult<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags)?;
+        conn.execute_batch(READ_ONLY_PRAGMAS)?;
+        Ok(conn)
     }
 
     fn len(&self) -> usize {
-        self.conns.len()
+        self.slots.len()
     }
 
-    fn checkout(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        let len = self.conns.len();
+    fn open_count(&self) -> usize {
+        self.open_count.load(Ordering::Relaxed)
+    }
+
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        let len = self.slots.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
+
+        // Pass 1: prefer an already-open uncontended connection so light read
+        // workloads do not open unnecessary SQLite handles.
         for offset in 0..len {
             let idx = (start + offset) % len;
-            match self.conns[idx].try_lock() {
-                Ok(guard) => return Ok(guard),
+            match self.slots[idx].try_lock() {
+                Ok(guard) => {
+                    if let Some(conn) = guard.as_ref() {
+                        return f(conn);
+                    }
+                }
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
             }
         }
-        self.conns[start]
+
+        // Pass 2: lazily open an uncontended empty slot to serve concurrent reads.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(mut guard) => {
+                    if guard.is_none() {
+                        let conn = self.open_connection()?;
+                        *guard = Some(conn);
+                        self.open_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let conn = guard.as_ref().expect("slot initialized");
+                    return f(conn);
+                }
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+            }
+        }
+
+        // Pass 3: all slots are busy; wait on our round-robin slot.
+        let mut guard = self.slots[start]
             .lock()
-            .map_err(|_| StoreError::LockPoisoned)
+            .map_err(|_| StoreError::LockPoisoned)?;
+        if guard.is_none() {
+            let conn = self.open_connection()?;
+            *guard = Some(conn);
+            self.open_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let conn = guard.as_ref().expect("slot initialized");
+        f(conn)
     }
 }
 
@@ -513,9 +565,12 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent)?;
         }
-        reject_symlink_or_non_file(path)?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+        #[cfg(not(unix))]
+        {
+            reject_symlink_or_non_file(path)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+            }
         }
         #[cfg(unix)]
         prepare_private_db_file(path)?;
@@ -550,19 +605,17 @@ impl Store {
     ) -> StoreResult<Self> {
         apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
-        let read_pool = match &path {
-            Some(db_path) => Some(ReadPool::open(db_path, READ_POOL_SIZE)?),
-            None => None,
-        };
-        let store = Self {
+        seed_defaults_on_conn(&mut conn)?;
+        let read_pool = path
+            .as_ref()
+            .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
+        Ok(Self {
             conn: Mutex::new(conn),
             read_pool,
             secrets,
             path,
             load_tree_calls: AtomicU64::new(0),
-        };
-        store.seed_defaults()?;
-        Ok(store)
+        })
     }
 
     /// Filesystem path of the database, or `None` for in-memory stores.
@@ -571,11 +624,17 @@ impl Store {
         self.path.as_deref()
     }
 
-    /// Number of dedicated read-only WAL connections in the read pool (`0` for
-    /// in-memory stores, which fall back to the primary connection).
+    /// Maximum number of dedicated read-only WAL connections in the read pool
+    /// (`0` for in-memory stores, which fall back to the primary connection).
     #[must_use]
     pub fn read_pool_size(&self) -> usize {
         self.read_pool.as_ref().map_or(0, ReadPool::len)
+    }
+
+    /// Number of read-only WAL pool connections currently opened lazily.
+    #[must_use]
+    pub fn open_read_pool_connections(&self) -> usize {
+        self.read_pool.as_ref().map_or(0, ReadPool::open_count)
     }
 
     /// The secret store used for API keys and MCP secret values.
@@ -620,8 +679,7 @@ impl Store {
         f: impl FnOnce(&Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
         if let Some(pool) = &self.read_pool {
-            let guard = pool.checkout()?;
-            f(&guard)
+            pool.with_conn(f)
         } else {
             let guard = self.lock()?;
             f(&guard)
@@ -660,51 +718,71 @@ impl Store {
             Ok(out)
         })
     }
+}
 
-    /// Seeds built-in presets and default provider configs exactly once.
-    ///
-    /// A flag in `app_settings` records completion so presets or providers the
-    /// user later deletes are never resurrected. Each flag is re-checked inside
-    /// a `BEGIN IMMEDIATE` transaction so concurrent first-run opens never race.
-    fn seed_defaults(&self) -> StoreResult<()> {
-        if self.get_setting(SEED_PRESETS_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PRESETS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
-                    crate::repo::upsert_preset_tx(tx, preset, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PRESETS_FLAG, "1")
-            })?;
+/// Checks which one-time seed flags are already recorded in `app_settings`
+/// using a single query on the primary connection.
+fn existing_seed_flags(conn: &Connection) -> StoreResult<(bool, bool, bool)> {
+    let mut stmt = conn.prepare("SELECT key FROM app_settings WHERE key IN (?1, ?2, ?3)")?;
+    let mut rows = stmt.query(rusqlite::params![
+        SEED_PRESETS_FLAG,
+        SEED_PROVIDERS_FLAG,
+        SEED_PROMPT_TEMPLATES_FLAG
+    ])?;
+    let mut has_presets = false;
+    let mut has_providers = false;
+    let mut has_prompts = false;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        if key == SEED_PRESETS_FLAG {
+            has_presets = true;
+        } else if key == SEED_PROVIDERS_FLAG {
+            has_providers = true;
+        } else if key == SEED_PROMPT_TEMPLATES_FLAG {
+            has_prompts = true;
         }
-        if self.get_setting(SEED_PROVIDERS_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROVIDERS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, cfg) in shale_core::ProviderConfig::default_configs()
-                    .iter()
-                    .enumerate()
-                {
-                    crate::repo::upsert_provider_config_tx(tx, cfg, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROVIDERS_FLAG, "1")
-            })?;
-        }
-        if self.get_setting(SEED_PROMPT_TEMPLATES_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for template in shale_core::builtin_prompt_templates() {
-                    crate::repo::upsert_prompt_template_tx(tx, &template)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
-            })?;
-        }
-        Ok(())
     }
+    Ok((has_presets, has_providers, has_prompts))
+}
+
+/// Seeds built-in presets, default provider configs, and starter `/` prompt
+/// templates exactly once directly on the open writer connection.
+///
+/// Existing databases complete with a single read query and zero write
+/// transactions; fresh databases seed all missing sets inside a single
+/// `BEGIN IMMEDIATE` transaction (re-checking flags inside the transaction so
+/// concurrent first-run opens never race).
+fn seed_defaults_on_conn(conn: &mut Connection) -> StoreResult<()> {
+    let (has_presets, has_providers, has_prompts) = existing_seed_flags(conn)?;
+    if has_presets && has_providers && has_prompts {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (has_presets, has_providers, has_prompts) = existing_seed_flags(&tx)?;
+    if !has_presets {
+        for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
+            crate::repo::upsert_preset_tx(&tx, preset, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PRESETS_FLAG, "1")?;
+    }
+    if !has_providers {
+        for (idx, cfg) in shale_core::ProviderConfig::default_configs()
+            .iter()
+            .enumerate()
+        {
+            crate::repo::upsert_provider_config_tx(&tx, cfg, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROVIDERS_FLAG, "1")?;
+    }
+    if !has_prompts {
+        for template in shale_core::builtin_prompt_templates() {
+            crate::repo::upsert_prompt_template_tx(&tx, &template)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROMPT_TEMPLATES_FLAG, "1")?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -960,5 +1038,56 @@ mod tests {
             prompts.len() >= 6,
             "expected seeded starter prompt templates after v2 -> v7 upgrade"
         );
+    }
+
+    #[test]
+    fn lazy_read_pool_opens_on_demand_and_scales_under_concurrency() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lazy_pool.db");
+
+        // Fresh open: migrations and default seeding run on the writer connection
+        // without eagerly opening any WAL read-pool connections.
+        let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+        assert_eq!(store.read_pool_size(), super::READ_POOL_SIZE);
+        assert_eq!(store.open_read_pool_connections(), 0);
+
+        // Sequential reads lazily open and reuse a single read-pool connection.
+        assert!(!store.list_presets().unwrap().is_empty());
+        assert!(!store.list_provider_configs().unwrap().is_empty());
+        assert!(!store.list_prompt_templates().unwrap().is_empty());
+        assert_eq!(store.open_read_pool_connections(), 1);
+
+        // Concurrent readers scale up by opening a second slot without blocking.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let s1 = Arc::clone(&store);
+        let holder = thread::spawn(move || {
+            s1.with_read_conn(|conn| {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release holder");
+                let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first reader entered");
+        assert_eq!(store.count_messages().unwrap(), 0);
+        assert_eq!(store.open_read_pool_connections(), 2);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        drop(store);
+
+        // Reopening an existing database also starts with 0 read-pool connections.
+        let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        assert_eq!(reopened.open_read_pool_connections(), 0);
+        assert_eq!(
+            reopened.schema_version().unwrap(),
+            crate::migrations::latest_version()
+        );
+        assert_eq!(reopened.open_read_pool_connections(), 1);
     }
 }

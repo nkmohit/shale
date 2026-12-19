@@ -391,13 +391,19 @@ impl EngineState {
     }
 }
 
+fn ensure_hotkey_daemon(
+    slot: &mut Option<crate::hotkey::HotkeyDaemon>,
+) -> &mut crate::hotkey::HotkeyDaemon {
+    slot.get_or_insert_with(|| crate::hotkey::HotkeyDaemon::with_default_backend().0)
+}
+
 pub(super) fn dispatch_rebind_global_shortcut(state: &Arc<EngineState>, shortcut: String) {
     let s = Arc::clone(state);
     let daemon = Arc::clone(&state.hotkey_daemon);
     tokio::spawn(async move {
         let fallback_shortcut = shortcut.clone();
         let status = tokio::task::spawn_blocking(move || match daemon.lock() {
-            Ok(mut guard) => guard.apply_quick_ask_shortcut(&shortcut),
+            Ok(mut guard) => ensure_hotkey_daemon(&mut guard).apply_quick_ask_shortcut(&shortcut),
             Err(_) => shale_core::GlobalHotkeyStatus {
                 state: shale_core::GlobalHotkeyState::Error,
                 backend: "Global Hotkey".into(),
@@ -434,10 +440,11 @@ pub(super) fn dispatch_refresh_global_hotkey_status(state: &Arc<EngineState>) {
                 .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
             match daemon.lock() {
                 Ok(mut guard) => {
-                    if matches!(guard.state(), crate::hotkey::DaemonState::Idle) {
-                        guard.apply_quick_ask_shortcut(&configured)
+                    let daemon = ensure_hotkey_daemon(&mut guard);
+                    if matches!(daemon.state(), crate::hotkey::DaemonState::Idle) {
+                        daemon.apply_quick_ask_shortcut(&configured)
                     } else {
-                        guard.status_snapshot(crate::hotkey::QUICK_ASK_SHORTCUT_ID, &configured)
+                        daemon.status_snapshot(crate::hotkey::QUICK_ASK_SHORTCUT_ID, &configured)
                     }
                 }
                 Err(_) => shale_core::GlobalHotkeyStatus {

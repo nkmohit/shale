@@ -137,7 +137,7 @@ impl ShaleRootView {
             )
             .child(
                 div().w(px(188.)).child(
-                    Input::new(&self.in_chat_find_input)
+                    Input::new(self.in_chat_find_input())
                         .id("in-chat-find-input")
                         .appearance(false)
                         .small()
@@ -174,8 +174,8 @@ impl ShaleRootView {
                     .accessibility_label("Previous match")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.in_chat_find_prev(cx);
-                        this.in_chat_find_input
-                            .update(cx, |input, cx| input.focus(window, cx));
+                        let find_input = this.ensure_in_chat_find_input(window, cx);
+                        find_input.update(cx, |input, cx| input.focus(window, cx));
                     })),
             )
             .child(
@@ -187,8 +187,8 @@ impl ShaleRootView {
                     .accessibility_label("Next match")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.in_chat_find_next(cx);
-                        this.in_chat_find_input
-                            .update(cx, |input, cx| input.focus(window, cx));
+                        let find_input = this.ensure_in_chat_find_input(window, cx);
+                        find_input.update(cx, |input, cx| input.focus(window, cx));
                     })),
             )
             .child(

@@ -29,10 +29,10 @@ pub use theme::{
     ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, apply_shale_dark, apply_shale_light,
     apply_shale_theme, apply_shale_theme_with_scale, apply_shale_theme_with_typography,
     apply_typography_settings, apply_ui_font_scale, apply_zed_theme_json, builtin_all_themes,
-    focus_ring_shadow, focus_ring_shadow_for, is_high_contrast_theme_name, kbd_chip,
-    mono_telemetry, popover_shadow, provider_dot, provider_dot_color,
-    set_always_visible_focus_rings_global, set_high_contrast_theme_global, shale_dark_tokens,
-    shale_light_tokens, shale_strata_mark, tabular_mono_features,
+    builtin_theme_by_name, focus_ring_shadow, focus_ring_shadow_for, is_high_contrast_theme_name,
+    is_shale_theme_applied, kbd_chip, mono_telemetry, popover_shadow, provider_dot,
+    provider_dot_color, set_always_visible_focus_rings_global, set_high_contrast_theme_global,
+    shale_dark_tokens, shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};

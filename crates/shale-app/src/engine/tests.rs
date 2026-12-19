@@ -191,7 +191,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
-        hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
+        hotkey_daemon: Arc::new(Mutex::new(Some(hotkey_daemon))),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
