@@ -447,3 +447,174 @@ async fn openai_list_models_excludes_responses_only_models() {
         ]
     );
 }
+
+#[tokio::test]
+async fn openai_refusal_only_stream_split_chunks_usage_frame_and_normal_content_control() {
+    let app = Router::new()
+        .route(
+            "/refusal-split/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"I can’t "},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"help with "},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"that."},"finish_reason":"stop"}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[],"usage":{"prompt_tokens":23,"completion_tokens":7,"total_tokens":30}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        )
+        .route(
+            "/content-control/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_ok_1","choices":[{"index":0,"delta":{"role":"assistant","content":"Normal ","refusal":null},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ok_1","choices":[{"index":0,"delta":{"content":"reply.","refusal":null},"finish_reason":"stop"}],"usage":null}"#,
+                    r#"{"id":"cmpl_ok_1","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":4,"total_tokens":19}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        )
+        .route(
+            "/mixed/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_mix_1","choices":[{"index":0,"delta":{"content":"First part. "},"finish_reason":null}]}"#,
+                    r#"{"id":"cmpl_mix_1","choices":[{"index":0,"delta":{"content":"Second part. ","refusal":"Refusal tail."},"finish_reason":"stop"}]}"#,
+                    r#"{"id":"cmpl_mix_1","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":8,"total_tokens":27}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        );
+
+    let base = spawn_mock(app).await;
+
+    // 1. Refusal-only stream split across chunks + final usage-only frame + [DONE].
+    let refusal_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/refusal-split/v1")),
+        Some(SecretKey::new("sk-test-refusal")),
+    )
+    .expect("build openai provider");
+    let mut stream = refusal_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("refusal prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("refusal stream");
+
+    let mut text_parts = Vec::new();
+    let mut usage = None;
+    let mut finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean refusal part") {
+            StreamPart::Text(t) => text_parts.push(t),
+            StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::Finish(f) => finish = Some(f),
+            other => panic!("unexpected stream part in refusal stream: {other:?}"),
+        }
+    }
+    assert_eq!(text_parts, vec!["I can’t ", "help with ", "that."]);
+    assert_eq!(text_parts.concat(), "I can’t help with that.");
+    let usage = usage.expect("usage-only frame preserved");
+    assert_eq!(usage.input_tokens, 23);
+    assert_eq!(usage.output_tokens, 7);
+    assert_eq!(finish, Some(FinishReason::Stop));
+
+    // 2. Normal content stream control case (with `"refusal": null`).
+    let content_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/content-control/v1")),
+        Some(SecretKey::new("sk-test-content")),
+    )
+    .expect("build openai provider");
+    let mut stream = content_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("normal prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("content stream");
+
+    let mut content_parts = Vec::new();
+    let mut content_usage = None;
+    let mut content_finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean content part") {
+            StreamPart::Text(t) => content_parts.push(t),
+            StreamPart::Usage(u) => content_usage = Some(u),
+            StreamPart::Finish(f) => content_finish = Some(f),
+            other => panic!("unexpected stream part in normal stream: {other:?}"),
+        }
+    }
+    assert_eq!(content_parts, vec!["Normal ", "reply."]);
+    assert_eq!(content_parts.concat(), "Normal reply.");
+    let content_usage = content_usage.expect("normal stream usage");
+    assert_eq!(content_usage.input_tokens, 15);
+    assert_eq!(content_usage.output_tokens, 4);
+    assert_eq!(content_finish, Some(FinishReason::Stop));
+
+    // 3. Mixed `content` and `refusal` stream preserves both in order.
+    let mixed_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/mixed/v1")),
+        Some(SecretKey::new("sk-test-mixed")),
+    )
+    .expect("build openai provider");
+    let mut stream = mixed_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("mixed prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mixed stream");
+
+    let mut mixed_parts = Vec::new();
+    let mut mixed_usage = None;
+    let mut mixed_finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean mixed part") {
+            StreamPart::Text(t) => mixed_parts.push(t),
+            StreamPart::Usage(u) => mixed_usage = Some(u),
+            StreamPart::Finish(f) => mixed_finish = Some(f),
+            other => panic!("unexpected stream part in mixed stream: {other:?}"),
+        }
+    }
+    assert_eq!(
+        mixed_parts,
+        vec!["First part. ", "Second part. ", "Refusal tail."]
+    );
+    assert_eq!(
+        mixed_parts.concat(),
+        "First part. Second part. Refusal tail."
+    );
+    let mixed_usage = mixed_usage.expect("mixed stream usage");
+    assert_eq!(mixed_usage.input_tokens, 19);
+    assert_eq!(mixed_usage.output_tokens, 8);
+    assert_eq!(mixed_finish, Some(FinishReason::Stop));
+}

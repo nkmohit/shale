@@ -606,6 +606,8 @@ struct ChunkDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
@@ -975,6 +977,12 @@ impl SseDecoder for OpenAiSseDecoder {
                         out.push_back(StreamPart::Text(content));
                     }
                 }
+                if let Some(refusal) = delta.refusal
+                    && !refusal.is_empty()
+                {
+                    self.finish_inline_think(out);
+                    out.push_back(StreamPart::Text(refusal));
+                }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
                         self.tool_calls.push(tc, self.label)?;
@@ -1320,5 +1328,81 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    fn decode_events(enable_inline_think: bool, payloads: &[&str]) -> Vec<StreamPart> {
+        let mut decoder = OpenAiSseDecoder::new("OpenAI", None, enable_inline_think);
+        let mut out = VecDeque::new();
+        for payload in payloads {
+            let event = SseEvent {
+                event: None,
+                data: (*payload).to_owned(),
+                id: None,
+            };
+            let flow = decoder.on_event(event, &mut out).expect("decode SSE event");
+            if matches!(flow, crate::http::Flow::Done) {
+                break;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn decoder_preserves_mixed_content_and_refusal_order_including_inline_think_flush() {
+        let parts = decode_events(
+            true,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"<th"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"is is text. ","refusal":"I can’t continue."},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":9}}"#,
+                "[DONE]",
+            ],
+        );
+
+        let text: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                StreamPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "<this is text. I can’t continue.");
+        assert!(matches!(
+            parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+            Some(StreamPart::Usage(u)) if u.input_tokens == 11 && u.output_tokens == 9
+        ));
+        assert_eq!(parts.last(), Some(&StreamPart::Finish(FinishReason::Stop)));
+    }
+
+    #[test]
+    fn decoder_handles_refusal_split_chunks_and_ignores_empty_refusal() {
+        let parts = decode_events(
+            false,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"refusal":"I can’t "},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"refusal":"help with that."},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":14,"completion_tokens":6}}"#,
+                "[DONE]",
+            ],
+        );
+
+        let text_parts: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match p {
+                StreamPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_parts, vec!["I can’t ", "help with that."]);
+        assert_eq!(
+            parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+            Some(&StreamPart::Usage(TokenUsage {
+                input_tokens: 14,
+                output_tokens: 6,
+                ..TokenUsage::default()
+            }))
+        );
+        assert_eq!(parts.last(), Some(&StreamPart::Finish(FinishReason::Stop)));
     }
 }
