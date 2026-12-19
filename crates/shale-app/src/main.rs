@@ -11,12 +11,15 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, ENGINE_COMMAND_CHANNEL_CAPACITY, EngineConfig, HotkeyDaemon, ShaleEngine,
-    help_text, parse_args, seed_demo_data, version_text,
+    CliAction, CliConfig, ENGINE_COMMAND_CHANNEL_CAPACITY, ENGINE_CONTROL_COMMAND_CHANNEL_CAPACITY,
+    EngineConfig, HotkeyDaemon, ShaleEngine, help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
-use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
+use shale_ui::{
+    CommandCallback, CommandDispatchError, NewWindowCallback, apply_shale_dark,
+    register_keybindings,
+};
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::mpsc;
 
@@ -102,16 +105,21 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| match cmd_tx.try_send(cmd) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            tracing::warn!(
-                capacity = ENGINE_COMMAND_CHANNEL_CAPACITY,
-                "engine command channel full; dropping UI command to keep GPUI thread non-blocking"
-            );
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            tracing::warn!("engine command channel closed");
-        }
+        Ok(()) => Ok(()),
+        Err(err) => match *err {
+            mpsc::error::TrySendError::Full(_) => {
+                tracing::warn!(
+                    regular_capacity = ENGINE_COMMAND_CHANNEL_CAPACITY,
+                    control_capacity = ENGINE_CONTROL_COMMAND_CHANNEL_CAPACITY,
+                    "engine command channel full; rejecting UI command without blocking GPUI thread"
+                );
+                Err(CommandDispatchError::Full)
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                tracing::warn!("engine command channel closed");
+                Err(CommandDispatchError::Closed)
+            }
+        },
     });
 
     let (new_window_tx, new_window_rx) =

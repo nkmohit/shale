@@ -52,13 +52,18 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::APP_VERSION;
 pub use crate::event_channel::{
     CORE_EVENT_QUEUE_CAPACITY, CoreEventReceiver, MAX_COALESCED_DELTA_BYTES,
-    MAX_TOTAL_COALESCED_DELTA_BYTES,
+    MAX_TOTAL_COALESCED_DELTA_BYTES, TRUNCATED_STREAM_ERROR,
 };
 use crate::event_channel::{CoreEventSender, core_event_channel};
 use crate::rss::sample_process_rss_bytes;
 
 /// Capacity of the bounded UI -> Engine [`AppCommand`] channel.
 pub const ENGINE_COMMAND_CHANNEL_CAPACITY: usize = 512;
+
+/// Capacity of the reserved bounded UI -> Engine control channel for urgent
+/// interactive decisions and cancellations (`ApproveToolCall`, `DenyToolCall`,
+/// `StopGeneration`, `StopArena`, `CancelQuickAsk`, `SyncWindowState`).
+pub const ENGINE_CONTROL_COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
@@ -210,9 +215,75 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
     }
 }
 
+/// Returns `true` for urgent interactive control commands that must remain
+/// deliverable on the reserved control lane even when the regular UI -> Engine
+/// command queue is saturated.
+#[must_use]
+fn is_control_command(cmd: &AppCommand) -> bool {
+    matches!(
+        cmd,
+        AppCommand::ApproveToolCall { .. }
+            | AppCommand::DenyToolCall { .. }
+            | AppCommand::StopGeneration { .. }
+            | AppCommand::StopArena { .. }
+            | AppCommand::CancelQuickAsk { .. }
+            | AppCommand::SyncWindowState
+    )
+}
+
+/// Cloneable, non-blocking UI -> Engine [`AppCommand`] sender backed by a
+/// bounded regular command queue and a reserved bounded control lane for
+/// urgent interactive decisions (`ApproveToolCall`, `DenyToolCall`,
+/// cancellations, and window state resyncs).
+#[derive(Clone, Debug)]
+pub struct EngineCommandSender {
+    regular_tx: mpsc::Sender<AppCommand>,
+    control_tx: mpsc::Sender<AppCommand>,
+}
+
+impl EngineCommandSender {
+    /// Creates a command sender pair from explicit bounded channels.
+    #[must_use]
+    pub fn from_channels(
+        regular_tx: mpsc::Sender<AppCommand>,
+        control_tx: mpsc::Sender<AppCommand>,
+    ) -> Self {
+        Self {
+            regular_tx,
+            control_tx,
+        }
+    }
+
+    /// Enqueues `cmd` without blocking, routing urgent control commands onto
+    /// the reserved control lane so regular queue saturation cannot starve
+    /// interactive decisions.
+    pub fn try_send(
+        &self,
+        cmd: AppCommand,
+    ) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
+        if is_control_command(&cmd) {
+            self.control_tx.try_send(cmd).map_err(Box::new)
+        } else {
+            self.regular_tx.try_send(cmd).map_err(Box::new)
+        }
+    }
+
+    /// Returns the bounded capacity of the regular command queue.
+    #[must_use]
+    pub fn regular_capacity(&self) -> usize {
+        self.regular_tx.max_capacity()
+    }
+
+    /// Returns the bounded capacity of the reserved control command lane.
+    #[must_use]
+    pub fn control_capacity(&self) -> usize {
+        self.control_tx.max_capacity()
+    }
+}
+
 /// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
 pub struct EngineHandle {
-    cmd_tx: mpsc::Sender<AppCommand>,
+    cmd_tx: EngineCommandSender,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
     active_arena_count: Arc<AtomicUsize>,
@@ -225,12 +296,12 @@ pub struct EngineHandle {
 impl EngineHandle {
     /// Enqueues a command for off-thread execution without blocking the caller.
     pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
-        self.cmd_tx.try_send(cmd).map_err(Box::new)
+        self.cmd_tx.try_send(cmd)
     }
 
-    /// Clones the underlying bounded command sender (for GPUI view callbacks).
+    /// Clones the underlying bounded dual-lane command sender (for GPUI view callbacks).
     #[must_use]
-    pub fn command_sender(&self) -> mpsc::Sender<AppCommand> {
+    pub fn command_sender(&self) -> EngineCommandSender {
         self.cmd_tx.clone()
     }
 
@@ -1021,7 +1092,9 @@ impl ShaleEngine {
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
     ) -> (EngineHandle, CoreEventReceiver) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(ENGINE_COMMAND_CHANNEL_CAPACITY);
+        let (regular_tx, cmd_rx) = mpsc::channel(ENGINE_COMMAND_CHANNEL_CAPACITY);
+        let (control_tx, control_rx) = mpsc::channel(ENGINE_CONTROL_COMMAND_CHANNEL_CAPACITY);
+        let cmd_tx = EngineCommandSender::from_channels(regular_tx, control_tx);
         let (event_tx, event_rx) = core_event_channel();
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
@@ -1100,7 +1173,7 @@ impl ShaleEngine {
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);
         let engine_loop_handle = rt.spawn(async move {
-            run_engine_loop(loop_state, cmd_rx, startup_max_seq).await;
+            run_engine_loop(loop_state, cmd_rx, control_rx, startup_max_seq).await;
         });
 
         let handle = EngineHandle {
@@ -2924,6 +2997,7 @@ async fn run_search_worker(state: Arc<EngineState>) {
 async fn run_engine_loop(
     state: Arc<EngineState>,
     mut cmd_rx: mpsc::Receiver<AppCommand>,
+    mut control_rx: mpsc::Receiver<AppCommand>,
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
@@ -2933,15 +3007,26 @@ async fn run_engine_loop(
 
     let bootstrap_tasks = spawn_bootstrap(&state, startup_max_seq);
 
+    let mut regular_closed = false;
+    let mut control_closed = false;
     loop {
+        if regular_closed && control_closed {
+            break;
+        }
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => break,
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
-                    break;
-                };
-                dispatch_command(&state, cmd);
+            maybe_ctrl = control_rx.recv(), if !control_closed => {
+                match maybe_ctrl {
+                    Some(cmd) => dispatch_command(&state, cmd),
+                    None => control_closed = true,
+                }
+            }
+            maybe_cmd = cmd_rx.recv(), if !regular_closed => {
+                match maybe_cmd {
+                    Some(cmd) => dispatch_command(&state, cmd),
+                    None => regular_closed = true,
+                }
             }
         }
     }
@@ -10375,5 +10460,210 @@ mod tests {
         assert!(saw_tool_approval, "ToolApprovalRequested must be delivered");
         assert!(saw_stream_finished, "StreamFinished must be delivered");
         assert_eq!(finished_cols, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn control_lane_delivers_tool_approval_and_denial_while_regular_command_queue_is_saturated() {
+        let (regular_tx, mut regular_rx) = mpsc::channel(4);
+        let (control_tx, mut control_rx) = mpsc::channel(2);
+        let sender = EngineCommandSender::from_channels(regular_tx, control_tx);
+
+        // Pause the receivers and fill the regular command queue to capacity.
+        for _ in 0..4 {
+            sender
+                .try_send(AppCommand::RefreshGlobalHotkeyStatus)
+                .expect("regular queue should accept commands up to capacity");
+        }
+        assert!(
+            matches!(
+                sender
+                    .try_send(AppCommand::RefreshGlobalHotkeyStatus)
+                    .map_err(|e| *e),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "saturated regular queue must reject additional regular commands with Full"
+        );
+
+        // While the regular queue is completely saturated, both ApproveToolCall and
+        // DenyToolCall must succeed non-blockingly via the reserved control lane.
+        let conv_id = ConversationId::new();
+        let msg_id = MessageId::new();
+        let approve_id = shale_core::ToolCallId::new();
+        let deny_id = shale_core::ToolCallId::new();
+
+        sender
+            .try_send(AppCommand::ApproveToolCall {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                tool_call_id: approve_id,
+            })
+            .expect(
+                "ApproveToolCall must succeed on reserved control lane under regular saturation",
+            );
+        sender
+            .try_send(AppCommand::DenyToolCall {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                tool_call_id: deny_id,
+                reason: "Denied under backpressure".to_owned(),
+            })
+            .expect("DenyToolCall must succeed on reserved control lane under regular saturation");
+
+        // Once even the bounded control lane itself fills, try_send reports Full explicitly
+        // rather than silently discarding the decision.
+        assert!(
+            matches!(
+                sender
+                    .try_send(AppCommand::ApproveToolCall {
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                        tool_call_id: shale_core::ToolCallId::new(),
+                    })
+                    .map_err(|e| *e),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "saturated control lane must return Full rather than silently dropping decisions"
+        );
+
+        // Unpause receivers and verify both approval and denial arrive intact on the control lane.
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(AppCommand::ApproveToolCall { tool_call_id, .. }) if tool_call_id == approve_id
+        ));
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(AppCommand::DenyToolCall { tool_call_id, reason, .. })
+                if tool_call_id == deny_id && reason == "Denied under backpressure"
+        ));
+        assert!(control_rx.try_recv().is_err());
+
+        for _ in 0..4 {
+            assert!(matches!(
+                regular_rx.try_recv(),
+                Ok(AppCommand::RefreshGlobalHotkeyStatus)
+            ));
+        }
+        assert!(regular_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn persisted_chat_stream_1mib_overflow_recovers_full_text_and_terminal_status_in_ui_state()
+     {
+        let (state, mut event_rx) = test_engine_state();
+        let conv = Conversation::new("Overflow Recovery Chat");
+        let conv_id = conv.id;
+        state.store.create_conversation(&conv).expect("save conv");
+
+        let mut tree = ConversationTree::new(conv);
+        let user_msg = Message::user(conv_id, None, "Generate more than 1 MiB");
+        let user_id = tree.insert_message(user_msg.clone()).expect("insert user");
+        state
+            .store
+            .insert_message(&user_msg)
+            .expect("save user msg");
+
+        let asst_streaming = Message::assistant(
+            conv_id,
+            Some(user_id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            MessageStatus::Streaming,
+        );
+        let asst_id = tree
+            .insert_message(asst_streaming.clone())
+            .expect("insert streaming assistant");
+        state
+            .store
+            .insert_message(&asst_streaming)
+            .expect("save streaming assistant");
+        state
+            .store
+            .set_active_leaf(conv_id, Some(asst_id))
+            .expect("set active leaf");
+        state.cache_tree(tree.clone());
+
+        // Seed initial UI state with the conversation open before the receiver stalls.
+        let mut ui = shale_ui::ShaleUiState::default();
+        let _ = ui.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        let suppress = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conv_id,
+            asst_id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress),
+            Arc::new(AsyncMutex::new(())),
+        );
+
+        // Stall UI receiver: emit 1 MiB + an overflow tail chunk, then finalize and persist.
+        let one_mib = "m".repeat(MAX_COALESCED_DELTA_BYTES);
+        let tail = " FINAL_RECOVERED_TAIL";
+        let expected_full_text = format!("{one_mib}{tail}");
+        assert!(state.record_stream_delta_and_emit(conv_id, asst_id, one_mib, None));
+        assert!(state.record_stream_delta_and_emit(conv_id, asst_id, tail.to_owned(), None));
+
+        let mut final_msg = asst_streaming;
+        final_msg.content = expected_full_text.clone();
+        final_msg.status = MessageStatus::Complete;
+        state
+            .store
+            .update_message(&final_msg)
+            .expect("persist full final message");
+        assert!(state.finalize_stream_and_emit(
+            conv_id,
+            asst_id,
+            &suppress,
+            &final_msg,
+            CoreEvent::StreamFinished {
+                conversation_id: conv_id,
+                message_id: asst_id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Complete,
+            },
+        ));
+
+        // Wake up UI consumer and apply all queued events before recovery.
+        while let Ok(ev) = event_rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+        assert_eq!(
+            event_rx.take_dropped_count(),
+            1,
+            "overflow tail chunk should be reported via dropped count to trigger UI resync"
+        );
+        {
+            let pre_msg = ui
+                .active_tree
+                .as_ref()
+                .and_then(|t| t.get(asst_id))
+                .expect("assistant message in UI tree");
+            assert_eq!(pre_msg.content.len(), MAX_COALESCED_DELTA_BYTES);
+            assert!(!pre_msg.content.contains(tail));
+            assert_eq!(pre_msg.status, MessageStatus::Complete);
+        }
+
+        // Trigger the exact resync path window_bridge runs on dropped > 0.
+        let seq = state.next_selection_seq();
+        handle_select_conversation(&state, conv_id, seq).await;
+        while let Ok(ev) = event_rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+
+        // Assert observable UI state AFTER recovery includes the full persisted text
+        // and Complete terminal status.
+        let post_msg = ui
+            .active_tree
+            .as_ref()
+            .and_then(|t| t.get(asst_id))
+            .expect("recovered assistant message in UI tree");
+        assert_eq!(post_msg.content.len(), expected_full_text.len());
+        assert!(post_msg.content.ends_with(tail));
+        assert_eq!(post_msg.status, MessageStatus::Complete);
     }
 }

@@ -32,8 +32,20 @@ use shale_core::{
 
 pub use shale_core::SendMode;
 
+/// Error returned when a UI-to-engine [`AppCommand`] cannot be enqueued without blocking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandDispatchError {
+    /// The bounded engine command channel is currently saturated.
+    Full,
+    /// The engine command receiver has already been closed.
+    Closed,
+}
+
+/// Outcome of a non-blocking UI-to-engine [`AppCommand`] dispatch attempt.
+pub type CommandDispatchResult = Result<(), CommandDispatchError>;
+
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
-pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
+pub type CommandCallback = Arc<dyn Fn(AppCommand) -> CommandDispatchResult + Send + Sync>;
 
 /// Viewport width breakpoint below which the right Inspector auto-collapses unless pinned open.
 pub const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
@@ -1636,6 +1648,8 @@ pub struct ShaleUiState {
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
     pub pending_send: Option<PendingSend>,
+    lagged_arena_session: Option<ArenaSessionId>,
+    lagged_quick_ask_request: Option<u64>,
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
@@ -1787,6 +1801,8 @@ impl Default for ShaleUiState {
             local_ollama_detected: false,
             secret_store_volatile: false,
             pending_send: None,
+            lagged_arena_session: None,
+            lagged_quick_ask_request: None,
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
@@ -1802,6 +1818,22 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
+    /// Marks any currently active non-persisted stream (Arena or Quick Ask) as
+    /// truncated after a broadcast receiver lag event so it never finishes as
+    /// `Complete` with silently missing text.
+    pub fn mark_broadcast_lagged(&mut self) {
+        if let Some(session) = &self.arena_session
+            && session.columns.iter().any(|c| c.status.is_in_progress())
+        {
+            self.lagged_arena_session = Some(session.id);
+        }
+        if self.quick_ask.is_streaming
+            && let Some(req_id) = self.quick_ask.active_request_id
+        {
+            self.lagged_quick_ask_request = Some(req_id);
+        }
+    }
+
     /// Clears cached `Arc<str>` snapshots for thread message bodies.
     pub fn invalidate_message_text_cache(&mut self) {
         self.message_text_cache.get_mut().clear();
@@ -2827,6 +2859,7 @@ impl ShaleUiState {
                         .collect();
                 }
                 self.arena_session = Some(*session);
+                self.lagged_arena_session = None;
                 self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
             }
@@ -2853,8 +2886,16 @@ impl ShaleUiState {
                 usage,
                 latency,
                 cost_usd,
-                status,
+                mut status,
             } => {
+                if self.lagged_arena_session == Some(session_id)
+                    && matches!(status, MessageStatus::Complete)
+                {
+                    status = MessageStatus::Error(
+                        "Response truncated under UI backpressure: streamed output exceeded the live display buffer limit."
+                            .to_owned(),
+                    );
+                }
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                     && let Some(col) = session.columns.get_mut(column_index)
@@ -2866,6 +2907,11 @@ impl ShaleUiState {
                     col.status = status;
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
+                    }
+                    if session.columns.iter().all(|c| !c.status.is_in_progress())
+                        && self.lagged_arena_session == Some(session_id)
+                    {
+                        self.lagged_arena_session = None;
                     }
                 }
             }
@@ -2894,8 +2940,17 @@ impl ShaleUiState {
                 request_id,
                 usage,
                 latency,
-                status,
+                mut status,
             } => {
+                if self.lagged_quick_ask_request == Some(request_id) {
+                    self.lagged_quick_ask_request = None;
+                    if matches!(status, MessageStatus::Complete) {
+                        status = MessageStatus::Error(
+                            "Response truncated under UI backpressure: streamed output exceeded the live display buffer limit."
+                                .to_owned(),
+                        );
+                    }
+                }
                 if self.quick_ask.active_request_id == Some(request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
@@ -2912,6 +2967,9 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskError { request_id, error } => {
+                if self.lagged_quick_ask_request == Some(request_id) {
+                    self.lagged_quick_ask_request = None;
+                }
                 if self.quick_ask.active_request_id == Some(request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;

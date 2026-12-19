@@ -26,6 +26,7 @@ pub(super) fn mount_window(
         if let Ok(mut guard) = sink.lock() {
             guard.push(cmd);
         }
+        Ok(())
     });
 
     let mut content = None;

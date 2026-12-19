@@ -16,11 +16,12 @@ pub use cli::{
 pub use demo::seed_demo_data;
 pub use engine::{
     DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL, DEFAULT_STREAM_PERSIST_INTERVAL,
-    ENGINE_COMMAND_CHANNEL_CAPACITY, EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
+    ENGINE_COMMAND_CHANNEL_CAPACITY, ENGINE_CONTROL_COMMAND_CHANNEL_CAPACITY, EngineCommandSender,
+    EngineConfig, EngineHandle, ShaleEngine, resolve_secret_store,
 };
 pub use event_channel::{
     CORE_EVENT_QUEUE_CAPACITY, CoreEventReceiver, MAX_COALESCED_DELTA_BYTES,
-    MAX_TOTAL_COALESCED_DELTA_BYTES,
+    MAX_TOTAL_COALESCED_DELTA_BYTES, TRUNCATED_STREAM_ERROR,
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,

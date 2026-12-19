@@ -52,6 +52,7 @@ fn artifact_pane_open_auto_collapse_diff_modes_quote_and_esc_close(cx: &mut Test
         if let Ok(mut guard) = sink.lock() {
             guard.push(cmd);
         }
+        Ok(())
     });
 
     // Mount at 1024x700 to verify narrow-viewport Inspector auto-collapse and zero overflow.

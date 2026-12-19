@@ -155,9 +155,9 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             .detach();
 
             // Hydrate the newly opened window with current state & requested conversation.
-            (on_command)(AppCommand::SyncWindowState);
+            let _ = (on_command)(AppCommand::SyncWindowState);
             if let Some(conv_id) = target_conv {
-                (on_command)(AppCommand::SelectConversation {
+                let _ = (on_command)(AppCommand::SelectConversation {
                     conversation_id: conv_id,
                 });
             }
@@ -199,6 +199,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // Per-window broadcast CoreEvent consumer.
             let resync_cmd = Arc::clone(&on_command);
             cx.spawn(async move |cx| {
+                let mut pending_resync = false;
                 loop {
                     let mut lagged_skipped: u64 = 0;
                     let first_event = tokio::select! {
@@ -250,19 +251,31 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             skipped = lagged_skipped,
                             "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
                         );
-                        (resync_cmd)(AppCommand::SyncWindowState);
+                        let marked = win_handle.update(cx, |_, _, cx| {
+                            win_view.update(cx, |v, _| {
+                                v.state_mut().mark_broadcast_lagged();
+                            });
+                        });
+                        if marked.is_err() {
+                            break;
+                        }
+                        pending_resync = true;
+                    }
+
+                    if pending_resync {
+                        let sync_ok = (resync_cmd)(AppCommand::SyncWindowState).is_ok();
                         let active_conv = win_handle.update(cx, |_, _, cx| {
                             win_view.read(cx).state().active_conversation_id()
                         });
-                        match active_conv {
-                            Ok(Some(conv_id)) => {
-                                (resync_cmd)(AppCommand::SelectConversation {
-                                    conversation_id: conv_id,
-                                });
-                            }
-                            Ok(None) => {}
+                        let select_ok = match active_conv {
+                            Ok(Some(conv_id)) => (resync_cmd)(AppCommand::SelectConversation {
+                                conversation_id: conv_id,
+                            })
+                            .is_ok(),
+                            Ok(None) => true,
                             Err(_) => break,
-                        }
+                        };
+                        pending_resync = !(sync_ok && select_ok);
                     }
                 }
             })
@@ -516,6 +529,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // missed, and dropped cleanly if this window closes while secondary
         // windows stay open).
         let bridge_stop = shutdown.ui_stop_token();
+        let mut pending_resync = false;
         loop {
             let first_event = tokio::select! {
                 biased;
@@ -554,19 +568,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     dropped,
                     "primary CoreEvent receiver shed non-critical/overflow delta events under backpressure; resyncing workspace state"
                 );
-                let _ = (primary_resync_cmd)(AppCommand::SyncWindowState);
+                pending_resync = true;
+            }
+
+            if pending_resync {
+                let sync_ok = (primary_resync_cmd)(AppCommand::SyncWindowState).is_ok();
                 let active_conv = window_handle.update(cx, |_, _, cx| {
                     view.read(cx).state().active_conversation_id()
                 });
-                match active_conv {
-                    Ok(Some(conv_id)) => {
-                        let _ = (primary_resync_cmd)(AppCommand::SelectConversation {
-                            conversation_id: conv_id,
-                        });
-                    }
-                    Ok(None) => {}
+                let select_ok = match active_conv {
+                    Ok(Some(conv_id)) => (primary_resync_cmd)(AppCommand::SelectConversation {
+                        conversation_id: conv_id,
+                    })
+                    .is_ok(),
+                    Ok(None) => true,
                     Err(_) => break,
-                }
+                };
+                pending_resync = !(sync_ok && select_ok);
             }
         }
     })

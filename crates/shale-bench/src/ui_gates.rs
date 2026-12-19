@@ -47,7 +47,7 @@ fn mount_headless_window(
         gpui_kit::init(cx);
         register_keybindings(cx);
     });
-    let cb: CommandCallback = Arc::new(|_| {});
+    let cb: CommandCallback = Arc::new(|_| Ok(()));
     let mut content: Option<Entity<ShaleRootView>> = None;
     let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
         let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));

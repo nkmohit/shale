@@ -289,7 +289,7 @@ fn issue_57_appearance_high_contrast_typography_zoom_and_reduced_motion(cx: &mut
     });
     let mut content = None;
     let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
-        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| Ok(())), window, cx));
         content = Some(view.clone());
         Root::new(view, window, cx)
     });

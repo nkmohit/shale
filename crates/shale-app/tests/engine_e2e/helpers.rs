@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+pub(super) async fn recv_until<F, T>(
+    rx: &mut CoreEventReceiver,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {

@@ -551,3 +551,193 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn tool_approval_and_denial_stay_actionable_when_command_queue_is_saturated(
+    cx: &mut TestAppContext,
+) {
+    use shale_ui::CommandDispatchError;
+    use std::sync::mpsc as std_mpsc;
+
+    fn mount_with_bounded_channel(
+        cx: &mut TestAppContext,
+        state: shale_ui::ShaleUiState,
+    ) -> (
+        WindowHandle<Root>,
+        Entity<ShaleRootView>,
+        std_mpsc::SyncSender<AppCommand>,
+        std_mpsc::Receiver<AppCommand>,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+        });
+        let (tx, rx) = std_mpsc::sync_channel::<AppCommand>(2);
+        let cb_tx = tx.clone();
+        let cb: CommandCallback = Arc::new(move |cmd| match cb_tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(std_mpsc::TrySendError::Full(_)) => Err(CommandDispatchError::Full),
+            Err(std_mpsc::TrySendError::Disconnected(_)) => Err(CommandDispatchError::Closed),
+        });
+        let mut content = None;
+        let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (handle, content.expect("root view constructed"), tx, rx)
+    }
+
+    // 1. Approval under saturation: pause receiver, fill queue, click Approve -> stays Pending & actionable;
+    //    drain queue, retry Approve -> succeeds and delivers ApproveToolCall.
+    let (handle_a, view_a, tx_a, rx_a) = mount_with_bounded_channel(cx, demo_showcase_state());
+    tx_a.try_send(AppCommand::RefreshGlobalHotkeyStatus)
+        .expect("fill slot 1");
+    tx_a.try_send(AppCommand::RefreshGlobalHotkeyStatus)
+        .expect("fill slot 2");
+
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        let scroller = view_a.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-approve-btn").is_some());
+
+        window.click("mcp-approve-btn", cx);
+        window.render_frame(cx);
+
+        let state = view_a.read(cx).state();
+        assert!(
+            state.has_active_pending_approval(),
+            "pending tool must stay pending when command queue is full"
+        );
+        assert!(
+            state
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last msg")
+                .tool_calls
+                .iter()
+                .any(|tc| tc.approval == ToolApprovalState::Pending),
+            "tool approval state must NOT commit to Approved on Full"
+        );
+        assert!(
+            window.try_find("mcp-approve-btn").is_some(),
+            "Approve button must remain visible and retryable after Full"
+        );
+        assert!(
+            window.try_find("mcp-deny-btn").is_some(),
+            "Deny button must remain visible and retryable after Full"
+        );
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|n| n.title == "Command Not Sent"),
+            "user should be warned when command queue is saturated"
+        );
+    })
+    .unwrap();
+
+    // Unpause/drain the saturated queue and retry approval.
+    assert!(rx_a.try_recv().is_ok());
+    assert!(rx_a.try_recv().is_ok());
+    assert!(rx_a.try_recv().is_err());
+
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        window.click("mcp-approve-btn", cx);
+        window.render_frame(cx);
+
+        let state = view_a.read(cx).state();
+        assert!(!state.has_active_pending_approval());
+        assert!(
+            state
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last msg")
+                .tool_calls
+                .iter()
+                .all(|tc| tc.approval == ToolApprovalState::Approved)
+        );
+        assert!(window.try_find("mcp-approve-btn").is_none());
+    })
+    .unwrap();
+    assert!(matches!(
+        rx_a.try_recv(),
+        Ok(AppCommand::ApproveToolCall { .. })
+    ));
+
+    // 2. Denial under saturation: pause receiver, fill queue, click Deny -> stays Pending & actionable;
+    //    drain queue, retry Deny -> succeeds and delivers DenyToolCall.
+    let (handle_d, view_d, tx_d, rx_d) = mount_with_bounded_channel(cx, demo_showcase_state());
+    tx_d.try_send(AppCommand::RefreshGlobalHotkeyStatus)
+        .expect("fill slot 1");
+    tx_d.try_send(AppCommand::RefreshGlobalHotkeyStatus)
+        .expect("fill slot 2");
+
+    cx.update_window(handle_d.into(), |_, window, cx| {
+        let scroller = view_d.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-deny-btn").is_some());
+
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+
+        let state = view_d.read(cx).state();
+        assert!(
+            state.has_active_pending_approval(),
+            "pending tool must stay pending when denial hits Full"
+        );
+        assert!(
+            state
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last msg")
+                .tool_calls
+                .iter()
+                .any(|tc| tc.approval == ToolApprovalState::Pending),
+            "tool approval state must NOT commit to Denied on Full"
+        );
+        assert!(
+            window.try_find("mcp-deny-btn").is_some(),
+            "Deny button must remain visible and retryable after Full"
+        );
+        assert!(
+            window.try_find("mcp-approve-btn").is_some(),
+            "Approve button must remain visible and retryable after Full"
+        );
+    })
+    .unwrap();
+
+    // Unpause/drain the saturated queue and retry denial.
+    assert!(rx_d.try_recv().is_ok());
+    assert!(rx_d.try_recv().is_ok());
+    assert!(rx_d.try_recv().is_err());
+
+    cx.update_window(handle_d.into(), |_, window, cx| {
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+
+        let state = view_d.read(cx).state();
+        assert!(!state.has_active_pending_approval());
+        assert!(
+            state
+                .active_messages()
+                .last()
+                .copied()
+                .expect("last msg")
+                .tool_calls
+                .iter()
+                .any(|tc| matches!(tc.approval, ToolApprovalState::Denied { .. }))
+        );
+        assert!(window.try_find("mcp-deny-btn").is_none());
+    })
+    .unwrap();
+    assert!(matches!(
+        rx_d.try_recv(),
+        Ok(AppCommand::DenyToolCall { .. })
+    ));
+}

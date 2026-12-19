@@ -10,10 +10,10 @@
 //! `ToolApprovalRequested`, etc.) are prioritized over deltas and normal
 //! notifications so they are never dropped under streaming backpressure.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use shale_core::{ArenaSessionId, ConversationId, CoreEvent, MessageId};
+use shale_core::{ArenaSessionId, ConversationId, CoreEvent, MessageId, MessageStatus};
 use tokio::sync::mpsc;
 
 /// Default bounded capacity for queued [`CoreEvent`] entries before
@@ -28,6 +28,11 @@ pub const MAX_COALESCED_DELTA_BYTES: usize = 1024 * 1024;
 /// Maximum total pending delta bytes buffered across all active streams in a
 /// single [`CoreEventReceiver`] queue.
 pub const MAX_TOTAL_COALESCED_DELTA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Error status message applied to non-persisted streaming terminal events
+/// (`QuickAskCompleted`, `ArenaColumnFinished`) when one or more deltas were
+/// shed under UI backpressure and cannot be restored from SQLite.
+pub const TRUNCATED_STREAM_ERROR: &str = "Response truncated under UI backpressure: streamed output exceeded the live display buffer limit.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DeltaKey {
@@ -73,6 +78,13 @@ struct CoreEventQueueInner {
     next_seq: u64,
     queue: VecDeque<QueueSlot>,
     pending_deltas: HashMap<DeltaKey, u64>,
+    /// Non-persisted stream keys (`Arena`, `QuickAsk`) that lost at least one
+    /// delta chunk due to byte-budget capping or queue eviction.
+    truncated_ephemeral_deltas: HashSet<DeltaKey>,
+    /// Conservative fallback if `truncated_ephemeral_deltas` ever reaches
+    /// `hard_capacity()`, preserving strict memory bounds while refusing to
+    /// report false `Complete` on non-persisted streams.
+    truncated_ephemeral_overflow: bool,
     total_delta_bytes: usize,
     coalesced_count: u64,
     dropped_count: u64,
@@ -93,6 +105,8 @@ impl CoreEventQueueInner {
             next_seq: 0,
             queue: VecDeque::with_capacity(capacity.min(64)),
             pending_deltas: HashMap::new(),
+            truncated_ephemeral_deltas: HashSet::new(),
+            truncated_ephemeral_overflow: false,
             total_delta_bytes: 0,
             coalesced_count: 0,
             dropped_count: 0,
@@ -104,7 +118,64 @@ impl CoreEventQueueInner {
         self.capacity.saturating_mul(2)
     }
 
-    fn push(&mut self, event: CoreEvent) -> bool {
+    fn mark_delta_truncated(&mut self, key: DeltaKey) {
+        if matches!(key, DeltaKey::Arena { .. } | DeltaKey::QuickAsk { .. }) {
+            if self.truncated_ephemeral_deltas.len() < self.hard_capacity() {
+                self.truncated_ephemeral_deltas.insert(key);
+            } else {
+                self.truncated_ephemeral_overflow = true;
+            }
+        }
+    }
+
+    fn take_ephemeral_truncated(&mut self, key: &DeltaKey) -> bool {
+        self.truncated_ephemeral_deltas.remove(key) || self.truncated_ephemeral_overflow
+    }
+
+    fn reconcile_ephemeral_terminal_truncation(&mut self, event: &mut CoreEvent) {
+        match event {
+            CoreEvent::ArenaStarted { session } => {
+                let sid = session.id;
+                self.truncated_ephemeral_deltas.retain(
+                    |k| !matches!(k, DeltaKey::Arena { session_id, .. } if *session_id == sid),
+                );
+            }
+            CoreEvent::ArenaColumnFinished {
+                session_id,
+                column_index,
+                status,
+                ..
+            } => {
+                let key = DeltaKey::Arena {
+                    session_id: *session_id,
+                    column_index: *column_index,
+                };
+                if self.take_ephemeral_truncated(&key) && matches!(status, MessageStatus::Complete)
+                {
+                    *status = MessageStatus::Error(TRUNCATED_STREAM_ERROR.to_owned());
+                }
+            }
+            CoreEvent::QuickAskCompleted {
+                request_id, status, ..
+            } => {
+                let key = DeltaKey::QuickAsk {
+                    request_id: *request_id,
+                };
+                if self.take_ephemeral_truncated(&key) && matches!(status, MessageStatus::Complete)
+                {
+                    *status = MessageStatus::Error(TRUNCATED_STREAM_ERROR.to_owned());
+                }
+            }
+            CoreEvent::QuickAskError { request_id, .. } => {
+                self.truncated_ephemeral_deltas.remove(&DeltaKey::QuickAsk {
+                    request_id: *request_id,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn push(&mut self, mut event: CoreEvent) -> bool {
         if self.receiver_closed {
             return false;
         }
@@ -114,6 +185,7 @@ impl CoreEventQueueInner {
         }
 
         self.invalidate_delta_barriers(&event);
+        self.reconcile_ephemeral_terminal_truncation(&mut event);
         let priority = event_priority(&event);
 
         if self.queue.len() >= self.capacity {
@@ -147,7 +219,10 @@ impl CoreEventQueueInner {
                         // critical headroom is already a TerminalLifecycle event.
                         // Evict oldest to preserve hard memory bound while retaining
                         // the newest terminal state.
-                        if self.remove_at(0).is_some() {
+                        if let Some(slot) = self.remove_at(0) {
+                            if let Some(key) = slot.delta_key {
+                                self.mark_delta_truncated(key);
+                            }
                             self.record_drop();
                         }
                     }
@@ -187,6 +262,7 @@ impl CoreEventQueueInner {
                 self.total_delta_bytes = self.total_delta_bytes.saturating_add(incoming_bytes);
                 self.coalesced_count = self.coalesced_count.saturating_add(1);
             } else {
+                self.mark_delta_truncated(key);
                 self.record_drop();
             }
             return true;
@@ -198,6 +274,7 @@ impl CoreEventQueueInner {
             || incoming_bytes > self.max_coalesced_delta_bytes
             || self.total_delta_bytes.saturating_add(incoming_bytes) > self.max_total_delta_bytes
         {
+            self.mark_delta_truncated(key);
             self.record_drop();
             return true;
         }
@@ -298,7 +375,10 @@ impl CoreEventQueueInner {
         let Some(idx) = self.queue.iter().position(|slot| slot.priority == target) else {
             return false;
         };
-        if self.remove_at(idx).is_some() {
+        if let Some(slot) = self.remove_at(idx) {
+            if let Some(key) = slot.delta_key {
+                self.mark_delta_truncated(key);
+            }
             self.record_drop();
             true
         } else {
@@ -629,6 +709,8 @@ impl Drop for CoreEventReceiver {
             inner.receiver_closed = true;
             inner.queue.clear();
             inner.pending_deltas.clear();
+            inner.truncated_ephemeral_deltas.clear();
+            inner.truncated_ephemeral_overflow = false;
             inner.total_delta_bytes = 0;
         }
     }
@@ -668,11 +750,16 @@ pub(crate) fn core_event_channel_with_limits(
 #[cfg(test)]
 mod tests {
     use shale_core::{
-        ArenaSessionId, Conversation, ConversationId, ConversationTree, CoreEvent, MessageId,
-        MessageStatus, NotificationLevel, ToolCallRecord,
+        ArenaColumn, ArenaSession, ArenaSessionId, Conversation, ConversationId, ConversationTree,
+        CoreEvent, MessageId, MessageStatus, ModelParams, NotificationLevel, ProviderKind,
+        ToolCallRecord,
     };
+    use shale_ui::ShaleUiState;
 
-    use super::{CORE_EVENT_QUEUE_CAPACITY, core_event_channel_with_limits};
+    use super::{
+        CORE_EVENT_QUEUE_CAPACITY, MAX_COALESCED_DELTA_BYTES, TRUNCATED_STREAM_ERROR,
+        core_event_channel, core_event_channel_with_limits,
+    };
 
     #[tokio::test]
     async fn stalled_ui_coalesces_high_rate_deltas_and_delivers_terminal_events_losslessly() {
@@ -782,9 +869,9 @@ mod tests {
                 CoreEvent::ArenaColumnFinished {
                     session_id,
                     column_index,
-                    status: MessageStatus::Complete,
+                    status: MessageStatus::Error(err),
                     ..
-                } if session_id == arena_id => {
+                } if session_id == arena_id && err == TRUNCATED_STREAM_ERROR => {
                     finished_arena_cols.push(column_index);
                 }
                 CoreEvent::QuickAskError { request_id: 99, .. } => {
@@ -802,7 +889,7 @@ mod tests {
         assert_eq!(
             finished_arena_cols,
             vec![0, 1, 2, 3],
-            "all ArenaColumnFinished events must be delivered losslessly"
+            "all overflowed ArenaColumnFinished events must be delivered and explicitly marked truncated"
         );
         assert!(saw_quick_ask_err, "QuickAskError must not be dropped");
         assert!(
@@ -812,6 +899,197 @@ mod tests {
         assert!(
             rx.take_dropped_count() > 0,
             "byte-capped delta shedding should report dropped count for UI resync"
+        );
+    }
+
+    #[test]
+    fn quick_ask_1mib_overflow_marks_ui_state_incomplete_on_terminal_event() {
+        let (tx, mut rx) = core_event_channel();
+        let request_id = 42;
+        let prompt = "Summarize the entire Rust reference";
+
+        let mut ui = ShaleUiState::default();
+        ui.quick_ask.prompt = prompt.to_owned();
+        ui.quick_ask.answered_prompt = Some(prompt.to_owned());
+        ui.quick_ask.is_streaming = true;
+        ui.quick_ask.active_request_id = Some(request_id);
+
+        // Stall receiver, enqueue exactly 1 MiB of Quick Ask text, append one extra
+        // chunk (dropped by per-stream byte budget), then send success completion.
+        let one_mib = "q".repeat(MAX_COALESCED_DELTA_BYTES);
+        assert!(tx.send(CoreEvent::QuickAskDelta {
+            request_id,
+            text_delta: one_mib,
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::QuickAskDelta {
+            request_id,
+            text_delta: " DROPPED_TAIL".to_owned(),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::QuickAskCompleted {
+            request_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        }));
+
+        assert_eq!(rx.take_dropped_count(), 1);
+
+        while let Ok(ev) = rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+
+        assert_eq!(ui.quick_ask.response.len(), MAX_COALESCED_DELTA_BYTES);
+        assert!(!ui.quick_ask.response.contains("DROPPED_TAIL"));
+        assert!(!ui.quick_ask.is_streaming);
+        assert_eq!(ui.quick_ask.active_request_id, None);
+        assert_eq!(
+            ui.quick_ask.response_status,
+            Some(MessageStatus::Error(TRUNCATED_STREAM_ERROR.to_owned())),
+            "overflowed Quick Ask stream must not finish with Complete status"
+        );
+        assert_eq!(ui.quick_ask.error.as_deref(), Some(TRUNCATED_STREAM_ERROR));
+        assert!(
+            !ui.quick_ask.has_promotable_answer_for(prompt),
+            "truncated Quick Ask response must not be promotable as a complete answer"
+        );
+    }
+
+    #[test]
+    fn arena_1mib_overflow_marks_truncated_column_incomplete_in_ui_state() {
+        let (tx, mut rx) = core_event_channel();
+        let columns = vec![
+            ArenaColumn::new(
+                ProviderKind::OpenAiCompatible,
+                "model-a",
+                ModelParams::default(),
+            ),
+            ArenaColumn::new(
+                ProviderKind::OpenAiCompatible,
+                "model-b",
+                ModelParams::default(),
+            ),
+        ];
+        let session = ArenaSession::new("Compare two models", columns).expect("arena session");
+        let session_id = session.id;
+
+        assert!(tx.send(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        }));
+
+        // Stall receiver: column 0 overflows 1 MiB by one chunk; column 1 stays within budget.
+        assert!(tx.send(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 0,
+            text_delta: "a".repeat(MAX_COALESCED_DELTA_BYTES),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 0,
+            text_delta: " DROPPED_ARENA_TAIL".to_owned(),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::ArenaDelta {
+            session_id,
+            column_index: 1,
+            text_delta: "complete column 1 response".to_owned(),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::ArenaColumnFinished {
+            session_id,
+            column_index: 0,
+            usage: None,
+            latency: None,
+            cost_usd: None,
+            status: MessageStatus::Complete,
+        }));
+        assert!(tx.send(CoreEvent::ArenaColumnFinished {
+            session_id,
+            column_index: 1,
+            usage: None,
+            latency: None,
+            cost_usd: None,
+            status: MessageStatus::Complete,
+        }));
+
+        assert_eq!(rx.take_dropped_count(), 1);
+
+        let mut ui = ShaleUiState::default();
+        while let Ok(ev) = rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+
+        let arena = ui.arena_session.as_ref().expect("arena session loaded");
+        let col0 = &arena.columns[0];
+        let col1 = &arena.columns[1];
+
+        assert_eq!(col0.content.len(), MAX_COALESCED_DELTA_BYTES);
+        assert!(!col0.content.contains("DROPPED_ARENA_TAIL"));
+        assert_eq!(
+            col0.status,
+            MessageStatus::Error(TRUNCATED_STREAM_ERROR.to_owned()),
+            "overflowed Arena column must be explicitly marked incomplete/error"
+        );
+
+        assert_eq!(col1.content, "complete column 1 response");
+        assert_eq!(
+            col1.status,
+            MessageStatus::Complete,
+            "non-overflowed Arena column must still finish Complete"
+        );
+    }
+
+    #[test]
+    fn quick_ask_mid_stream_drain_after_drop_still_marks_completion_incomplete() {
+        let (tx, mut rx) = core_event_channel_with_limits(16, 1024, 4096);
+        let request_id = 77;
+
+        let mut ui = ShaleUiState::default();
+        ui.quick_ask.is_streaming = true;
+        ui.quick_ask.active_request_id = Some(request_id);
+
+        assert!(tx.send(CoreEvent::QuickAskDelta {
+            request_id,
+            text_delta: "x".repeat(1024),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::QuickAskDelta {
+            request_id,
+            text_delta: "dropped-middle".to_owned(),
+            reasoning_delta: None,
+        }));
+
+        // Receiver wakes up mid-stream and drains the first chunk before completion.
+        while let Ok(ev) = rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+        assert_eq!(ui.quick_ask.response.len(), 1024);
+
+        // Subsequent small chunk + Complete arrive after draining.
+        assert!(tx.send(CoreEvent::QuickAskDelta {
+            request_id,
+            text_delta: "-tail".to_owned(),
+            reasoning_delta: None,
+        }));
+        assert!(tx.send(CoreEvent::QuickAskCompleted {
+            request_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        }));
+
+        while let Ok(ev) = rx.try_recv() {
+            let _ = ui.apply_core_event(ev);
+        }
+
+        assert!(!ui.quick_ask.response.contains("dropped-middle"));
+        assert!(ui.quick_ask.response.ends_with("-tail"));
+        assert_eq!(
+            ui.quick_ask.response_status,
+            Some(MessageStatus::Error(TRUNCATED_STREAM_ERROR.to_owned())),
+            "earlier dropped chunk must still prevent Complete status after mid-stream drain"
         );
     }
 

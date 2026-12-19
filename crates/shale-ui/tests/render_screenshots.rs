@@ -402,7 +402,7 @@ fn capture_state(
             size(px(width_px as f32), px(height_px as f32)),
             |window, cx| {
                 let view =
-                    cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+                    cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| Ok(())), window, cx));
                 view_slot = Some(view.clone());
                 cx.new(|cx| Root::new(view, window, cx))
             },

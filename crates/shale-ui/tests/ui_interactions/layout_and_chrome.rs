@@ -47,7 +47,7 @@ fn responsive_layout_at_1024x700_and_900x600_auto_collapses_inspector(cx: &mut T
         let mut content = None;
         let handle = cx.open_window(size(px(w), px(h)), |window, cx| {
             let view = cx.new(|cx| {
-                ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| {}), window, cx)
+                ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| Ok(())), window, cx)
             });
             content = Some(view.clone());
             Root::new(view, window, cx)
@@ -608,7 +608,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
     state.active_provider = ProviderKind::OpenAi;
     state.active_model_id = "o3".into();
 
-    let cb: CommandCallback = Arc::new(|_| {});
+    let cb: CommandCallback = Arc::new(|_| Ok(()));
     let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
         let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
         Root::new(view, window, cx)

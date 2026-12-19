@@ -54,9 +54,9 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    AppMode, CommandCallback, CommandDispatchError, CommandDispatchResult, FrameTimingTracker,
+    InChatFindField, InChatFindMatch, MentionEntry, ModelPickerOption, ModelPickerTarget,
+    PendingSend, ProviderPreset, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -221,7 +221,7 @@ impl Drop for ShaleRootView {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
-            (self.on_command)(AppCommand::CancelQuickAsk { request_id });
+            let _ = (self.on_command)(AppCommand::CancelQuickAsk { request_id });
         }
     }
 }
@@ -230,7 +230,7 @@ impl ShaleRootView {
     /// Creates a new root view with default empty state and a no-op command sink.
     #[must_use]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_state(ShaleUiState::default(), Arc::new(|_| {}), window, cx)
+        Self::with_state(ShaleUiState::default(), Arc::new(|_| Ok(())), window, cx)
     }
 
     /// Creates a root view wired to initial [`ShaleUiState`] and an [`AppCommand`] callback.
@@ -1150,12 +1150,22 @@ impl ShaleRootView {
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
         }
-        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call {
-            self.emit_command(AppCommand::ApproveToolCall {
+        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call
+            && let Err(err) = self.try_emit_command(AppCommand::ApproveToolCall {
                 conversation_id,
                 message_id,
                 tool_call_id,
-            });
+            })
+        {
+            if let Some(tree) = &mut self.state.active_tree
+                && tree.conversation().id == conversation_id
+                && let Some(msg) = tree.get_mut(message_id)
+                && let Some(tc) = msg.tool_calls.iter_mut().find(|c| c.id == tool_call_id)
+            {
+                tc.approval = ToolApprovalState::Pending;
+                self.state.invalidate_active_path_cache();
+            }
+            self.report_command_dispatch_failure("automatic tool approval", err);
         }
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
@@ -1166,17 +1176,20 @@ impl ShaleRootView {
                 .as_ref()
                 .filter(|t| t.conversation().id == persisted_conv_id)
                 .and_then(|t| t.conversation().active_leaf);
-            self.emit_command(AppCommand::SendMessage {
+            if let Err(err) = self.try_emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
                 parent_id,
-                content: pending.content,
-                attachments: pending.attachments,
+                content: pending.content.clone(),
+                attachments: pending.attachments.clone(),
                 provider_id: pending.provider_id,
                 provider: pending.provider,
-                model_id: pending.model_id,
-                params: pending.params,
+                model_id: pending.model_id.clone(),
+                params: pending.params.clone(),
                 use_knowledge: pending.use_knowledge,
-            });
+            }) {
+                self.state.pending_send = Some(pending);
+                self.report_command_dispatch_failure("queued message", err);
+            }
         }
         if effect.open_quick_ask {
             cx.activate(true);
@@ -3784,36 +3797,55 @@ impl ShaleRootView {
         }
 
         let request_id = self.state.quick_ask.next_request_id.max(1);
-        self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
         let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
-        self.state.quick_ask.clear_answer();
-        self.state.quick_ask.prompt = prompt.clone();
-        self.state.quick_ask.answered_prompt = Some(prompt.clone());
-        self.state.quick_ask.is_streaming = true;
-        self.state.quick_ask.active_request_id = Some(request_id);
-
-        self.emit_command(AppCommand::RunQuickAsk {
+        if let Err(err) = self.try_emit_command(AppCommand::RunQuickAsk {
             request_id,
-            prompt,
+            prompt: prompt.clone(),
             provider_id,
             provider,
             model_id,
             params,
-        });
+        }) {
+            self.state.quick_ask.error = Some(match err {
+                CommandDispatchError::Full => {
+                    "Engine command queue is busy; Quick Ask request was not submitted. Please try again."
+                        .to_owned()
+                }
+                CommandDispatchError::Closed => {
+                    "Engine is no longer running; Quick Ask request could not be submitted."
+                        .to_owned()
+                }
+            });
+            self.report_command_dispatch_failure("Quick Ask request", err);
+            cx.notify();
+            return;
+        }
+
+        self.state.quick_ask.next_request_id = request_id.saturating_add(1);
+        self.state.quick_ask.clear_answer();
+        self.state.quick_ask.prompt = prompt.clone();
+        self.state.quick_ask.answered_prompt = Some(prompt);
+        self.state.quick_ask.is_streaming = true;
+        self.state.quick_ask.active_request_id = Some(request_id);
         cx.notify();
     }
 
     /// Cancels any active in-place Quick Ask stream without dismissing the card (#114).
     pub(crate) fn cancel_quick_ask(&mut self, cx: &mut Context<Self>) {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
-            let request_id = self.state.quick_ask.active_request_id.take();
+            let request_id = self.state.quick_ask.active_request_id;
+            if let Err(err) = self.try_emit_command(AppCommand::CancelQuickAsk { request_id }) {
+                self.report_command_dispatch_failure("Quick Ask cancellation", err);
+                cx.notify();
+                return;
+            }
+            self.state.quick_ask.active_request_id = None;
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
-            self.emit_command(AppCommand::CancelQuickAsk { request_id });
             cx.notify();
         }
     }
@@ -5032,11 +5064,39 @@ impl ShaleRootView {
         &mut self.state
     }
 
-    pub(crate) fn emit_command(&self, command: AppCommand) {
-        (self.on_command)(command);
+    pub(crate) fn try_emit_command(&self, command: AppCommand) -> CommandDispatchResult {
+        (self.on_command)(command)
+    }
+
+    pub(crate) fn emit_command(&self, command: AppCommand) -> bool {
+        self.try_emit_command(command).is_ok()
+    }
+
+    fn report_command_dispatch_failure(&mut self, action_label: &str, err: CommandDispatchError) {
+        let detail = match err {
+            CommandDispatchError::Full => {
+                format!(
+                    "Engine command queue is busy; {action_label} was not submitted. Please try again."
+                )
+            }
+            CommandDispatchError::Closed => {
+                format!("Engine is no longer running; {action_label} could not be submitted.")
+            }
+        };
+        self.state
+            .push_notification(NotificationLevel::Warning, "Command Not Sent", detail);
     }
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.try_emit_command(AppCommand::CreateConversation {
+            title: None,
+            folder_id: None,
+            preset_id: self.state.active_preset_id,
+        }) {
+            self.report_command_dispatch_failure("new chat", err);
+            cx.notify();
+            return;
+        }
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
@@ -5047,11 +5107,6 @@ impl ShaleRootView {
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
-        self.emit_command(AppCommand::CreateConversation {
-            title: None,
-            folder_id: None,
-            preset_id: self.state.active_preset_id,
-        });
         self.composer_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -5085,46 +5140,54 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        self.state.pending_over_budget_confirm = false;
-        self.state.slash_menu_open = false;
-        self.state.mention_menu_open = false;
-        self.state.mention_trigger = None;
-        self.state.mention_selected = 0;
-        self.state.preview_attachment_id = None;
-        self.state.context_budget_popover_open = false;
-        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
-            cache.clear();
-        }
-        let attachments = std::mem::take(&mut self.state.composer_attachments);
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
-        if let Some(target_id) = self.state.editing_message_id.take()
-            && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
-                let conv_id = tree.conversation().id;
-                let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
-                conv_id
-            })
+        if let Some(target_id) = self.state.editing_message_id
+            && let Some(conv_id) = self
+                .state
+                .active_tree
+                .as_ref()
+                .map(|tree| tree.conversation().id)
         {
-            self.state.rebuild_active_path_cache();
-            let count = self.state.active_message_count();
-            self.scroller.update(cx, |s, cx| {
-                s.reset(count, cx);
-                s.scroll_to_end(cx);
-            });
-            self.emit_command(AppCommand::EditAndBranch {
+            let attachments = self.state.composer_attachments.clone();
+            if let Err(err) = self.try_emit_command(AppCommand::EditAndBranch {
                 conversation_id: conv_id,
                 target_message_id: target_id,
-                new_content: content,
-                attachments,
+                new_content: content.clone(),
+                attachments: attachments.clone(),
                 provider_id: self.state.active_provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
                 use_knowledge,
+            }) {
+                self.report_command_dispatch_failure("edited message", err);
+                cx.notify();
+                return;
+            }
+            self.state.pending_over_budget_confirm = false;
+            self.state.slash_menu_open = false;
+            self.state.mention_menu_open = false;
+            self.state.mention_trigger = None;
+            self.state.mention_selected = 0;
+            self.state.preview_attachment_id = None;
+            self.state.context_budget_popover_open = false;
+            if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+                cache.clear();
+            }
+            self.state.composer_attachments.clear();
+            self.composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.state.editing_message_id = None;
+            if let Some(tree) = self.state.active_tree.as_mut() {
+                let _ = tree.edit_and_branch(target_id, content, attachments);
+            }
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
+            self.scroller.update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
             });
             cx.notify();
             return;
@@ -5135,7 +5198,8 @@ impl ShaleRootView {
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
             let parent_id = tree.conversation().active_leaf;
-            self.emit_command(AppCommand::SendMessage {
+            let attachments = self.state.composer_attachments.clone();
+            if let Err(err) = self.try_emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
                 parent_id,
                 content,
@@ -5145,13 +5209,27 @@ impl ShaleRootView {
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
                 use_knowledge,
-            });
+            }) {
+                self.report_command_dispatch_failure("message", err);
+                cx.notify();
+                return;
+            }
         } else {
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
                 Some(shale_core::generate_auto_title(&content))
             } else {
                 None
             };
+            if let Err(err) = self.try_emit_command(AppCommand::CreateConversation {
+                title,
+                folder_id: None,
+                preset_id: self.state.active_preset_id,
+            }) {
+                self.report_command_dispatch_failure("message", err);
+                cx.notify();
+                return;
+            }
+            let attachments = std::mem::take(&mut self.state.composer_attachments);
             self.state.pending_send = Some(PendingSend {
                 content,
                 attachments,
@@ -5161,12 +5239,20 @@ impl ShaleRootView {
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
-            self.emit_command(AppCommand::CreateConversation {
-                title,
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
-            });
         }
+        self.state.pending_over_budget_confirm = false;
+        self.state.slash_menu_open = false;
+        self.state.mention_menu_open = false;
+        self.state.mention_trigger = None;
+        self.state.mention_selected = 0;
+        self.state.preview_attachment_id = None;
+        self.state.context_budget_popover_open = false;
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.state.composer_attachments.clear();
+        self.composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -5198,16 +5284,20 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.state.begin_compaction(conversation_id);
-        self.state.context_budget_popover_open = false;
-        self.emit_command(AppCommand::CompactBranch {
+        if let Err(err) = self.try_emit_command(AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id: Some(pivot_message_id),
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
             params: self.state.model_params.clone(),
-        });
+        }) {
+            self.report_command_dispatch_failure("branch compaction", err);
+            cx.notify();
+            return;
+        }
+        self.state.begin_compaction(conversation_id);
+        self.state.context_budget_popover_open = false;
         cx.notify();
     }
 
@@ -5222,12 +5312,14 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.emit_command(AppCommand::RegenerateTitle {
+        if let Err(err) = self.try_emit_command(AppCommand::RegenerateTitle {
             conversation_id,
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
-        });
+        }) {
+            self.report_command_dispatch_failure("title regeneration", err);
+        }
         cx.notify();
     }
 
@@ -5268,12 +5360,18 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        if let Err(err) = self.try_emit_command(AppCommand::RunArena {
+            prompt,
+            targets: targets.clone(),
+        }) {
+            self.report_command_dispatch_failure("Arena run", err);
+            cx.notify();
+            return;
+        }
         self.state.pending_arena_over_budget_confirm = false;
         self.arena_composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.state.arena_slots = targets.clone();
-
-        self.emit_command(AppCommand::RunArena { prompt, targets });
+        self.state.arena_slots = targets;
         cx.notify();
     }
 
@@ -5289,8 +5387,10 @@ impl ShaleRootView {
     }
 
     pub(crate) fn stop_arena(&mut self, cx: &mut Context<Self>) {
-        if let Some(session_id) = self.streaming_arena_session_id() {
-            self.emit_command(AppCommand::StopArena { session_id });
+        if let Some(session_id) = self.streaming_arena_session_id()
+            && let Err(err) = self.try_emit_command(AppCommand::StopArena { session_id })
+        {
+            self.report_command_dispatch_failure("Arena cancellation", err);
         }
         cx.notify();
     }
@@ -5306,15 +5406,19 @@ impl ShaleRootView {
                 if let Some(tree) = &self.state.active_tree {
                     let conv_id = tree.conversation().id;
                     let msg_id = self.state.streaming_message_id();
-                    self.emit_command(AppCommand::StopGeneration {
+                    if let Err(err) = self.try_emit_command(AppCommand::StopGeneration {
                         conversation_id: conv_id,
                         message_id: msg_id,
-                    });
+                    }) {
+                        self.report_command_dispatch_failure("stop generation", err);
+                    }
                 }
             }
             AppMode::Arena => {
-                if let Some(session_id) = self.streaming_arena_session_id() {
-                    self.emit_command(AppCommand::StopArena { session_id });
+                if let Some(session_id) = self.streaming_arena_session_id()
+                    && let Err(err) = self.try_emit_command(AppCommand::StopArena { session_id })
+                {
+                    self.report_command_dispatch_failure("Arena cancellation", err);
                 }
             }
             AppMode::Settings => {}
@@ -5329,6 +5433,15 @@ impl ShaleRootView {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
+        if let Err(err) = self.try_emit_command(AppCommand::SwitchBranch {
+            conversation_id,
+            message_id,
+            delta,
+        }) {
+            self.report_command_dispatch_failure("branch switch", err);
+            cx.notify();
+            return;
+        }
         let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
             tree.conversation().id == conversation_id
                 && tree.switch_sibling(message_id, delta).is_ok()
@@ -5338,11 +5451,6 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SwitchBranch {
-            conversation_id,
-            message_id,
-            delta,
-        });
         cx.notify();
     }
 
@@ -5352,6 +5460,14 @@ impl ShaleRootView {
         message_id: MessageId,
         cx: &mut Context<Self>,
     ) {
+        if let Err(err) = self.try_emit_command(AppCommand::SelectBranchNode {
+            conversation_id,
+            message_id,
+        }) {
+            self.report_command_dispatch_failure("branch selection", err);
+            cx.notify();
+            return;
+        }
         let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
             tree.conversation().id == conversation_id && tree.switch_to_branch(message_id).is_ok()
         });
@@ -5360,10 +5476,6 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SelectBranchNode {
-            conversation_id,
-            message_id,
-        });
         cx.notify();
     }
 
@@ -5373,7 +5485,16 @@ impl ShaleRootView {
         message_id: MessageId,
         tool_call_id: ToolCallId,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if let Err(err) = self.try_emit_command(AppCommand::ApproveToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+        }) {
+            self.report_command_dispatch_failure("tool approval", err);
+            cx.notify();
+            return false;
+        }
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
@@ -5386,12 +5507,8 @@ impl ShaleRootView {
         if updated {
             self.state.invalidate_active_path_cache();
         }
-        self.emit_command(AppCommand::ApproveToolCall {
-            conversation_id,
-            message_id,
-            tool_call_id,
-        });
         cx.notify();
+        true
     }
 
     pub(crate) fn deny_tool_call(
@@ -5401,28 +5518,31 @@ impl ShaleRootView {
         tool_call_id: ToolCallId,
         reason: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if let Err(err) = self.try_emit_command(AppCommand::DenyToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+            reason: reason.clone(),
+        }) {
+            self.report_command_dispatch_failure("tool denial", err);
+            cx.notify();
+            return false;
+        }
         let mut updated = false;
         if let Some(tree) = &mut self.state.active_tree
             && tree.conversation().id == conversation_id
             && let Some(msg) = tree.get_mut(message_id)
             && let Some(tc) = msg.tool_calls.iter_mut().find(|c| c.id == tool_call_id)
         {
-            tc.approval = ToolApprovalState::Denied {
-                reason: reason.clone(),
-            };
+            tc.approval = ToolApprovalState::Denied { reason };
             updated = true;
         }
         if updated {
             self.state.invalidate_active_path_cache();
         }
-        self.emit_command(AppCommand::DenyToolCall {
-            conversation_id,
-            message_id,
-            tool_call_id,
-            reason,
-        });
         cx.notify();
+        true
     }
 
     pub(crate) fn approve_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
@@ -5432,8 +5552,7 @@ impl ShaleRootView {
         let Some((conv_id, msg_id, tc_id)) = self.state.first_pending_tool_call() else {
             return false;
         };
-        self.approve_tool_call(conv_id, msg_id, tc_id, cx);
-        true
+        self.approve_tool_call(conv_id, msg_id, tc_id, cx)
     }
 
     pub(crate) fn deny_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
@@ -5443,8 +5562,7 @@ impl ShaleRootView {
         let Some((conv_id, msg_id, tc_id)) = self.state.first_pending_tool_call() else {
             return false;
         };
-        self.deny_tool_call(conv_id, msg_id, tc_id, "Denied by user".into(), cx);
-        true
+        self.deny_tool_call(conv_id, msg_id, tc_id, "Denied by user".into(), cx)
     }
 
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
