@@ -58,7 +58,7 @@ impl FinishReason {
     pub fn from_openai(reason: &str) -> Self {
         match reason {
             "stop" | "end_turn" | "eos" => Self::Stop,
-            "length" | "max_tokens" => Self::Length,
+            "length" | "max_tokens" | "model_context_window_exceeded" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
             "content_filter" | "safety" | "refusal" => Self::ContentFilter,
             other => Self::Other(other.to_owned()),

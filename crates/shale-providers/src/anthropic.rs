@@ -1018,7 +1018,7 @@ impl AnthropicSseDecoder {
     fn map_stop_reason(reason: &str) -> FinishReason {
         match reason {
             "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
-            "max_tokens" => FinishReason::Length,
+            "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
             "tool_use" => FinishReason::ToolCalls,
             "refusal" => FinishReason::ContentFilter,
             other => FinishReason::Other(other.to_owned()),
@@ -1028,7 +1028,8 @@ impl AnthropicSseDecoder {
     /// Holds a finished or still-open `tool_use` block until `stop_reason` is known.
     ///
     /// `content_block_stop` always arrives before `message_delta`, so parsing
-    /// arguments at block stop cannot tell a completed `{}` from a `max_tokens` cutoff.
+    /// arguments at block stop cannot tell a completed `{}` from a `max_tokens` or
+    /// `model_context_window_exceeded` cutoff.
     fn queue_tool_use(
         &mut self,
         id: String,
