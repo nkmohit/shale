@@ -1046,6 +1046,10 @@ impl ShaleRootView {
                                     Switch::new(("settings-mcp-switch", idx))
                                         .small()
                                         .checked(enabled)
+                                        .accessibility_label(format!(
+                                            "Enable MCP server {}",
+                                            cfg.name
+                                        ))
                                         .on_change(cx.listener(move |this, checked, _, cx| {
                                             if let Some((srv, _)) = this
                                                 .state
@@ -1961,6 +1965,7 @@ impl ShaleRootView {
                         Switch::new("settings-reduced-motion-switch")
                             .small()
                             .checked(reduced_motion)
+                            .accessibility_label("Reduced Motion")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.set_reduced_motion(*checked, cx);
                             })),
@@ -1996,6 +2001,7 @@ impl ShaleRootView {
                         Switch::new("settings-focus-rings-switch")
                             .small()
                             .checked(focus_rings)
+                            .accessibility_label("Always-Visible Focus Rings")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.set_always_visible_focus_rings(*checked, cx);
                             })),
@@ -2709,6 +2715,7 @@ impl ShaleRootView {
                                 Switch::new("cost-confirm-over-budget-switch")
                                     .small()
                                     .checked(confirm_over)
+                                    .accessibility_label("Confirm sends over monthly budget")
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.confirm_over_budget_send = *checked;
                                         if !*checked {
@@ -3918,6 +3925,7 @@ impl ShaleRootView {
                     .child(
                         Switch::new("keep-in-tray-switch")
                             .checked(keep_in_tray)
+                            .accessibility_label("Keep Shale resident in system tray / menu bar")
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.set_keep_in_tray(*checked, cx);
                             })),
@@ -4293,6 +4301,7 @@ impl ShaleRootView {
                                 Switch::new("general-compact-density")
                                     .small()
                                     .checked(compact)
+                                    .accessibility_label("Compact row density")
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.compact_density = *checked;
                                         this.persist_preferences();
@@ -4332,6 +4341,7 @@ impl ShaleRootView {
                                 Switch::new("general-perf-chip")
                                     .small()
                                     .checked(show_perf)
+                                    .accessibility_label("Show live performance chip in title bar")
                                     .on_change(cx.listener(|this, checked, window, cx| {
                                         this.set_show_perf_chip(*checked, window, cx);
                                     })),
@@ -4367,6 +4377,7 @@ impl ShaleRootView {
                                 Switch::new("general-show-timestamps")
                                     .small()
                                     .checked(show_timestamps)
+                                    .accessibility_label("Show message timestamps")
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.show_timestamps = *checked;
                                         cx.notify();
@@ -4634,6 +4645,7 @@ impl ShaleRootView {
                             .small()
                             .checked(self.state.knowledge_rag_enabled)
                             .label("RAG")
+                            .accessibility_label("Local Knowledge Base (RAG)")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.knowledge_rag_enabled = *checked;
                                 this.persist_preferences();
@@ -4765,6 +4777,10 @@ impl ShaleRootView {
                                     Switch::new(("settings-knowledge-toggle", idx))
                                         .small()
                                         .checked(enabled)
+                                        .accessibility_label(format!(
+                                            "Enable knowledge folder {}",
+                                            folder.name
+                                        ))
                                         .on_change(cx.listener(move |this, checked, _, cx| {
                                             if let Some(f) =
                                                 this.state.knowledge_folders.get_mut(idx)
@@ -4844,6 +4860,7 @@ impl ShaleRootView {
                             .small()
                             .checked(semantic_enabled)
                             .label("Semantic")
+                            .accessibility_label("Semantic Embeddings")
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.state.knowledge_embeddings.enabled = *checked;
                                 this.state.knowledge_embeddings.endpoint_url = this

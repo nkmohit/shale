@@ -480,3 +480,293 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
     })
     .unwrap();
 }
+
+fn assert_all_controls_have_distinct_names(
+    controls: &[gpui_kit::test::ElementSnapshot],
+    expected_role: gpui_kit::Role,
+    context: &str,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for control in controls {
+        assert_eq!(
+            control.role(),
+            Some(expected_role),
+            "{context}: expected role {expected_role:?} for {:?}",
+            control.path()
+        );
+        let label = control
+            .label()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}: control {:?} with role {expected_role:?} is missing an accessible name",
+                    control.path()
+                )
+            });
+        assert!(
+            seen.insert(label.to_owned()),
+            "{context}: duplicate accessible name {label:?} on {:?}",
+            control.path()
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Open Settings -> General and verify every rendered switch has a distinct,
+        // non-empty accessible name and exposes its current toggled state.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+
+        let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert_eq!(
+            general_switches.len(),
+            3,
+            "expected all 3 Settings -> General switches to be observed"
+        );
+        assert_all_controls_have_distinct_names(
+            &general_switches,
+            gpui_kit::Role::Switch,
+            "Settings -> General",
+        );
+
+        let expected_general = [
+            (
+                "general-compact-density",
+                "Compact row density",
+                view.read(cx).state().compact_density,
+            ),
+            (
+                "general-perf-chip",
+                "Show live performance chip in title bar",
+                view.read(cx).state().show_perf_chip,
+            ),
+            (
+                "general-show-timestamps",
+                "Show message timestamps",
+                view.read(cx).state().show_timestamps,
+            ),
+        ];
+
+        for (id, expected_label, expected_checked) in expected_general {
+            let by_id = window.find(id);
+            assert_eq!(by_id.role(), Some(gpui_kit::Role::Switch));
+            assert_eq!(by_id.label(), Some(expected_label));
+            assert_eq!(by_id.checked(), Some(expected_checked));
+
+            let by_label = window.find_by_label(expected_label);
+            assert_eq!(by_label.path(), by_id.path());
+            assert_eq!(by_label.checked(), Some(expected_checked));
+        }
+
+        // Verify keyboard toggling updates both model state and the accessibility tree.
+        let initial_compact = view.read(cx).state().compact_density;
+        window.click("general-compact-density", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().compact_density, initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(initial_compact)
+        );
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+
+        // Toggle remaining General switches via keyboard and confirm accessibility state updates.
+        let initial_perf = view.read(cx).state().show_perf_chip;
+        window.click("general-perf-chip", cx);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(!initial_perf)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_perf_chip, initial_perf);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(initial_perf)
+        );
+
+        let initial_timestamps = view.read(cx).state().show_timestamps;
+        window.click("general-show-timestamps", cx);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(!initial_timestamps)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_timestamps, initial_timestamps);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(initial_timestamps)
+        );
+
+        // 2. Audit switches across every other Settings tab so no unlabeled switch slips through.
+        for (tab, min_switches) in [
+            (SettingsTab::Appearance, 2usize),
+            (SettingsTab::UsageCost, 1),
+            (SettingsTab::Keybindings, 1),
+            (SettingsTab::Mcp, 1),
+            (SettingsTab::Data, 2),
+        ] {
+            view.update(cx, |v, cx| {
+                v.state.settings_tab = tab;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert!(
+                switches.len() >= min_switches,
+                "expected at least {min_switches} switches on Settings::{tab:?}, got {}",
+                switches.len()
+            );
+            assert_all_controls_have_distinct_names(
+                &switches,
+                gpui_kit::Role::Switch,
+                &format!("Settings::{tab:?}"),
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_inspector_sliders_and_switches_expose_accessible_names_and_keyboard_values(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Every inspector parameter slider must expose a distinct, non-empty accessible name,
+        // Slider role, and numeric value matching its model state.
+        let sliders = window.find_all_by_role(gpui_kit::Role::Slider);
+        assert_eq!(
+            sliders.len(),
+            2,
+            "expected Temperature and Top-p sliders in inspector"
+        );
+        assert_all_controls_have_distinct_names(
+            &sliders,
+            gpui_kit::Role::Slider,
+            "Chat Inspector",
+        );
+
+        let temp_entity_id = view.read(cx).temp_slider().entity_id();
+        let top_p_entity_id = view.read(cx).top_p_slider().entity_id();
+
+        let temp_before = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        let top_p_before = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+
+        let temp_snap = window.find(("slider", temp_entity_id));
+        assert_eq!(temp_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(temp_snap.label(), Some("Temperature"));
+        assert!(
+            (temp_snap
+                .numeric_value()
+                .expect("Temperature numeric value")
+                - temp_before)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(window.find_by_label("Temperature").path(), temp_snap.path());
+
+        let top_p_snap = window.find(("slider", top_p_entity_id));
+        assert_eq!(top_p_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(top_p_snap.label(), Some("Top-p"));
+        assert!(
+            (top_p_snap.numeric_value().expect("Top-p numeric value") - top_p_before).abs() < 1e-4
+        );
+        assert_eq!(window.find_by_label("Top-p").path(), top_p_snap.path());
+
+        // 2. Tab-focus each slider and step it with arrow keys; verify both the model value and
+        // the accessibility tree's numeric value update.
+        let focus_slider_by_label = |label: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            for _ in 0..200 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                if window.find_by_label(label).focused() == Some(true) {
+                    return;
+                }
+            }
+            panic!("could not reach slider {label:?} via keyboard focus traversal");
+        };
+
+        focus_slider_by_label("Temperature", window, cx);
+        window.press("right", cx);
+        let temp_after_inc = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!(
+            (temp_after_inc - (temp_before + 0.05)).abs() < 1e-3,
+            "expected Temperature to step +0.05 from {temp_before} via Right arrow, got {temp_after_inc}"
+        );
+        let temp_a11y_after_inc = window
+            .find_by_label("Temperature")
+            .numeric_value()
+            .expect("updated Temperature numeric value");
+        assert!((temp_a11y_after_inc - temp_after_inc).abs() < 1e-4);
+
+        window.press("left", cx);
+        let temp_after_dec = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!((temp_after_dec - temp_before).abs() < 1e-3);
+        assert!(
+            (window
+                .find_by_label("Temperature")
+                .numeric_value()
+                .expect("restored Temperature numeric value")
+                - temp_after_dec)
+                .abs()
+                < 1e-4
+        );
+
+        focus_slider_by_label("Top-p", window, cx);
+        window.press("left", cx);
+        let top_p_after_dec = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+        assert!(
+            (top_p_after_dec - (top_p_before - 0.01)).abs() < 1e-3,
+            "expected Top-p to step -0.01 from {top_p_before} via Left arrow, got {top_p_after_dec}"
+        );
+        let top_p_a11y_after_dec = window
+            .find_by_label("Top-p")
+            .numeric_value()
+            .expect("updated Top-p numeric value");
+        assert!((top_p_a11y_after_dec - top_p_after_dec).abs() < 1e-4);
+
+        // 3. Every Switch rendered in the Chat + Inspector view (including knowledge folder and
+        // MCP server switches) must also have a distinct, non-empty accessible name.
+        let inspector_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert!(
+            !inspector_switches.is_empty(),
+            "expected inspector knowledge/MCP switches to be rendered"
+        );
+        assert_all_controls_have_distinct_names(
+            &inspector_switches,
+            gpui_kit::Role::Switch,
+            "Chat + Inspector",
+        );
+    })
+    .unwrap();
+}

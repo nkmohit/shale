@@ -177,7 +177,11 @@ impl ShaleRootView {
                                     .child(format!("{temp:.2}")),
                             ),
                     )
-                    .child(Slider::new(&self.temp_slider).horizontal()),
+                    .child(
+                        Slider::new(&self.temp_slider)
+                            .horizontal()
+                            .accessibility_label("Temperature"),
+                    ),
             )
             .child(
                 v_flex()
@@ -202,7 +206,11 @@ impl ShaleRootView {
                                     .child(format!("{top_p:.2}")),
                             ),
                     )
-                    .child(Slider::new(&self.top_p_slider).horizontal()),
+                    .child(
+                        Slider::new(&self.top_p_slider)
+                            .horizontal()
+                            .accessibility_label("Top-p"),
+                    ),
             )
             .child(
                 h_flex()
@@ -671,6 +679,10 @@ impl ShaleRootView {
                                     Switch::new(("inspector-knowledge-switch", idx))
                                         .small()
                                         .checked(enabled)
+                                        .accessibility_label(format!(
+                                            "Enable knowledge folder {}",
+                                            folder.name
+                                        ))
                                         .on_change(cx.listener(move |this, checked, _, cx| {
                                             if let Some(f) =
                                                 this.state.knowledge_folders.get_mut(idx)
@@ -719,6 +731,7 @@ impl ShaleRootView {
             let server_id = cfg.id.clone();
             let enabled = cfg.enabled;
             let name = cfg.name.clone();
+            let switch_label = format!("Enable MCP server {name}");
             mcp_section = mcp_section.child(
                 h_flex()
                     .h(if compact { px(22.) } else { px(25.) })
@@ -753,6 +766,7 @@ impl ShaleRootView {
                         Switch::new(("inspector-mcp-switch", idx))
                             .small()
                             .checked(enabled)
+                            .accessibility_label(switch_label)
                             .on_change(cx.listener(move |this, checked, _, cx| {
                                 if let Some((srv, _)) = this
                                     .state
