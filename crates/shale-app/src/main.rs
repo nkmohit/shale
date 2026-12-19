@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, HotkeyDaemon, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, EngineConfig, HotkeyDaemon, ShaleEngine, execute_backup_db,
+    execute_restore_db, help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -46,6 +46,53 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
+        CliAction::BackupDb { db_path, dest_path } => {
+            match execute_backup_db(db_path.as_deref(), &dest_path) {
+                Ok(report) => {
+                    println!(
+                        "Verified SQLite backup written to {} ({} bytes, schema v{}).",
+                        report.destination.display(),
+                        report.bytes,
+                        report.schema_version
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("backup failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        CliAction::RestoreDb {
+            db_path,
+            source_path,
+        } => match execute_restore_db(db_path.as_deref(), &source_path) {
+            Ok(report) => {
+                if let Some(prev) = &report.previous_db_backup {
+                    println!(
+                        "Verified SQLite backup restored from {} to {} ({} bytes, schema v{}; previous database saved to {}).",
+                        report.source_backup.display(),
+                        report.target_db.display(),
+                        report.bytes,
+                        report.schema_version,
+                        prev.display()
+                    );
+                } else {
+                    println!(
+                        "Verified SQLite backup restored from {} to {} ({} bytes, schema v{}).",
+                        report.source_backup.display(),
+                        report.target_db.display(),
+                        report.bytes,
+                        report.schema_version
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("restore failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
         CliAction::Run(cfg) => cfg,
     };
 

@@ -1,6 +1,6 @@
 //! Connection management: opening, pragmas, migrations, and first-run seeding.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -13,6 +13,9 @@ use crate::migrations;
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Standard 16-byte magic header present at byte 0 of every SQLite 3 database.
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
@@ -705,6 +708,540 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Creates a quiescent, compacted, integrity-verified SQLite backup at `dest`
+    /// using `VACUUM INTO ?1`.
+    ///
+    /// Unlike copying `shale.db` directly, `VACUUM INTO` safely captures all
+    /// committed WAL frames (including uncheckpointed ones) into a standalone
+    /// database file without interrupting concurrent readers.
+    ///
+    /// Security and durability guarantees:
+    /// - Refuses symlink and non-regular destinations (both before writing and
+    ///   immediately prior to the final atomic rename).
+    /// - Writes first into a private sibling staging directory (`0o700` on Unix)
+    ///   so no partial or world-readable file is ever visible at `dest`.
+    /// - Sets owner-only `0o600` permissions on Unix and `sync_all()`s the file
+    ///   before verification.
+    /// - Runs [`verify_backup_file`] (SQLite header check, `PRAGMA quick_check(1)`,
+    ///   and Shale schema verification) before atomically renaming into `dest`.
+    pub fn backup_to_path(&self, dest: &Path) -> StoreResult<BackupReport> {
+        let parent = validate_backup_or_target_path(dest, "backup destination")?;
+        if let Some(live_path) = self.path()
+            && same_existing_file(live_path, dest)
+        {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to back up database onto its active path: {}",
+                    dest.display()
+                ),
+            )));
+        }
+
+        reject_symlink_or_non_file(dest)?;
+        ensure_backup_parent_dir(parent)?;
+
+        // Stage inside a private 0o700 sibling directory so SQLite's VACUUM INTO
+        // never exposes a world-readable temporary file on multi-user systems,
+        // while staying on the same filesystem for atomic rename into `dest`.
+        let staging_dir = parent.join(format!(".shale-backup-{}.d", uuid::Uuid::now_v7()));
+        create_private_temp_dir(&staging_dir)?;
+
+        struct StagingDirGuard {
+            dir: PathBuf,
+        }
+        impl Drop for StagingDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _staging_guard = StagingDirGuard {
+            dir: staging_dir.clone(),
+        };
+
+        let tmp_db_path = staging_dir.join("backup.db");
+        let tmp_db_str = tmp_db_path.to_str().ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "backup staging path is not valid UTF-8: {}",
+                    tmp_db_path.display()
+                ),
+            ))
+        })?;
+
+        self.with_conn(|conn| {
+            conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_db_str])?;
+            Ok(())
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_db_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        // Flush the newly written standalone backup before verification and rename.
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_db_path)?;
+            file.sync_all()?;
+        }
+
+        let verified = verify_backup_file(&tmp_db_path)?;
+
+        // Re-check destination immediately before atomic rename to reject symlink races.
+        reject_symlink_or_non_file(dest)?;
+        std::fs::rename(&tmp_db_path, dest)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::symlink_metadata(dest)
+                && meta.file_type().is_file()
+                && (meta.permissions().mode() & 0o777) != 0o600
+            {
+                std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+
+        Ok(BackupReport {
+            destination: dest.to_path_buf(),
+            bytes: verified.bytes,
+            schema_version: verified.schema_version,
+        })
+    }
+}
+
+/// Summary returned by [`Store::backup_to_path`] and [`verify_backup_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupReport {
+    /// Path of the verified SQLite backup file.
+    pub destination: PathBuf,
+    /// Size of the backup file in bytes.
+    pub bytes: u64,
+    /// Shale schema version recorded in `schema_migrations`.
+    pub schema_version: i64,
+}
+
+/// Summary returned by [`restore_database_from_backup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// Source backup path that was verified and restored.
+    pub source_backup: PathBuf,
+    /// Target database path where the verified backup was installed.
+    pub target_db: PathBuf,
+    /// Safety backup path where the previous database (and any SQLite sidecars)
+    /// were moved prior to replacement, or `None` if no previous database existed.
+    pub previous_db_backup: Option<PathBuf>,
+    /// Size of the restored database file in bytes.
+    pub bytes: u64,
+    /// Shale schema version recorded in the restored database.
+    pub schema_version: i64,
+}
+
+fn validate_backup_or_target_path<'a>(path: &'a Path, label: &str) -> StoreResult<&'a Path> {
+    if path.as_os_str().is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} path must not be empty"),
+        )));
+    }
+    if path.as_os_str() == ":memory:" {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} must be a filesystem path, not `:memory:`"),
+        )));
+    }
+    if let Some(raw) = path.to_str()
+        && (raw.trim().is_empty()
+            || raw.contains('\0')
+            || raw == "."
+            || raw == ".."
+            || raw.ends_with('/')
+            || raw.ends_with('\\'))
+    {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {label} path: {}", path.display()),
+        )));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} has no filename: {}", path.display()),
+        ))
+    })?;
+    if file_name.is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} filename must not be empty"),
+        )));
+    }
+
+    Ok(path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(".")))
+}
+
+fn ensure_backup_parent_dir(parent: &Path) -> StoreResult<()> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if !parent.is_dir() && !meta.is_dir() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "backup parent path is not a directory: {}",
+                        parent.display()
+                    ),
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn create_private_temp_dir(dir: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn open_regular_readonly_nofollow(path: &Path) -> StoreResult<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow_flag());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file: {}", path.display()),
+        )));
+    }
+    Ok(file)
+}
+
+/// Verifies that `path` is a regular, non-symlink, structurally intact Shale
+/// SQLite 3 backup file.
+///
+/// Validation checks:
+/// 1. `path` exists, is a regular file, and is not a symlink (`O_NOFOLLOW` on Unix).
+/// 2. The 16-byte SQLite 3 magic header (`SQLite format 3\0`) is present.
+/// 3. `PRAGMA quick_check(1)` passes on a read-only SQLite connection.
+/// 4. The database contains Shale's `schema_migrations` table at a supported
+///    schema version (and core `conversations`/`messages` tables).
+pub fn verify_backup_file(path: &Path) -> StoreResult<BackupReport> {
+    if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid backup file path: {}", path.display()),
+        )));
+    }
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to verify symlink backup path: {}", path.display()),
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to verify non-regular backup file: {}",
+                path.display()
+            ),
+        )));
+    }
+
+    let bytes = meta.len();
+    if bytes < SQLITE_HEADER_MAGIC.len() as u64 {
+        return Err(StoreError::corrupt(
+            "backup_header",
+            format!("backup file is too small to be a valid SQLite 3 database ({bytes} bytes)"),
+        ));
+    }
+
+    {
+        let mut file = open_regular_readonly_nofollow(path)?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header)?;
+        if &header != SQLITE_HEADER_MAGIC {
+            return Err(StoreError::corrupt(
+                "backup_header",
+                "file does not start with a valid SQLite 3 header",
+            ));
+        }
+    }
+
+    crate::secrets::quick_check_readonly_path(path, None)?;
+
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
+
+    let schema_version = migrations::current_version(&conn)?;
+    let latest = migrations::latest_version();
+    if schema_version <= 0 {
+        return Err(StoreError::corrupt(
+            "backup_schema",
+            "backup file is not a valid Shale database (missing schema_migrations)",
+        ));
+    }
+    if schema_version > latest {
+        return Err(StoreError::SchemaTooNew {
+            found: schema_version,
+            supported: latest,
+        });
+    }
+
+    for required_table in ["conversations", "messages"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [required_table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::corrupt(
+                "backup_schema",
+                format!("backup database is missing required Shale table `{required_table}`"),
+            ));
+        }
+    }
+
+    Ok(BackupReport {
+        destination: path.to_path_buf(),
+        bytes,
+        schema_version,
+    })
+}
+
+fn next_pre_restore_backup_path(target_db_path: &Path) -> PathBuf {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let mut candidate = sidecar_path(target_db_path, &format!(".pre-restore.{stamp}"));
+    let mut counter: u32 = 1;
+    while std::fs::symlink_metadata(&candidate).is_ok() {
+        candidate = sidecar_path(target_db_path, &format!(".pre-restore.{stamp}.{counter}"));
+        counter = counter.saturating_add(1);
+    }
+    candidate
+}
+
+/// Safely verifies `backup_path` and restores it into `target_db_path`.
+///
+/// Callers must ensure no live [`Store`] or other process holds open handles to
+/// `target_db_path` while restoring.
+///
+/// Guarantees:
+/// - Refuses symlinks and non-regular files for both `backup_path`,
+///   `target_db_path`, and any `-wal`/`-shm`/`-journal` sidecars.
+/// - Runs [`verify_backup_file`] (including `PRAGMA quick_check(1)` and Shale
+///   schema validation) before touching `target_db_path`, and again on the
+///   private staged copy inside `target_db_path`'s parent directory to prevent
+///   TOCTOU swaps and cross-filesystem partial writes.
+/// - Moves any existing `target_db_path` (and its sidecars) to a timestamped
+///   `.pre-restore.<UTC>` sibling safety backup before atomic rename, and cleans
+///   any stale `-wal`/`-shm`/`-journal` sidecars so old WAL frames cannot replay
+///   onto the restored database.
+pub fn restore_database_from_backup(
+    backup_path: &Path,
+    target_db_path: &Path,
+) -> StoreResult<RestoreReport> {
+    let target_parent = validate_backup_or_target_path(target_db_path, "restore target database")?;
+    let _initial_verified = verify_backup_file(backup_path)?;
+
+    if same_existing_file(backup_path, target_db_path) {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "backup path and target database path refer to the same file: {}",
+                target_db_path.display()
+            ),
+        )));
+    }
+
+    ensure_private_dir(target_parent)?;
+    reject_symlink_or_non_file(target_db_path)?;
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        reject_symlink_or_non_file(&sidecar_path(target_db_path, suffix))?;
+    }
+
+    struct TempFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+                for suffix in SQLITE_SIDECAR_SUFFIXES {
+                    let _ = std::fs::remove_file(sidecar_path(&self.path, suffix));
+                }
+            }
+        }
+    }
+
+    let staged_path = target_parent.join(format!(".shale-restore-{}.tmp", uuid::Uuid::now_v7()));
+    let mut staged_guard = TempFileGuard {
+        path: staged_path.clone(),
+        armed: true,
+    };
+
+    // Copy the verified backup into a private 0o600 sibling temp file so the
+    // final rename is atomic on the target filesystem and leaves `backup_path` intact.
+    {
+        let mut src = open_regular_readonly_nofollow(backup_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(o_nofollow_flag());
+        }
+        let mut dst = opts.open(&staged_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+    }
+
+    // Re-verify the exact staged bytes that will replace `target_db_path`.
+    let _staged_verified = verify_backup_file(&staged_path)?;
+
+    // Safely move any existing target database (plus its sidecars) aside before
+    // installing the restored database, or clean any orphaned stale sidecars.
+    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let previous_db_backup = match std::fs::symlink_metadata(target_db_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let safety_backup = next_pre_restore_backup_path(target_db_path);
+            std::fs::rename(target_db_path, &safety_backup)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                let src = sidecar_path(target_db_path, suffix);
+                match std::fs::symlink_metadata(&src) {
+                    Ok(sidecar_meta) if sidecar_meta.file_type().is_file() => {
+                        let dst = sidecar_path(&safety_backup, suffix);
+                        if std::fs::rename(&src, &dst).is_ok() {
+                            moved_sidecars.push((src, dst));
+                        } else {
+                            let _ = std::fs::remove_file(&src);
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(StoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("refusing to touch non-regular sidecar: {}", src.display()),
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+            Some(safety_backup)
+        }
+        Ok(_) => {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to restore over symlink or non-regular file: {}",
+                    target_db_path.display()
+                ),
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                let stale = sidecar_path(target_db_path, suffix);
+                if let Ok(sidecar_meta) = std::fs::symlink_metadata(&stale)
+                    && sidecar_meta.file_type().is_file()
+                {
+                    let _ = std::fs::remove_file(&stale);
+                }
+            }
+            None
+        }
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+
+    // Atomically install the verified staged copy as `target_db_path`.
+    if let Err(rename_err) = std::fs::rename(&staged_path, target_db_path) {
+        if let Some(prev) = &previous_db_backup {
+            let _ = std::fs::rename(prev, target_db_path);
+            for (orig_sidecar, moved_sidecar) in moved_sidecars {
+                let _ = std::fs::rename(moved_sidecar, orig_sidecar);
+            }
+        }
+        return Err(StoreError::Io(rename_err));
+    }
+    staged_guard.armed = false;
+
+    // Remove any lingering sidecars on the restored path just in case.
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let stale = sidecar_path(target_db_path, suffix);
+        if let Ok(sidecar_meta) = std::fs::symlink_metadata(&stale)
+            && sidecar_meta.file_type().is_file()
+        {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
+
+    #[cfg(unix)]
+    tighten_db_and_sidecar_permissions(target_db_path)?;
+
+    let final_verified = verify_backup_file(target_db_path)?;
+    Ok(RestoreReport {
+        source_backup: backup_path.to_path_buf(),
+        target_db: target_db_path.to_path_buf(),
+        previous_db_backup,
+        bytes: final_verified.bytes,
+        schema_version: final_verified.schema_version,
+    })
 }
 
 #[cfg(test)]
