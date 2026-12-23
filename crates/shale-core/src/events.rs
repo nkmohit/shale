@@ -11,6 +11,7 @@ use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    VoiceSessionId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -23,6 +24,7 @@ use crate::provider::{
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::voice::{AudioCapability, DictationStatus, ReadAloudStatus, VoiceConfig};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,6 +199,8 @@ pub struct AppPreferences {
     pub keep_in_tray: bool,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
+    /// Dictation and read-aloud endpoints and engine choice.
+    pub voice: VoiceConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
@@ -231,6 +235,7 @@ impl Default for AppPreferences {
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
+            voice: VoiceConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
@@ -293,6 +298,7 @@ impl AppPreferences {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
         self.knowledge_embeddings.sanitize();
+        self.voice.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {
@@ -725,6 +731,28 @@ pub enum AppCommand {
         warning_pct: Option<f64>,
         confirm_over_budget: Option<bool>,
     },
+    /// Opens the microphone on a background thread. Replaces any dictation that
+    /// is still running, in this window or another.
+    StartDictation { session_id: VoiceSessionId },
+    /// Ends recording and transcribes what was captured.
+    StopDictation { session_id: VoiceSessionId },
+    /// Discards a dictation without producing text.
+    CancelDictation { session_id: VoiceSessionId },
+    /// Speaks a message with the configured speech engine, replacing any message
+    /// already being read.
+    ReadAloud {
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        /// Message body as Markdown.
+        content: String,
+    },
+    /// Stops reading aloud. Ignored when `session_id` is no longer playing.
+    StopReadAloud { session_id: VoiceSessionId },
+    /// Lists the audio models an OpenAI-compatible endpoint offers.
+    ListAudioModels {
+        endpoint_url: String,
+        capability: AudioCapability,
+    },
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -952,6 +980,24 @@ pub enum CoreEvent {
     BranchCompactionFailed {
         conversation_id: ConversationId,
         reason: String,
+    },
+    /// A dictation session changed state.
+    DictationUpdated {
+        session_id: VoiceSessionId,
+        status: DictationStatus,
+    },
+    /// A read-aloud session changed state.
+    ReadAloudUpdated {
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        status: ReadAloudStatus,
+    },
+    /// Audio models offered by an endpoint, kept apart from the chat catalog in
+    /// [`CoreEvent::ModelsUpdated`].
+    AudioModelsListed {
+        endpoint_url: String,
+        capability: AudioCapability,
+        models: Vec<String>,
     },
     /// User-facing status toast notification.
     Notification {

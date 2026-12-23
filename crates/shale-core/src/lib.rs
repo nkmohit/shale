@@ -23,6 +23,7 @@ pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod voice;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
@@ -59,7 +60,7 @@ pub use events::{
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId,
+    ToolCallId, VoiceSessionId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
@@ -110,6 +111,11 @@ pub use tokens::{
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
     MessageStatus, Role, SubtreeNode,
+};
+pub use voice::{
+    AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE, DEFAULT_TRANSCRIPTION_MODEL,
+    DictationStatus, MAX_SPEECH_CHUNK_CHARS, ReadAloudStatus, SpeechEngine, VoiceConfig,
+    audio_api_base_url, dictation_insertion, speakable_text, split_speech_chunks,
 };
 
 #[cfg(test)]

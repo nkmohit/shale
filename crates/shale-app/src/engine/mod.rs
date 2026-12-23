@@ -25,6 +25,7 @@ mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
+mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::rss::sample_process_rss_bytes;
+use crate::voice::{AudioBackend, native_audio_backend};
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
@@ -62,6 +64,7 @@ use self::scheduler::{
 };
 use self::streaming::StreamRegistry;
 use self::tree_cache::TreeCache;
+use self::voice::VoiceRuns;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
@@ -140,6 +143,9 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Optional audio device override (used in tests so nothing records or plays).
+    /// When `None`, the platform backend is used.
+    pub audio_backend: Option<Arc<dyn AudioBackend>>,
 }
 
 impl Default for EngineConfig {
@@ -155,6 +161,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            audio_backend: None,
         }
     }
 }
@@ -193,6 +200,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_tool_output_budget(mut self, budget: ToolOutputBudget) -> Self {
         self.tool_output_budget = Some(budget);
+        self
+    }
+
+    /// Replaces the platform microphone, speaker and speech engine.
+    #[must_use]
+    pub fn with_audio_backend(mut self, backend: Arc<dyn AudioBackend>) -> Self {
+        self.audio_backend = Some(backend);
         self
     }
 }
@@ -388,6 +402,8 @@ struct EngineState {
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
     active_quick_ask: Mutex<Option<QuickAskRun>>,
+    audio: Arc<dyn AudioBackend>,
+    voice_runs: Mutex<VoiceRuns>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     provider_cache: Mutex<ProviderClientCache>,
@@ -454,6 +470,10 @@ impl ShaleEngine {
         };
 
         let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
+        let audio = config
+            .audio_backend
+            .clone()
+            .unwrap_or_else(native_audio_backend);
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -472,6 +492,8 @@ impl ShaleEngine {
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             active_quick_ask: Mutex::new(None),
+            audio,
+            voice_runs: Mutex::new(VoiceRuns::default()),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),

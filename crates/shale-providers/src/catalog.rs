@@ -3,6 +3,7 @@
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
 };
+use shale_core::voice::AudioCapability;
 
 use crate::convert::bare_model;
 
@@ -123,6 +124,29 @@ pub(crate) fn is_compat_chat_model(id: &str) -> bool {
         "e5-",
     ];
     !EXCLUDE.iter().any(|x| lower.contains(x))
+}
+
+/// Classifies speech models, which the chat filters above leave out because they
+/// only work on `/audio/transcriptions` or `/audio/speech`.
+///
+/// Returns `None` for every other model, including chat models that accept or
+/// produce audio inside `/chat/completions` or the realtime API.
+#[must_use]
+pub fn audio_model_capability(id: &str) -> Option<AudioCapability> {
+    const TRANSCRIPTION: &[&str] = &["whisper", "transcribe", "parakeet", "-asr"];
+    const SPEECH: &[&str] = &["tts", "kokoro", "orpheus", "piper"];
+
+    let lower = id.trim().to_ascii_lowercase();
+    let matches_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if lower.contains("realtime") {
+        None
+    } else if matches_any(TRANSCRIPTION) {
+        Some(AudioCapability::Transcription)
+    } else if matches_any(SPEECH) {
+        Some(AudioCapability::Speech)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` when `id` belongs to a model family known to emit inline
@@ -770,6 +794,26 @@ mod tests {
         // Structured thinking variants are still marked as reasoning in compat_meta.
         assert!(compat_meta("anthropic/claude-3.7-sonnet:thinking").reasoning);
         assert!(compat_meta("google/gemini-2.0-flash-thinking-exp").reasoning);
+    }
+
+    #[test]
+    fn audio_models_have_a_capability_and_stay_out_of_the_chat_catalog() {
+        use shale_core::voice::AudioCapability::{Speech, Transcription};
+
+        for (id, capability) in [
+            ("whisper-1", Transcription),
+            ("gpt-4o-mini-transcribe", Transcription),
+            ("whisper-large-v3-turbo", Transcription),
+            ("gpt-4o-mini-tts", Speech),
+            ("TTS-1-HD", Speech),
+        ] {
+            assert_eq!(super::audio_model_capability(id), Some(capability), "{id}");
+            assert!(!is_openai_chat_model(id), "{id}");
+            assert!(!super::is_compat_chat_model(id), "{id}");
+        }
+        for id in ["gpt-4o", "gpt-4o-audio-preview", "gpt-realtime-whisper", ""] {
+            assert_eq!(super::audio_model_capability(id), None, "{id}");
+        }
     }
 
     #[test]

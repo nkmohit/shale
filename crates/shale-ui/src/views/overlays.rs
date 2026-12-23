@@ -48,6 +48,8 @@ pub(crate) enum PaletteAction {
     ToggleSendMode,
     NewWindow,
     OpenInNewWindow(shale_core::ConversationId),
+    ToggleDictation,
+    ToggleReadAloud,
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
@@ -287,6 +289,22 @@ impl ShaleRootView {
                 Some("Per-model token breakdown & spend"),
                 Some(platform_shortcut("⌘,", "Ctrl+,")),
                 PaletteAction::OpenSettings(SettingsTab::UsageCost),
+            ),
+            (
+                "ACTIONS",
+                IconName::Bot,
+                "Start or Stop Dictation",
+                Some("Speak into the composer draft; nothing is sent automatically"),
+                Some(platform_shortcut("⌘⇧L", "Ctrl+Shift+L")),
+                PaletteAction::ToggleDictation,
+            ),
+            (
+                "ACTIONS",
+                IconName::Bot,
+                "Read Last Response Aloud or Stop",
+                Some("Listen to the latest response with the configured voice"),
+                None,
+                PaletteAction::ToggleReadAloud,
             ),
             (
                 "ACTIONS",
@@ -1734,6 +1752,7 @@ impl ShaleRootView {
             ("Insert Newline", newline_key),
             ("Slash Commands", "/"),
             ("Stop Generation", platform_shortcut("⌘.", "Ctrl+.")),
+            ("Dictate", platform_shortcut("⌘⇧L", "Ctrl+Shift+L")),
             ("New Chat", platform_shortcut("⌘N", "Ctrl+N")),
         ];
         let arena_rows = [
@@ -1946,6 +1965,8 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
+            PaletteAction::ToggleDictation => self.toggle_dictation(window, cx),
+            PaletteAction::ToggleReadAloud => self.toggle_read_last_response(cx),
             PaletteAction::CompactBranch => self.compact_active_branch(cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),

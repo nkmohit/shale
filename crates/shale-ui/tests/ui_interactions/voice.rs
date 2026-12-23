@@ -1,0 +1,329 @@
+use gpui_kit::ElementInputHandler;
+use gpui_kit::test::TestInput;
+use shale_core::{AudioCapability, DictationStatus, ReadAloudStatus, SpeechEngine, VoiceSessionId};
+
+use super::helpers::*;
+use super::*;
+
+/// Showcase chat with a transcription endpoint and an empty draft.
+fn dictation_ready_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.voice.transcription_endpoint_url = "http://127.0.0.1:8080/v1".into();
+    state
+}
+
+fn started_dictation(captured: &Arc<Mutex<Vec<AppCommand>>>) -> VoiceSessionId {
+    captured
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            AppCommand::StartDictation { session_id } => Some(*session_id),
+            _ => None,
+        })
+        .expect("StartDictation emitted")
+}
+
+#[gpui_kit::test]
+fn microphone_button_is_named_and_exposes_recording_state(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find("composer-dictate-btn");
+        assert_eq!(button.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(button.label(), Some("Dictate message"));
+        assert_eq!(button.checked(), Some(false));
+
+        window.click("composer-dictate-btn", cx);
+        let session_id = started_dictation(&captured);
+        window.render_frame(cx);
+        // Not recording until the engine says that the microphone is open.
+        assert_eq!(window.find("composer-dictate-btn").checked(), Some(false));
+
+        let update = |status, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::DictationUpdated { session_id, status },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        };
+        update(DictationStatus::Recording, window, cx);
+        let button = window.find("composer-dictate-btn");
+        assert_eq!(button.checked(), Some(true));
+        assert_eq!(button.label(), Some("Stop dictation, recording"));
+
+        window.click("composer-dictate-btn", cx);
+        assert!(captured.lock().unwrap().iter().any(
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+        ));
+
+        update(DictationStatus::Transcribing, window, cx);
+        let button = window.find("composer-dictate-btn");
+        assert_eq!(button.checked(), Some(false));
+        assert_eq!(button.label(), Some("Cancel dictation, transcribing"));
+
+        update(
+            DictationStatus::Failed {
+                error: "No speech was recognized.".into(),
+            },
+            window,
+            cx,
+        );
+        assert_eq!(
+            window.find("composer-dictate-btn").label(),
+            Some("Dictate message")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn transcript_joins_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("", window, cx);
+            input.insert("Please", window, cx);
+        });
+        window.press(&mod_shortcut("shift-l"), cx);
+        let session_id = started_dictation(&captured);
+
+        let complete = |session_id, text: &str| CoreEvent::DictationUpdated {
+            session_id,
+            status: DictationStatus::Completed { text: text.into() },
+        };
+        view.update(cx, |v, cx| {
+            // Another window's session must not write into this draft.
+            v.apply_core_event(complete(VoiceSessionId::new(), "elsewhere"), window, cx);
+            v.apply_core_event(complete(session_id, "review this."), window, cx);
+        });
+        assert_eq!(composer.read(cx).value().as_ref(), "Please review this.");
+        assert!(view.read(cx).state().dictation.is_none());
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::SendMessage { .. })),
+            "a transcript must wait for the user to send it"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_discards_a_recording(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-dictate-btn", cx);
+        let session_id = started_dictation(&captured);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::DictationUpdated {
+                    session_id,
+                    status: DictationStatus::Recording,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.press("escape", cx);
+        assert!(captured.lock().unwrap().iter().any(
+            |cmd| matches!(cmd, AppCommand::CancelDictation { session_id: id } if *id == session_id)
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dictation_without_an_endpoint_opens_voice_settings_instead_of_recording(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, captured) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-dictate-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::General);
+        assert!(window.try_find("settings-voice-card").is_some());
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::StartDictation { .. }))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn voice_settings_fill_from_preferences_and_accept_a_listed_model(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::General;
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut preferences = view.read(cx).state().to_preferences();
+        preferences.voice.transcription_endpoint_url = "https://api.example.com/v1".into();
+        preferences.voice.speech_engine = SpeechEngine::Endpoint;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+        });
+        window.render_frame(cx);
+
+        window.click("settings-voice-stt-find", cx);
+        assert!(captured.lock().unwrap().iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ListAudioModels { endpoint_url, capability: AudioCapability::Transcription }
+                if endpoint_url == "https://api.example.com/v1"
+        )));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::AudioModelsListed {
+                    endpoint_url: "https://api.example.com/v1".into(),
+                    capability: AudioCapability::Transcription,
+                    models: vec!["whisper-large-v3".into()],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .models
+                .iter()
+                .all(|model| model.id != "whisper-large-v3"),
+            "audio models must stay out of the chat model picker"
+        );
+        window.click("settings-voice-stt-model-0", cx);
+        window.render_frame(cx);
+        window.click("settings-voice-save-btn", cx);
+
+        let guard = captured.lock().unwrap();
+        let saved = guard
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                AppCommand::SavePreferences { preferences } => Some(&preferences.voice),
+                _ => None,
+            })
+            .expect("voice settings saved");
+        assert_eq!(saved.transcription_model, "whisper-large-v3");
+        assert_eq!(
+            saved.transcription_endpoint_url,
+            "https://api.example.com/v1"
+        );
+        assert_eq!(saved.speech_engine, SpeechEngine::Endpoint);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn read_aloud_toggles_and_follows_engine_state(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = Conversation::new("Read aloud");
+    let mut tree = ConversationTree::new(conv.clone());
+    let message = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "A **short** answer.",
+        MessageStatus::Complete,
+    );
+    let message_id = tree.insert_message(message).expect("insert message");
+    state.active_tree = Some(tree);
+    let (handle, view, captured) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("msg-read-aloud", 0usize), cx);
+        let session_id = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::ReadAloud {
+                    session_id,
+                    message_id: id,
+                    content,
+                } if *id == message_id && content == "A **short** answer." => Some(*session_id),
+                _ => None,
+            })
+            .expect("ReadAloud emitted");
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("msg-read-aloud", 0usize)).label(),
+            Some("Stop reading")
+        );
+        window.click(("msg-read-aloud", 0usize), cx);
+        assert!(captured.lock().unwrap().iter().any(
+            |cmd| matches!(cmd, AppCommand::StopReadAloud { session_id: id } if *id == session_id)
+        ));
+
+        let update = |session_id, status| CoreEvent::ReadAloudUpdated {
+            session_id,
+            message_id,
+            status,
+        };
+        view.update(cx, |v, cx| {
+            // The end of an unrelated session changes nothing.
+            v.apply_core_event(
+                update(VoiceSessionId::new(), ReadAloudStatus::Finished),
+                window,
+                cx,
+            );
+            assert!(v.state().read_aloud.is_some());
+            v.apply_core_event(update(session_id, ReadAloudStatus::Finished), window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("msg-read-aloud", 0usize)).label(),
+            Some("Read aloud")
+        );
+    })
+    .unwrap();
+}
+
+/// macOS system dictation (Fn Fn) types through the same text-input protocol as an
+/// input method: provisional text is marked and revised, then committed.
+#[gpui_kit::test]
+fn composer_accepts_system_dictation_style_composition(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, dictation_ready_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value("", window, cx);
+        });
+        window.render_frame(cx);
+        let bounds = window.find("composer-input-wrap").bounds();
+        let mut input = TestInput::new(ElementInputHandler::new(bounds, composer.clone()), window);
+        input.compose_text(None, "hello whirled", None, cx);
+        input.compose_text(None, "hello world", None, cx);
+        input.commit_text("Hello world.", cx);
+        assert_eq!(composer.read(cx).value().as_ref(), "Hello world.");
+    })
+    .unwrap();
+}

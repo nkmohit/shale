@@ -48,6 +48,10 @@ use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
 };
+use super::voice::{
+    dispatch_cancel_dictation, dispatch_list_audio_models, dispatch_read_aloud,
+    dispatch_start_dictation, dispatch_stop_dictation, dispatch_stop_read_aloud,
+};
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
@@ -662,6 +666,31 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 )
                 .await;
             });
+        }
+        AppCommand::StartDictation { session_id } => {
+            dispatch_start_dictation(state, session_id);
+        }
+        AppCommand::StopDictation { session_id } => {
+            dispatch_stop_dictation(state, session_id);
+        }
+        AppCommand::CancelDictation { session_id } => {
+            dispatch_cancel_dictation(state, session_id);
+        }
+        AppCommand::ReadAloud {
+            session_id,
+            message_id,
+            content,
+        } => {
+            dispatch_read_aloud(state, session_id, message_id, content);
+        }
+        AppCommand::StopReadAloud { session_id } => {
+            dispatch_stop_read_aloud(state, session_id);
+        }
+        AppCommand::ListAudioModels {
+            endpoint_url,
+            capability,
+        } => {
+            dispatch_list_audio_models(state, endpoint_url, capability);
         }
     }
 }

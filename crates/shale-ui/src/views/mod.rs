@@ -15,6 +15,7 @@ pub mod thread;
 mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod voice;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,9 +50,9 @@ use crate::actions::{
     OpenSettings, PasteRaw, PrevArtifactVersion, PrevDiffHunk, RegenerateConversationTitle,
     SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6,
     SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode,
-    ToggleArtifactPane, ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet,
-    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
-    ZoomOut, ZoomReset,
+    ToggleArtifactPane, ToggleContextBudget, ToggleDictation, ToggleInspector,
+    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
+    ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
@@ -164,6 +165,7 @@ pub struct ShaleRootView {
     pub(crate) knowledge_folder_input: Entity<InputState>,
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
+    pub(crate) voice_inputs: voice::VoiceInputs,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -409,6 +411,7 @@ impl ShaleRootView {
             }
             input
         });
+        let voice_inputs = voice::VoiceInputs::new(&state.voice, window, cx);
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
                 "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
@@ -966,6 +969,7 @@ impl ShaleRootView {
             knowledge_folder_input,
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
+            voice_inputs,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -1148,6 +1152,12 @@ impl ShaleRootView {
                 self.knowledge_embed_model_input
                     .update(cx, |s, cx| s.set_value(model, window, cx));
             }
+        }
+        if effect.sync_voice {
+            self.voice_inputs.sync(&self.state.voice, window, cx);
+        }
+        if let Some(transcript) = effect.insert_dictation {
+            self.insert_dictation(&transcript, window, cx);
         }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
@@ -5761,6 +5771,9 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &AttachFile, window, cx| {
                 this.prompt_attach_files(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleDictation, window, cx| {
+                this.toggle_dictation(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
                 this.paste_raw_into_composer(window, cx);
             }))
@@ -5833,6 +5846,11 @@ impl Render for ShaleRootView {
                 this.state.active_thread_menu_id = None;
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
+                }
+                if !dismissed_transient && this.cancel_dictation() {
+                    // Keep typing focus: only the recording was dismissed.
+                    cx.notify();
+                    return;
                 }
                 if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);

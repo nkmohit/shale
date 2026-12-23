@@ -106,3 +106,7 @@ define_id!(
     /// Unique identifier for a message attachment.
     AttachmentId
 );
+define_id!(
+    /// Unique identifier for one dictation or read-aloud session.
+    VoiceSessionId
+);

@@ -520,6 +520,12 @@ impl HardenedRequest {
         self
     }
 
+    /// Sends a pre-encoded body. The caller sets the matching `Content-Type`.
+    pub(crate) fn body(mut self, body: Bytes) -> Self {
+        self.builder = self.builder.body(body);
+        self
+    }
+
     /// Sets a per-request total timeout covering both proxied DNS preflight
     /// and the HTTP request/response lifecycle.
     pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
@@ -1209,7 +1215,7 @@ async fn read_error_body_capped(
 /// Mid-body transport errors propagate as [`ProviderError::Network`] via
 /// [`from_reqwest`]. Responses exceeding `limit` fail with an explicit
 /// [`ProviderError::Protocol`] size-limit error instead of truncating.
-async fn read_body_strict(
+pub(crate) async fn read_body_strict(
     mut resp: reqwest::Response,
     limit: usize,
     ctx: &ReqCtx<'_>,

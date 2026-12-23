@@ -47,3 +47,4 @@ mod settings_prompts;
 mod sidebar;
 mod themes_and_accessibility;
 mod toasts;
+mod voice;

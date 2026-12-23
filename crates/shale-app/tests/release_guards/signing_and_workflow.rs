@@ -301,3 +301,20 @@ fn signing_steps_call_the_guard_before_the_unsigned_path() {
         "Windows signing guard must run before the unsigned skip"
     );
 }
+
+/// Dictation needs both halves: the purpose string, without which macOS kills the
+/// app on first microphone access, and the hardened-runtime entitlement.
+#[test]
+fn macos_bundle_declares_microphone_use() {
+    let info = include_str!("../../../../packaging/macos/Info.plist");
+    assert!(info.contains("<key>NSMicrophoneUsageDescription</key>"));
+
+    let entitlements = include_str!("../../../../packaging/macos/Shale.entitlements");
+    assert!(entitlements.contains("<key>com.apple.security.device.audio-input</key>"));
+    let macos = job_block(RELEASE_WORKFLOW, "build-macos");
+    let hardened = macos
+        .split("codesign ")
+        .find(|command| command.contains("--options runtime"))
+        .expect("hardened-runtime signing step");
+    assert!(hardened.contains("--entitlements packaging/macos/Shale.entitlements"));
+}
