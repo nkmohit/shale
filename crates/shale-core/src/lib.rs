@@ -23,6 +23,7 @@ pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod vision;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};

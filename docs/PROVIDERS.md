@@ -16,6 +16,10 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 | **LM Studio** (`lm_studio`) | `http://localhost:1234/v1` | None (optional) | — | `provider:lm_studio` | `GET /v1/models` (auto-detect `:1234`) |
 | **OpenAI-Compatible** (`open_ai_compatible`) | User-configured (or [Built-In Preset](#built-in-provider-presets)) | `Authorization: Bearer <key>` (if set) | Preset `api_key_env_hint` | `provider:openai_compatible` (or `provider:<preset>`) | `GET {base}/models` |
 
+### Image Input
+
+Shale holds back images only from models that are known to be text-only. It asks, in this order: the provider's model list from this session, what the same provider reported before the last restart, and a built-in list of well-known model names. If none of them knows the model, the images are sent and any error from the provider is shown.
+
 ---
 
 ## Cloud Providers

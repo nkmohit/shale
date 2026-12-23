@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use shale_core::vision::{ModelVisionSupport, SavedModelVision, vision_support_by_name};
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
-    builtin_model_catalog,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderConfig, ProviderId,
+    ProviderKind, builtin_model_catalog,
 };
 use shale_providers::{discover_local_runtimes, discover_local_runtimes_at};
 
@@ -17,6 +18,25 @@ pub(super) fn initial_model_catalog_map() -> HashMap<ProviderKind, Vec<ModelInfo
         map.entry(model.provider_kind).or_default().push(model);
     }
     map
+}
+
+pub(super) fn model_vision_setting_key(provider_id: ProviderId) -> String {
+    format!("{MODEL_VISION_SETTING_PREFIX}{provider_id}")
+}
+
+/// Loads what `provider` reported in an earlier session. Empty if nothing usable is stored: the
+/// models are then unknown, and unknown models still receive images.
+fn load_saved_vision(store: &Store, provider: &ProviderConfig) -> ModelVisionSupport {
+    match store.get_setting_json::<SavedModelVision>(&model_vision_setting_key(provider.id)) {
+        Ok(Some(saved)) if saved.kind == provider.kind && saved.base_url == provider.base_url => {
+            saved.models
+        }
+        Ok(_) => ModelVisionSupport::new(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load saved image support of models");
+            ModelVisionSupport::new()
+        }
+    }
 }
 
 pub(super) async fn handle_refresh_models(
@@ -47,6 +67,10 @@ pub(super) async fn handle_refresh_models(
             }
             match listed {
                 Ok(models) => {
+                    state.save_vision(&cfg, &models).await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                         by_id.insert(cfg.id, models.clone());
                     }
@@ -244,34 +268,68 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
-    /// Returns whether a model accepts images, or `None` when the catalogs do not know.
-    pub(super) fn cached_vision_support(
+    /// Returns whether a model of `provider` accepts images, or `None` when unknown.
+    ///
+    /// Only this provider's own answers count: the list loaded in this session, then what it
+    /// reported in an earlier one. The model name decides last. Lists shared by provider kind are
+    /// skipped, because another provider can serve a different model under the same id.
+    pub(super) async fn vision_support(
         &self,
-        provider_id: Option<ProviderId>,
-        provider: ProviderKind,
+        provider: &ProviderConfig,
         model_id: &str,
     ) -> Option<bool> {
-        let find = |models: &[ModelInfo]| -> Option<Option<bool>> {
-            models
+        let listed = self.model_catalog_by_provider.lock().ok().and_then(|map| {
+            map.get(&provider.id)?
                 .iter()
                 .find(|m| m.id == model_id)
-                .map(|m| m.supports_vision)
-        };
-        // A listing from the exact provider is final, even when it says "unknown".
-        if let Some(pid) = provider_id
-            && let Some(support) = self
-                .model_catalog_by_provider
-                .lock()
-                .ok()
-                .and_then(|map| find(map.get(&pid)?))
-        {
-            return support;
+                .and_then(|m| m.supports_vision)
+        });
+        if listed.is_some() {
+            return listed;
         }
-        self.model_catalog
-            .lock()
-            .ok()
-            .and_then(|map| find(map.get(&provider)?))
-            .flatten()
+        let store = Arc::clone(&self.store);
+        let config = provider.clone();
+        let saved = tokio::task::spawn_blocking(move || load_saved_vision(&store, &config))
+            .await
+            .unwrap_or_else(|err| {
+                tracing::error!(error = %err, "blocking task panicked while loading image support");
+                ModelVisionSupport::new()
+            });
+        saved
+            .get(model_id)
+            .copied()
+            .or_else(|| vision_support_by_name(provider.kind, model_id))
+    }
+
+    /// Saves which models in a freshly loaded list accept images, for use after a restart.
+    async fn save_vision(&self, provider: &ProviderConfig, models: &[ModelInfo]) {
+        let saved = SavedModelVision {
+            kind: provider.kind,
+            base_url: provider.base_url.clone(),
+            // Answers equal to the name rules are left out, so that a later correction of those
+            // rules is not hidden by an old guess.
+            models: models
+                .iter()
+                .filter(|m| m.supports_vision != vision_support_by_name(provider.kind, &m.id))
+                .filter_map(|m| Some((m.id.clone(), m.supports_vision?)))
+                .collect(),
+        };
+        let store = Arc::clone(&self.store);
+        let key = model_vision_setting_key(provider.id);
+        match tokio::task::spawn_blocking(move || store.set_setting_json(&key, &saved)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => self.notify(
+                NotificationLevel::Warning,
+                "Model List Not Saved",
+                format!(
+                    "Which {} models accept images will be forgotten on restart: {err}",
+                    provider.display_name
+                ),
+            ),
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while saving image support");
+            }
+        }
     }
 
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
@@ -286,7 +344,12 @@ impl EngineState {
             let providers = store.list_provider_configs()?;
             let mut configured_keys = Vec::new();
             let mut configured_provider_ids = Vec::new();
+            let mut vision = HashMap::new();
             for cfg in &providers {
+                let saved = load_saved_vision(&store, cfg);
+                if !saved.is_empty() {
+                    vision.insert(cfg.id, saved);
+                }
                 let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
                 let has_env = resolve_env_api_key(cfg).is_some();
                 if has_keychain || has_env {
@@ -296,11 +359,16 @@ impl EngineState {
                     }
                 }
             }
-            Ok::<_, shale_store::StoreError>((providers, configured_keys, configured_provider_ids))
+            Ok::<_, shale_store::StoreError>((
+                providers,
+                configured_keys,
+                configured_provider_ids,
+                vision,
+            ))
         })
         .await
         {
-            Ok(Ok((providers, configured_keys, configured_provider_ids))) => {
+            Ok(Ok((providers, configured_keys, configured_provider_ids, vision))) => {
                 {
                     let mut cache = self
                         .provider_cache
@@ -310,6 +378,8 @@ impl EngineState {
                         cache.configs = Some(providers.clone());
                     }
                 }
+                // First, so that a provider is never selectable without its known answers.
+                self.emit(CoreEvent::ModelVisionSupportLoaded { support: vision });
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys,

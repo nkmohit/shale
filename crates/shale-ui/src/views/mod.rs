@@ -5139,7 +5139,7 @@ impl ShaleRootView {
         self.state.pending_text_only_images_confirm = false;
         self.state
             .composer_attachments
-            .retain(|a| a.kind != AttachmentKind::Image);
+            .retain(|a| !a.has_image_data());
         self.state.preview_attachment_id = None;
         self.submit_composer_inner(false, window, cx);
         cx.notify();

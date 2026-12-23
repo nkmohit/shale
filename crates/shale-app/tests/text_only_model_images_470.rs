@@ -2,11 +2,13 @@
 //! must not be replayed to a model that is known to be text-only, while vision models and
 //! models with unknown vision support still receive them.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
     AppCommand, Attachment, AttachmentId, AttachmentKind, ConversationId, CoreEvent, MessageStatus,
     ModelParams, ProviderConfig, ProviderKind,
@@ -114,8 +116,9 @@ async fn write_http_response(socket: &mut TcpStream, content_type: &str, body: &
         .expect("write HTTP response");
 }
 
-#[tokio::test]
-async fn stored_images_are_withheld_only_from_known_text_only_models() {
+/// Starts a server that lists `sees`, `blind` and `mystery` and answers every chat request.
+/// Returns its address and the chat request bodies it received.
+async fn spawn_server() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_srv = Arc::clone(&captured);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -125,7 +128,7 @@ async fn stored_images_are_withheld_only_from_known_text_only_models() {
             let captured = Arc::clone(&captured_srv);
             tokio::spawn(async move {
                 let (req_line, body) = read_http_request(&mut socket).await;
-                if req_line.starts_with("GET /v1/models") {
+                if req_line.starts_with("GET ") {
                     let models = json!({ "data": [
                         { "id": "sees", "capabilities": { "vision": true } },
                         { "id": "blind", "capabilities": { "vision": false } },
@@ -144,7 +147,104 @@ async fn stored_images_are_withheld_only_from_known_text_only_models() {
             });
         }
     });
+    (addr, captured)
+}
 
+type Events = mpsc::UnboundedReceiver<CoreEvent>;
+
+/// Saves an OpenAI-compatible provider and returns it with the id the store gave it.
+async fn save_provider(
+    handle: &EngineHandle,
+    rx: &mut Events,
+    mut config: ProviderConfig,
+    base_url: String,
+) -> ProviderConfig {
+    config.base_url = base_url.clone();
+    config.enabled = true;
+    handle
+        .send(AppCommand::SaveProviderConfig { config })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. } => {
+            providers.into_iter().find(|p| p.base_url == base_url)
+        }
+        _ => None,
+    })
+    .await
+}
+
+async fn refresh_models(handle: &EngineHandle, rx: &mut Events, provider: &ProviderConfig) {
+    handle
+        .send(AppCommand::RefreshModels {
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+        })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ModelsUpdated {
+            provider_id: Some(pid),
+            models,
+            ..
+        } if pid == provider.id && models.len() == 3 => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+fn png() -> Attachment {
+    Attachment {
+        id: AttachmentId::new(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }
+}
+
+/// Sends one turn, waits for the reply, and returns whether "Images Not Sent" was shown.
+async fn send_turn(
+    handle: &EngineHandle,
+    rx: &mut Events,
+    conversation: ConversationId,
+    provider: &ProviderConfig,
+    model_id: &str,
+    attachments: Vec<Attachment>,
+) -> bool {
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conversation,
+            parent_id: None,
+            content: "describe it".into(),
+            attachments,
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+            model_id: model_id.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let mut warned = false;
+    recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Images Not Sent" => {
+            warned = true;
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            status: MessageStatus::Complete,
+            ..
+        } if conversation_id == conversation => Some(()),
+        _ => None,
+    })
+    .await;
+    warned
+}
+
+#[tokio::test]
+async fn stored_images_are_withheld_only_from_known_text_only_models() {
+    let (addr, captured) = spawn_server().await;
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
     let (handle, mut rx) = ShaleEngine::spawn_on(
@@ -154,82 +254,26 @@ async fn stored_images_are_withheld_only_from_known_text_only_models() {
         test_engine_config(),
     );
     wait_bootstrap(&mut rx).await;
+    let config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    let provider = save_provider(&handle, &mut rx, config, format!("http://{addr}/v1")).await;
+    refresh_models(&handle, &mut rx, &provider).await;
 
-    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
-    let base_url = format!("http://{addr}/v1");
-    cfg.base_url = base_url.clone();
-    cfg.enabled = true;
-    handle
-        .send(AppCommand::SaveProviderConfig { config: cfg })
-        .unwrap();
-    // The store may keep the id of an existing row, so read it back.
-    let provider_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ProvidersUpdated { providers, .. } => providers
-            .iter()
-            .find(|p| p.base_url == base_url)
-            .map(|p| p.id),
-        _ => None,
-    })
-    .await;
-    handle
-        .send(AppCommand::RefreshModels {
-            provider_id: Some(provider_id),
-            provider: ProviderKind::OpenAiCompatible,
-        })
-        .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ModelsUpdated {
-            provider_id: Some(pid),
-            models,
-            ..
-        } if pid == provider_id && models.len() == 3 => Some(()),
-        _ => None,
-    })
-    .await;
-
-    let image = Attachment {
-        id: AttachmentId::new(),
-        name: "shot.png".into(),
-        mime_type: "image/png".into(),
-        kind: AttachmentKind::Image,
-        size_bytes: 8,
-        path: None,
-        data_base64: Some("iVBORw0KGgo=".into()),
-    };
     let conversation = ConversationId::new();
     // The image is attached on the first turn only; later turns replay it from history.
     let turns = [
-        ("sees", vec![image], false),
+        ("sees", vec![png()], false),
         ("blind", Vec::new(), true),
         ("mystery", Vec::new(), false),
     ];
     for (model_id, attachments, expect_warning) in turns {
-        handle
-            .send(AppCommand::SendMessage {
-                conversation_id: conversation,
-                parent_id: None,
-                content: "describe it".into(),
-                attachments,
-                provider_id: Some(provider_id),
-                provider: ProviderKind::OpenAiCompatible,
-                model_id: model_id.into(),
-                params: ModelParams::default(),
-                use_knowledge: false,
-            })
-            .unwrap();
-        let mut warned = false;
-        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::Notification { title, .. } if title == "Images Not Sent" => {
-                warned = true;
-                None
-            }
-            CoreEvent::StreamFinished {
-                conversation_id,
-                status: MessageStatus::Complete,
-                ..
-            } if conversation_id == conversation => Some(()),
-            _ => None,
-        })
+        let warned = send_turn(
+            &handle,
+            &mut rx,
+            conversation,
+            &provider,
+            model_id,
+            attachments,
+        )
         .await;
         assert_eq!(warned, expect_warning, "{model_id}");
     }
@@ -242,4 +286,88 @@ async fn stored_images_are_withheld_only_from_known_text_only_models() {
     assert!(bodies[1].contains("does not accept images"));
     // The stored message still has its image, so an unknown model receives it.
     assert!(bodies[2].contains("image_url"), "unknown model");
+}
+
+#[tokio::test]
+async fn text_only_models_are_still_known_after_a_restart() {
+    let (addr, captured) = spawn_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let start = || {
+        ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&store),
+            secrets.clone(),
+            test_engine_config(),
+        )
+    };
+
+    let (handle, mut rx) = start();
+    wait_bootstrap(&mut rx).await;
+    let config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    let provider = save_provider(&handle, &mut rx, config, format!("http://{addr}/v1")).await;
+    refresh_models(&handle, &mut rx, &provider).await;
+    drop((handle, rx));
+
+    // The second engine never loads a model list.
+    let (handle, mut rx) = start();
+    let support = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ModelVisionSupportLoaded { support } => Some(support),
+        _ => None,
+    })
+    .await;
+    // The unknown model is absent, so the UI does not hold its images back either.
+    assert_eq!(
+        support[&provider.id],
+        HashMap::from([("sees".to_owned(), true), ("blind".to_owned(), false)])
+    );
+
+    // Another provider that serves the same ids has not answered for them.
+    // A name of its own keeps it apart from the default row of this kind.
+    let config = ProviderConfig {
+        display_name: "Other gateway".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+    };
+    let base_url = format!("http://{addr}/other/v1");
+    let other = save_provider(&handle, &mut rx, config, base_url).await;
+    assert_ne!(other.id, provider.id);
+    let turns = [
+        (&provider, "blind", true),
+        (&provider, "mystery", false),
+        // Never listed by the server, but a well-known text-only model.
+        (&provider, "deepseek-chat", true),
+        (&other, "blind", false),
+    ];
+    for (provider, model_id, expect_warning) in turns {
+        let conversation = ConversationId::new();
+        let warned = send_turn(
+            &handle,
+            &mut rx,
+            conversation,
+            provider,
+            model_id,
+            vec![png()],
+        )
+        .await;
+        let body = captured
+            .lock()
+            .await
+            .pop()
+            .expect("chat request")
+            .to_string();
+        assert_eq!(warned, expect_warning, "{model_id}");
+        assert_eq!(body.contains("image_url"), !expect_warning, "{model_id}");
+    }
+
+    // The saved answers belong to the server that gave them.
+    let moved = save_provider(
+        &handle,
+        &mut rx,
+        provider.clone(),
+        format!("http://{addr}/moved/v1"),
+    )
+    .await;
+    assert_eq!(moved.id, provider.id);
+    let conversation = ConversationId::new();
+    assert!(!send_turn(&handle, &mut rx, conversation, &moved, "blind", vec![png()]).await);
 }

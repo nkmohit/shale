@@ -6,8 +6,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
-    AttachmentKind, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, Role, TokenUsage,
+    ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
+    ProviderKind, ResponseLatency, Role, TokenUsage,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -36,24 +36,28 @@ pub(super) struct AssistantStreamParams {
     pub(super) use_knowledge: bool,
 }
 
-/// Replaces every image attachment in `history` with a short text note and returns how many
-/// were replaced. Used for text-only models, which reject or silently ignore image parts.
+/// Replaces every image that would be sent with `history` by a short text note and returns how
+/// many were replaced. Used for text-only models, which reject or silently ignore image parts.
 ///
 /// Only the outgoing copy is changed. Stored messages keep their images, so switching back to
 /// a vision model sends them again.
 fn omit_images_for_text_only_model(history: &mut [Message]) -> usize {
     let mut omitted = 0;
     for message in history {
+        // Attachments of other roles are never sent, so there is nothing to replace.
+        if message.role != Role::User {
+            continue;
+        }
         let mut notes = Vec::new();
         message.attachments.retain(|attachment| {
-            let is_image = attachment.kind == AttachmentKind::Image;
-            if is_image {
+            let is_sent = attachment.has_image_data();
+            if is_sent {
                 notes.push(format!(
                     "[Image \"{}\" omitted: this model does not accept images.]",
                     attachment.name
                 ));
             }
-            !is_image
+            !is_sent
         });
         omitted += notes.len();
         for note in notes {
@@ -259,9 +263,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         let effective_provider_id = Some(resolved_cfg.id);
         // Images are replayed with the whole branch, so one image from an earlier vision turn
         // would otherwise make every later turn on a text-only model fail.
-        if state.cached_vision_support(effective_provider_id, provider_kind, &model_id)
-            == Some(false)
-        {
+        let vision_support = state.vision_support(&resolved_cfg, &model_id).await;
+        if vision_support == Some(false) {
             let omitted = omit_images_for_text_only_model(&mut history);
             if omitted > 0 {
                 state.notify(
@@ -791,4 +794,43 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             history.push(round_msg);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, ConversationId, Message, Role};
+
+    use super::omit_images_for_text_only_model;
+
+    #[test]
+    fn only_images_that_would_be_sent_are_replaced() {
+        let conversation = ConversationId::new();
+        let message = |role, data: Option<&str>| {
+            let mut message = Message::user(conversation, None, "text");
+            message.role = role;
+            message.attachments = vec![Attachment {
+                id: AttachmentId::new(),
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                kind: AttachmentKind::Image,
+                size_bytes: 8,
+                path: None,
+                data_base64: data.map(str::to_owned),
+            }];
+            message
+        };
+        // ChatGPT and Claude imports store image attachments without data.
+        let mut history = [
+            message(Role::User, None),
+            message(Role::User, Some("")),
+            message(Role::Assistant, Some("iVBORw0KGgo=")),
+        ];
+        assert_eq!(omit_images_for_text_only_model(&mut history), 0);
+        assert!(history.iter().all(|m| m.content == "text"));
+
+        let mut history = [message(Role::User, Some("iVBORw0KGgo="))];
+        assert_eq!(omit_images_for_text_only_model(&mut history), 1);
+        assert!(history[0].attachments.is_empty());
+        assert!(history[0].content.contains("does not accept images"));
+    }
 }

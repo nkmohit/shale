@@ -908,7 +908,7 @@ impl ShaleRootView {
         let images_unsupported = self.state.staged_images_unsupported();
         if self.state.pending_text_only_images_confirm && images_unsupported {
             let has_other_content = !self.composer_input.read(cx).value().trim().is_empty()
-                || attachments.iter().any(|a| a.kind != AttachmentKind::Image);
+                || attachments.iter().any(|a| !a.has_image_data());
             card = card.child(
                 h_flex()
                     .id("composer-text-only-images-banner")
@@ -1086,7 +1086,7 @@ impl ShaleRootView {
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
                 let is_previewed = preview_attachment_id == Some(att_id);
-                let is_unsupported = images_unsupported && att.kind == AttachmentKind::Image;
+                let is_unsupported = images_unsupported && att.has_image_data();
                 let chip_label = if is_unsupported {
                     format!("{name} (not supported by this model)")
                 } else {
@@ -1212,6 +1212,11 @@ impl ShaleRootView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.state.composer_attachments.retain(|a| a.id != att_id);
+                                    // Without images the banner is gone. A flag left set would
+                                    // swallow the next Esc and reopen it for the next image.
+                                    if !this.state.staged_images_unsupported() {
+                                        this.state.pending_text_only_images_confirm = false;
+                                    }
                                     if let Ok(mut cache) =
                                         this.composer_attachment_preview_cache.try_borrow_mut()
                                     {

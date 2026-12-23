@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
+use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -1815,6 +1816,9 @@ pub struct ShaleUiState {
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
+    /// Image support that providers reported in an earlier session, used until their model list
+    /// is loaded again.
+    pub saved_model_vision: HashMap<ProviderId, ModelVisionSupport>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
@@ -1981,6 +1985,7 @@ impl Default for ShaleUiState {
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
+            saved_model_vision: HashMap::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
@@ -2678,30 +2683,48 @@ impl ShaleUiState {
 
     /// Returns whether the active model accepts images, or `None` when unknown.
     ///
-    /// Prefers the listing of the exact provider instance, because two OpenAI-compatible
-    /// providers can expose the same model id with different capabilities.
+    /// Mirrors the engine: only the selected provider's own answers count, from this session or
+    /// an earlier one, and then the model name. `models` mixes several providers, which can serve
+    /// different models under the same id, so it is used only while no provider is selected.
     #[must_use]
     pub fn active_model_vision_support(&self) -> Option<bool> {
-        self.active_provider_id
-            .and_then(|pid| self.models_by_provider_id.get(&pid))
-            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id))
-            .or_else(|| {
-                self.models.iter().find(|m| {
-                    m.id == self.active_model_id && m.provider_kind == self.active_provider
+        let model_id = self.active_model_id.as_str();
+        // Without a matching selection the engine picks the last enabled provider of this kind.
+        let provider_id = self.matching_active_provider_id().or_else(|| {
+            self.providers
+                .iter()
+                .filter(|c| c.kind == self.active_provider)
+                .max_by_key(|c| {
+                    let has_url = !c.base_url.trim().is_empty();
+                    (has_url, has_url && c.enabled)
                 })
-            })
-            .and_then(|m| m.supports_vision)
+                .map(|c| c.id)
+        });
+        let known = match provider_id {
+            Some(pid) => self
+                .models_by_provider_id
+                .get(&pid)
+                .and_then(|models| models.iter().find(|m| m.id == model_id))
+                .and_then(|m| m.supports_vision)
+                .or_else(|| self.saved_model_vision.get(&pid)?.get(model_id).copied()),
+            None if self.active_provider != ProviderKind::OpenAiCompatible => self
+                .models
+                .iter()
+                .find(|m| m.id == model_id && m.provider_kind == self.active_provider)
+                .and_then(|m| m.supports_vision),
+            None => None,
+        };
+        known.or_else(|| vision_support_by_name(self.active_provider, model_id))
     }
 
     /// Returns `true` when images are staged and the active model is known to be text-only.
     /// Models with unknown vision support never count as text-only.
     #[must_use]
     pub fn staged_images_unsupported(&self) -> bool {
-        self.active_model_vision_support() == Some(false)
-            && self
-                .composer_attachments
-                .iter()
-                .any(|a| a.kind == AttachmentKind::Image)
+        self.composer_attachments
+            .iter()
+            .any(Attachment::has_image_data)
+            && self.active_model_vision_support() == Some(false)
     }
 
     /// Returns a compact display label for the currently selected model.
@@ -2825,6 +2848,7 @@ impl ShaleUiState {
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
         }
+        self.pending_text_only_images_confirm = false;
         self.model_params = preset.default_params.clone();
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
@@ -3343,6 +3367,9 @@ impl ShaleUiState {
                 self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
+            }
+            CoreEvent::ModelVisionSupportLoaded { support } => {
+                self.saved_model_vision = support;
             }
             CoreEvent::ProvidersUpdated {
                 providers,

@@ -20,10 +20,10 @@ use shale_core::ids::ProviderId;
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, default_model_pricing,
 };
+use shale_core::vision::vision_support_by_name;
 use url::Url;
 
-use crate::catalog::{local_model, vision_support_by_name};
-use crate::convert::bare_model;
+use crate::catalog::local_model;
 use crate::error::ProviderError;
 use crate::http::{
     HardenedClient, HostClass, join_url, read_body_capped, shared_loopback_discovery_client,
@@ -324,7 +324,7 @@ fn preset_model_for(
         supports_vision: if supports_vision {
             Some(true)
         } else {
-            vision_support_by_name(&bare_model(id)).filter(|supported| !supported)
+            vision_support_by_name(provider_kind, id).filter(|supported| !supported)
         },
         supports_tools,
         supports_reasoning,

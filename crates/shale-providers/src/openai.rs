@@ -18,6 +18,7 @@ use shale_core::provider::{
     default_model_pricing,
 };
 use shale_core::tree::{Message, Role};
+use shale_core::vision::vision_support_by_name;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
@@ -1041,7 +1042,7 @@ fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
                 display_name: id.to_owned(),
                 context_window,
                 max_output_tokens,
-                supports_vision: m.vision,
+                supports_vision: vision_support_by_name(ProviderKind::OpenAi, id),
                 supports_tools: true,
                 supports_reasoning: m.reasoning,
                 pricing: default_model_pricing(id),
@@ -1089,7 +1090,7 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                     arr.iter()
                         .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
                 })
-                .or(fallback.vision);
+                .or_else(|| vision_support_by_name(ProviderKind::OpenRouter, id));
             let supported_params = item.get("supported_parameters").and_then(Value::as_array);
             let supports_tools = supported_params
                 .is_none_or(|arr| arr.iter().any(|p| p.as_str().is_some_and(|s| s == "tools")));
@@ -1222,7 +1223,7 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
             let supports_vision = caps
                 .and_then(|c| c.get("vision"))
                 .and_then(Value::as_bool)
-                .or(m.vision);
+                .or_else(|| vision_support_by_name(kind, id));
             let supports_tools = caps
                 .and_then(|c| c.get("function_calling"))
                 .and_then(Value::as_bool)

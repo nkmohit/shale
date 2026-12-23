@@ -297,7 +297,13 @@ pub(super) async fn handle_delete_provider_config(
     provider_id: ProviderId,
 ) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.delete_provider_config(provider_id)).await {
+    match tokio::task::spawn_blocking(move || {
+        let deleted = store.delete_provider_config(provider_id)?;
+        store.delete_setting(&super::models::model_vision_setting_key(provider_id))?;
+        Ok::<_, shale_store::StoreError>(deleted)
+    })
+    .await
+    {
         Ok(Ok(_)) => {
             if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                 by_id.remove(&provider_id);
