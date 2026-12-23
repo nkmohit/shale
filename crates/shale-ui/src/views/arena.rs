@@ -41,8 +41,9 @@ use crate::views::thread::{
 };
 
 /// Minimum readable column width at 100% UI scale so model identities, badges, code blocks,
-/// and winner controls fit without clipping while 4 columns still fit side-by-side at 1440px.
-const ARENA_BASE_MIN_COLUMN_WIDTH: f32 = 292.0;
+/// and winner controls fit without clipping. Four columns must still fit side by side in the
+/// default 1360px secondary window, which leaves 273.5px per column with the sidebar expanded.
+const ARENA_BASE_MIN_COLUMN_WIDTH: f32 = 270.0;
 
 /// Outer horizontal chrome subtracted from the Arena workspace (`12px` padding × 2 + `1px` border × 2).
 const ARENA_TRACK_OUTER_INSET: f32 = 26.0;
@@ -81,7 +82,7 @@ pub(crate) fn compute_arena_layout(
     };
     let scale_up = scale.max(1.0);
     let available_width = (viewport_w - sidebar_w - ARENA_TRACK_OUTER_INSET).max(200.0);
-    let min_col_width = (ARENA_BASE_MIN_COLUMN_WIDTH * (1.0 + (scale_up - 1.0) * 0.8)).round();
+    let min_col_width = (ARENA_BASE_MIN_COLUMN_WIDTH * scale_up).round();
     let cols = col_count.max(1);
     let horizontal_scroll = cols > 1 && available_width < min_col_width * cols as f32;
     let col_width = if horizontal_scroll {
@@ -319,14 +320,13 @@ impl ShaleRootView {
                                         && matches!(col.status, MessageStatus::Complete)
                                         && !col.content.trim().is_empty()
                                     {
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: s.prompt.clone(),
-                                            response: col.content.clone(),
-                                            provider: col.provider_kind,
-                                            model_id: col.model_id.clone(),
-                                            usage: None,
-                                            latency: None,
-                                        });
+                                        let prompt = s.prompt.clone();
+                                        let response = col.content.clone();
+                                        let provider = col.provider_kind;
+                                        let model_id = col.model_id.clone();
+                                        this.emit_promote_to_chat(
+                                            prompt, response, provider, model_id, None, None,
+                                        );
                                         this.set_mode(AppMode::Chat, window, cx);
                                     }
                                 })),
@@ -418,7 +418,10 @@ impl ShaleRootView {
             .min_h_0()
             .min_w_0()
             .when(layout.horizontal_scroll, |this| {
+                // Without the axis restriction, gpui turns a vertical wheel over a reply into
+                // sideways movement of the whole track.
                 this.overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.arena_track_scroll_handle)
                     .pb(px(10.))
             });
@@ -892,6 +895,8 @@ impl ShaleRootView {
                                     .pt(px(12.))
                                     .pb(px(22.))
                                     .overflow_y_scroll()
+                                    // Sideways swipes belong to the column track, not to the reply.
+                                    .restrict_scroll_to_axis()
                                     .track_scroll(&scroll_handle)
                                     .on_scroll(cx.listener(move |this, _, _, cx| {
                                         this.sync_arena_scroll_from(idx);
@@ -1280,14 +1285,13 @@ impl ShaleRootView {
                                             && matches!(c.status, MessageStatus::Complete)
                                             && !c.content.trim().is_empty()
                                         {
-                                            this.emit_command(AppCommand::PromoteQuickAsk {
-                                                prompt: s.prompt.clone(),
-                                                response: c.content.clone(),
-                                                provider: c.provider_kind,
-                                                model_id: c.model_id.clone(),
-                                                usage: None,
-                                                latency: None,
-                                            });
+                                            let prompt = s.prompt.clone();
+                                            let response = c.content.clone();
+                                            let provider = c.provider_kind;
+                                            let model_id = c.model_id.clone();
+                                            this.emit_promote_to_chat(
+                                                prompt, response, provider, model_id, None, None,
+                                            );
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }
                                     },
@@ -2154,10 +2158,13 @@ mod tests {
 
     #[test]
     fn compute_arena_layout_keeps_four_columns_readable_at_narrow_widths_and_zoom() {
-        // 1440px wide at 100% with sidebar open fits all 4 columns without horizontal scroll.
-        let wide = compute_arena_layout(1440.0, false, 4, 1.0);
-        assert!(!wide.horizontal_scroll);
-        assert!(wide.col_width >= ARENA_BASE_MIN_COLUMN_WIDTH);
+        // The main (1440px) and default secondary (1360px) windows fit all 4 columns at 100%
+        // with the sidebar open, without horizontal scroll.
+        for vw in [1440.0, 1360.0] {
+            let wide = compute_arena_layout(vw, false, 4, 1.0);
+            assert!(!wide.horizontal_scroll, "4 columns must fit at {vw}px");
+            assert!(wide.col_width >= ARENA_BASE_MIN_COLUMN_WIDTH);
+        }
 
         // 900px and 1024px with sidebar open activate horizontal scroll and preserve min width.
         for vw in [900.0, 1024.0] {

@@ -634,38 +634,6 @@ fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
     .unwrap();
 }
 
-fn mount_window_with_size(
-    cx: &mut TestAppContext,
-    state: shale_ui::ShaleUiState,
-    width: f32,
-    height: f32,
-) -> (
-    WindowHandle<Root>,
-    Entity<ShaleRootView>,
-    Arc<Mutex<Vec<AppCommand>>>,
-) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        register_keybindings(cx);
-    });
-    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = captured.clone();
-    let cb: CommandCallback = Arc::new(move |cmd| {
-        if let Ok(mut guard) = sink.lock() {
-            guard.push(cmd);
-        }
-    });
-
-    let mut content = None;
-    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
-        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
-        content = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = content.expect("root view constructed");
-    (handle, view, captured)
-}
-
 #[gpui_kit::test]
 fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_controls_readable(
     cx: &mut TestAppContext,
@@ -676,7 +644,7 @@ fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_contro
     state.arena_sync_scroll = true;
     state.reduced_motion = true;
 
-    let (handle, view, commands) = mount_window_with_size(cx, state, 900.0, 600.0);
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
     let win: gpui_kit::AnyWindowHandle = handle.into();
 
     let expected_models = [
@@ -691,7 +659,7 @@ fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_contro
                                   vw: f32,
                                   vh: f32,
                                   scale: f32| {
-        let min_col_w = if scale >= 1.35 { 360.0 } else { 285.0 };
+        let min_col_w = if scale >= 1.35 { 360.0 } else { 269.0 };
         let min_label_w = if scale >= 1.35 { 160.0 } else { 120.0 };
 
         // Top bar actions must stay inside the viewport horizontally at both 100% and 140%.
@@ -927,6 +895,106 @@ fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_contro
     )));
 }
 
+/// Builds a four-column Arena whose replies are all taller than a column body.
+fn long_reply_arena_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.sidebar_collapsed = false;
+    state.arena_sync_scroll = true;
+    state.reduced_motion = true;
+    let session = state.arena_session.as_mut().expect("demo arena session");
+    for column in &mut session.columns {
+        for line in 0..60 {
+            column
+                .content
+                .push_str(&format!("\n- Long reply line {line}"));
+        }
+    }
+    state
+}
+
+#[gpui_kit::test]
+fn arena_wheel_scrolling_moves_only_the_axis_the_user_scrolled(cx: &mut TestAppContext) {
+    let (handle, view, _) =
+        mount_window_with_size(cx, long_reply_arena_state(), size(px(900.), px(600.)));
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    let offsets = |cx: &mut TestAppContext| {
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let view = view.read(cx);
+            let track_x = f32::from(view.arena_track_scroll_handle().offset().x);
+            let body_y: Vec<f32> = (0..4)
+                .map(|idx| f32::from(view.arena_scroll_handle(idx).unwrap().offset().y))
+                .collect();
+            (track_x, body_y)
+        })
+        .unwrap()
+    };
+    let wheel = |cx: &mut TestAppContext, dx: f32, dy: f32| {
+        let position = cx
+            .update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("arena-col-body-0").bounds().center()
+            })
+            .unwrap();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+            ..Default::default()
+        });
+    };
+
+    // A vertical wheel over a reply scrolls the replies and leaves the column track in place.
+    wheel(cx, 0., -120.);
+    let (track_x, body_y) = offsets(cx);
+    assert_eq!(track_x, 0.0, "vertical wheel moved the column track");
+    assert!(
+        body_y.iter().all(|y| *y < -10.0),
+        "vertical wheel must scroll every synchronized reply, got {body_y:?}"
+    );
+
+    // A sideways swipe over a reply moves the track and leaves the replies where they were.
+    wheel(cx, -100., 0.);
+    let (track_x, body_y_after_swipe) = offsets(cx);
+    assert!(
+        track_x < -10.0,
+        "sideways swipe must move the column track, got {track_x}"
+    );
+    assert_eq!(
+        body_y_after_swipe, body_y,
+        "sideways swipe scrolled the replies vertically"
+    );
+}
+
+#[gpui_kit::test]
+fn arena_four_columns_fit_default_secondary_window_without_horizontal_scroll(
+    cx: &mut TestAppContext,
+) {
+    // Secondary windows open at 1360x860 with the sidebar expanded.
+    let (handle, _, _) =
+        mount_window_with_size(cx, long_reply_arena_state(), size(px(1360.), px(860.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("arena-column-nav").is_none(),
+            "four columns must fit side by side at 1360x860"
+        );
+        let viewport = window.find("arena-columns-viewport").bounds();
+        for idx in 0..4 {
+            let column = window
+                .find(gpui_kit::SharedString::from(format!("arena-col-{idx}")))
+                .bounds();
+            assert!(
+                f32::from(column.left()) >= f32::from(viewport.left()) - 0.5
+                    && f32::from(column.right()) <= f32::from(viewport.right()) + 0.5,
+                "column {idx} is cut off at 1360x860: {column:?}, viewport {viewport:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widened(
     cx: &mut TestAppContext,
@@ -974,7 +1042,7 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
         session: Box::new(session),
     });
 
-    let (handle, view, _) = mount_window_with_size(cx, state, 900.0, 600.0);
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
     let win: gpui_kit::AnyWindowHandle = handle.into();
 
     // At 900x600 (100% and 140% scale), column 2 holds all 3 badges: Fastest TTFT, Lowest Cost, Highest tok/s.
@@ -1042,6 +1110,274 @@ fn arena_narrow_wraps_three_badges_without_clipping_and_resets_track_when_widene
                 "column {idx} must fit inside 1440px viewport: {col_b:?}"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_continue_in_chat_and_column_continue_display_promoted_thread_in_initiating_window(
+    cx: &mut TestAppContext,
+) {
+    // Window 1 starts on a blank chat (`multi_window_scoped = true`, `accept_initial_conversation = false`)
+    // in Arena mode with a completed 4-column session.
+    let mut win1_state = demo_showcase_state();
+    win1_state.multi_window_scoped = true;
+    win1_state.accept_initial_conversation = false;
+    win1_state.active_tree = None;
+    win1_state.conversations.clear();
+    win1_state.mode = AppMode::Arena;
+
+    // Window 2 displays its own existing conversation and must retain it across promotions.
+    let mut win2_state = demo_showcase_state();
+    win2_state.multi_window_scoped = true;
+    win2_state.accept_initial_conversation = false;
+    let win2_conv_id = win2_state
+        .active_conversation_id()
+        .expect("window 2 has active conversation");
+
+    let (handle1, view1, commands1) = mount_window(cx, win1_state);
+    let (handle2, view2, _commands2) = mount_window(cx, win2_state);
+
+    // 1. Pick winner (column 2) and click top-bar "Continue in chat".
+    let (winner_conv_id, winner_prompt, winner_response) = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("arena-pick-winner-2", cx);
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("arena-continue-winner", cx);
+            window.render_frame(cx);
+
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let (id, prompt, response) = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } => Some((*id, prompt.clone(), response.clone())),
+                    _ => None,
+                })
+                .expect(
+                    "Continue in chat must emit PromoteQuickAsk with pre-allocated conversation_id",
+                );
+            assert_eq!(view1.read(cx).state().pending_conversation_id, Some(id));
+            (id, prompt, response)
+        })
+        .unwrap();
+
+    let mut winner_conv = Conversation::new(winner_prompt.clone());
+    winner_conv.id = winner_conv_id;
+    let mut winner_tree = ConversationTree::new(winner_conv);
+    let wu = winner_tree
+        .insert_message(Message::user(winner_conv_id, None, winner_prompt))
+        .unwrap();
+    winner_tree
+        .insert_message(Message::assistant(
+            winner_conv_id,
+            Some(wu),
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            winner_response.clone(),
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let winner_summary = shale_core::ConversationSummary {
+        id: winner_conv_id,
+        title: winner_tree.conversation().title.clone(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: winner_tree.conversation().created_at,
+        updated_at: winner_tree.conversation().updated_at,
+        message_count: 2,
+        preview: Some(winner_response.clone()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(winner_tree.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: winner_summary.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(st.active_conversation_id(), Some(winner_conv_id));
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            winner_response
+        );
+        assert!(st.conversations.iter().any(|c| c.id == winner_conv_id));
+        assert!(window.try_find("sidebar-thread-0").is_some());
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(winner_tree),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: winner_summary,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation after Arena Continue in chat"
+        );
+        assert!(
+            view2
+                .read(cx)
+                .state()
+                .conversations
+                .iter()
+                .any(|c| c.id == winner_conv_id)
+        );
+    })
+    .unwrap();
+
+    // 2. Return Window 1 to Arena (while old `winner_conv_id` is active) and click per-column "Continue →".
+    let (col_conv_id, col_prompt, col_response) = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            view1.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("arena-continue-chat-0", cx);
+            window.render_frame(cx);
+
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let (id, prompt, response) = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } => Some((*id, prompt.clone(), response.clone())),
+                    _ => None,
+                })
+                .expect("Per-column Continue must emit PromoteQuickAsk with pre-allocated conversation_id");
+            assert_eq!(view1.read(cx).state().pending_conversation_id, Some(id));
+            (id, prompt, response)
+        })
+        .unwrap();
+    assert_ne!(col_conv_id, winner_conv_id);
+
+    let mut col_conv = Conversation::new(col_prompt.clone());
+    col_conv.id = col_conv_id;
+    let mut col_tree = ConversationTree::new(col_conv);
+    let cu = col_tree
+        .insert_message(Message::user(col_conv_id, None, col_prompt))
+        .unwrap();
+    col_tree
+        .insert_message(Message::assistant(
+            col_conv_id,
+            Some(cu),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            col_response.clone(),
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let col_summary = shale_core::ConversationSummary {
+        id: col_conv_id,
+        title: col_tree.conversation().title.clone(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: col_tree.conversation().created_at,
+        updated_at: col_tree.conversation().updated_at,
+        message_count: 2,
+        preview: Some(col_response.clone()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(col_tree.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: col_summary.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(col_conv_id),
+            "per-column Continue must switch Window 1 from the old thread to the newly promoted thread"
+        );
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            col_response
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(col_tree),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: col_summary,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own selection"
+        );
     })
     .unwrap();
 }
