@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine,
+    help_text, parse_args, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -141,6 +141,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            // GPUI requires the process identity to be set before any window opens.
+            cx.set_app_identity(APP_ID, APP_NAME);
             gpui_kit::init(cx);
             register_keybindings(cx);
             apply_shale_dark(cx);

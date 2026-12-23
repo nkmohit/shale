@@ -41,5 +41,6 @@ tracing-subscriber.workspace = true
 x11rb = "0.13.2"
 
 [dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
 shale-bench = { path = "../shale-bench" }
 tempfile.workspace = true
