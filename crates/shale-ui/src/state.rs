@@ -19,16 +19,18 @@ use shale_core::{
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    LanguagePreference, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage,
+    ToolCallId, ToolCallRecord, UiLocale, UpdateCheckStatus, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
 };
+
+use crate::i18n::LocaleFormat as _;
 
 pub use shale_core::SendMode;
 
@@ -352,6 +354,16 @@ impl AppMode {
             Self::Settings => "Settings",
         }
     }
+
+    /// Key of the translated label in the message catalogs.
+    #[must_use]
+    pub const fn message_key(self) -> &'static str {
+        match self {
+            Self::Chat => "mode-chat",
+            Self::Arena => "mode-arena",
+            Self::Settings => "mode-settings",
+        }
+    }
 }
 
 /// Sub-navigation pages inside the Settings workspace mode.
@@ -395,6 +407,22 @@ impl SettingsTab {
             Self::Keybindings => "Keybindings",
             Self::UsageCost => "Usage & Cost",
             Self::Data => "Data",
+        }
+    }
+
+    /// Key of the translated navigation label in the message catalogs.
+    #[must_use]
+    pub const fn message_key(self) -> &'static str {
+        match self {
+            Self::General => "settings-tab-general",
+            Self::Providers => "settings-tab-providers",
+            Self::Mcp => "settings-tab-mcp",
+            Self::Appearance => "settings-tab-appearance",
+            Self::Presets => "settings-tab-presets",
+            Self::Prompts => "settings-tab-prompts",
+            Self::Keybindings => "settings-tab-keybindings",
+            Self::UsageCost => "settings-tab-usage",
+            Self::Data => "settings-tab-data",
         }
     }
 }
@@ -1127,6 +1155,7 @@ struct SidebarCache {
     folders_len: usize,
     collapsed_folders_len: usize,
     creating_folder: bool,
+    locale: UiLocale,
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
@@ -1142,12 +1171,14 @@ impl SidebarCache {
             && self.folders_len == state.folders.len()
             && self.collapsed_folders_len == state.collapsed_folders.len()
             && self.creating_folder == state.creating_folder
+            && self.locale == state.ui_locale()
             && self.search_query == state.sidebar_search_query
     }
 
     fn rebuild_from(&mut self, state: &ShaleUiState) {
         let query = state.sidebar_search_query.trim().to_lowercase();
         let now = Utc::now();
+        let locale = state.ui_locale();
 
         let mut pinned: Vec<usize> = Vec::new();
         let mut foldered: HashMap<FolderId, Vec<usize>> = HashMap::new();
@@ -1196,7 +1227,7 @@ impl SidebarCache {
                 flat_index,
                 is_today,
                 in_folder,
-                relative_time: relative_time_short_at(conv.updated_at, now),
+                relative_time: locale.relative_time(conv.updated_at, now),
             });
         };
 
@@ -1293,6 +1324,7 @@ impl SidebarCache {
         self.folders_len = state.folders.len();
         self.collapsed_folders_len = state.collapsed_folders.len();
         self.creating_folder = state.creating_folder;
+        self.locale = locale;
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
@@ -1546,6 +1578,10 @@ pub struct ShaleUiState {
     pub inspector_system_prompt_open: bool,
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
+    /// Interface language chosen in Settings.
+    pub language: LanguagePreference,
+    /// Locale negotiated from the operating system by the desktop binary.
+    pub system_locale: UiLocale,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -1713,6 +1749,8 @@ impl Default for ShaleUiState {
             inspector_system_prompt_open: false,
             reduced_motion: false,
             always_visible_focus_rings: false,
+            language: LanguagePreference::System,
+            system_locale: UiLocale::En,
             show_perf_chip: false,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -3096,6 +3134,7 @@ impl ShaleUiState {
             }
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
+                self.language = preferences.language;
                 self.send_mode = preferences.send_mode;
                 self.active_theme_name = preferences.active_theme_name.clone();
                 self.is_dark = preferences.is_dark;
@@ -4126,6 +4165,12 @@ impl ShaleUiState {
         self.knowledge_folders.iter().find(|f| f.enabled)
     }
 
+    /// Locale the interface is displayed in.
+    #[must_use]
+    pub const fn ui_locale(&self) -> UiLocale {
+        self.language.resolve(self.system_locale)
+    }
+
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
     #[must_use]
     pub fn to_preferences(&self) -> AppPreferences {
@@ -4138,6 +4183,7 @@ impl ShaleUiState {
         always_allow.sort();
 
         let mut prefs = AppPreferences {
+            language: self.language,
             send_mode: self.send_mode,
             active_theme_name: self.active_theme_name.clone(),
             is_dark: self.is_dark,

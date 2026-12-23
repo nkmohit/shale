@@ -15,10 +15,11 @@ use gpui_kit::{
 use shale_core::{AppCommand, FolderId};
 
 use crate::actions::NewChat;
+use crate::i18n::{LocaleFormat as _, Translate as _};
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, tabular_mono_features,
 };
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
@@ -75,6 +76,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.ui_locale();
         let mono = cx.theme().mono_font_family.clone();
         let compact = self.state.compact_density;
         let row_h = if compact { px(24.) } else { px(30.) };
@@ -97,7 +99,7 @@ impl ShaleRootView {
             return v_flex()
                 .id("shale-sidebar-collapsed")
                 .test_support()
-                .aria_label("Sidebar collapsed")
+                .aria_label(l.t("sidebar-collapsed"))
                 .w(px(sidebar_width))
                 .h_full()
                 .flex_shrink_0()
@@ -117,8 +119,8 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Plus)
-                                .accessibility_label("New chat")
-                                .tooltip_with_action("New chat", &NewChat, Some("Shale"))
+                                .accessibility_label(l.t("new-chat"))
+                                .tooltip_with_action(l.t("new-chat"), &NewChat, Some("Shale"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_new_chat(window, cx);
                                 })),
@@ -128,8 +130,8 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Search)
-                                .accessibility_label("Search all chats")
-                                .tooltip("Search all chats")
+                                .accessibility_label(l.t("sidebar-search-all"))
+                                .tooltip(l.t("sidebar-search-all"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_global_search(window, cx);
                                 })),
@@ -139,8 +141,8 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::LayoutDashboard)
-                                .accessibility_label("Arena mode")
-                                .tooltip("Arena mode")
+                                .accessibility_label(l.t("sidebar-arena-mode"))
+                                .tooltip(l.t("sidebar-arena-mode"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.set_mode(AppMode::Arena, window, cx);
                                 })),
@@ -151,8 +153,8 @@ impl ShaleRootView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Settings)
-                        .accessibility_label("Settings")
-                        .tooltip("Settings")
+                        .accessibility_label(l.t("mode-settings"))
+                        .tooltip(l.t("mode-settings"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.set_mode(AppMode::Settings, window, cx);
                         })),
@@ -184,22 +186,24 @@ impl ShaleRootView {
         };
         let spend_status = self.state.monthly_spend_status();
         let (spend_bar_color, spend_status_label) = match spend_status {
-            shale_core::SpendStatus::Ok => (p.primary, "ok"),
-            shale_core::SpendStatus::SoftLimitReached => (p.warning, "warning"),
-            shale_core::SpendStatus::HardLimitReached => (p.danger, "over-budget"),
+            shale_core::SpendStatus::Ok => (p.primary, l.t("sidebar-spend-ok")),
+            shale_core::SpendStatus::SoftLimitReached => (p.warning, l.t("sidebar-spend-warning")),
+            shale_core::SpendStatus::HardLimitReached => (p.danger, l.t("sidebar-spend-over")),
         };
-        let spend_aria = format!(
-            "Monthly spend: {} / {} ({:.0}%, {})",
-            format_usd(spend),
-            format_usd(budget),
-            spend_pct,
-            spend_status_label
+        let spend_aria = l.t_with(
+            "sidebar-spend",
+            &[
+                ("spent", l.usd(spend).into()),
+                ("budget", l.usd(budget).into()),
+                ("percent", l.percent(spend_pct).into()),
+                ("status", spend_status_label.as_ref().into()),
+            ],
         );
 
         v_flex()
             .id("shale-sidebar")
             .test_support()
-            .aria_label("Conversation sidebar")
+            .aria_label(l.t("sidebar-label"))
             .w(px(sidebar_width))
             .h_full()
             .flex_shrink_0()
@@ -226,8 +230,8 @@ impl ShaleRootView {
                             .h(row_h)
                             .rounded(px(6.))
                             .justify_start()
-                            .accessibility_label("New chat")
-                            .tooltip_with_action("New chat", &NewChat, Some("Shale"))
+                            .accessibility_label(l.t("new-chat"))
+                            .tooltip_with_action(l.t("new-chat"), &NewChat, Some("Shale"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_new_chat(window, cx);
                             }))
@@ -243,7 +247,7 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .whitespace_nowrap()
-                                            .child("New Chat"),
+                                            .child(l.t("sidebar-new-chat")),
                                     ),
                             ),
                     )
@@ -252,8 +256,8 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Folder)
-                            .accessibility_label("New folder")
-                            .tooltip("New folder")
+                            .accessibility_label(l.t("new-folder"))
+                            .tooltip(l.t("new-folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.creating_folder = !this.state.creating_folder;
                                 this.state.bump_sidebar_generation();
@@ -278,7 +282,7 @@ impl ShaleRootView {
                             .id("sidebar-search")
                             .small()
                             .prefix(Icon::new(IconName::Search).xsmall().text_color(p.tertiary))
-                            .aria_label("Filter conversations"),
+                            .aria_label(l.t("sidebar-filter")),
                     ),
             )
             .child(
@@ -348,7 +352,7 @@ impl ShaleRootView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.tertiary)
                                             .whitespace_nowrap()
-                                            .child("This month"),
+                                            .child(l.t("sidebar-this-month")),
                                     )
                                     .child(
                                         div()
@@ -364,7 +368,7 @@ impl ShaleRootView {
                                                 },
                                             )
                                             .whitespace_nowrap()
-                                            .child(format_usd(spend)),
+                                            .child(l.usd(spend)),
                                     ),
                             )
                             .child(
@@ -389,14 +393,24 @@ impl ShaleRootView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Settings)
-                            .accessibility_label("Open Settings")
-                            .tooltip("Settings")
+                            .accessibility_label(l.t("titlebar-open-settings"))
+                            .tooltip(l.t("mode-settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_mode(AppMode::Settings, window, cx);
                             })),
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Message key for the stable id carried by [`SidebarDisplayRow::SectionHeader`].
+fn section_message_key(section: &str) -> &'static str {
+    match section {
+        "PINNED" => "sidebar-pinned",
+        "TODAY" => "sidebar-today",
+        "YESTERDAY" => "sidebar-yesterday",
+        _ => "sidebar-earlier",
     }
 }
 
@@ -414,6 +428,7 @@ fn render_sidebar_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let root = view.read(cx);
+    let l = root.state.ui_locale();
     let compact = root.state.compact_density;
     let row_h = if compact { px(24.) } else { px(30.) };
     let folder_h = if compact { px(24.) } else { px(28.) };
@@ -429,7 +444,7 @@ fn render_sidebar_row(
             h_flex()
                 .id("sidebar-create-folder-row")
                 .test_support()
-                .aria_label("Create new folder")
+                .aria_label(l.t("sidebar-create-folder"))
                 .mx(px(8.))
                 .mt(px(4.))
                 .px(px(6.))
@@ -446,7 +461,7 @@ fn render_sidebar_row(
                             .id("sidebar-new-folder-input")
                             .appearance(false)
                             .small()
-                            .aria_label("New folder name"),
+                            .aria_label(l.t("sidebar-folder-name")),
                     ),
                 )
                 .child(
@@ -454,7 +469,7 @@ fn render_sidebar_row(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Check)
-                        .accessibility_label("Confirm create folder")
+                        .accessibility_label(l.t("sidebar-create-folder-confirm"))
                         .on_click(move |_, window, cx| {
                             view_confirm.update(cx, |this, cx| {
                                 this.submit_new_folder(window, cx);
@@ -466,7 +481,7 @@ fn render_sidebar_row(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
-                        .accessibility_label("Cancel create folder")
+                        .accessibility_label(l.t("sidebar-create-folder-cancel"))
                         .on_click(move |_, _, cx| {
                             view_cancel.update(cx, |this, cx| {
                                 this.state.creating_folder = false;
@@ -485,7 +500,7 @@ fn render_sidebar_row(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.tertiary)
             .whitespace_nowrap()
-            .child(*label)
+            .child(l.t(section_message_key(label)))
             .into_any_element(),
         SidebarDisplayRow::FoldersHeader => {
             let view_add = view.clone();
@@ -501,15 +516,15 @@ fn render_sidebar_row(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
-                        .child("FOLDERS"),
+                        .child(l.t("sidebar-folders")),
                 )
                 .child(
                     Button::new("sidebar-folders-plus")
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .accessibility_label("Add folder")
-                        .tooltip("New folder")
+                        .accessibility_label(l.t("sidebar-add-folder"))
+                        .tooltip(l.t("new-folder"))
                         .on_click(move |_, window, cx| {
                             view_add.update(cx, |this, cx| {
                                 this.state.creating_folder = true;
@@ -556,7 +571,7 @@ fn render_sidebar_row(
                                 .id("sidebar-folder-rename-input")
                                 .appearance(false)
                                 .small()
-                                .aria_label("Rename folder"),
+                                .aria_label(l.t("sidebar-rename-folder")),
                         ),
                     )
                     .child(
@@ -564,7 +579,7 @@ fn render_sidebar_row(
                             .ghost()
                             .xsmall()
                             .icon(IconName::Check)
-                            .accessibility_label("Confirm folder rename")
+                            .accessibility_label(l.t("sidebar-rename-folder-confirm"))
                             .on_click(move |_, window, cx| {
                                 view_confirm.update(cx, |this, cx| {
                                     this.submit_rename(window, cx);
@@ -648,7 +663,10 @@ fn render_sidebar_row(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-rename-{f_idx}")))
                                 .test_support()
-                                .aria_label(format!("Rename folder {f_idx}"))
+                                .aria_label(l.t_with(
+                                    "sidebar-rename-folder-index",
+                                    &[("index", f_idx.into())],
+                                ))
                                 .track_focus(&rename_focus)
                                 .tab_index(0)
                                 .tab_stop(true)
@@ -688,7 +706,10 @@ fn render_sidebar_row(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-delete-{f_idx}")))
                                 .test_support()
-                                .aria_label(format!("Delete folder {f_idx}"))
+                                .aria_label(l.t_with(
+                                    "sidebar-delete-folder-index",
+                                    &[("index", f_idx.into())],
+                                ))
                                 .track_focus(&delete_focus)
                                 .tab_index(0)
                                 .tab_stop(true)
@@ -812,7 +833,7 @@ fn render_sidebar_row(
                                 .id("sidebar-rename-input")
                                 .appearance(false)
                                 .small()
-                                .aria_label("Rename conversation"),
+                                .aria_label(l.t("sidebar-rename-chat")),
                         ),
                     )
                     .child(
@@ -820,7 +841,7 @@ fn render_sidebar_row(
                             .ghost()
                             .xsmall()
                             .icon(IconName::Check)
-                            .accessibility_label("Save rename")
+                            .accessibility_label(l.t("sidebar-rename-chat-save"))
                             .on_click(move |_, window, cx| {
                                 view_confirm.update(cx, |this, cx| {
                                     this.submit_rename(window, cx);
@@ -832,7 +853,7 @@ fn render_sidebar_row(
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .accessibility_label("Cancel rename")
+                            .accessibility_label(l.t("sidebar-rename-chat-cancel"))
                             .on_click(move |_, _, cx| {
                                 view_cancel.update(cx, |this, cx| {
                                     this.state.renaming_conversation_id = None;
@@ -938,7 +959,10 @@ fn render_sidebar_row(
                                         "sidebar-thread-menu-{row_idx}"
                                     )))
                                     .test_support()
-                                    .aria_label(format!("Thread actions {row_idx}"))
+                                    .aria_label(l.t_with(
+                                        "sidebar-thread-actions",
+                                        &[("index", row_idx.into())],
+                                    ))
                                     .track_focus(&menu_focus)
                                     .tab_index(0)
                                     .tab_stop(true)
@@ -1006,7 +1030,7 @@ fn render_sidebar_row(
                 let mut action_tray = v_flex()
                     .id("sidebar-thread-action-tray")
                     .test_support()
-                    .aria_label("Conversation quick actions")
+                    .aria_label(l.t("sidebar-quick-actions"))
                     .mx(px(8.))
                     .my(px(3.))
                     .p(px(6.))
@@ -1033,7 +1057,11 @@ fn render_sidebar_row(
                             } else {
                                 IconName::Star
                             })
-                            .label(if is_pinned { "Unpin" } else { "Pin" })
+                            .label(l.t(if is_pinned {
+                                "sidebar-unpin"
+                            } else {
+                                "sidebar-pin"
+                            }))
                             .on_click(move |_, _, cx| {
                                 view_pin.update(cx, |this, cx| {
                                     let next_pinned = !is_pinned;
@@ -1064,7 +1092,7 @@ fn render_sidebar_row(
                         Button::new("thread-action-rename")
                             .ghost()
                             .xsmall()
-                            .label("Rename")
+                            .label(l.t("rename"))
                             .on_click(move |_, window, cx| {
                                 let title_for_rename = title_for_rename.clone();
                                 view_rename.update(cx, |this, cx| {
@@ -1086,7 +1114,7 @@ fn render_sidebar_row(
                             .ghost()
                             .xsmall()
                             .icon(IconName::ExternalLink)
-                            .label("Fork")
+                            .label(l.t("sidebar-fork"))
                             .on_click(move |_, _, cx| {
                                 view_fork.update(cx, |this, cx| {
                                     this.state.active_thread_menu_id = None;
@@ -1107,8 +1135,8 @@ fn render_sidebar_row(
                         .ghost()
                         .xsmall()
                         .icon(IconName::ExternalLink)
-                        .label("Open in New Window")
-                        .accessibility_label("Open in New Window")
+                        .label(l.t("sidebar-open-window"))
+                        .accessibility_label(l.t("sidebar-open-window"))
                         .on_click(move |_, _, cx| {
                             view_new_window.update(cx, |this, cx| {
                                 this.state.active_thread_menu_id = None;
@@ -1124,7 +1152,7 @@ fn render_sidebar_row(
                         .danger()
                         .xsmall()
                         .icon(IconName::Delete)
-                        .label("Delete")
+                        .label(l.t("delete"))
                         .on_click(move |_, _, cx| {
                             view_delete.update(cx, |this, cx| {
                                 this.state.conversations.retain(|c| c.id != conv_id);
@@ -1197,7 +1225,7 @@ fn render_sidebar_row(
                             Button::new("thread-action-unfile")
                                 .ghost()
                                 .xsmall()
-                                .label("Unfile")
+                                .label(l.t("sidebar-unfile"))
                                 .on_click(move |_, _, cx| {
                                     view_unfile.update(cx, |this, cx| {
                                         if let Some(c) = this

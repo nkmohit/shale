@@ -33,9 +33,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
-    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, LanguagePreference,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
@@ -53,6 +53,7 @@ use crate::actions::{
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
     ZoomOut, ZoomReset,
 };
+use crate::i18n::Translate as _;
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
@@ -284,16 +285,11 @@ impl ShaleRootView {
             .collect();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
-        let sidebar_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search")
-                .clean_on_escape()
-        });
+        let sidebar_search_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
 
         let enter_sends = state.send_mode == SendMode::EnterSends;
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything")
                 .auto_grow(1, 8)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
@@ -301,7 +297,6 @@ impl ShaleRootView {
 
         let arena_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Send one prompt to all Arena columns...")
                 .auto_grow(1, 4)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
@@ -309,31 +304,27 @@ impl ShaleRootView {
 
         let qa_default = state.quick_ask.prompt.clone();
         let quick_ask_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Ask Shale...");
+            let mut s = InputState::new(window, cx);
             if !qa_default.is_empty() {
                 s = s.default_value(qa_default);
             }
             s
         });
 
-        let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type a command, model, preset, or theme...")
-        });
+        let palette_input = cx.new(|cx| InputState::new(window, cx));
 
-        let model_picker_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter models or providers..."));
+        let model_picker_input = cx.new(|cx| InputState::new(window, cx));
 
         let search_default = state.search_query.clone();
         let global_search_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Search all conversations...");
+            let mut s = InputState::new(window, cx);
             if !search_default.is_empty() {
                 s = s.default_value(search_default);
             }
             s
         });
 
-        let in_chat_find_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation..."));
+        let in_chat_find_input = cx.new(|cx| InputState::new(window, cx));
 
         let zed_theme_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -390,9 +381,8 @@ impl ShaleRootView {
             provider_url_inputs.insert(cfg.id, url_input);
         }
 
-        let new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Folder name..."));
-        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
+        let new_folder_input = cx.new(|cx| InputState::new(window, cx));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
         let knowledge_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
         let knowledge_embed_endpoint_input = cx.new(|cx| {
@@ -1008,6 +998,7 @@ impl ShaleRootView {
             toast_timer_task: None,
             _subscriptions: subscriptions,
         };
+        view.apply_ui_locale(window, cx);
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view
@@ -1048,7 +1039,11 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let previous_locale = self.state.ui_locale();
         let effect = self.state.apply_core_event(event);
+        if self.state.ui_locale() != previous_locale {
+            self.apply_ui_locale(window, cx);
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -1639,6 +1634,46 @@ impl ShaleRootView {
         };
         self.persist_preferences();
         cx.notify();
+    }
+
+    /// Switches the interface language live and persists preferences.
+    pub fn set_language(
+        &mut self,
+        language: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.language = language;
+        self.apply_ui_locale(window, cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Applies the current locale to everything that does not read it while
+    /// rendering: input placeholders, and the labels and direction of the
+    /// `gpui-kit` components.
+    fn apply_ui_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.state.ui_locale();
+        crate::i18n::apply_component_locale(l, cx);
+
+        for (input, key) in [
+            (&self.sidebar_search_input, "placeholder-search"),
+            (&self.quick_ask_input, "placeholder-quick-ask"),
+            (&self.palette_input, "placeholder-palette"),
+            (&self.model_picker_input, "placeholder-model-filter"),
+            (&self.global_search_input, "placeholder-global-search"),
+            (&self.in_chat_find_input, "placeholder-find"),
+            (&self.new_folder_input, "placeholder-folder-name"),
+            (&self.rename_input, "placeholder-rename"),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(l.t(key), window, cx));
+        }
+        for (input, key) in [
+            (&self.composer_input, "placeholder-composer"),
+            (&self.arena_composer_input, "placeholder-arena-composer"),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(l.t(key), window, cx));
+        }
     }
 
     /// Toggles Reduced Motion mode live and persists preferences.

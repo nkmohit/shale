@@ -22,6 +22,11 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 - **Macro resolution:** Use `extern crate gpui_kit as gpui;` (or `gpui_kit::actions!`) when defining GPUI actions or derive macros.
 - **Error handling:** Use `thiserror` typed errors in library crates (`shale-core`, `shale-store`, `shale-providers`, `shale-mcp`); restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
 
+## Localization
+
+- User-facing text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`. Add the key to `en.ftl` and read it with `self.state.ui_locale().t("key")` (or `t_with` for arguments). Other languages fall back to English per key, so a new key does not need translations.
+- `cargo test -p shale-ui --lib i18n` rejects new hard-coded literals, unknown or unused keys, and catalogs whose keys or arguments differ from English. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
+
 ## Build, Lint & Test Commands
 
 ```bash

@@ -67,6 +67,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.23"
 flate2 = "1"
 
+# Interface localization: Fluent message catalogs and OS language detection
+fluent-bundle = "0.16"
+sys-locale = "0.3"
+
 # Testing & screenshot tooling
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"

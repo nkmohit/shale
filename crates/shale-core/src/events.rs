@@ -12,6 +12,7 @@ use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
 };
+use crate::locale::LanguagePreference;
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
@@ -169,6 +170,8 @@ impl KnowledgeEmbeddingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
+    /// Interface language, or `System` to follow the operating system.
+    pub language: LanguagePreference,
     pub send_mode: SendMode,
     pub active_theme_name: String,
     pub is_dark: bool,
@@ -210,6 +213,7 @@ pub struct AppPreferences {
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
+            language: LanguagePreference::System,
             send_mode: SendMode::EnterSends,
             active_theme_name: "Shale Dark".into(),
             is_dark: true,

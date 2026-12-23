@@ -1,0 +1,202 @@
+# Machine-written translation. It needs review by a native speaker.
+
+## Shared
+
+online = En línea
+name-with-hint = { $name } ({ $hint })
+new-chat = Nuevo chat
+new-folder = Nueva carpeta
+delete = Eliminar
+rename = Renombrar
+appearance-dark = Oscuro
+appearance-light = Claro
+reset = Restablecer
+
+## Relative time
+
+time-now = ahora
+time-minutes = { $count } min
+time-hours = { $count } h
+time-days = { $count } d
+
+## Workspace modes
+
+mode-chat = Chat
+mode-arena = Arena
+mode-settings = Ajustes
+
+## Title bar
+
+titlebar-toggle-sidebar = Mostrar u ocultar la barra lateral
+titlebar-mode-switcher = Selector de modo del espacio de trabajo
+titlebar-open-quick-ask = Abrir Pregunta rápida
+titlebar-quick-ask = Pregunta rápida
+titlebar-shortcuts = Atajos de teclado
+titlebar-toggle-theme = Cambiar el tema de color
+titlebar-toggle-theme-tip = Cambiar entre tema oscuro y claro
+titlebar-toggle-inspector = Mostrar u ocultar el inspector
+titlebar-open-settings = Abrir Ajustes
+
+## Sidebar
+
+sidebar-collapsed = Barra lateral contraída
+sidebar-label = Barra lateral de conversaciones
+sidebar-new-chat = Nuevo chat
+sidebar-search-all = Buscar en todos los chats
+sidebar-arena-mode = Modo Arena
+sidebar-filter = Filtrar conversaciones
+sidebar-this-month = Este mes
+sidebar-spend = Gasto mensual: { $spent } / { $budget } ({ $percent }, { $status })
+sidebar-spend-ok = correcto
+sidebar-spend-warning = aviso
+sidebar-spend-over = presupuesto superado
+sidebar-pinned = FIJADOS
+sidebar-folders = CARPETAS
+sidebar-today = HOY
+sidebar-yesterday = AYER
+sidebar-earlier = ANTERIORES
+sidebar-create-folder = Crear carpeta nueva
+sidebar-folder-name = Nombre de la carpeta nueva
+sidebar-create-folder-confirm = Confirmar la creación de la carpeta
+sidebar-create-folder-cancel = Cancelar la creación de la carpeta
+sidebar-add-folder = Añadir carpeta
+sidebar-rename-folder = Renombrar carpeta
+sidebar-rename-folder-confirm = Confirmar el nombre de la carpeta
+sidebar-rename-folder-index = Renombrar carpeta { $index }
+sidebar-delete-folder-index = Eliminar carpeta { $index }
+sidebar-rename-chat = Renombrar conversación
+sidebar-rename-chat-save = Guardar el nombre
+sidebar-rename-chat-cancel = Cancelar el cambio de nombre
+sidebar-thread-actions = Acciones del hilo { $index }
+sidebar-quick-actions = Acciones rápidas de la conversación
+sidebar-pin = Fijar
+sidebar-unpin = No fijar
+sidebar-fork = Bifurcar
+sidebar-open-window = Abrir en una ventana nueva
+sidebar-unfile = Sacar de la carpeta
+
+## Input placeholders
+
+placeholder-search = Buscar
+placeholder-composer = Pregunta lo que quieras
+placeholder-arena-composer = Envía un mensaje a todas las columnas de Arena...
+placeholder-quick-ask = Pregunta a Shale...
+placeholder-palette = Escribe un comando, modelo, preajuste o tema...
+placeholder-model-filter = Filtrar modelos o proveedores...
+placeholder-global-search = Buscar en todas las conversaciones...
+placeholder-find = Buscar en la conversación...
+placeholder-folder-name = Nombre de la carpeta...
+placeholder-rename = Título nuevo...
+
+## Empty state
+
+empty-label = Bienvenida del chat nuevo
+empty-title = ¿Qué vamos a crear?
+empty-subtitle = Primero lo local. Cualquier modelo. Tus claves se quedan en el llavero del sistema.
+empty-import = Importar chats
+empty-import-desc = ChatGPT, Claude, Cherry Studio, Chatbox y Open WebUI
+empty-local = Conectar modelos locales
+empty-local-online =
+    { $count ->
+        [one] { $count } entorno local en línea, listo para chatear
+       *[other] { $count } entornos locales en línea, listos para chatear
+    }
+empty-local-ollama = Ollama detectado en :11434. Busca más entornos
+empty-local-discover = Detecta Ollama, LM Studio, vLLM y llama.cpp
+empty-local-online-hint = en línea
+empty-arena = Abrir Arena con 4 modelos
+empty-arena-desc = Compara Claude, GPT, Gemini y Llama local en paralelo
+
+## Settings navigation
+
+settings-label = Espacio de ajustes
+settings-nav-heading = AJUSTES
+settings-tab-general = General
+settings-tab-providers = Proveedores
+settings-tab-mcp = Servidores MCP
+settings-tab-appearance = Apariencia
+settings-tab-presets = Preajustes
+settings-tab-prompts = Prompts
+settings-tab-keybindings = Atajos
+settings-tab-usage = Uso y coste
+settings-tab-data = Datos
+
+## Settings: General
+
+general-subtitle = Envío de mensajes, densidad, tamaño de letra y actualizaciones que respetan tu privacidad.
+general-language = Idioma
+general-language-desc = Idioma de la interfaz. Lo que aún no está traducido aparece en inglés.
+general-language-system = Sistema ({ $language })
+general-send = Atajo para enviar
+general-send-desc = Elige si Enter envía el mensaje o inserta un salto de línea.
+general-send-with = { $shortcut } envía
+general-font-size = Tamaño de letra de la interfaz
+general-font-size-desc = Ajusta al instante el texto y el código ({ $increase } / { $decrease } / { $reset }).
+general-font-size-option = Tamaño de letra { $size }px
+general-density = Filas compactas
+general-density-desc = Menos espacio en la barra lateral, los mensajes y el inspector.
+general-perf = Mostrar el rendimiento en la barra de título
+general-perf-desc = Muestra en directo el uso de memoria y los fotogramas por segundo.
+general-timestamps = Mostrar la hora de los mensajes
+general-timestamps-desc = Muestra la hora de envío junto al encabezado de cada mensaje.
+general-auto-title = Titular automáticamente las conversaciones nuevas
+general-auto-title-desc = Resume tu primer mensaje en un título corto para la barra lateral.
+general-auto-title-off = No
+general-auto-title-active = Modelo activo
+general-auto-title-fast = Modelo auxiliar rápido
+general-updates-label = Actualizaciones de software
+general-updates = Actualizaciones
+general-updates-local = 100 % local
+general-updates-local-desc = 100 % local · Sin telemetría en segundo plano ni búsqueda automática de actualizaciones.
+general-updates-check = Buscar actualizaciones
+general-updates-checking = Consultando las versiones de GitHub (verificadas con SHA-256)...
+general-updates-current = Todo está al día (Shale v{ $version } · canal de versiones verificado con SHA-256).
+general-updates-found = Actualización disponible: Shale v{ $version } ({ $tag }).
+general-updates-failed = No se pudo buscar actualizaciones: { $message }
+general-updates-available = Actualización disponible { $tag }
+general-updates-release = Versión { $tag }
+
+## Settings: Appearance
+
+appearance-label = Apariencia y temas
+appearance-subtitle = Paletas integradas oscuras, claras y de alto contraste WCAG AAA, controles de tipografía e importación de temas JSON de Zed.
+appearance-theme-tile = Tema { $name }
+appearance-builtin = TEMAS INTEGRADOS ({ $count })
+appearance-imported = TEMAS DE ZED IMPORTADOS
+appearance-import = Importar un tema JSON de Zed
+appearance-import-desc = Pega cualquier tema JSON estándar de Zed para verlo y aplicarlo al instante.
+appearance-import-input = JSON del tema de Zed
+appearance-import-apply = Aplicar tema de Zed
+appearance-applied = Tema aplicado
+appearance-applied-body = Tema activo: { $name }
+appearance-invalid = Tema de Zed no válido
+appearance-typography-label = Tipografía y lectura
+appearance-typography = Tipografía y lectura
+appearance-typography-desc = Ajusta al instante el tamaño del texto y del código, el interlineado y el zoom.
+appearance-prose = Tamaño del texto (12–20 px)
+appearance-prose-dec = Reducir el tamaño del texto
+appearance-prose-inc = Aumentar el tamaño del texto
+appearance-prose-value = Tamaño del texto { $size }px
+appearance-code = Tamaño del código (11–18 px)
+appearance-code-dec = Reducir el tamaño del código
+appearance-code-inc = Aumentar el tamaño del código
+appearance-code-value = Tamaño del código { $size }px
+appearance-line-height = Interlineado ({ $min }–{ $max })
+appearance-line-height-dec = Reducir el interlineado
+appearance-line-height-inc = Aumentar el interlineado
+appearance-line-height-value = Interlineado { $value }
+appearance-zoom = Zoom de la interfaz ({ $increase } / { $decrease } / { $reset })
+appearance-zoom-out = Alejar
+appearance-zoom-in = Acercar
+appearance-zoom-value = Zoom de la interfaz { $percent }
+appearance-zoom-reset = Restablecer el zoom
+appearance-preview-label = Vista previa de la tipografía
+appearance-preview = VISTA PREVIA
+appearance-preview-text = La tipografía nativa se escala con suavidad en textos, títulos y código en línea.
+appearance-a11y-label = Ajustes de accesibilidad
+appearance-a11y = Accesibilidad
+appearance-a11y-desc = Comodidad ante el movimiento e indicadores de foco bien visibles.
+appearance-motion = Reducir movimiento
+appearance-motion-desc = Desactiva el fundido del texto, la animación de los minigráficos y el rebote de los paneles.
+appearance-focus = Mostrar siempre el contorno de foco
+appearance-focus-desc = Dibuja contornos nítidos de 2px y alto contraste en los controles manejados con el teclado.

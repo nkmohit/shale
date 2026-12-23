@@ -8,6 +8,7 @@ use gpui_kit::{
     Window, div, prelude::*, px,
 };
 
+use crate::i18n::Translate as _;
 use crate::state::AppMode;
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, platform_shortcut, shale_strata_mark,
@@ -27,13 +28,17 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.ui_locale();
         let mono = cx.theme().mono_font_family.clone();
         let vw: f32 = window.viewport_size().width.into();
         let compact_bar = vw < COMPACT_TITLEBAR_WIDTH;
         let ultra_compact = vw < ULTRA_COMPACT_TITLEBAR_WIDTH;
 
         let active_mode = self.state.mode;
-        let title = self.state.active_conversation_title().to_owned();
+        let title = match &self.state.active_tree {
+            Some(_) => self.state.active_conversation_title().to_owned().into(),
+            None => l.t("new-chat"),
+        };
         let sidebar_collapsed = self.state.sidebar_collapsed;
         let inspector_collapsed = self.effective_inspector_collapsed(window);
         let show_perf = self.state.show_perf_chip && !ultra_compact;
@@ -51,7 +56,7 @@ impl ShaleRootView {
                 div()
                     .id(id)
                     .test_support()
-                    .aria_label(mode.label())
+                    .aria_label(l.t(mode.message_key()))
                     .track_focus(&btn_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -85,7 +90,7 @@ impl ShaleRootView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_mode(mode, window, cx);
                     }))
-                    .child(mode.label())
+                    .child(l.t(mode.message_key()))
             };
 
         let left_cluster = h_flex()
@@ -103,8 +108,8 @@ impl ShaleRootView {
                     } else {
                         IconName::PanelLeft
                     })
-                    .accessibility_label("Toggle sidebar")
-                    .tooltip("Toggle sidebar")
+                    .accessibility_label(l.t("titlebar-toggle-sidebar"))
+                    .tooltip(l.t("titlebar-toggle-sidebar"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
                         this.persist_preferences();
@@ -145,7 +150,7 @@ impl ShaleRootView {
         let center_switcher = h_flex()
             .id("mode-switcher")
             .test_support()
-            .aria_label("Workspace mode switcher")
+            .aria_label(l.t("titlebar-mode-switcher"))
             .h(px(26.))
             .p(px(2.))
             .gap(px(2.))
@@ -197,10 +202,16 @@ impl ShaleRootView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::SquareTerminal)
-                    .accessibility_label("Open Quick Ask")
-                    .tooltip(format!(
-                        "Quick Ask ({})",
-                        platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
+                    .accessibility_label(l.t("titlebar-open-quick-ask"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("titlebar-quick-ask").as_ref().into()),
+                            (
+                                "hint",
+                                platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space").into(),
+                            ),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_quick_ask(window, cx);
@@ -212,8 +223,8 @@ impl ShaleRootView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Info)
-                        .accessibility_label("Keyboard shortcuts")
-                        .tooltip("Keyboard shortcuts")
+                        .accessibility_label(l.t("titlebar-shortcuts"))
+                        .tooltip(l.t("titlebar-shortcuts"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_keyboard_cheatsheet(window, cx);
                         })),
@@ -228,10 +239,13 @@ impl ShaleRootView {
                     } else {
                         IconName::Moon
                     })
-                    .accessibility_label("Toggle color theme")
-                    .tooltip(format!(
-                        "Toggle Dark / Light theme ({})",
-                        platform_shortcut("⌘⇧T", "Ctrl+Shift+T")
+                    .accessibility_label(l.t("titlebar-toggle-theme"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("titlebar-toggle-theme-tip").as_ref().into()),
+                            ("hint", platform_shortcut("⌘⇧T", "Ctrl+Shift+T").into()),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next_dark = !this.state.is_dark;
@@ -247,8 +261,8 @@ impl ShaleRootView {
                     } else {
                         IconName::PanelRight
                     })
-                    .accessibility_label("Toggle inspector")
-                    .tooltip("Toggle inspector")
+                    .accessibility_label(l.t("titlebar-toggle-inspector"))
+                    .tooltip(l.t("titlebar-toggle-inspector"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_inspector(window, cx);
                     })),
@@ -258,10 +272,13 @@ impl ShaleRootView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Settings)
-                    .accessibility_label("Open Settings")
-                    .tooltip(format!(
-                        "Settings ({})",
-                        crate::theme::platform_shortcut("⌘,", "Ctrl+,")
+                    .accessibility_label(l.t("titlebar-open-settings"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("mode-settings").as_ref().into()),
+                            ("hint", platform_shortcut("⌘,", "Ctrl+,").into()),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let next = if this.state.mode == AppMode::Settings {

@@ -238,6 +238,7 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 provider presets and 8 auto-discovered local inference runtimes
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
 - [`docs/THEMES.md`](docs/THEMES.md) — 6 built-in themes, design tokens, and live Zed theme JSON import
+- [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md) — Interface languages, message catalogs, and how to improve or add a translation
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 13-gate benchmark disclosure, headline budgets, scope notes, and methodology
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`SECURITY.md`](SECURITY.md) — Contribution guidelines and security policy

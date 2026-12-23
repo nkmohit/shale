@@ -12,7 +12,7 @@ use shale_app::cli::{
     secret_store_status_event,
 };
 use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
+use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, UiLocale};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -61,6 +61,11 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Negotiates the interface locale from the operating system's preferred languages.
+fn system_ui_locale() -> UiLocale {
+    UiLocale::negotiate(sys_locale::get_locales())
 }
 
 fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
@@ -120,6 +125,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             let mut win_state = ShaleUiState::default();
             win_state.multi_window_scoped = true;
+            win_state.system_locale = system_ui_locale();
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
 
@@ -296,6 +302,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
     let mut initial_state = ShaleUiState::default();
     initial_state.multi_window_scoped = true;
+    initial_state.system_locale = system_ui_locale();
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 

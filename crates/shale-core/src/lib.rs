@@ -11,6 +11,7 @@ pub mod diff;
 pub mod error;
 pub mod events;
 pub mod ids;
+pub mod locale;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -61,6 +62,7 @@ pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId,
 };
+pub use locale::{LanguagePreference, UiLocale};
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
     split_rich_blocks, split_rich_frozen_and_tail,
