@@ -962,6 +962,8 @@ struct ComposerDraft {
     pending_url_fetches: Vec<String>,
     /// MCP requests made for this draft whose replies have not arrived yet.
     pending_mcp_requests: Vec<PendingMcpRequest>,
+    /// Images still being converted; see [`ShaleUiState::pending_image_conversions`].
+    pending_image_conversions: Vec<AttachmentId>,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -1997,6 +1999,9 @@ pub struct ShaleUiState {
     indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
+    /// Images pasted into the current composer contents that are still being converted to PNG,
+    /// by the id their attachment will have. Sending waits for them.
+    pub(crate) pending_image_conversions: Vec<AttachmentId>,
     pub preview_attachment_id: Option<AttachmentId>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
@@ -2220,6 +2225,7 @@ impl Default for ShaleUiState {
             indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
+            pending_image_conversions: Vec::new(),
             preview_attachment_id: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
@@ -3393,6 +3399,7 @@ impl ShaleUiState {
         let previous_attachments =
             std::mem::replace(&mut self.composer_attachments, target_attachments);
         let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        let previous_image_conversions = std::mem::take(&mut self.pending_image_conversions);
         let previous_mcp_requests = std::mem::take(&mut self.pending_mcp_requests);
         // The edit itself uses the window's model.
         let previous_model = self.composer_draft_model.take();
@@ -3403,6 +3410,7 @@ impl ShaleUiState {
                 model: previous_model,
                 pending_url_fetches: previous_url_fetches,
                 pending_mcp_requests: previous_mcp_requests,
+                pending_image_conversions: previous_image_conversions,
             });
         }
         self.reset_composer_transients();
@@ -3411,7 +3419,8 @@ impl ShaleUiState {
 
     /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
     ///
-    /// Pages and MCP replies still loading for the edit are forgotten, so they cannot land in the draft later.
+    /// Pages and MCP replies still loading and images still converting for the edit are forgotten,
+    /// so they cannot land in the draft later.
     ///
     /// Returns the stashed text to load into the composer, or `None` when no edit was active.
     #[must_use]
@@ -3420,10 +3429,37 @@ impl ShaleUiState {
         let draft = self.stashed_composer_draft.take().unwrap_or_default();
         self.composer_attachments = draft.attachments;
         self.pending_url_fetches = draft.pending_url_fetches;
+        self.pending_image_conversions = draft.pending_image_conversions;
         self.pending_mcp_requests = draft.pending_mcp_requests;
         self.composer_draft_model = draft.model;
         self.reset_composer_transients();
         Some(draft.text)
+    }
+
+    /// Marks the conversion of pasted image `id` as finished and returns the attachments of the
+    /// draft it was pasted into, which Edit & Branch may have set aside in the meantime.
+    ///
+    /// Returns `None` when that draft no longer exists: it was an edit that has since been
+    /// cancelled, replaced by another edit, or ended by a change of the chat.
+    pub(crate) fn finish_image_conversion(
+        &mut self,
+        id: AttachmentId,
+    ) -> Option<&mut Vec<Attachment>> {
+        let current = (
+            &mut self.pending_image_conversions,
+            &mut self.composer_attachments,
+        );
+        let stashed = self
+            .stashed_composer_draft
+            .as_mut()
+            .map(|draft| (&mut draft.pending_image_conversions, &mut draft.attachments));
+        for (pending, attachments) in stashed.into_iter().chain([current]) {
+            if let Some(index) = pending.iter().position(|pending_id| *pending_id == id) {
+                pending.remove(index);
+                return Some(attachments);
+            }
+        }
+        None
     }
 
     /// Closes composer menus, previews, and confirmations that refer to replaced contents.

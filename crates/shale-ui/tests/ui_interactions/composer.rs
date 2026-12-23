@@ -816,6 +816,13 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
         };
         let consumed = view.update(cx, |v, cx| v.handle_composer_paste(&bmp_clip, window, cx));
         assert!(consumed);
+    })
+    .unwrap();
+
+    // Conversion to PNG runs in the background, so the malformed bitmap is rejected later.
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
         assert!(
             view.read(cx).state().composer_attachments.is_empty(),
             "unsupported BMP clipboard image must not be attached as image/png"
@@ -846,6 +853,125 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
         );
     })
     .unwrap();
+}
+
+/// Encodes a small image as `format`, as an app would put it on the clipboard.
+fn clipboard_image(
+    format: gpui_kit::ImageFormat,
+    encoding: image::ImageFormat,
+) -> gpui_kit::ClipboardEntry {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(3, 2, image::Rgb([200, 100, 50]))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), encoding)
+        .expect("encode test image");
+    gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+        format,
+        bytes,
+        id: 1,
+    })
+}
+
+/// #550: gpui on Windows reports an Excel or Word copy as text plus a BMP of the same content.
+#[gpui_kit::test]
+fn composer_paste_inserts_text_when_clipboard_also_holds_a_bitmap(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The test platform keeps this clipboard in memory.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem {
+            entries: vec![
+                gpui_kit::ClipboardEntry::from("Region\tTotal".to_owned()),
+                clipboard_image(gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+            ],
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.composer_input().read(cx).value().as_ref(),
+            "Region\tTotal"
+        );
+        assert!(view.state().composer_attachments.is_empty());
+        assert!(view.state().notifications.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_converts_bmp_and_tiff_pastes_to_png_before_sending(cx: &mut TestAppContext) {
+    for (format, encoding) in [
+        (gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+        (gpui_kit::ImageFormat::Tiff, image::ImageFormat::Tiff),
+    ] {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        // An idle conversation shows Send; the demo one is streaming and shows Stop.
+        state.active_tree = Some(ConversationTree::new(Conversation::new("Paste test")));
+        let (handle, view, commands) = mount_window(cx, state);
+        let sent = || {
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|command| match command {
+                    AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = gpui_kit::ClipboardItem {
+                entries: vec![clipboard_image(format, encoding)],
+            };
+            assert!(view.update(cx, |v, cx| v.handle_composer_paste(&item, window, cx)));
+            assert!(
+                view.read(cx).state().composer_attachments.is_empty(),
+                "conversion must not run on the UI thread"
+            );
+
+            // Sending now would leave the image behind for the next message.
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert!(sent().is_empty(), "send must wait for the conversion");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let attachments = &view.read(cx).state().composer_attachments;
+            assert_eq!(attachments.len(), 1, "{format:?}");
+            assert_eq!(attachments[0].mime_type, "image/png");
+            assert_eq!(attachments[0].name, "pasted-image-3x2.png");
+            assert!(
+                attachments[0]
+                    .data_base64
+                    .as_deref()
+                    .is_some_and(|data| data.starts_with("iVBORw0KGgo")),
+                "attachment data must carry the PNG signature"
+            );
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert_eq!(sent(), vec![1]);
+    }
 }
 
 #[gpui_kit::test]
@@ -1124,6 +1250,189 @@ fn edit_and_branch_carries_attachments_and_restores_draft_on_cancel_and_submit(
     assert_eq!(sent.1, "describe that");
     assert_eq!(sent.2.len(), 1);
     assert_eq!(sent.2[0].name, "screenshot.png");
+}
+
+/// Pastes a bitmap into the composer. Its conversion runs only once the test parks the executor.
+fn paste_bitmap(
+    view: &Entity<ShaleRootView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![clipboard_image(
+            gpui_kit::ImageFormat::Bmp,
+            image::ImageFormat::Bmp,
+        )],
+    };
+    assert!(view.update(cx, |v, cx| v.handle_composer_paste(&item, window, cx)));
+}
+
+fn toast_titles(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> Vec<String> {
+    let notifications = &view.read(cx).state().notifications;
+    notifications.iter().map(|n| n.title.clone()).collect()
+}
+
+const PASTED_BITMAP: &str = "pasted-image-3x2.png";
+
+/// #550, #769: Edit & Branch sets the draft aside while its image is still being converted.
+///
+/// The callers are separate tests because mounting twice in one test binds every key twice, and
+/// Enter would then submit twice.
+fn check_image_pasted_before_an_edit(cx: &mut TestAppContext, send_edit: bool) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paste_bitmap(&view, window, cx);
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().editing_message_id.is_some());
+        if send_edit {
+            // The edit has no image of its own to wait for.
+            window.press("enter", cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        if !send_edit {
+            assert_eq!(composer_snapshot(&view, cx).1, ["screenshot.png"]);
+            window.render_frame(cx);
+            window.press("escape", cx);
+        }
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(
+            composer_snapshot(&view, cx).1,
+            ["draft.png", PASTED_BITMAP],
+            "send_edit: {send_edit}"
+        );
+        assert_eq!(toast_titles(&view, cx), Vec::<String>::new());
+    })
+    .unwrap();
+
+    let sent: Vec<usize> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::EditAndBranch { attachments, .. } => Some(attachments.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, if send_edit { vec![1] } else { vec![] });
+}
+
+#[gpui_kit::test]
+fn image_pasted_before_an_edit_is_in_the_draft_after_cancelling(cx: &mut TestAppContext) {
+    check_image_pasted_before_an_edit(cx, false);
+}
+
+#[gpui_kit::test]
+fn image_pasted_before_an_edit_is_in_the_draft_after_sending(cx: &mut TestAppContext) {
+    check_image_pasted_before_an_edit(cx, true);
+}
+
+#[gpui_kit::test]
+fn image_pasted_during_an_edit_stays_with_the_edit(cx: &mut TestAppContext) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        paste_bitmap(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            composer_snapshot(&view, cx).1,
+            ["screenshot.png", PASTED_BITMAP]
+        );
+        // A second image is still converting when the edit is cancelled.
+        paste_bitmap(&view, window, cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert!(toast_titles(&view, cx).is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(composer_snapshot(&view, cx).1, ["draft.png"]);
+        assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+        // After the edit, pasting reaches the restored draft again.
+        paste_bitmap(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(composer_snapshot(&view, cx).1, ["draft.png", PASTED_BITMAP]);
+    })
+    .unwrap();
+}
+
+/// The draft follows the user to another chat, while an edit ends with the chat it belongs to.
+#[gpui_kit::test]
+fn pasted_image_follows_its_draft_when_the_chat_changes(cx: &mut TestAppContext) {
+    for paste_into_edit in [false, true] {
+        let (tree, _) = tree_with_image_prompt("describe this");
+        let (other_tree, _) = tree_with_image_prompt("other chat");
+        let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            if paste_into_edit {
+                window.press(&mod_shortcut("e"), cx);
+                window.render_frame(cx);
+            }
+            paste_bitmap(&view, window, cx);
+            view.update(cx, |v, cx| {
+                let tree = Box::new(other_tree);
+                v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, _, cx| {
+            let attached = composer_snapshot(&view, cx).1;
+            if paste_into_edit {
+                assert_eq!(attached, ["draft.png"]);
+                assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+            } else {
+                assert_eq!(attached, ["draft.png", PASTED_BITMAP]);
+                assert!(toast_titles(&view, cx).is_empty());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn closing_the_window_drops_a_running_image_conversion(cx: &mut TestAppContext) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        paste_bitmap(&view, window, cx);
+        window.remove_window();
+    })
+    .unwrap();
+    let weak_view = view.downgrade();
+    drop(view);
+    cx.run_until_parked();
+
+    assert!(
+        weak_view.upgrade().is_none(),
+        "the conversion must not keep the closed window's view alive"
+    );
 }
 
 #[gpui_kit::test]
