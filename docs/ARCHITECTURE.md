@@ -10,8 +10,8 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 
 | Crate | Responsibility | Allowed I/O & Dependencies | Isolation Invariant |
 | --- | --- | --- | --- |
-| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 6 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
-| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V9), Local Folder Knowledge Base (`knowledge.rs`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`importers.rs` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
+| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 8 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
+| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V9), Local Folder Knowledge Base (`crates/shale-store/src/knowledge/`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`crates/shale-store/src/importers/` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
 | `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; 29 curated `ProviderPreset` entries and 8 local runtime auto-discovery; 5 external IDE/app config importers (`config_import.rs`); byte-safe SSE & `<think>` parser; 8 ms frame coalescer; opt-in `UpdateChecker` with pure-Rust FIPS 180-4 SHA-256 verification | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
 | `shale-mcp` | Model Context Protocol (JSON-RPC 2.0) client over stdio and Streamable HTTP, server lifecycle manager, explicit deny-by-default tool approval gate | Local child processes (`tokio::process`), HTTP/HTTPS (`reqwest`) | Never executes `tools/call` without an explicit `Pending` → `Approved` transition; clears child env |
 | `shale-ui` | GPUI views: title bar, virtualized sidebar, `MessageScroller` chat timeline, Markdown/code renderer, composer, 4-column Arena, Quick Ask overlay, Command Palette, Inspector & branch map, Settings | `gpui-kit` + `shale-core` only | Zero network, SQLite, or disk I/O; communicates exclusively via `AppCommand` / `CoreEvent` |
@@ -38,6 +38,8 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
+
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
 
 ---
 
@@ -112,7 +114,7 @@ Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTr
 
 ## Security & Local-First Storage Architecture
 
-### Single SQLite WAL + FTS5 Database (Schema V1 & V2)
+### Single SQLite WAL + FTS5 Database (Schema Migrations V1–V9)
 
 All user data—conversations, full branch histories, folders, presets, provider metadata, MCP server definitions, Arena sessions, settings, and local knowledge indexes—is persisted in a single local SQLite file (bundled `rusqlite`):
 
@@ -133,6 +135,12 @@ All user data—conversations, full branch histories, folders, presets, provider
     - `knowledge_documents` — Per-file metadata with deterministic 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` (`UNIQUE(folder_id, relative_path)`).
     - `knowledge_chunks` — Overlapping line-accurate chunks (`start_line`, `end_line`, `content`) paired with compact 256-byte quantized `i8` lexical feature-hashed `vector_blob`s (zero-dependency lexical fallback, not neural embeddings) plus optional Schema V7 `semantic_vector_blob` (`f32` LE) and `semantic_model` columns for configured `/v1/embeddings` semantic retrieval.
     - `knowledge_chunks_fts` — External-content FTS5 virtual table (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) indexing both `content` and `relative_path`, synchronized automatically by `INSERT`, `UPDATE`, and `DELETE` triggers. See [Local Knowledge Base Guide](KNOWLEDGE.md) for the full indexing, optional semantic embedding, and lexical fallback RRF retrieval design.
+  - **V3 (`mcp_tool_timeout`)**: Optional per-server `mcp_servers.tool_timeout_secs` override.
+  - **V4 (`knowledge_folders_unique_root_path`)**: Removes duplicate `knowledge_folders` rows and enforces a unique `root_path`.
+  - **V5 (`defer_streaming_fts`)**: Keeps `pending` and `streaming` messages out of `messages_fts` until they are finalized.
+  - **V6 (`perf_sidebar_and_cost_indexes`)**: Sidebar summary columns on `conversations`, `status` and token-count columns on `messages`, and partial indexes for startup recovery and cost aggregation.
+  - **V7 (`knowledge_semantic_embeddings`)**: The optional `semantic_vector_blob` and `semantic_model` columns on `knowledge_chunks` described above.
+  - **V8 (`prompt_templates`)**: The `prompt_templates` table, which stores the `/` slash-command prompt template library.
   - **V9 (`conversation_knowledge_folders`)**: Sparse per-conversation overrides of `knowledge_folders.enabled`, removed with their conversation or folder.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
@@ -156,7 +164,7 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 - **Strictly manual / opt-in**: Shale never runs automatic background update polling or phone-home telemetry. `UpdateChecker::check_latest_release(current_version)` runs only when explicitly invoked by the user.
 - **SemVer 2.0.0 ordering (`SemVer`)**: Parses tags with optional `v`/`V` prefix, pre-release identifiers, and ignored `+build` metadata (`SemVer::parse_tag`). Stable releases always sort higher than pre-releases of the same core version, and GitHub draft releases are skipped (`UpdateStatus::UpToDate`).
-- **Platform asset & checksum matching**: Queries `DEFAULT_GITHUB_RELEASE_URL` (`https://api.github.com/repos/nkmohit/shale/releases/latest`), selects the release archive matching the host target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc` while ignoring sidecar `.sha256`/`.sig`/`.minisig`/`.asc` files), and fetches `SHA256SUMS.txt` when present.
+- **Platform asset & checksum matching**: Queries `DEFAULT_GITHUB_RELEASE_URL` (`https://api.github.com/repos/nkmohit/shale/releases/latest`), selects the release archive matching the host target triple (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc`, while ignoring sidecar `.sha256`/`.sig`/`.minisig`/`.asc` files), and fetches `SHA256SUMS.txt` when present.
 - **Pure-Rust FIPS 180-4 SHA-256 verification**: Implements streaming `Sha256`, `sha256`, `sha256_hex`, `verify_bytes_sha256`, and `verify_file_sha256` (64 KiB streaming buffer) with zero external crypto dependencies. Digest comparisons run in constant time (`ct_eq`), and `parse_sha256_sums` rejects path traversal (`..`, `/`, `\`), control characters, and malformed digests.
 - **Hardened HTTP & SSRF policy**:
   - Remote release endpoints, HTML links, asset downloads, and checksum URLs must use `https://` (`http://` is rejected for remote hosts; loopback `127.0.0.1` / `[::1]` / `localhost` is allowed only for local mock servers and tests).
