@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, StartupTracer,
-    help_text, parse_args, seed_demo_data, version_text,
+    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyRequestSender, ShaleEngine,
+    StartupTracer, help_text, parse_args, persisted_quick_ask_shortcut, seed_demo_data,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -33,8 +34,8 @@ use crate::app_lifecycle::{
 };
 use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
-    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
-    spawn_secondary_window_loop,
+    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_hotkey_request_loop,
+    spawn_primary_window_bridge, spawn_secondary_window_loop,
 };
 use crate::windows_console::attach_parent_console;
 
@@ -108,9 +109,15 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
         .build()?;
     startup_trace.mark("tokio_runtime");
 
+    // The UI owns the only global hotkey daemon; the engine reaches it through
+    // this channel, drained by `spawn_hotkey_request_loop`.
+    let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+    let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
+
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
+        hotkey_requests: Some(hotkey_requests),
         ..EngineConfig::default()
     };
     let (engine_handle, primary_event_rx) =
@@ -144,13 +151,15 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
     // - Linux/Windows: run immediately on a dedicated background thread so slow
     //   Wayland xdg-desktop-portal IPC (up to 35s), X11, or Win32 setup never
     //   delays window creation or first-frame rendering.
-    // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default()`
+    // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default*()`
     //   is compile-time gated out and we wire the event channel now, triggering
     //   inline startup on the main thread right after the first GPUI frame.
     #[cfg(target_os = "macos")]
-    let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::pending();
+    let (deferred_hotkey, hotkey_rx) =
+        DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
     #[cfg(not(target_os = "macos"))]
-    let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::spawn_default();
+    let (deferred_hotkey, hotkey_rx) =
+        DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
 
     #[cfg(target_os = "macos")]
     let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
@@ -158,6 +167,7 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
     let deferred_hotkey_inline = None;
     startup_trace.mark("engine_spawn");
 
+    let request_hotkey = Arc::clone(&deferred_hotkey);
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
 
@@ -198,8 +208,8 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
 
             let hotkey_router = HotkeyWindowRouter::default();
 
-            // Open the primary window before queueing secondary-window listeners
-            // so the first rendered frame is never delayed behind auxiliary tasks.
+            // Open the primary window before queueing the hotkey and secondary-window
+            // listeners so the first rendered frame is never delayed behind auxiliary tasks.
             spawn_primary_window_bridge(
                 cx,
                 PrimaryWindowBridgeConfig {
@@ -219,6 +229,13 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
                     integrity_db_path,
                     shutdown: Arc::clone(&app_shutdown),
                 },
+            );
+
+            spawn_hotkey_request_loop(
+                cx,
+                hotkey_request_rx,
+                request_hotkey,
+                app_shutdown.ui_stop_token(),
             );
 
             spawn_secondary_window_loop(

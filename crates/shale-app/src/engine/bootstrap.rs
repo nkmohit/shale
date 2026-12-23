@@ -62,11 +62,6 @@ pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
     }
     state.cancel_and_drain_background_tasks().await;
     state.mcp.cancel_all_pending("application shutting down");
-    if let Ok(mut guard) = state.hotkey_daemon.lock()
-        && let Some(daemon) = guard.as_mut()
-    {
-        let _ = daemon.shutdown();
-    }
     state.mcp.shutdown().await;
 }
 

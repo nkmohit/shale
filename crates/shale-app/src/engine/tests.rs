@@ -164,9 +164,6 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
-        crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
-    ));
     let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
@@ -197,7 +194,6 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
-        hotkey_daemon: Arc::new(Mutex::new(Some(hotkey_daemon))),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
