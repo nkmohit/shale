@@ -217,14 +217,13 @@ impl ShaleRootView {
                                         && matches!(col.status, MessageStatus::Complete)
                                         && !col.content.trim().is_empty()
                                     {
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: s.prompt.clone(),
-                                            response: col.content.clone(),
-                                            provider: col.provider_kind,
-                                            model_id: col.model_id.clone(),
-                                            usage: None,
-                                            latency: None,
-                                        });
+                                        let prompt = s.prompt.clone();
+                                        let response = col.content.clone();
+                                        let provider = col.provider_kind;
+                                        let model_id = col.model_id.clone();
+                                        this.emit_promote_to_chat(
+                                            prompt, response, provider, model_id, None, None,
+                                        );
                                         this.set_mode(AppMode::Chat, window, cx);
                                     }
                                 })),
@@ -1046,14 +1045,13 @@ impl ShaleRootView {
                                             && matches!(c.status, MessageStatus::Complete)
                                             && !c.content.trim().is_empty()
                                         {
-                                            this.emit_command(AppCommand::PromoteQuickAsk {
-                                                prompt: s.prompt.clone(),
-                                                response: c.content.clone(),
-                                                provider: c.provider_kind,
-                                                model_id: c.model_id.clone(),
-                                                usage: None,
-                                                latency: None,
-                                            });
+                                            let prompt = s.prompt.clone();
+                                            let response = c.content.clone();
+                                            let provider = c.provider_kind;
+                                            let model_id = c.model_id.clone();
+                                            this.emit_promote_to_chat(
+                                                prompt, response, provider, model_id, None, None,
+                                            );
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }
                                     },

@@ -605,3 +605,203 @@ fn issue_47_preset_editor_respects_auto_blank_fields_and_all_providers(cx: &mut 
         "OpenRouter provider pill must persist ProviderKind::OpenRouter"
     );
 }
+
+#[gpui_kit::test]
+fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.sidebar_collapsed = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Prompts;
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+
+    let check_prompts_bounds = |window: &gpui_kit::Window,
+                                template_count: usize,
+                                editing: bool,
+                                ctx_label: &str| {
+        let settings_view = window.find("shale-settings-view").bounds();
+        let content_pane = window.find("settings-content-pane").bounds();
+        let pane_left: f32 = content_pane.left().into();
+        let pane_right: f32 = content_pane.right().into();
+        let view_right: f32 = settings_view.right().into();
+        assert!(
+            pane_right <= view_right + 0.5,
+            "{ctx_label}: content pane right ({pane_right:.1}) must stay within settings view ({view_right:.1})"
+        );
+
+        // Editor header actions
+        assert_in_horizontal_bounds(
+            window,
+            "settings-save-prompt-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        if editing {
+            assert_in_horizontal_bounds(
+                window,
+                "settings-prompt-cancel-edit-btn",
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // Persistent field labels & inputs stay in bounds and retain usable widths
+        for label_id in [
+            "settings-prompt-cmd-label",
+            "settings-prompt-title-label",
+            "settings-prompt-desc-label",
+            "settings-prompt-body-label",
+            "settings-prompt-json-label",
+        ] {
+            assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);
+        }
+        for input_id in [
+            "settings-prompt-cmd-input",
+            "settings-prompt-title-input",
+            "settings-prompt-desc-input",
+        ] {
+            let b = assert_in_horizontal_bounds(window, input_id, pane_left, pane_right, ctx_label);
+            assert!(
+                f32::from(b.size.width) >= 140.0,
+                "{ctx_label}: input {input_id} must not be crushed to a fragment (got {:.1}px)",
+                f32::from(b.size.width)
+            );
+        }
+
+        // Category pills
+        for &cat in shale_core::PromptCategory::ALL {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-prompt-cat-{}", cat.label())),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // JSON Import / Export controls (Export JSON, Import (Merge), Import (Replace))
+        let export_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-export-json-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let merge_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-import-merge-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let replace_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-import-replace-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        assert!(
+            f32::from(export_btn.right()) <= f32::from(merge_btn.left()) + 0.5
+                || f32::from(export_btn.bottom()) <= f32::from(merge_btn.top()) + 0.5,
+            "{ctx_label}: Export JSON and Import (Merge) must not overlap"
+        );
+        assert!(
+            f32::from(merge_btn.right()) <= f32::from(replace_btn.left()) + 0.5
+                || f32::from(merge_btn.bottom()) <= f32::from(replace_btn.top()) + 0.5,
+            "{ctx_label}: Import (Merge) and Import (Replace) must not overlap"
+        );
+        assert_eq!(
+            window.find("settings-prompt-import-merge-btn").label(),
+            Some("Import (Merge)")
+        );
+        assert_eq!(
+            window.find("settings-prompt-import-replace-btn").label(),
+            Some("Import (Replace)")
+        );
+
+        // Every prompt list row action button
+        for idx in 0..template_count {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-edit-prompt-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-delete-prompt-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let template_count = view.read(cx).state().prompt_library.all().len();
+        assert!(template_count > 0);
+
+        // 1. 900x600 at 100% scale with sidebar open
+        check_prompts_bounds(window, template_count, false, "900x600 @ 100%");
+
+        // 2. 900x600 at 140% scale with sidebar open (default + editing states)
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+        check_prompts_bounds(window, template_count, false, "900x600 @ 140%");
+
+        // Scroll to JSON Import / Export controls and verify Export, Merge, and Replace are visible and clickable
+        scroll_settings_until_visible(window, "settings-prompt-import-replace-btn", cx);
+        assert!(window.find("settings-prompt-export-json-btn").visible());
+        assert!(window.find("settings-prompt-import-merge-btn").visible());
+        assert!(window.find("settings-prompt-import-replace-btn").visible());
+        window.click("settings-prompt-export-json-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .prompt_json_io_input()
+                .read(cx)
+                .value()
+                .is_empty(),
+            "Export JSON button must remain clickable at 900x600 @ 140%"
+        );
+
+        // Scroll to prompt list and enter Edit mode to verify Edit header actions stay in bounds
+        scroll_settings_until_visible(window, "settings-edit-prompt-0", cx);
+        window.click("settings-edit-prompt-0", cx);
+        window.render_frame(cx);
+        check_prompts_bounds(window, template_count, true, "900x600 @ 140% (editing)");
+    })
+    .unwrap();
+
+    // 3. Wide viewport (1440x900 @ 100%) stays crisp on a single row for inputs and JSON actions
+    cx.simulate_window_resize(handle.into(), size(px(1440.), px(900.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.0, cx));
+        window.render_frame(cx);
+        let template_count = view.read(cx).state().prompt_library.all().len();
+        check_prompts_bounds(window, template_count, true, "1440x900 @ 100%");
+
+        let cmd_b = window.find("settings-prompt-cmd-input").bounds();
+        let title_b = window.find("settings-prompt-title-input").bounds();
+        let desc_b = window.find("settings-prompt-desc-input").bounds();
+        assert!(
+            (f32::from(cmd_b.top()) - f32::from(title_b.top())).abs() < 2.0
+                && (f32::from(title_b.top()) - f32::from(desc_b.top())).abs() < 2.0,
+            "at 1440x900 prompt metadata fields should stay on one crisp horizontal row"
+        );
+        let export_b = window.find("settings-prompt-export-json-btn").bounds();
+        let merge_b = window.find("settings-prompt-import-merge-btn").bounds();
+        let replace_b = window.find("settings-prompt-import-replace-btn").bounds();
+        assert!(
+            (f32::from(export_b.top()) - f32::from(merge_b.top())).abs() < 2.0
+                && (f32::from(merge_b.top()) - f32::from(replace_b.top())).abs() < 2.0,
+            "at 1440x900 JSON import/export actions should stay on one crisp horizontal row"
+        );
+    })
+    .unwrap();
+}
