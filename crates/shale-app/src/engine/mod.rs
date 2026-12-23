@@ -95,6 +95,13 @@ const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
 const MAX_CACHED_TREES: usize = 8;
 
+/// Maximum estimated heap byte budget across cached conversation trees.
+///
+/// Small/medium conversations retain up to [`MAX_CACHED_TREES`] entries for instant
+/// re-selection, while large multi-hundred-message or 10k-message conversations evict
+/// cold trees promptly instead of pinning tens or hundreds of MiB alongside `active_tree`.
+const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 
@@ -517,7 +524,7 @@ impl ShaleEngine {
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
-            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
             #[cfg(test)]
             after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),

@@ -161,10 +161,11 @@ All user data—conversations, full branch histories, folders, presets, provider
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 5000;
-  PRAGMA cache_size = -64000;
+  PRAGMA cache_size = -8000; -- -4000 on each read-pool connection
   PRAGMA temp_store = MEMORY;
-  PRAGMA mmap_size = 268435456;
+  PRAGMA mmap_size = 0;
   ```
+  Page caches stay small and `mmap` stays off so that switching across many chats does not keep a copy of the database file in process memory for every connection.
 - Forward-only, transactional migrations are tracked in `schema_migrations` (`crates/shale-store/src/migrations.rs`):
   - **V1 (`initial_schema`)**: Core tables (`folders`, `presets`, `conversations`, `messages`, `provider_configs`, `mcp_servers`, `arena_sessions`, `app_settings`) plus FTS5 virtual table `messages_fts` (`tokenize = 'porter unicode61'`) kept consistent via `INSERT`, `UPDATE`, and `DELETE` triggers. Base64 attachment payloads (`Attachment.data_base64`) are excluded from `messages_fts` and sidebar `ConversationSummary` queries to keep indexes compact and startup memory low.
   - **V2 (`local_knowledge_base`)**: Local folder RAG tables:

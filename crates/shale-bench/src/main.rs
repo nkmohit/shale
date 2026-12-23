@@ -12,14 +12,14 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
     DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset, SoakConfig,
     compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
     format_ci_markdown, format_compare_csv, format_compare_markdown, format_soak_json,
-    format_soak_markdown, run_ci_suite, run_comparison, run_soak_benchmark,
-    run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
+    format_soak_markdown, run_chat_switch_rss_probe, run_ci_suite, run_comparison,
+    run_soak_benchmark, run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
         "working-set-probe" => cmd_working_set_probe(&args[1..]),
+        "chat-switch-rss-probe" => cmd_chat_switch_rss_probe(&args[1..]),
         other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
     }
 }
@@ -57,6 +58,8 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        // Several subcommands print JSON on stdout, which log lines would corrupt.
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
@@ -629,6 +632,52 @@ fn cmd_working_set_probe(args: &[String]) -> Result<()> {
     let probe = run_working_set_probe(&path)?;
     let encoded =
         serde_json::to_string(&probe).context("failed to serialize working-set probe JSON")?;
+    println!("{encoded}");
+    Ok(())
+}
+
+/// Stack size of the thread that renders the UI for `chat-switch-rss-probe`.
+const PROBE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn cmd_chat_switch_rss_probe(args: &[String]) -> Result<()> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut chats_per_cycle: usize = 20;
+    let mut cycles: usize = 2;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n    shale-bench chat-switch-rss-probe --db <PATH> [--chats <N>] [--cycles <N>]"
+                );
+                return Ok(());
+            }
+            "--db" => {
+                db_path = Some(PathBuf::from(next_arg(args, &mut i, "--db")?));
+            }
+            "--chats" => {
+                chats_per_cycle = parse_next_usize(args, &mut i, "--chats")?.max(1);
+            }
+            "--cycles" => {
+                cycles = parse_next_usize(args, &mut i, "--cycles")?.max(1);
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench chat-switch-rss-probe`"),
+        }
+        i += 1;
+    }
+
+    let path = db_path.context("missing required `--db <PATH>` for `chat-switch-rss-probe`")?;
+    // Rendering the UI in a debug build needs more than the 1 MiB stack that Windows gives
+    // the main thread.
+    let probe = std::thread::Builder::new()
+        .name("chat-switch-rss-probe".into())
+        .stack_size(PROBE_STACK_BYTES)
+        .spawn(move || run_chat_switch_rss_probe(&path, chats_per_cycle, cycles))
+        .context("failed to start the chat-switch RSS probe thread")?
+        .join()
+        .map_err(|_| anyhow!("chat-switch RSS probe thread panicked"))??;
+    let encoded =
+        serde_json::to_string(&probe).context("failed to serialize chat-switch RSS probe JSON")?;
     println!("{encoded}");
     Ok(())
 }

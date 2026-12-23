@@ -151,7 +151,9 @@ pub(super) async fn handle_delete_conversation(
 
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        store.delete_conversation_returning_usage(conversation_id)
+        let deleted = store.delete_conversation_returning_usage(conversation_id)?;
+        let _ = store.shrink_memory();
+        Ok::<_, shale_store::StoreError>(deleted)
     })
     .await
     {
@@ -298,10 +300,11 @@ async fn activate_branch<F>(
     let stamp = state.tree_cache_stamp(conversation_id);
 
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         let leaf = select_leaf(&mut tree)?;
         store.set_active_leaf(conversation_id, Some(leaf))?;

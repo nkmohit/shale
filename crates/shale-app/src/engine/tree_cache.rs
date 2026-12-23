@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
     MessageId, MessageStatus, PresetId, ToolCallRecord,
@@ -8,9 +9,90 @@ use shale_core::{
 
 use super::*;
 
+/// Estimated amortized per-node overhead across `ConversationTree`'s internal
+/// `messages`, `children`, and `preferred_child` hash maps and child vectors.
+const ESTIMATED_TREE_NODE_OVERHEAD_BYTES: usize = 96;
+
+/// Approximate heap bytes owned by a JSON value, excluding the inline [`Value`] itself.
+fn estimate_json_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => items.iter().fold(
+            items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Value>()),
+            |bytes, item| bytes.saturating_add(estimate_json_heap_bytes(item)),
+        ),
+        Value::Object(fields) => fields.iter().fold(0, |bytes: usize, (key, item)| {
+            bytes
+                .saturating_add(std::mem::size_of::<(String, Value)>())
+                .saturating_add(key.capacity())
+                .saturating_add(estimate_json_heap_bytes(item))
+        }),
+    }
+}
+
+pub(super) fn estimate_message_bytes(msg: &Message) -> usize {
+    let mut bytes = std::mem::size_of::<Message>()
+        .saturating_add(ESTIMATED_TREE_NODE_OVERHEAD_BYTES)
+        .saturating_add(msg.content.capacity());
+    if let Some(reasoning) = &msg.reasoning {
+        bytes = bytes.saturating_add(reasoning.capacity());
+    }
+    if let Some(model_id) = &msg.model_id {
+        bytes = bytes.saturating_add(model_id.capacity());
+    }
+    for att in &msg.attachments {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(att))
+            .saturating_add(att.name.capacity())
+            .saturating_add(att.mime_type.capacity())
+            .saturating_add(att.path.as_ref().map_or(0, String::capacity))
+            .saturating_add(att.data_base64.as_ref().map_or(0, String::capacity));
+    }
+    for tc in &msg.tool_calls {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(tc))
+            .saturating_add(tc.server_id.capacity())
+            .saturating_add(tc.tool_name.capacity())
+            .saturating_add(tc.provider_call_id.as_ref().map_or(0, String::capacity))
+            .saturating_add(estimate_json_heap_bytes(&tc.arguments))
+            .saturating_add(
+                tc.provider_state
+                    .as_ref()
+                    .map_or(0, estimate_json_heap_bytes),
+            );
+        if let Some(output) = &tc.output {
+            bytes = bytes
+                .saturating_add(output.content.capacity())
+                .saturating_add(
+                    output
+                        .structured_content
+                        .as_ref()
+                        .map_or(0, estimate_json_heap_bytes),
+                );
+        }
+    }
+    if let MessageStatus::Error(err) = &msg.status {
+        bytes = bytes.saturating_add(err.capacity());
+    }
+    bytes
+}
+
+pub(super) fn estimate_tree_bytes(tree: &ConversationTree) -> usize {
+    let mut bytes = std::mem::size_of::<ConversationTree>()
+        .saturating_add(tree.conversation().title.capacity());
+    for msg in tree.all_messages() {
+        bytes = bytes.saturating_add(estimate_message_bytes(msg));
+    }
+    bytes
+}
+
 pub(super) struct CachedTreeEntry {
     tree: ConversationTree,
     last_used: u64,
+    estimated_bytes: usize,
 }
 
 /// Cache state captured before a conversation's tree is read or taken.
@@ -23,11 +105,13 @@ pub(super) struct TreeCacheStamp {
     version: u64,
 }
 
-/// Bounded LRU cache of open/recent [`ConversationTree`] instances owned by [`EngineState`].
+/// Byte- and count-bounded LRU cache of open/recent [`ConversationTree`] instances
+/// owned by [`EngineState`].
 ///
 /// Mutations on a conversation apply incrementally to both the cached tree and SQLite,
 /// avoiding O(N) full-tree SQLite reads and JSON deserialization on send, branch switch,
-/// edit-and-branch, regenerate, fork, export, and re-selection.
+/// edit-and-branch, regenerate, fork, export, and re-selection, while capping total
+/// retained heap memory across large conversations.
 ///
 /// `global_epoch` is incremented on cross-lane global mutations (folder/preset deletion,
 /// bulk imports) so an in-flight conversation task cannot re-insert a stale snapshot.
@@ -36,23 +120,47 @@ pub(super) struct TreeCacheStamp {
 /// write SQLite first and then update the cached tree, outside the conversation's command
 /// lane. When the tree is not cached that update has nothing to modify, so the version
 /// records that any tree read earlier is out of date (see [`TreeCacheStamp`]).
+///
+/// `branch_choices` keeps which nested branches were last viewed in trees that left the
+/// cache, because SQLite stores only the active leaf. It holds a few message ids per chat.
 pub(super) struct TreeCache {
     entries: HashMap<ConversationId, CachedTreeEntry>,
     versions: HashMap<ConversationId, u64>,
+    branch_choices: HashMap<ConversationId, Vec<(MessageId, MessageId)>>,
     next_seq: u64,
     global_epoch: u64,
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
 impl TreeCache {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: HashMap::with_capacity(capacity.min(16)),
             versions: HashMap::new(),
+            branch_choices: HashMap::new(),
             next_seq: 0,
             global_epoch: 0,
             capacity: capacity.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, id: ConversationId) -> bool {
+        self.entries.contains_key(&id)
     }
 
     fn bump_seq(&mut self) -> u64 {
@@ -62,6 +170,50 @@ impl TreeCache {
 
     fn epoch(&self) -> u64 {
         self.global_epoch
+    }
+
+    /// Drops an entry and its share of `total_bytes`. The conversation's version stays, so
+    /// trees read before an eviction are still recognised as out of date afterwards.
+    fn remove_entry(&mut self, id: ConversationId) -> Option<ConversationTree> {
+        let entry = self.entries.remove(&id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.estimated_bytes);
+        Some(entry.tree)
+    }
+
+    fn evict_to_budget(&mut self, protected: Option<ConversationId>) {
+        while self.entries.len() > self.capacity
+            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|&(&cid, _)| Some(cid) != protected)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&cid, _)| cid)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(&cid, _)| cid)
+                });
+            let Some(oldest_id) = victim else {
+                break;
+            };
+            if let Some(tree) = self.remove_entry(oldest_id) {
+                self.remember_branch_choices(&tree);
+            }
+        }
+    }
+
+    /// Keeps the viewed branches of a tree that will not be cached any longer.
+    fn remember_branch_choices(&mut self, tree: &ConversationTree) {
+        let id = tree.conversation().id;
+        let choices = tree.branch_choices();
+        if choices.is_empty() {
+            self.branch_choices.remove(&id);
+        } else {
+            self.branch_choices.insert(id, choices);
+        }
     }
 
     fn stamp(&self, id: ConversationId) -> TreeCacheStamp {
@@ -78,7 +230,7 @@ impl TreeCache {
         *version = version.saturating_add(1);
     }
 
-    fn get_cloned(&mut self, id: ConversationId) -> Option<ConversationTree> {
+    pub(super) fn get_cloned(&mut self, id: ConversationId) -> Option<ConversationTree> {
         let seq = self.bump_seq();
         let entry = self.entries.get_mut(&id)?;
         entry.last_used = seq;
@@ -87,31 +239,27 @@ impl TreeCache {
 
     fn take(&mut self, id: ConversationId) -> (Option<ConversationTree>, TreeCacheStamp) {
         let stamp = self.stamp(id);
-        let tree = self.entries.remove(&id).map(|e| e.tree);
-        (tree, stamp)
+        (self.remove_entry(id), stamp)
     }
 
-    fn insert(&mut self, tree: ConversationTree) {
+    pub(super) fn insert(&mut self, tree: ConversationTree) {
         let id = tree.conversation().id;
         let seq = self.bump_seq();
-        self.entries.insert(
+        let estimated_bytes = estimate_tree_bytes(&tree);
+        // The cached tree now carries the choices itself.
+        self.branch_choices.remove(&id);
+        if let Some(prev) = self.entries.insert(
             id,
             CachedTreeEntry {
                 tree,
                 last_used: seq,
+                estimated_bytes,
             },
-        );
-        while self.entries.len() > self.capacity {
-            let Some(oldest_id) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(&cid, _)| cid)
-            else {
-                break;
-            };
-            self.entries.remove(&oldest_id);
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
         }
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        self.evict_to_budget(Some(id));
     }
 
     fn insert_if_fresh(&mut self, tree: ConversationTree, expected_epoch: u64) {
@@ -127,26 +275,40 @@ impl TreeCache {
         } else {
             // Neither `tree` nor an entry that predates the caller's own SQLite writes
             // can be trusted, so the next access reloads from SQLite.
-            self.entries.remove(&id);
+            self.remove_entry(id);
+            self.remember_branch_choices(&tree);
         }
     }
 
     fn remove(&mut self, id: ConversationId) {
         self.bump_version(id);
-        self.entries.remove(&id);
+        self.remove_entry(id);
+        self.branch_choices.remove(&id);
     }
 
     fn clear(&mut self) {
         self.global_epoch = self.global_epoch.saturating_add(1);
         self.entries.clear();
+        self.total_bytes = 0;
         // Stamps taken before the epoch change can no longer match.
         self.versions.clear();
+        self.branch_choices.clear();
     }
 
     fn update_conversation(&mut self, conv: &Conversation) {
         self.bump_version(conv.id);
         if let Some(entry) = self.entries.get_mut(&conv.id) {
+            let old_title_cap = entry.tree.conversation().title.capacity();
             *entry.tree.conversation_mut() = conv.clone();
+            let new_title_cap = entry.tree.conversation().title.capacity();
+            entry.estimated_bytes = entry
+                .estimated_bytes
+                .saturating_sub(old_title_cap)
+                .saturating_add(new_title_cap);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_title_cap)
+                .saturating_add(new_title_cap);
         }
     }
 
@@ -157,16 +319,31 @@ impl TreeCache {
         };
         if entry.tree.switch_to_branch(leaf).is_err() {
             // The entry no longer matches SQLite, so drop it and reload on next use.
-            self.entries.remove(&conversation_id);
+            self.remove_entry(conversation_id);
         }
     }
 
-    fn update_message(&mut self, conversation_id: ConversationId, msg: &Message) {
+    pub(super) fn update_message(&mut self, conversation_id: ConversationId, msg: &Message) {
         self.bump_version(conversation_id);
+        let mut updated = false;
         if let Some(entry) = self.entries.get_mut(&conversation_id)
             && let Some(slot) = entry.tree.get_mut(msg.id)
         {
+            let old_bytes = estimate_message_bytes(slot);
             *slot = msg.clone();
+            let new_bytes = estimate_message_bytes(slot);
+            entry.estimated_bytes = entry
+                .estimated_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            updated = true;
+        }
+        if updated {
+            self.evict_to_budget(Some(conversation_id));
         }
     }
 
@@ -183,6 +360,7 @@ impl TreeCache {
             let Some(slot) = entry.tree.get_mut(message.id) else {
                 continue;
             };
+            let old_bytes = estimate_message_bytes(slot);
             for cached in &mut slot.attachments {
                 if cached.kind == AttachmentKind::Image
                     && let Some(cleaned) = message.attachments.iter().find(|a| a.id == cached.id)
@@ -191,10 +369,20 @@ impl TreeCache {
                     *cached = cleaned.clone();
                 }
             }
+            let new_bytes = estimate_message_bytes(slot);
+            entry.estimated_bytes = entry
+                .estimated_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
         }
+        self.evict_to_budget(Some(conversation_id));
     }
 
-    fn append_message_content(
+    pub(super) fn append_message_content(
         &mut self,
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -202,9 +390,11 @@ impl TreeCache {
         reasoning_delta: Option<&str>,
     ) {
         self.bump_version(conversation_id);
+        let mut updated = false;
         if let Some(entry) = self.entries.get_mut(&conversation_id)
             && let Some(slot) = entry.tree.get_mut(message_id)
         {
+            let old_bytes = estimate_message_bytes(slot);
             if !content_delta.is_empty() {
                 slot.content.push_str(content_delta);
             }
@@ -215,6 +405,19 @@ impl TreeCache {
                     .get_or_insert_with(String::new)
                     .push_str(delta);
             }
+            let new_bytes = estimate_message_bytes(slot);
+            entry.estimated_bytes = entry
+                .estimated_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            updated = true;
+        }
+        if updated {
+            self.evict_to_budget(Some(conversation_id));
         }
     }
 
@@ -225,10 +428,25 @@ impl TreeCache {
         tool_calls: &[ToolCallRecord],
     ) {
         self.bump_version(conversation_id);
+        let mut updated = false;
         if let Some(entry) = self.entries.get_mut(&conversation_id)
             && let Some(slot) = entry.tree.get_mut(message_id)
         {
+            let old_bytes = estimate_message_bytes(slot);
             slot.tool_calls = tool_calls.to_vec();
+            let new_bytes = estimate_message_bytes(slot);
+            entry.estimated_bytes = entry
+                .estimated_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            updated = true;
+        }
+        if updated {
+            self.evict_to_budget(Some(conversation_id));
         }
     }
 
@@ -309,7 +527,7 @@ pub(super) async fn reconcile_orphaned_streaming_messages(
         let mut updated = Vec::new();
         let mut tree = match cached {
             Some(tree) => tree,
-            None => match task_state.store.load_tree(conversation_id) {
+            None => match task_state.load_tree_blocking(conversation_id) {
                 Ok(tree) => tree,
                 Err(shale_store::StoreError::NotFound { .. }) => return Ok((None, updated)),
                 Err(err) => return Err(err),
@@ -371,12 +589,18 @@ impl EngineState {
             })
     }
 
-    /// Reads a whole conversation from SQLite (blocking).
+    /// Reads a whole conversation from SQLite (blocking) and reapplies the nested branch
+    /// choices of its evicted tree. Use this for every tree that is shown or cached.
     pub(super) fn load_tree_blocking(
         &self,
         conversation_id: ConversationId,
     ) -> shale_store::StoreResult<ConversationTree> {
-        let tree = self.store.load_tree(conversation_id)?;
+        let mut tree = self.store.load_tree(conversation_id)?;
+        if let Ok(cache) = self.tree_cache.lock()
+            && let Some(choices) = cache.branch_choices.get(&conversation_id)
+        {
+            tree.restore_branch_choices(choices);
+        }
         #[cfg(test)]
         self.run_after_tree_load_hook();
         Ok(tree)

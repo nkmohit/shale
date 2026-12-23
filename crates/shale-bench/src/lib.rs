@@ -58,6 +58,6 @@ pub use soak::{
 };
 pub use stats::{SummaryStats, csv_escape, percentile_sorted};
 pub use ui_gates::{
-    AppRuntimeGateOptions, bench_app_runtime_gates, bench_app_runtime_gates_with_binary,
-    bench_headless_ui_gates,
+    AppRuntimeGateOptions, ChatSwitchRssProbeResult, bench_app_runtime_gates,
+    bench_app_runtime_gates_with_binary, bench_headless_ui_gates, run_chat_switch_rss_probe,
 };

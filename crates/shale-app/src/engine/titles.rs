@@ -151,9 +151,21 @@ pub(super) async fn collect_provider_completion(
     }
 }
 
+/// Whether `title` is still a default or a title derived from the first user message, so
+/// the background refinement may replace it. Anything else was chosen by the user.
+fn is_auto_title_eligible(title: &str, first_user_content: &str) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || title.eq_ignore_ascii_case("new chat")
+        || title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+        || derive_conversation_title(first_user_content).as_deref() == Some(title)
+        || title == shale_core::generate_auto_title(first_user_content)
+}
+
 /// Spawns a fire-and-forget background task to refine a new conversation's title
 /// after its first completed assistant turn. Never blocks streaming and never
-/// overwrites titles manually set via [`AppCommand::RenameConversation`].
+/// overwrites titles manually set via [`AppCommand::RenameConversation`]. Returns the
+/// task so that tests can wait for it, or `None` when no refinement is needed.
 pub(super) fn maybe_spawn_background_auto_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
@@ -162,38 +174,22 @@ pub(super) fn maybe_spawn_background_auto_title(
     model_id: String,
     first_user_content: String,
     first_assistant_content: String,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
-        return;
+        return None;
     }
 
     // Prompts that are already trivially concise (<= 3 words and <= 32 chars) do not
     // need an extra background LLM round-trip on top of the cleaned heuristic title.
     let trimmed_prompt = first_user_content.trim();
     if trimmed_prompt.split_whitespace().count() <= 3 && trimmed_prompt.chars().count() <= 32 {
-        return;
-    }
-
-    // Only refine conversations whose current title is still default or matches the
-    // immediate heuristic title; never overwrite pre-named or forked conversations.
-    if let Some(tree) = state.cached_tree_clone(conversation_id) {
-        let current = tree.conversation().title.trim();
-        let heuristic = derive_conversation_title(&first_user_content);
-        let core_auto_title = shale_core::generate_auto_title(&first_user_content);
-        let is_auto_eligible = current.is_empty()
-            || current.eq_ignore_ascii_case("new chat")
-            || current.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
-            || heuristic.as_deref() == Some(current)
-            || current == core_auto_title;
-        if !is_auto_eligible {
-            return;
-        }
+        return None;
     }
 
     let target_model = mode.title_model_id(provider, &model_id).to_owned();
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
         // and any immediate rename/delete/shutdown cancels before issuing an HTTP call.
         tokio::select! {
@@ -204,6 +200,30 @@ pub(super) fn maybe_spawn_background_auto_title(
             || state.is_conversation_deleted(conversation_id)
             || state.is_manually_renamed(conversation_id)
         {
+            return;
+        }
+
+        // Only refine conversations whose current title is still default or matches the
+        // immediate heuristic title; never overwrite pre-named or forked conversations.
+        // The title comes from SQLite because the tree may not be cached, and the
+        // manual-rename set does not survive a restart.
+        let store = Arc::clone(&state.store);
+        let current_title = match tokio::task::spawn_blocking(move || {
+            store.get_conversation(conversation_id).map(|c| c.title)
+        })
+        .await
+        {
+            Ok(Ok(title)) => title,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "background auto-title skipped: title unavailable");
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "background auto-title blocking task failed");
+                return;
+            }
+        };
+        if !is_auto_title_eligible(&current_title, &first_user_content) {
             return;
         }
 
@@ -247,12 +267,18 @@ pub(super) fn maybe_spawn_background_auto_title(
         let store = Arc::clone(&state.store);
         let title_for_db = refined_title.clone();
         match tokio::task::spawn_blocking(move || {
+            // The user may have renamed the conversation while the model was answering.
+            let current = store.get_conversation(conversation_id)?;
+            if !is_auto_title_eligible(&current.title, &first_user_content) {
+                return Ok(None);
+            }
             store.rename_conversation(conversation_id, &title_for_db)?;
-            store.get_conversation(conversation_id)
+            store.get_conversation(conversation_id).map(Some)
         })
         .await
         {
-            Ok(Ok(conversation)) => {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(conversation))) => {
                 if !state.is_manually_renamed(conversation_id)
                     && !state.is_conversation_deleted(conversation_id)
                 {
@@ -270,7 +296,7 @@ pub(super) fn maybe_spawn_background_auto_title(
                 tracing::debug!(error = %err, "background auto-title blocking task failed");
             }
         }
-    });
+    }))
 }
 
 /// Text of the first turn, which the title is generated from.
