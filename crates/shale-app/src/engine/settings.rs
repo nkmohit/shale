@@ -32,7 +32,11 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     let checker_res = match &state.config.update_endpoint_override {
         Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
         None => UpdateChecker::new(),
-    };
+    }
+    .and_then(|checker| match &state.config.update_public_key_override {
+        Some(public_key) => checker.with_release_public_key(public_key),
+        None => Ok(checker),
+    });
     let checker = match checker_res {
         Ok(c) => c,
         Err(err) => {
@@ -363,6 +367,13 @@ impl EngineState {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// How long a chat request may wait for response headers, from preferences.
+    pub(super) fn response_header_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(
+            self.current_preferences().response_header_timeout_secs,
+        ))
     }
 
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {

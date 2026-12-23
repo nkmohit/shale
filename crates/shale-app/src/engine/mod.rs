@@ -21,6 +21,7 @@ mod models;
 mod providers;
 mod quick_ask;
 mod scheduler;
+mod secret_upgrade;
 mod settings;
 mod streaming;
 mod titles;
@@ -36,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
@@ -130,6 +131,9 @@ pub struct EngineConfig {
     /// Optional release endpoint override (used in tests against local loopback mock servers).
     /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
     pub update_endpoint_override: Option<String>,
+    /// Optional base64 minisign public key replacing the compiled-in release
+    /// signing key (used in tests, which sign mock releases with throwaway keys).
+    pub update_public_key_override: Option<String>,
     /// Optional custom local runtime discovery targets (used in tests against loopback servers).
     pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
     /// Optional default export directory override for bare relative export filenames.
@@ -152,6 +156,7 @@ impl Default for EngineConfig {
             coalesce_window: DEFAULT_COALESCE_WINDOW,
             rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
             update_endpoint_override: None,
+            update_public_key_override: None,
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
@@ -165,6 +170,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the minisign public key trusted to sign the release checksum manifest.
+    #[must_use]
+    pub fn with_update_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.update_public_key_override = Some(public_key.into());
         self
     }
 
@@ -224,6 +236,8 @@ pub struct EngineHandle {
     shutdown_token: CancellationToken,
     engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
+    state: Weak<EngineState>,
+    runtime_handle: RuntimeHandle,
 }
 
 impl EngineHandle {
@@ -381,6 +395,10 @@ struct EngineState {
     /// always lock `streams` before `tree_cache`.
     streams: Mutex<StreamRegistry>,
     tree_cache: Mutex<TreeCache>,
+    /// Runs once, right after the next tree is read from SQLite and before the caller can
+    /// cache it, so tests can place a stream's finish exactly inside that window.
+    #[cfg(test)]
+    after_tree_load_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lanes: Arc<KeyedLaneMap>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
@@ -465,6 +483,8 @@ impl ShaleEngine {
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
             tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            #[cfg(test)]
+            after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
@@ -525,6 +545,8 @@ impl ShaleEngine {
             shutdown_token: shutdown,
             engine_loop_handle: Some(engine_loop_handle),
             runtime: None,
+            state: Arc::downgrade(&state),
+            runtime_handle: rt.clone(),
         };
         (handle, event_rx)
     }

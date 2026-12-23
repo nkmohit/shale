@@ -494,6 +494,14 @@ impl McpManager {
             .collect()
     }
 
+    /// Returns `true` if this server is registered with exactly this definition,
+    /// credentials included. Lets callers skip a disruptive [`Self::upsert_server`]
+    /// without reading credentials back out of the manager.
+    #[must_use]
+    pub fn has_exact_config(&self, config: &McpServerConfig) -> bool {
+        self.inner.servers().iter().any(|s| s.config == *config)
+    }
+
     /// Status of one server.
     #[must_use]
     pub fn status(&self, server_id: &str) -> Option<McpServerStatus> {
