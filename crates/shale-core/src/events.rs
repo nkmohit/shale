@@ -12,7 +12,7 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -554,8 +554,14 @@ pub enum AppCommand {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
-    /// Executes an FTS5 full-text search across stored conversations.
-    SearchConversations { query: String, limit: usize },
+    /// Executes an FTS5 full-text search across stored conversations, scoped
+    /// to the originating window and monotonic per-window request sequence.
+    SearchConversations {
+        window_id: WindowId,
+        request_seq: u64,
+        query: String,
+        limit: usize,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -853,8 +859,11 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
-    /// Full-text search hits returned along with server-side query latency.
+    /// Full-text search hits returned along with server-side query latency,
+    /// scoped to the originating window and request sequence.
     SearchResults {
+        window_id: WindowId,
+        request_seq: u64,
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,

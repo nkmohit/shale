@@ -17,7 +17,7 @@ use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usa
 use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
-    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
+    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1108,6 +1108,122 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
     app.assert_next_call_asks().await;
     assert!(app.stored_grants().is_empty());
     app.state.mcp.shutdown().await;
+}
+
+#[test]
+fn search_coordinator_isolates_windows_and_coalesces_per_window() {
+    let (state, mut event_rx) = test_engine_state();
+    let win_a = WindowId::new();
+    let win_b = WindowId::new();
+
+    // Interleave A1, B1, A2 before the worker pops any request.
+    // A2 must coalesce A1 within Window A, while B1 remains intact for Window B.
+    state.enqueue_search(win_a, 1, "alpha".into(), 50);
+    state.enqueue_search(win_b, 1, "beta".into(), 50);
+    state.enqueue_search(win_a, 2, "alpha2".into(), 50);
+
+    // An out-of-order stale A1 arriving after A2 must be dropped immediately.
+    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50);
+
+    let first = state.take_next_search().expect("first search");
+    assert_eq!(first.window_id, win_a);
+    assert_eq!(first.request_seq, 2);
+    assert_eq!(first.query, "alpha2");
+
+    // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
+    state.enqueue_search(win_b, 2, "beta2".into(), 50);
+    assert!(
+        state.is_latest_search(first.window_id, first.engine_seq),
+        "Window B's search must never cancel Window A's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        first.window_id,
+        first.request_seq,
+        first.engine_seq,
+        first.query.clone(),
+        Vec::new(),
+        3,
+    );
+    state.finish_in_flight_search(first.window_id);
+
+    let second = state.take_next_search().expect("second search");
+    assert_eq!(second.window_id, win_b);
+    assert_eq!(second.request_seq, 2);
+    assert_eq!(second.query, "beta2");
+
+    // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
+    state.enqueue_search(win_a, 3, "alpha3".into(), 50);
+    assert!(
+        state.is_latest_search(second.window_id, second.engine_seq),
+        "Window A's newer search must never cancel Window B's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        second.window_id,
+        second.request_seq,
+        second.engine_seq,
+        second.query.clone(),
+        Vec::new(),
+        4,
+    );
+    state.finish_in_flight_search(second.window_id);
+
+    let third = state.take_next_search().expect("third search");
+    assert_eq!(third.window_id, win_a);
+    assert_eq!(third.request_seq, 3);
+    assert_eq!(third.query, "alpha3");
+
+    // A4 arriving while A3 is in-flight DOES supersede A3 within Window A.
+    state.enqueue_search(win_a, 4, "alpha4".into(), 50);
+    assert!(
+        !state.is_latest_search(third.window_id, third.engine_seq),
+        "newer query in the same window must supersede older in-flight query"
+    );
+    state.emit_search_result_if_latest(
+        third.window_id,
+        third.request_seq,
+        third.engine_seq,
+        third.query,
+        Vec::new(),
+        5,
+    );
+    state.finish_in_flight_search(third.window_id);
+
+    let fourth = state.take_next_search().expect("fourth search");
+    assert_eq!(fourth.window_id, win_a);
+    assert_eq!(fourth.request_seq, 4);
+    assert_eq!(fourth.query, "alpha4");
+    state.emit_search_result_if_latest(
+        fourth.window_id,
+        fourth.request_seq,
+        fourth.engine_seq,
+        fourth.query,
+        Vec::new(),
+        6,
+    );
+    state.finish_in_flight_search(fourth.window_id);
+    assert!(state.take_next_search().is_none());
+
+    // Emitted events must be exactly A2, B2, A4 (never A1, B1, or A3).
+    let mut emitted = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            query,
+            ..
+        } = ev
+        {
+            emitted.push((window_id, request_seq, query));
+        }
+    }
+    assert_eq!(
+        emitted,
+        vec![
+            (win_a, 2, "alpha2".to_owned()),
+            (win_b, 2, "beta2".to_owned()),
+            (win_a, 4, "alpha4".to_owned()),
+        ]
+    );
 }
 
 const PARTIAL_REPLY: &str = "PARTIAL-";
