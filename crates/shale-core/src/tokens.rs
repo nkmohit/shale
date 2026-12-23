@@ -311,8 +311,8 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
 /// `message.reasoning` already covers all of its rounds and is counted instead.
 ///
 /// The estimate depends on the message alone, so it cannot see the target of the
-/// next request. It stays too high after a switch to another model, which gets no
-/// replayed reasoning, and too low for DeepSeek's API with tools enabled, which
+/// next request. It stays too high after a switch to another model or provider, which
+/// gets no replayed reasoning, and too low for DeepSeek's API with tools enabled, which
 /// also gets the reasoning of messages without tool calls.
 #[must_use]
 pub fn estimate_message_tokens(message: &Message) -> usize {

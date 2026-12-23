@@ -200,6 +200,14 @@ pub trait LlmProvider: Send + Sync {
     /// Provider family implemented by this client.
     fn kind(&self) -> ProviderKind;
 
+    /// Fingerprint of the provider card and endpoint behind this client, stored as
+    /// [`Message::reasoning_origin`] on the replies it writes.
+    ///
+    /// `None` for providers that do not compare origins before replaying state.
+    fn reasoning_origin(&self) -> Option<String> {
+        None
+    }
+
     /// Lists models available from this provider.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;
 

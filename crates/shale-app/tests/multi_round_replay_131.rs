@@ -221,7 +221,7 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
                 let n = cnt.fetch_add(1, Ordering::SeqCst);
                 let sse = match n {
                     0 => concat!(
-                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking Cargo.toml.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Read first.\",\"content\":\"Checking Cargo.toml.\"},\"finish_reason\":null}]}\n\n",
                         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r0\",\"type\":\"function\",\"function\":{\"name\":\"fs__read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
                         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
                         "data: [DONE]\n\n"
@@ -348,6 +348,7 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
         ..persisted.tool_calls[1].round_content_end.unwrap()];
     assert_eq!(r0_slice, "Checking Cargo.toml.");
     assert_eq!(r1_slice, "Now grepping.");
+    assert!(persisted.reasoning_origin.is_some());
 
     // Turn 2: follow-up user message loads history from SQLite.
     handle
@@ -383,6 +384,11 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
 
     let reqs = captured.lock().await;
     assert_eq!(reqs.len(), 4, "3 rounds in turn 1 + 1 round in turn 2");
+    // Issue #444: the same provider card gets its reasoning back, both within the
+    // tool loop and from the saved history.
+    for req in &reqs[1..] {
+        assert_eq!(req["messages"][1]["reasoning_content"], "Read first.");
+    }
     let turn2_msgs = reqs[3]["messages"].as_array().expect("turn 2 messages");
     assert_eq!(
         turn2_msgs.len(),

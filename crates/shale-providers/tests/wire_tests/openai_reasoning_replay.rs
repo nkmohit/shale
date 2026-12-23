@@ -53,11 +53,11 @@ async fn run_round(
     model: &str,
     history: &[Message],
 ) -> (String, Message) {
-    let provider = build_provider(
-        &provider_cfg(kind, base.to_owned()),
-        Some(SecretKey::new("sk-replay-test")),
-    )
-    .expect("build provider");
+    // Every round must come from the same provider card, as in the app.
+    let mut config = provider_cfg(kind, base.to_owned());
+    config.id = ProviderConfig::default_configs()[0].id;
+    let provider =
+        build_provider(&config, Some(SecretKey::new("sk-replay-test"))).expect("build provider");
     let mut stream = provider
         .stream_chat(
             ChatRequest::new(model, history.to_vec(), ModelParams::default()),
@@ -73,6 +73,7 @@ async fn run_round(
         "",
         MessageStatus::Complete,
     );
+    assistant.reasoning_origin = provider.reasoning_origin();
     let mut reasoning = String::new();
     while let Some(part) = stream.next().await {
         match part.expect("part") {
@@ -289,4 +290,64 @@ async fn replayed_reasoning_is_dropped_when_the_server_rejects_the_field() {
     let retried = &assistant_messages(&bodies[2])[0];
     assert!(retried.get("reasoning").is_none());
     assert_eq!(retried["tool_calls"][0]["id"], "call_a");
+}
+
+/// DeepSeek's documented 400 must reach the user as advice, not as the raw text.
+#[tokio::test]
+async fn history_without_usable_reasoning_is_explained_in_plain_words() {
+    let requests = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                *counter.lock().await += 1;
+                (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let base = format!("{}/v1", spawn_mock(app).await);
+    let kind = ProviderKind::OpenAiCompatible;
+    let provider = build_provider(
+        &provider_cfg(kind, base),
+        Some(SecretKey::new("sk-replay-test")),
+    )
+    .expect("build provider");
+    let user = sample_user_msg("hi");
+    let earlier = Message::assistant(
+        user.conversation_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        "Hello.",
+        MessageStatus::Complete,
+    );
+    let Err(err) = provider
+        .stream_chat(
+            ChatRequest::new(
+                "deepseek-v4-pro",
+                vec![user, earlier, sample_user_msg("again")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("the server rejected the request");
+    };
+    let text = err.to_string();
+    for part in [
+        "turn off MCP tools",
+        "compact the branch",
+        "start a new chat",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("reasoning_content"), "{text}");
+    assert_eq!(*requests.lock().await, 1, "a retry cannot fix this");
 }

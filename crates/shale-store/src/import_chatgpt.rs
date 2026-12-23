@@ -1520,6 +1520,7 @@ fn convert(
             role: k.role,
             content: k.text.clone(),
             reasoning: reasoning.get(key).cloned(),
+            reasoning_origin: None,
             model_id: k.model.clone(),
             provider_id: (k.role == Role::Assistant).then_some(ProviderKind::OpenAi),
             attachments,

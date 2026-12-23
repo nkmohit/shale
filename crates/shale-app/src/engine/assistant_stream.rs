@@ -227,6 +227,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let effective_provider_id = Some(resolved_cfg.id);
+        // Recorded before the first delta so partial replies keep it too.
+        assistant_msg.reasoning_origin = client.reasoning_origin();
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -740,6 +742,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             if !round_reasoning.is_empty() {
                 round_msg.reasoning = Some(round_reasoning);
             }
+            round_msg
+                .reasoning_origin
+                .clone_from(&assistant_msg.reasoning_origin);
             round_msg.tool_calls = round_records;
             history.push(round_msg);
         }

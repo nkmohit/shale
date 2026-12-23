@@ -392,6 +392,12 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: which provider card and endpoint wrote a message's
+/// reasoning. Existing rows stay `NULL` (unknown), so theirs is never replayed.
+const V9_MESSAGE_REASONING_ORIGIN: &str = r#"
+ALTER TABLE messages ADD COLUMN reasoning_origin TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +439,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "message_reasoning_origin",
+        sql: V9_MESSAGE_REASONING_ORIGIN,
     },
 ];
 
