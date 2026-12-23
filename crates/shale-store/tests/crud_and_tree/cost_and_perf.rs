@@ -769,8 +769,10 @@ fn recorded_message_cost_is_stored_and_preferred_in_cost_summary() {
     repriced.cost_usd = Some(9.0);
     store.update_message(&repriced).unwrap();
 
-    assert_eq!(store.get_message(live_only.id).unwrap(), live_only);
-    assert_eq!(store.get_message(repriced.id).unwrap(), repriced);
+    // Compare the cost only: the store keeps `created_at` in microseconds, while
+    // `Utc::now()` has nanoseconds on Linux.
+    assert_eq!(store.get_message(live_only.id).unwrap().cost_usd, Some(2.0));
+    assert_eq!(store.get_message(repriced.id).unwrap().cost_usd, Some(9.0));
     assert_eq!(store.get_message(invalid.id).unwrap().cost_usd, None);
 
     let table_price =
