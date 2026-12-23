@@ -281,7 +281,7 @@ fn navigating_after_a_search_jump_is_not_undone_by_the_next_reload(cx: &mut Test
             if edits_message {
                 window.press(&mod_shortcut("e"), cx);
                 window.render_frame(cx);
-                window.press("enter", cx);
+                window.click("composer-send-btn", cx);
             } else {
                 window.click("branch-next", cx);
             }
