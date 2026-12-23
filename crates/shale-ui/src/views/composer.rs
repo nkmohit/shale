@@ -32,8 +32,8 @@ use crate::theme::{
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
-const COMPACT_TOOLBAR_WIDTH: f32 = 640.0;
-/// Center pane width below which the composer toolbar hides secondary chip text.
+const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
+/// Center pane width below which the composer toolbar uses ultra-compact pill widths.
 const ULTRA_COMPACT_TOOLBAR_WIDTH: f32 = 540.0;
 /// Fixed width (px) of the composer model picker pill at standard widths.
 const COMPOSER_MODEL_PILL_WIDTH: f32 = 188.0;
@@ -272,7 +272,6 @@ impl ShaleRootView {
             .is_focused(window);
         let ui = UiFontScale::from_app(cx);
         let center_w = ui.effective_width(self.estimated_center_width(window));
-        let zoomed = ui.factor() > 1.0;
         let ultra_compact_toolbar = center_w < ULTRA_COMPACT_TOOLBAR_WIDTH;
         let model_pill_w = composer_model_pill_width(center_w);
         let preset_pill_max_w = composer_preset_pill_max_width(center_w);
@@ -1322,29 +1321,28 @@ impl ShaleRootView {
             )
             .child(
                 h_flex()
+                    .id("composer-toolbar")
+                    .test_support()
+                    .w_full()
                     .min_h(ui.px(32.))
-                    // At a large zoom in a narrow window, the context gauge and Send button move
-                    // to a second line instead of cutting off the chips on the left.
-                    .when(zoomed, |this| this.flex_wrap())
                     .px_2()
                     .pb_1()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .gap_y(px(6.))
                     .min_w_0()
                     .child(
-                        // Left controls: paperclip attach, model picker, preset pill, MCP toggle
+                        // Left controls: paperclip attach, model picker, preset pill, MCP toggle, RAG toggle
                         h_flex()
-                            .map(|this| {
-                                if zoomed {
-                                    this.flex_auto()
-                                } else {
-                                    this.flex_1()
-                                }
-                            })
+                            .id("composer-toolbar-left")
+                            .test_support()
                             .min_w_0()
-                            .overflow_hidden()
-                            .gap(px(6.))
+                            .max_w_full()
+                            .flex_wrap()
+                            .gap_x(px(6.))
+                            .gap_y(px(4.))
                             .items_center()
                             .child(
                                 div()
@@ -1455,7 +1453,7 @@ impl ShaleRootView {
                                     .max_w(ui.px(preset_pill_max_w))
                                     .px_2()
                                     .rounded_md()
-                                    .text_sm()
+                                    .text_size(ui.px(12.))
                                     .border_1()
                                     .border_color(p.border)
                                     .hover(|s| s.bg(p.sidebar_hover))
@@ -1607,20 +1605,20 @@ impl ShaleRootView {
                                                 p.muted_foreground
                                             },
                                         ))
-                                        .when(!ultra_compact_toolbar, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_size(ui.px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if active_rag {
-                                                        p.primary
-                                                    } else {
-                                                        p.muted_foreground
-                                                    })
-                                                    .whitespace_nowrap()
-                                                    .child("RAG"),
-                                            )
-                                        })
+                                        .child(
+                                            div()
+                                                .id("composer-knowledge-toggle-label")
+                                                .test_support()
+                                                .text_size(ui.px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if active_rag {
+                                                    p.primary
+                                                } else {
+                                                    p.muted_foreground
+                                                })
+                                                .whitespace_nowrap()
+                                                .child("RAG"),
+                                        )
                                         .child(
                                             div()
                                                 .h(ui.px(16.))
@@ -1704,10 +1702,16 @@ impl ShaleRootView {
 
                         // Right controls: optional compact chip + live context gauge + draft estimate + Send/Stop
                         h_flex()
+                            .id("composer-toolbar-right")
+                            .test_support()
+                            .min_w_0()
+                            .max_w_full()
                             .ml_auto()
-                            .gap(px(6.))
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_x(px(6.))
+                            .gap_y(px(4.))
                             .items_center()
-                            .flex_shrink_0()
                             .when(show_compact_chip, |this| {
                                 this.child(
                                     div()

@@ -24,8 +24,8 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
 };
@@ -1202,6 +1202,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1218,6 +1227,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1242,11 +1253,13 @@ impl SidebarCache {
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1384,6 +1397,7 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1668,6 +1682,10 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
+    pub search_request_seq: u64,
+    /// Highest Global Search request sequence applied to this window's search results.
+    pub last_applied_search_seq: u64,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1679,6 +1697,8 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
@@ -1686,6 +1706,9 @@ pub struct ShaleUiState {
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
@@ -1769,6 +1792,8 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -1838,6 +1863,8 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_request_seq: 0,
+            last_applied_search_seq: 0,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -1849,8 +1876,10 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
@@ -1923,6 +1952,7 @@ impl Default for ShaleUiState {
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -2111,6 +2141,22 @@ impl ShaleUiState {
     pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
         self.ensure_sidebar_cache();
         Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
     }
 
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
@@ -2686,6 +2732,7 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
@@ -3130,10 +3177,19 @@ impl ShaleUiState {
                 self.mcp_tools = tools;
             }
             CoreEvent::SearchResults {
+                window_id,
+                request_seq,
                 query,
                 hits,
                 elapsed_ms,
             } => {
+                if window_id != self.window_id
+                    || request_seq < self.search_request_seq
+                    || request_seq < self.last_applied_search_seq
+                {
+                    return effect;
+                }
+                self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
@@ -3210,6 +3266,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -3876,6 +3933,22 @@ impl ShaleUiState {
         self.sidebar_cache.borrow().visible_conversation_ids.clone()
     }
 
+    /// Advances this window's monotonic Global Search sequence, records the active
+    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    #[must_use]
+    pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_query = query.clone();
+        self.global_search_selected = 0;
+        AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query,
+            limit,
+        }
+    }
+
     /// Returns global search hits filtered by active role and `Has Code` chips.
     #[must_use]
     pub fn filtered_search_hits(&self) -> Vec<SearchHit> {
@@ -4245,6 +4318,7 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
@@ -9738,6 +9812,175 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn global_search_interleaved_windows_and_out_of_order_delivery() {
+        let make_hit = |title: &str, snippet: &str| SearchHit {
+            conversation_id: ConversationId::new(),
+            conversation_title: title.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+
+        let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
+        let hit_b1 = make_hit("Beta Thread 1", "beta match");
+        let hit_a2 = make_hit("Alpha Thread 2", "alpha second");
+
+        // Delivery order #1: A2 arrives before A1, with B1 in between (A2 -> B1 -> A1).
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        assert_ne!(win_a.window_id, win_b.window_id);
+
+        let cmd_a1 = win_a.begin_global_search("alpha".into(), 50);
+        let cmd_b1 = win_b.begin_global_search("beta".into(), 50);
+        let cmd_a2 = win_a.begin_global_search("alpha2".into(), 50);
+
+        let (a_id, a1_seq) = match cmd_a1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (b_id, b1_seq) = match cmd_b1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "beta");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (a2_id, a2_seq) = match cmd_a2 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha2");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        assert_eq!(a_id, win_a.window_id);
+        assert_eq!(a2_id, win_a.window_id);
+        assert_eq!(b_id, win_b.window_id);
+        assert_eq!(a1_seq, 1);
+        assert_eq!(b1_seq, 1);
+        assert_eq!(a2_seq, 2);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a1_seq,
+            query: "alpha".into(),
+            hits: vec![hit_a1.clone()],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: b_id,
+            request_seq: b1_seq,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a2_seq,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Broadcast A2 -> B1 -> A1 to BOTH windows.
+        for ev in [&ev_a2, &ev_b1, &ev_a1] {
+            win_a.apply_core_event(ev.clone());
+            win_b.apply_core_event(ev.clone());
+        }
+
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2.clone()]);
+        assert_eq!(win_a.search_elapsed_ms, 12);
+        assert_eq!(win_a.last_applied_search_seq, 2);
+
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+        assert_eq!(win_b.search_elapsed_ms, 7);
+        assert_eq!(win_b.last_applied_search_seq, 1);
+
+        // Delivery order #2: stale A1 arrives FIRST (before A2), then B1, then A2.
+        // Neither window may ever accept A1 even before A2 arrives.
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        let _ = win_a.begin_global_search("alpha".into(), 50);
+        let _ = win_b.begin_global_search("beta".into(), 50);
+        let _ = win_a.begin_global_search("alpha2".into(), 50);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: vec![hit_a1],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: win_b.window_id,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 2,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Deliver stale A1 first: both windows must ignore it.
+        win_a.apply_core_event(ev_a1.clone());
+        win_b.apply_core_event(ev_a1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject stale A1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert!(
+            win_b.search_hits.is_empty(),
+            "Window B must reject Window A's A1"
+        );
+
+        // Deliver B1 next: only Window B accepts it.
+        win_a.apply_core_event(ev_b1.clone());
+        win_b.apply_core_event(ev_b1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject Window B's B1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+
+        // Deliver A2 last: only Window A accepts it.
+        win_a.apply_core_event(ev_a2.clone());
+        win_b.apply_core_event(ev_a2);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2]);
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1]);
     }
 
     fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {

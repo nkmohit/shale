@@ -1,4 +1,4 @@
-//! Shale theme tokens, GPUI `Theme` integration, 6 built-in themes, Zed live import, and micro-primitives.
+//! Shale theme tokens, GPUI `Theme` integration, 8 built-in themes, Zed live import, and micro-primitives.
 //!
 //! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
 //! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
@@ -9,8 +9,8 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _,
-    Window, div, hsla, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, SharedString,
+    Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
@@ -27,70 +27,16 @@ pub fn tabular_mono_features() -> FontFeatures {
     TABULAR_MONO_FEATURES.clone()
 }
 
-/// Returns the default Shale Dark tokens with the unified cool-slate stone palette.
+/// Returns the default Shale Dark tokens ([`ShaleThemeTokens::shale_dark`] is the single source of truth).
 #[must_use]
 pub fn shale_dark_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_dark();
-    tokens.name = "Shale Dark".into();
-    tokens.appearance = ThemeAppearance::Dark;
-    tokens.background = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.surface = RgbaColor::rgb(0x13, 0x14, 0x18);
-    tokens.elevated_surface = RgbaColor::rgb(0x1E, 0x20, 0x26);
-    tokens.border = RgbaColor::rgb(0x25, 0x27, 0x2E);
-    tokens.border_subtle = RgbaColor::rgb(0x1D, 0x1F, 0x25);
-    tokens.text = RgbaColor::rgb(0xE8, 0xE9, 0xED);
-    tokens.text_muted = RgbaColor::rgb(0x97, 0x9B, 0xA8);
-    tokens.text_accent = RgbaColor::rgb(0x95, 0xA2, 0xFF);
-    tokens.accent = RgbaColor::rgb(0x7C, 0x8C, 0xFF);
-    tokens.accent_foreground = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.selection = RgbaColor::rgba(0x7C, 0x8C, 0xFF, 0x33);
-    tokens.success = RgbaColor::rgb(0x4F, 0xD1, 0x8B);
-    tokens.warning = RgbaColor::rgb(0xE8, 0xB0, 0x4B);
-    tokens.error = RgbaColor::rgb(0xF0, 0x6A, 0x6A);
-    tokens.syntax.keyword = RgbaColor::rgb(0xB7, 0x9C, 0xFF);
-    tokens.syntax.string = RgbaColor::rgb(0x9B, 0xD8, 0xA4);
-    tokens.syntax.comment = RgbaColor::rgb(0x7B, 0x80, 0x8E);
-    tokens.syntax.function = RgbaColor::rgb(0x8F, 0xB4, 0xFF);
-    tokens.syntax.type_name = RgbaColor::rgb(0x6F, 0xD3, 0xC7);
-    tokens.syntax.number = RgbaColor::rgb(0xF0, 0xA4, 0x6A);
-    tokens.syntax.operator = RgbaColor::rgb(0xA9, 0xAD, 0xB8);
-    tokens.syntax.constant = RgbaColor::rgb(0xF2, 0xC2, 0x7B);
-    tokens.syntax.variable = RgbaColor::rgb(0xDA, 0xDC, 0xE2);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x8A, 0x8F, 0x9C);
-    tokens
+    ShaleThemeTokens::shale_dark()
 }
 
-/// Returns the default Shale Light tokens with unified warm-stone ink (`#1B1A17` / `#575651`).
+/// Returns the default Shale Light tokens ([`ShaleThemeTokens::shale_light`] is the single source of truth).
 #[must_use]
 pub fn shale_light_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_light();
-    tokens.name = "Shale Light".into();
-    tokens.appearance = ThemeAppearance::Light;
-    tokens.background = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.surface = RgbaColor::rgb(0xF6, 0xF6, 0xF4);
-    tokens.elevated_surface = RgbaColor::rgb(0xE9, 0xE9, 0xE6);
-    tokens.border = RgbaColor::rgb(0xE3, 0xE3, 0xDF);
-    tokens.border_subtle = RgbaColor::rgb(0xED, 0xED, 0xEA);
-    tokens.text = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.text_muted = RgbaColor::rgb(0x57, 0x56, 0x51);
-    tokens.text_accent = RgbaColor::rgb(0x3B, 0x45, 0xC2);
-    tokens.accent = RgbaColor::rgb(0x4A, 0x55, 0xD6);
-    tokens.accent_foreground = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.selection = RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26);
-    tokens.success = RgbaColor::rgb(0x1D, 0x86, 0x4E);
-    tokens.warning = RgbaColor::rgb(0xA8, 0x6C, 0x18);
-    tokens.error = RgbaColor::rgb(0xC9, 0x37, 0x37);
-    tokens.syntax.keyword = RgbaColor::rgb(0x69, 0x3F, 0xCC);
-    tokens.syntax.string = RgbaColor::rgb(0x28, 0x73, 0x47);
-    tokens.syntax.comment = RgbaColor::rgb(0x6D, 0x6C, 0x66);
-    tokens.syntax.function = RgbaColor::rgb(0x30, 0x46, 0xC9);
-    tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x74, 0x6A);
-    tokens.syntax.number = RgbaColor::rgb(0xAE, 0x53, 0x17);
-    tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x49, 0x44);
-    tokens.syntax.constant = RgbaColor::rgb(0x9E, 0x5B, 0x10);
-    tokens.syntax.variable = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x65, 0x64, 0x5E);
-    tokens
+    ShaleThemeTokens::shale_light()
 }
 
 /// Returns all built-in themes (`Shale Dark`, `Shale Light`, `Shale High-Contrast Dark`,
@@ -367,6 +313,255 @@ pub fn popover_shadow(p: ShalePalette) -> Vec<BoxShadow> {
             box_shadow(0., 18., 48., -8., rgba(0x28_2F_66_1C).into()),
         ]
     }
+}
+
+/// Virtual GPUI family mapped to the native OS UI font (`.AppleSystemUIFont` on macOS,
+/// `Segoe UI` on Windows, system sans fallback on Linux).
+pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
+
+/// Sentinel family name that is never installed on any host OS, used to discover
+/// which [`FontId`] GPUI's fallback stack resolves missing font requests to.
+const MISSING_FONT_PROBE: &str = "__shale_missing_font_probe__";
+
+/// Prioritized monospace fallback families for macOS.
+const MACOS_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "Courier New",
+    "Cascadia Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
+
+/// Prioritized monospace fallback families for Windows.
+const WINDOWS_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Courier New",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
+
+/// Prioritized monospace fallback families for Linux and other Unix platforms.
+const LINUX_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+    "FreeMono",
+    "Courier 10 Pitch",
+    "Courier New",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "Cascadia Mono",
+    "Consolas",
+];
+
+/// Prioritized prose/UI fallback families for macOS.
+///
+/// `.SystemUIFont` resolves via GPUI to `.AppleSystemUIFont` (San Francisco),
+/// keeping prose on the native macOS UI font instead of falling back to Helvetica.
+const MACOS_SANS_FALLBACKS: &[&str] = &[
+    "Inter",
+    SYSTEM_UI_FONT_FAMILY,
+    "SF Pro Text",
+    "SF Pro",
+    "Helvetica Neue",
+    "Helvetica",
+    "Arial",
+];
+
+/// Prioritized prose/UI fallback families for Windows.
+const WINDOWS_SANS_FALLBACKS: &[&str] = &["Inter", SYSTEM_UI_FONT_FAMILY, "Segoe UI", "Arial"];
+
+/// Prioritized prose/UI fallback families for Linux and other Unix platforms.
+const LINUX_SANS_FALLBACKS: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Ubuntu",
+    "Cantarell",
+    "Noto Sans",
+    "Liberation Sans",
+    "DejaVu Sans",
+    SYSTEM_UI_FONT_FAMILY,
+];
+
+#[must_use]
+const fn platform_mono_fallbacks() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        MACOS_MONO_FALLBACKS
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_MONO_FALLBACKS
+    } else {
+        LINUX_MONO_FALLBACKS
+    }
+}
+
+#[must_use]
+const fn platform_sans_fallbacks() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        MACOS_SANS_FALLBACKS
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_SANS_FALLBACKS
+    } else {
+        LINUX_SANS_FALLBACKS
+    }
+}
+
+#[must_use]
+const fn default_platform_mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+fn resolve_font_family_with(
+    requested: &str,
+    fallbacks: &[&str],
+    mut is_installed: impl FnMut(&str) -> bool,
+    last_resort: &str,
+) -> SharedString {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() && is_installed(trimmed) {
+        return SharedString::from(trimmed.to_owned());
+    }
+    for &candidate in fallbacks {
+        if candidate == trimmed {
+            continue;
+        }
+        if is_installed(candidate) {
+            return SharedString::from(candidate);
+        }
+    }
+    SharedString::from(last_resort.to_owned())
+}
+
+fn missing_font_resolution(text_system: &TextSystem) -> (FontId, Option<SharedString>) {
+    let missing_id = text_system.resolve_font(&font(MISSING_FONT_PROBE));
+    let missing_family = text_system
+        .get_font_for_id(missing_id)
+        .map(|resolved| resolved.family);
+    (missing_id, missing_family)
+}
+
+fn is_font_installed_in_text_system(
+    text_system: &TextSystem,
+    family: &str,
+    missing_id: FontId,
+    missing_family: Option<&str>,
+    allow_fallback_family_match: bool,
+) -> bool {
+    let resolved_id = text_system.resolve_font(&font(family.to_owned()));
+    if resolved_id != missing_id {
+        return true;
+    }
+    allow_fallback_family_match
+        && missing_family
+            .is_some_and(|fallback| fallback != MISSING_FONT_PROBE && fallback == family)
+}
+
+/// Resolves `requested` or the first installed family of `fallbacks` in `text_system`.
+///
+/// The fallback list is a parameter so that each platform's order can be tested on any host.
+fn resolve_installed_font_family(
+    text_system: &TextSystem,
+    requested: &str,
+    fallbacks: &[&str],
+    allow_fallback_family_match: bool,
+    last_resort: &str,
+) -> SharedString {
+    let (missing_id, missing_family) = missing_font_resolution(text_system);
+    resolve_font_family_with(
+        requested,
+        fallbacks,
+        |candidate| {
+            is_font_installed_in_text_system(
+                text_system,
+                candidate,
+                missing_id,
+                missing_family.as_deref(),
+                allow_fallback_family_match,
+            )
+        },
+        last_resort,
+    )
+}
+
+/// Resolves the preferred monospace font family against GPUI's active [`TextSystem`].
+///
+/// When `requested` (e.g. `"JetBrains Mono"`) is not installed on the host OS, GPUI's
+/// default fallback stack would otherwise resolve it to a proportional font such as
+/// `Helvetica` on macOS, breaking column alignment in code blocks, diffs, and telemetry.
+/// This probes `requested` followed by a prioritized platform monospace fallback list
+/// and returns the first installed fixed-width family.
+#[must_use]
+pub fn resolve_mono_font_family(requested: &str, cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
+        return SharedString::from(default_platform_mono_font());
+    }
+    let resolved = resolve_installed_font_family(
+        text_system,
+        requested,
+        platform_mono_fallbacks(),
+        false,
+        default_platform_mono_font(),
+    );
+    if resolved.as_ref() != requested.trim() {
+        tracing::debug!(
+            requested = %requested,
+            resolved = %resolved,
+            "requested monospace font unavailable; using fixed-width fallback"
+        );
+    }
+    resolved
+}
+
+/// Resolves the preferred prose/UI font family against GPUI's active [`TextSystem`].
+///
+/// When `requested` (e.g. `"Inter"`) is not installed on the host OS, this falls back
+/// to the platform's native UI/prose font (`.SystemUIFont` / San Francisco on macOS,
+/// Segoe UI on Windows, desktop sans on Linux) rather than leaving GPUI to fall through
+/// to Helvetica.
+#[must_use]
+pub fn resolve_sans_font_family(requested: &str, cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
+        return SharedString::from(SYSTEM_UI_FONT_FAMILY);
+    }
+    let resolved = resolve_installed_font_family(
+        text_system,
+        requested,
+        platform_sans_fallbacks(),
+        true,
+        SYSTEM_UI_FONT_FAMILY,
+    );
+    if resolved.as_ref() != requested.trim() {
+        tracing::debug!(
+            requested = %requested,
+            resolved = %resolved,
+            "requested prose font unavailable; using native UI fallback"
+        );
+    }
+    resolved
 }
 
 /// Applies the built-in Shale Dark theme to GPUI's global [`Theme`].
@@ -700,8 +895,9 @@ pub fn apply_shale_theme_with_typography(
     colors.group_box_foreground = fg;
 
     let highlight_theme = build_highlight_theme(tokens, mode);
-    let sans_font = SharedString::from(tokens.typography.sans_font.clone());
-    let mono_font = SharedString::from(tokens.typography.mono_font.clone());
+    let sans_font = resolve_sans_font_family(&tokens.typography.sans_font, cx);
+    let mono_font = resolve_mono_font_family(&tokens.typography.mono_font, cx);
+    let resolved_mono_font = mono_font.clone();
     let clamped_scale = clamp_ui_font_scale(ui_font_scale);
     let base_prose = if prose_size_px.is_finite() {
         prose_size_px.clamp(12.0, 20.0)
@@ -730,6 +926,16 @@ pub fn apply_shale_theme_with_typography(
             theme.highlight_theme = hl;
         }
     });
+
+    // `gpui-kit`'s `Theme::update` runs its own default-mono probe whenever
+    // `mono_font_family` equals the crate's platform default (`Menlo` / `Consolas` /
+    // `DejaVu Sans Mono`), backed by a process-global `OnceLock`. Keep Shale's
+    // per-`TextSystem` resolution authoritative across both `Theme` and Base tokens.
+    if cx.theme().mono_font_family != resolved_mono_font {
+        Theme::global_mut(cx).mono_font_family = resolved_mono_font;
+        Theme::sync_base(cx);
+        cx.refresh_windows();
+    }
 }
 
 /// Parses a Zed theme JSON document and live-applies its first variant to GPUI's [`Theme`].
@@ -976,5 +1182,600 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::io::{Error as IoError, ErrorKind};
+    use std::sync::Arc;
+
+    use gpui_kit::{
+        Bounds, DevicePixels, Font, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem,
+        Pixels, PlatformTextSystem, RenderGlyphParams, Result as GpuiResult, Size, TestAppContext,
+        TestDispatcher, TextRenderingMode, size,
+    };
+
+    use super::*;
+
+    fn among<'a>(installed: &'a [&'a str]) -> impl FnMut(&str) -> bool + 'a {
+        move |candidate| installed.contains(&candidate)
+    }
+
+    #[test]
+    fn mono_fallback_prefers_requested_jetbrains_mono_when_installed() {
+        for (fallbacks, last_resort) in [
+            (MACOS_MONO_FALLBACKS, "Menlo"),
+            (WINDOWS_MONO_FALLBACKS, "Consolas"),
+            (LINUX_MONO_FALLBACKS, "DejaVu Sans Mono"),
+        ] {
+            let installed = [
+                "Helvetica",
+                "JetBrains Mono",
+                "Menlo",
+                "Consolas",
+                "DejaVu Sans Mono",
+            ];
+            let resolved = resolve_font_family_with(
+                "JetBrains Mono",
+                fallbacks,
+                among(&installed),
+                last_resort,
+            );
+            assert_eq!(resolved.as_ref(), "JetBrains Mono");
+        }
+    }
+
+    #[test]
+    fn mono_fallback_macos_resolves_fixed_width_when_jetbrains_mono_absent() {
+        let with_sf_mono = ["Helvetica", "SF Mono", "Menlo", "Monaco", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&with_sf_mono),
+                "Menlo",
+            )
+            .as_ref(),
+            "SF Mono"
+        );
+
+        let stock_macos = [
+            "Helvetica",
+            "Helvetica Neue",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+        ];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&stock_macos),
+                "Menlo",
+            )
+            .as_ref(),
+            "Menlo"
+        );
+
+        let without_menlo = ["Helvetica", "Monaco", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&without_menlo),
+                "Menlo",
+            )
+            .as_ref(),
+            "Monaco"
+        );
+
+        let courier_only = ["Helvetica", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&courier_only),
+                "Menlo",
+            )
+            .as_ref(),
+            "Courier New"
+        );
+    }
+
+    #[test]
+    fn mono_fallback_windows_and_linux_orders() {
+        let win_modern = ["Segoe UI", "Cascadia Mono", "Consolas", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                WINDOWS_MONO_FALLBACKS,
+                among(&win_modern),
+                "Consolas",
+            )
+            .as_ref(),
+            "Cascadia Mono"
+        );
+
+        let win_legacy = ["Segoe UI", "Consolas", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                WINDOWS_MONO_FALLBACKS,
+                among(&win_legacy),
+                "Consolas",
+            )
+            .as_ref(),
+            "Consolas"
+        );
+
+        let linux_dejavu = ["DejaVu Sans", "DejaVu Sans Mono", "Liberation Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                LINUX_MONO_FALLBACKS,
+                among(&linux_dejavu),
+                "DejaVu Sans Mono",
+            )
+            .as_ref(),
+            "DejaVu Sans Mono"
+        );
+
+        let linux_liberation = ["Ubuntu", "Liberation Mono", "Ubuntu Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                LINUX_MONO_FALLBACKS,
+                among(&linux_liberation),
+                "DejaVu Sans Mono",
+            )
+            .as_ref(),
+            "Liberation Mono"
+        );
+    }
+
+    #[test]
+    fn mono_fallback_honors_custom_installed_font_and_blank_requests() {
+        let installed = ["Helvetica", "Fira Code", "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Fira Code",
+                MACOS_MONO_FALLBACKS,
+                among(&installed),
+                "Menlo"
+            )
+            .as_ref(),
+            "Fira Code"
+        );
+        assert_eq!(
+            resolve_font_family_with("   ", MACOS_MONO_FALLBACKS, among(&installed), "Menlo")
+                .as_ref(),
+            "Menlo"
+        );
+    }
+
+    #[test]
+    fn sans_fallback_keeps_inter_or_falls_back_to_native_ui_font() {
+        let mac_without_inter = ["Helvetica", SYSTEM_UI_FONT_FAMILY, "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                MACOS_SANS_FALLBACKS,
+                among(&mac_without_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+
+        let mac_with_inter = ["Helvetica", "Inter", SYSTEM_UI_FONT_FAMILY, "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                MACOS_SANS_FALLBACKS,
+                among(&mac_with_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            "Inter"
+        );
+
+        let linux_without_inter = ["DejaVu Sans", "Liberation Sans", "DejaVu Sans Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                LINUX_SANS_FALLBACKS,
+                among(&linux_without_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            "Liberation Sans"
+        );
+    }
+
+    /// Synthetic [`PlatformTextSystem`] simulating a host OS with an explicit list
+    /// of installed font families, fixed-width metrics for monospace families, and
+    /// proportional metrics for prose families.
+    struct MockFontTextSystem {
+        families: Vec<(&'static str, bool)>,
+    }
+
+    impl MockFontTextSystem {
+        fn new(families: Vec<(&'static str, bool)>) -> Self {
+            Self { families }
+        }
+
+        fn is_mono(&self, font_id: FontId) -> bool {
+            self.families
+                .get(font_id.0.saturating_sub(1))
+                .is_some_and(|(_, mono)| *mono)
+        }
+    }
+
+    impl PlatformTextSystem for MockFontTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> GpuiResult<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.families
+                .iter()
+                .filter(|(name, _)| !name.starts_with('.'))
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> GpuiResult<FontId> {
+            self.families
+                .iter()
+                .position(|(name, _)| *name == descriptor.family.as_ref())
+                .map(|idx| FontId(idx + 1))
+                .ok_or_else(|| {
+                    IoError::new(
+                        ErrorKind::NotFound,
+                        format!("font not installed: {}", descriptor.family),
+                    )
+                    .into()
+                })
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> GpuiResult<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> GpuiResult<Size<f32>> {
+            if self.is_mono(font_id) {
+                Ok(size(602.0, 0.0))
+            } else {
+                let width = match char::from_u32(glyph_id.0) {
+                    Some('i') => 222.0,
+                    Some('W') => 944.0,
+                    Some('0') => 556.0,
+                    Some(' ') => 278.0,
+                    _ => 520.0,
+                };
+                Ok(size(width, 0.0))
+            }
+        }
+
+        fn glyph_for_char(&self, _font_id: FontId, ch: char) -> Option<GlyphId> {
+            Some(GlyphId(ch as u32))
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> GpuiResult<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> GpuiResult<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    fn assert_fixed_width_advances(text_system: &TextSystem, family: &str) {
+        let font_id = text_system.resolve_font(&font(family.to_owned()));
+        let font_size = px(14.0);
+        let advances: Vec<f32> = ['i', 'W', '0', ' ']
+            .into_iter()
+            .map(|ch| {
+                f32::from(
+                    text_system
+                        .advance(font_id, font_size, ch)
+                        .expect("glyph advance")
+                        .width,
+                )
+            })
+            .collect();
+        let baseline = advances[0];
+        assert!(baseline > 0.0, "expected positive advance for {family}");
+        for (ch, adv) in ['i', 'W', '0', ' '].into_iter().zip(advances) {
+            assert!(
+                (adv - baseline).abs() < 0.05,
+                "expected fixed-width advance for {family:?} char {ch:?}: got {adv}px vs 'i'={baseline}px"
+            );
+        }
+    }
+
+    fn assert_proportional_advances(text_system: &TextSystem, family: &str) {
+        let font_id = text_system.resolve_font(&font(family.to_owned()));
+        let font_size = px(14.0);
+        let i_adv = f32::from(
+            text_system
+                .advance(font_id, font_size, 'i')
+                .expect("i advance")
+                .width,
+        );
+        let w_adv = f32::from(
+            text_system
+                .advance(font_id, font_size, 'W')
+                .expect("W advance")
+                .width,
+        );
+        assert!(
+            i_adv < w_adv,
+            "expected proportional prose font {family:?} to have 'i' ({i_adv}px) < 'W' ({w_adv}px)"
+        );
+    }
+
+    #[test]
+    fn gpui_theme_falls_back_to_installed_monospace_and_separate_prose_when_preferred_absent() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("Helvetica", false),
+            (SYSTEM_UI_FONT_FAMILY, false),
+            ("Menlo", true),
+            ("Monaco", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "Menlo");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "Menlo"
+            );
+            assert_ne!(cx.theme().mono_font_family.as_ref(), "Helvetica");
+            assert_eq!(cx.theme().font_family.as_ref(), SYSTEM_UI_FONT_FAMILY);
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .sans
+                    .as_ref(),
+                SYSTEM_UI_FONT_FAMILY
+            );
+
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn gpui_theme_preserves_jetbrains_mono_and_inter_when_installed() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("Helvetica", false),
+            (SYSTEM_UI_FONT_FAMILY, false),
+            ("Inter", false),
+            ("JetBrains Mono", true),
+            ("Menlo", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "JetBrains Mono");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "JetBrains Mono"
+            );
+            assert_eq!(cx.theme().font_family.as_ref(), "Inter");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .sans
+                    .as_ref(),
+                "Inter"
+            );
+
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn gpui_theme_handles_fallback_stack_prose_collision_on_minimal_linux_font_set() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("DejaVu Sans", false),
+            ("DejaVu Sans Mono", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "DejaVu Sans Mono");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "DejaVu Sans Mono"
+            );
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+
+            // The theme uses the host's prose list, and only the Linux one names DejaVu Sans,
+            // so pass that list in explicitly to cover the collision on every OS.
+            let prose = resolve_installed_font_family(
+                cx.text_system(),
+                "Inter",
+                LINUX_SANS_FALLBACKS,
+                true,
+                SYSTEM_UI_FONT_FAMILY,
+            );
+            assert_eq!(prose.as_ref(), "DejaVu Sans");
+            assert_proportional_advances(cx.text_system(), prose.as_ref());
+            if cfg!(target_os = "linux") {
+                assert_eq!(cx.theme().font_family, prose);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FilteringTextSystem {
+        inner: Arc<dyn PlatformTextSystem>,
+        blocked: &'static [&'static str],
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PlatformTextSystem for FilteringTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> GpuiResult<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner
+                .all_font_names()
+                .into_iter()
+                .filter(|name| !self.blocked.contains(&name.as_str()))
+                .collect()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> GpuiResult<FontId> {
+            if self.blocked.contains(&descriptor.family.as_ref()) {
+                return Err(IoError::new(
+                    ErrorKind::NotFound,
+                    format!("blocked font: {}", descriptor.family),
+                )
+                .into());
+            }
+            self.inner.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> GpuiResult<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> GpuiResult<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> GpuiResult<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> GpuiResult<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_platform_text_system_has_equal_mono_advances_with_and_without_preferred_fonts() {
+        let real_ts = gpui_kit::platform::current_platform(true).text_system();
+
+        // 1. Unfiltered host fonts (with preferred fonts if installed on the host).
+        let cx_present = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::clone(&real_ts),
+        );
+        cx_present.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+            assert_ne!(cx.theme().mono_font_family, cx.theme().font_family);
+        });
+
+        // 2. Host text system with JetBrains Mono and Inter explicitly hidden.
+        let filtered_ts = Arc::new(FilteringTextSystem {
+            inner: real_ts,
+            blocked: &["JetBrains Mono", "Inter"],
+        });
+        let cx_absent =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, filtered_ts);
+        cx_absent.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+            assert_ne!(cx.theme().mono_font_family.as_ref(), "JetBrains Mono");
+            assert_ne!(cx.theme().font_family.as_ref(), "Inter");
+            assert_ne!(cx.theme().mono_font_family, cx.theme().font_family);
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+                cx.theme().mono_font_family
+            );
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
     }
 }

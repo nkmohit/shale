@@ -173,3 +173,33 @@ fn zoom_scales_settings_navigation_and_keeps_every_tab_reachable(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn zoom_scales_sidebar_empty_state_inside_the_fixed_sidebar_width(cx: &mut TestAppContext) {
+    let (handle, view, _captured) =
+        mount_window_with_size(cx, demo_showcase_state(), size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.sidebar_search_input().clone().update(cx, |input, cx| {
+                input.set_value("zzqx", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        let before = window.find("sidebar-no-matches").bounds().size;
+
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let after = window.find("sidebar-no-matches").bounds().size;
+        assert!(
+            after.height >= before.height * 1.3,
+            "empty-state text must follow the zoom ({before:?} to {after:?})"
+        );
+        // The sidebar keeps its width at every zoom, so a wider block would be cut off.
+        assert_inside(window, "sidebar-no-matches", "shale-sidebar");
+        assert_inside(window, "sidebar-clear-search", "sidebar-no-matches");
+        assert_no_overlap(window, "sidebar-no-matches", "sidebar-footer");
+    })
+    .unwrap();
+}
