@@ -1229,7 +1229,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
             detail: "s".to_owned(),
         })
         .collect();
-    let discrete_scroll_samples: Vec<shale_ui::NativeLatencySample> = (0..4)
+    let discrete_scroll_samples: Vec<shale_ui::NativeLatencySample> = (0..30)
         .map(|i| shale_ui::NativeLatencySample {
             index: i,
             cpu_dispatch_ms: 0.22,
@@ -1349,7 +1349,7 @@ fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_captur
     assert!(report.cold_start_first_frame_ms.is_some());
     assert_eq!(report.capture.message_count, 10_000);
     assert_eq!(report.metrics.keystroke_correlated, 20);
-    assert_eq!(report.metrics.discrete_scroll_correlated, 4);
+    assert_eq!(report.metrics.discrete_scroll_correlated, 30);
 
     let json = format_native_latency_json(&report).expect("json report");
     let decoded: NativeLatencyReport = serde_json::from_str(&json).expect("decode json report");

@@ -17,13 +17,18 @@
 //!    and `p95 < 12.0 ms`, exact character order, 100% input correlation, and active stall counts)
 //!    and emits structured JSON and Markdown reports.
 //!
-//! The verdict is `PASS`, `FAIL` or `INCOMPLETE` ([`NativeLatencyVerdict`]). A run is
-//! `INCOMPLETE` when it cannot prove either: the thread or the number of samples was smaller than
-//! the targets describe ([`MIN_THREAD_MESSAGES`], [`MIN_KEYSTROKE_SAMPLES`],
-//! [`MIN_CONTINUOUS_SCROLL_FRAMES`]), input bypassed GPUI dispatch, the thread did not scroll, the
-//! system held back frames (background window, Low Power Mode, heat), or the display refreshes too
-//! slowly, or at an unknown rate, to show the target. Typed text that comes out wrong is a `FAIL`
-//! in every run, because no missing data can explain it.
+//! The verdict is `PASS`, `FAIL` or `INCOMPLETE` ([`NativeLatencyVerdict`]).
+//!
+//! - **Always `INCOMPLETE`, however good or bad the numbers are:** the thread or the number of
+//!   samples was smaller than the targets describe ([`MIN_THREAD_MESSAGES`],
+//!   [`MIN_KEYSTROKE_SAMPLES`], [`MIN_DISCRETE_SCROLL_SAMPLES`], [`MIN_CONTINUOUS_SCROLL_FRAMES`];
+//!   too few samples affect only their own part), a limit was changed (not a budget run), the
+//!   system held back frames (background window, Low Power Mode, heat), or the display refresh rate
+//!   is unknown.
+//! - **Never `PASS`, but still `FAIL` when a full-size run is too slow:** input used a fallback
+//!   instead of GPUI dispatch, the thread did not scroll, inputs were sent on the display tick, or
+//!   the display is too slow for the target. On such a display only the app's own share can fail.
+//! - **`FAIL` in every run:** typed text that comes out wrong, because no missing data explains it.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -35,9 +40,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use shale_ui::{
-    KEYSTROKE_DISPATCH_NATIVE, NATIVE_LATENCY_SCHEMA_VERSION, NativeLatencyBenchConfig,
-    NativeLatencyCapture, NativeLatencySample, SCROLL_DISPATCH_NATIVE, SystemFrameLimit,
-    dropped_frame_threshold_ms,
+    DEFAULT_CONTINUOUS_SCROLL_PX_PER_FRAME, DEFAULT_MAX_WAIT_FRAMES_PER_INPUT,
+    DEFAULT_STALL_THRESHOLD_MS, KEYSTROKE_DISPATCH_NATIVE, NATIVE_LATENCY_SCHEMA_VERSION,
+    NativeLatencyBenchConfig, NativeLatencyCapture, NativeLatencySample, SCROLL_DISPATCH_NATIVE,
+    SystemFrameLimit, dropped_frame_threshold_ms,
 };
 use tempfile::TempDir;
 
@@ -69,6 +75,9 @@ pub const MIN_THREAD_MESSAGES: usize = 10_000;
 /// Fewest keystrokes that can prove or miss the target (the #362 workload).
 pub const MIN_KEYSTROKE_SAMPLES: usize = 20;
 
+/// Fewest one-page scrolls that can show that every input reaches a frame (the #362 workload).
+pub const MIN_DISCRETE_SCROLL_SAMPLES: usize = 30;
+
 /// Fewest continuous-scroll frames that can prove or miss the target.
 pub const MIN_CONTINUOUS_SCROLL_FRAMES: usize = 120;
 
@@ -77,6 +86,9 @@ const SCROLL_P50_TOLERANCE: f64 = 0.02;
 
 /// Why [`scroll_p50_limit_ms`] is above the documented budget, for the report and `--help`.
 pub const SCROLL_P50_LIMIT_EXPLANATION: &str = "a perfect 120 Hz display shows a frame every 8.333 ms, and 2% is added for timer jitter. A dropped frame takes about 16.7 ms, so this cannot hide one.";
+
+/// When a run that can never be a `PASS` is still a `FAIL`, for the report and `--help`.
+pub const SLOW_RUN_FAILS_EXPLANATION: &str = "In four cases a run is never a PASS, but at full size it is still a FAIL when it is too slow: input used a fallback, the thread did not scroll, inputs were sent on the display tick, or the display is too slow and the app's own share is over the limit.";
 
 /// Highest median frame interval accepted as meeting `budget_ms`.
 ///
@@ -153,6 +165,9 @@ impl NativeLatencyHarnessConfig {
 }
 
 /// Aggregated statistics separating native presentation timings from CPU-only timings.
+///
+/// These are the recorded numbers of the run, whichever path the input took. Only
+/// [`NativeLatencyBudgetEvaluation`] says what they prove.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeLatencyMetrics {
     /// Correlated keystroke receipt -> its frame submitted by `present()` (ms).
@@ -234,6 +249,11 @@ impl NativeLatencyVerdict {
 }
 
 /// Evaluation of native presentation timings against [`DesktopBudgets`].
+///
+/// Each check is `Some(true)` only when the run proves it, `Some(false)` for a miss that counts,
+/// and `None` (`null` in JSON) when the run cannot tell. A part's verdict is therefore
+/// [`NativeLatencyVerdict::Fail`] exactly when one of its checks is `Some(false)`, and
+/// [`NativeLatencyVerdict::Pass`] exactly when all of them are `Some(true)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeLatencyBudgetEvaluation {
     pub keystroke_p95_budget_ms: f64,
@@ -241,15 +261,16 @@ pub struct NativeLatencyBudgetEvaluation {
     /// Limit applied to the measured median, see [`scroll_p50_limit_ms`].
     pub scroll_p50_limit_ms: f64,
     pub scroll_p95_budget_ms: f64,
-    pub keystroke_present_within_budget: bool,
-    pub keystroke_ordered: bool,
-    pub keystroke_all_correlated: bool,
-    pub discrete_scroll_all_correlated: bool,
-    pub continuous_scroll_p50_within_budget: bool,
-    pub continuous_scroll_p95_within_budget: bool,
-    pub continuous_scroll_zero_active_stalls: bool,
+    pub keystroke_present_within_budget: Option<bool>,
+    pub keystroke_ordered: Option<bool>,
+    pub keystroke_all_correlated: Option<bool>,
+    pub discrete_scroll_all_correlated: Option<bool>,
+    pub continuous_scroll_p50_within_budget: Option<bool>,
+    pub continuous_scroll_p95_within_budget: Option<bool>,
+    pub continuous_scroll_zero_active_stalls: Option<bool>,
     pub keystroke_verdict: NativeLatencyVerdict,
-    /// Covers only whether every one-page scroll reached a frame. Its timings have no target.
+    /// Covers only whether every one-page scroll reached a frame through a GPUI wheel event. Its
+    /// timings have no target.
     pub discrete_scroll_verdict: NativeLatencyVerdict,
     pub continuous_scroll_verdict: NativeLatencyVerdict,
     pub verdict: NativeLatencyVerdict,
@@ -277,6 +298,57 @@ pub struct NativeLatencyReport {
     pub evaluation: NativeLatencyBudgetEvaluation,
     pub desktop_budgets: DesktopBudgets,
     pub capture: NativeLatencyCapture,
+}
+
+/// Result of one check, see [`NativeLatencyBudgetEvaluation`]. A miss can count where a good
+/// result does not: input that took a shortcut and was still slow is slow.
+fn check_result(met: bool, can_prove_pass: bool, can_prove_miss: bool) -> Option<bool> {
+    let proven = if met { can_prove_pass } else { can_prove_miss };
+    proven.then_some(met)
+}
+
+/// Names every limit or scroll distance that differs from the documented run. The targets say
+/// nothing about such a run, for example when a higher stall threshold hides stalls.
+fn changed_limits(config: &NativeLatencyBenchConfig, budgets: &DesktopBudgets) -> Vec<String> {
+    let default_budgets = DesktopBudgets::default();
+    [
+        (
+            "stall threshold (ms)",
+            config.stall_threshold_ms,
+            DEFAULT_STALL_THRESHOLD_MS,
+        ),
+        (
+            "frames to wait for an input",
+            config.max_wait_frames_per_input as f64,
+            DEFAULT_MAX_WAIT_FRAMES_PER_INPUT as f64,
+        ),
+        (
+            "scroll distance per frame (px)",
+            f64::from(config.continuous_scroll_px_per_frame),
+            f64::from(DEFAULT_CONTINUOUS_SCROLL_PX_PER_FRAME),
+        ),
+        (
+            "keystroke p95 budget (ms)",
+            budgets.keystroke_to_glyph_p95_ms,
+            default_budgets.keystroke_to_glyph_p95_ms,
+        ),
+        (
+            "scroll p50 budget (ms)",
+            budgets.scroll_frame_p50_ms,
+            default_budgets.scroll_frame_p50_ms,
+        ),
+        (
+            "scroll p95 budget (ms)",
+            budgets.scroll_frame_p95_ms,
+            default_budgets.scroll_frame_p95_ms,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, used, default)| used != default)
+    .map(|(name, used, default)| {
+        format!("not a budget run: {name} was {used} instead of {default}")
+    })
+    .collect()
 }
 
 fn summary_from_slice(samples: &[f64]) -> Option<SummaryStats> {
@@ -409,8 +481,7 @@ pub fn evaluate_native_latency_capture(
         .filter(|ms| ms.is_finite() && *ms > 0.0);
 
     // Conditions that leave the timings of the whole run unproven, whether good or bad.
-    let mut failure_reasons = Vec::new();
-    let mut incomplete_reasons = Vec::new();
+    let mut incomplete_reasons = changed_limits(&capture.config, &desktop_budgets);
     if capture.message_count < MIN_THREAD_MESSAGES {
         incomplete_reasons.push(format!(
             "the measured thread had only {} messages, the targets need at least {MIN_THREAD_MESSAGES}",
@@ -440,51 +511,53 @@ pub fn evaluate_native_latency_capture(
     let run_unproven = !incomplete_reasons.is_empty();
 
     // Keystrokes.
+    let mut keystroke_failures = Vec::new();
+    let mut keystroke_incomplete = Vec::new();
     let keystrokes_unproven = run_unproven || keystroke_total < MIN_KEYSTROKE_SAMPLES;
     if keystroke_total < MIN_KEYSTROKE_SAMPLES {
-        incomplete_reasons.push(format!(
+        keystroke_incomplete.push(format!(
             "only {keystroke_total} keystrokes were measured, the target needs at least {MIN_KEYSTROKE_SAMPLES}"
         ));
     }
-    let keystroke_ordered = capture.characters_in_order;
-    if !keystroke_ordered {
-        failure_reasons.push(format!(
+    if !capture.characters_in_order {
+        keystroke_failures.push(format!(
             "typed characters out of order (expected {:?}, observed {:?})",
             capture.expected_typed_text, capture.observed_typed_text
         ));
     }
 
-    let keystroke_all_correlated = keystroke_total > 0 && keystroke_correlated == keystroke_total;
-    if keystroke_correlated < keystroke_total {
+    let every_keystroke_correlated = keystroke_correlated == keystroke_total;
+    if !every_keystroke_correlated {
         let miss = format!(
             "only {keystroke_correlated}/{keystroke_total} keystrokes correlated with presented frames"
         );
         if keystrokes_unproven {
-            incomplete_reasons.push(miss);
+            keystroke_incomplete.push(miss);
         } else {
-            failure_reasons.push(miss);
+            keystroke_failures.push(miss);
         }
     }
 
     // The fallback writes the expected text itself, so order and correlation prove nothing.
     if capture.keystroke_dispatch_mode != KEYSTROKE_DISPATCH_NATIVE {
-        incomplete_reasons.push(format!(
+        keystroke_incomplete.push(format!(
             "keystrokes did not reach the composer through GPUI input dispatch (mode `{}`)",
             capture.keystroke_dispatch_mode
         ));
     }
     if capture.config.discrete_input_gap_ms == 0 {
-        incomplete_reasons.push(
+        keystroke_incomplete.push(
             "inputs were dispatched on the display tick itself (`discrete_input_gap_ms` is 0), so the refresh wait was not sampled"
                 .to_owned(),
         );
     }
 
     let keystroke_p95_budget_ms = desktop_budgets.keystroke_to_glyph_p95_ms;
-    let keystroke_present_within_budget = keystroke_input_to_present_ms
+    let keystroke_p95_met = keystroke_input_to_present_ms
         .is_some_and(|s| s.p95.is_finite() && s.p95 <= keystroke_p95_budget_ms);
+    let mut keystroke_miss_counts = false;
     // Without any correlated sample, the count or the correlation above is already reported.
-    if !keystroke_present_within_budget
+    if !keystroke_p95_met
         && let (Some(present), Some(app)) =
             (keystroke_input_to_present_ms, keystroke_app_latency_ms)
     {
@@ -493,7 +566,7 @@ pub fn evaluate_native_latency_capture(
             present.p95, present.p50, app.p95
         );
         match refresh_interval_ms {
-            _ if keystrokes_unproven => incomplete_reasons.push(miss),
+            _ if keystrokes_unproven => keystroke_incomplete.push(miss),
             // Input arrives at any point of the refresh cycle, so the p95 wait alone
             // is 95% of an interval. Where that exceeds the target (60 Hz), no app
             // could meet it, and only the app's own share can be judged.
@@ -501,37 +574,73 @@ pub fn evaluate_native_latency_capture(
                 if interval_ms * 0.95 > keystroke_p95_budget_ms
                     && app.p95 <= keystroke_p95_budget_ms =>
             {
-                incomplete_reasons.push(format!(
+                keystroke_incomplete.push(format!(
                     "{miss}; a {:.0} Hz display cannot show the target, measure on 120 Hz or faster",
                     1_000.0 / interval_ms
                 ));
             }
-            _ => failure_reasons.push(miss),
+            _ => {
+                keystroke_miss_counts = true;
+                keystroke_failures.push(miss);
+            }
         }
     }
-    let keystroke_verdict = NativeLatencyVerdict::from_findings(
-        !failure_reasons.is_empty(),
-        !incomplete_reasons.is_empty(),
+    let keystrokes_can_pass = !run_unproven && keystroke_incomplete.is_empty();
+    let keystroke_present_within_budget = check_result(
+        keystroke_p95_met,
+        // A lost keystroke has no latency, so the rest cannot show that the p95 is met.
+        keystrokes_can_pass && every_keystroke_correlated,
+        keystroke_miss_counts,
     );
+    let keystroke_ordered = check_result(capture.characters_in_order, keystrokes_can_pass, true);
+    let keystroke_all_correlated = check_result(
+        every_keystroke_correlated,
+        keystrokes_can_pass,
+        !keystrokes_unproven,
+    );
+    let keystroke_verdict =
+        NativeLatencyVerdict::from_findings(!keystroke_failures.is_empty(), !keystrokes_can_pass);
 
-    let discrete_scroll_all_correlated =
-        discrete_scroll_total > 0 && discrete_scroll_correlated == discrete_scroll_total;
-    // A thread that fits into the window has nowhere to scroll, so its inputs never change a frame.
-    let discrete_scroll_unproven = run_unproven || discrete_scroll_total == 0;
-    if !discrete_scroll_all_correlated {
+    // Discrete one-page scrolls.
+    let mut discrete_failures = Vec::new();
+    let mut discrete_incomplete = Vec::new();
+    let discrete_unproven = run_unproven || discrete_scroll_total < MIN_DISCRETE_SCROLL_SAMPLES;
+    if discrete_scroll_total < MIN_DISCRETE_SCROLL_SAMPLES {
+        discrete_incomplete.push(format!(
+            "only {discrete_scroll_total} discrete one-page scrolls were measured, the check needs at least {MIN_DISCRETE_SCROLL_SAMPLES}"
+        ));
+    }
+    let every_scroll_correlated = discrete_scroll_correlated == discrete_scroll_total;
+    if !every_scroll_correlated {
         let miss = format!(
             "only {discrete_scroll_correlated}/{discrete_scroll_total} discrete one-page scrolls correlated with presented frames"
         );
-        if discrete_scroll_unproven {
-            incomplete_reasons.push(miss);
+        // A thread that fits into the window has nowhere to scroll, so its inputs never change a
+        // frame.
+        if discrete_unproven {
+            discrete_incomplete.push(miss);
         } else {
-            failure_reasons.push(miss);
+            discrete_failures.push(miss);
         }
     }
-    let discrete_scroll_verdict = NativeLatencyVerdict::from_findings(
-        !discrete_scroll_all_correlated && !discrete_scroll_unproven,
-        discrete_scroll_unproven,
+    // The fallback moves the thread itself, so a frame that shows the move proves no wheel input.
+    // The capture has one mode for both scroll parts.
+    let scroll_bypassed_gpui =
+        (capture.scroll_dispatch_mode != SCROLL_DISPATCH_NATIVE).then(|| {
+            format!(
+                "scrolling did not go through GPUI wheel events (mode `{}`)",
+                capture.scroll_dispatch_mode
+            )
+        });
+    let discrete_can_pass =
+        !run_unproven && discrete_incomplete.is_empty() && scroll_bypassed_gpui.is_none();
+    let discrete_scroll_all_correlated = check_result(
+        every_scroll_correlated,
+        discrete_can_pass,
+        !discrete_unproven,
     );
+    let discrete_scroll_verdict =
+        NativeLatencyVerdict::from_findings(!discrete_failures.is_empty(), !discrete_can_pass);
 
     // Continuous scroll.
     let mut scroll_failures = Vec::new();
@@ -543,12 +652,7 @@ pub fn evaluate_native_latency_capture(
             "only {frames_measured} continuous-scroll frames were measured, the target needs at least {MIN_CONTINUOUS_SCROLL_FRAMES}"
         ));
     }
-    if capture.scroll_dispatch_mode != SCROLL_DISPATCH_NATIVE {
-        scroll_incomplete.push(format!(
-            "scrolling did not go through GPUI wheel events (mode `{}`)",
-            capture.scroll_dispatch_mode
-        ));
-    }
+    scroll_incomplete.extend(scroll_bypassed_gpui);
     // Every driven frame scrolls, so a burst that mostly stood still timed idle frames.
     let frames_driven = capture.continuous_scroll.frames_driven;
     let position_changes = capture.continuous_scroll.scroll_position_changes;
@@ -561,27 +665,27 @@ pub fn evaluate_native_latency_capture(
     let scroll_p50_budget_ms = desktop_budgets.scroll_frame_p50_ms;
     let scroll_p50_limit_ms = scroll_p50_limit_ms(scroll_p50_budget_ms);
     let scroll_p95_budget_ms = desktop_budgets.scroll_frame_p95_ms;
-    let continuous_scroll_p50_within_budget = continuous_scroll_frame_interval_ms
+    let scroll_p50_met = continuous_scroll_frame_interval_ms
         .is_some_and(|s| s.p50.is_finite() && s.p50 <= scroll_p50_limit_ms);
-    let continuous_scroll_p95_within_budget = continuous_scroll_frame_interval_ms
+    let scroll_p95_met = continuous_scroll_frame_interval_ms
         .is_some_and(|s| s.p95.is_finite() && s.p95 <= scroll_p95_budget_ms);
-    let continuous_scroll_zero_active_stalls = capture.continuous_scroll.stalls_over_threshold == 0;
+    let no_active_stalls = capture.continuous_scroll.stalls_over_threshold == 0;
 
     if let Some(s) = continuous_scroll_frame_interval_ms {
         let mut scroll_misses = Vec::new();
-        if !continuous_scroll_p50_within_budget {
+        if !scroll_p50_met {
             scroll_misses.push(format!(
                 "continuous scroll p50 {:.2} ms exceeded {scroll_p50_budget_ms:.1} ms hardware target (limit {scroll_p50_limit_ms:.2} ms)",
                 s.p50
             ));
         }
-        if !continuous_scroll_p95_within_budget {
+        if !scroll_p95_met {
             scroll_misses.push(format!(
                 "continuous scroll p95 {:.2} ms exceeded {scroll_p95_budget_ms:.1} ms hardware target",
                 s.p95
             ));
         }
-        if !continuous_scroll_zero_active_stalls {
+        if !no_active_stalls {
             scroll_misses.push(format!(
                 "detected {} active continuous-scroll stall(s) > {:.1} ms (max {:.2} ms)",
                 capture.continuous_scroll.stalls_over_threshold,
@@ -594,7 +698,7 @@ pub fn evaluate_native_latency_capture(
         let slow_display_ms = refresh_interval_ms.filter(|interval_ms| {
             *interval_ms > scroll_p50_limit_ms
                 && s.p95 <= dropped_frame_threshold_ms(refresh_interval_ms)
-                && continuous_scroll_zero_active_stalls
+                && no_active_stalls
         });
         if scroll_unproven {
             scroll_incomplete.extend(scroll_misses);
@@ -609,11 +713,21 @@ pub fn evaluate_native_latency_capture(
             scroll_failures.extend(scroll_misses);
         }
     }
-    let continuous_scroll_verdict = NativeLatencyVerdict::from_findings(
-        !scroll_failures.is_empty(),
-        run_unproven || !scroll_incomplete.is_empty(),
-    );
-    failure_reasons.extend(scroll_failures);
+    let scroll_can_pass = !run_unproven && scroll_incomplete.is_empty();
+    // The misses were sorted together above, so they all count or none does.
+    let scroll_miss_counts = !scroll_failures.is_empty();
+    let continuous_scroll_p50_within_budget =
+        check_result(scroll_p50_met, scroll_can_pass, scroll_miss_counts);
+    let continuous_scroll_p95_within_budget =
+        check_result(scroll_p95_met, scroll_can_pass, scroll_miss_counts);
+    let continuous_scroll_zero_active_stalls =
+        check_result(no_active_stalls, scroll_can_pass, scroll_miss_counts);
+    let continuous_scroll_verdict =
+        NativeLatencyVerdict::from_findings(scroll_miss_counts, !scroll_can_pass);
+
+    let failure_reasons = [keystroke_failures, discrete_failures, scroll_failures].concat();
+    incomplete_reasons.extend(keystroke_incomplete);
+    incomplete_reasons.extend(discrete_incomplete);
     incomplete_reasons.extend(scroll_incomplete);
 
     let verdict = NativeLatencyVerdict::from_findings(
@@ -1027,7 +1141,7 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
         "Discrete 1-Page Scroll -> Frame Presented",
         m.discrete_scroll_input_to_present_ms,
         "discrete diagnostic (separate from continuous)",
-        if ev.discrete_scroll_all_correlated {
+        if ev.discrete_scroll_verdict == NativeLatencyVerdict::Pass {
             "INFO"
         } else {
             ev.discrete_scroll_verdict.label()
@@ -1068,14 +1182,18 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     );
     let _ = writeln!(
         md,
-        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes and {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames. Anything less is `INCOMPLETE`. Only typed text that comes out wrong is a `FAIL` in every run."
+        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls, {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames and unchanged limits. Anything else is `INCOMPLETE`. {SLOW_RUN_FAILS_EXPLANATION} Only typed text that comes out wrong is a `FAIL` in every run."
     );
 
     md.push_str("\n### Correlation & Verification Checks\n\n");
     let _ = writeln!(
         md,
         "- **Keystrokes in order:** {} (`{}` expected, `{}` observed; {}/{} correlated; {} unrelated frame(s) skipped)",
-        if ev.keystroke_ordered { "YES" } else { "NO" },
+        match ev.keystroke_ordered {
+            Some(true) => "YES",
+            Some(false) => "NO",
+            None => "NOT PROVEN",
+        },
         cap.expected_typed_text.len(),
         cap.observed_typed_text.len(),
         m.keystroke_correlated,
@@ -1084,9 +1202,14 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     );
     let _ = writeln!(
         md,
-        "- **Discrete one-page scrolls:** {}/{} correlated ({} unrelated frame(s) skipped)",
+        "- **Discrete one-page scrolls:** {}/{} correlated{} ({} unrelated frame(s) skipped)",
         m.discrete_scroll_correlated,
         m.discrete_scroll_total,
+        if ev.discrete_scroll_verdict == NativeLatencyVerdict::Incomplete {
+            ", which proves nothing in this run"
+        } else {
+            ""
+        },
         m.discrete_scroll_skipped_unrelated_frames
     );
     let fps_str = m
@@ -1136,8 +1259,14 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     if cap.continuous_scroll.active_stalls.is_empty() {
         let _ = writeln!(
             md,
-            "No active stalls exceeding {:.1} ms detected across {} uninterrupted frames.\n",
-            cap.continuous_scroll.stall_threshold_ms, cap.continuous_scroll.frames_driven
+            "No active stalls exceeding {:.1} ms detected across {} uninterrupted frames{}.\n",
+            cap.continuous_scroll.stall_threshold_ms,
+            cap.continuous_scroll.frames_driven,
+            if ev.continuous_scroll_zero_active_stalls == Some(true) {
+                ""
+            } else {
+                ", which proves nothing in this run"
+            }
         );
     } else {
         let _ = writeln!(
@@ -1243,7 +1372,7 @@ mod tests {
             })
             .collect();
 
-        let discrete_scroll_samples: Vec<NativeLatencySample> = (0..5)
+        let discrete_scroll_samples: Vec<NativeLatencySample> = (0..MIN_DISCRETE_SCROLL_SAMPLES)
             .map(|i| NativeLatencySample {
                 index: i,
                 cpu_dispatch_ms: 0.25,
@@ -1335,10 +1464,22 @@ mod tests {
             "expected pass: {:?}",
             report.evaluation
         );
-        assert!(report.evaluation.keystroke_present_within_budget);
-        assert!(report.evaluation.continuous_scroll_p50_within_budget);
-        assert!(report.evaluation.continuous_scroll_p95_within_budget);
-        assert!(report.evaluation.continuous_scroll_zero_active_stalls);
+        assert_eq!(
+            report.evaluation.keystroke_present_within_budget,
+            Some(true)
+        );
+        assert_eq!(
+            report.evaluation.continuous_scroll_p50_within_budget,
+            Some(true)
+        );
+        assert_eq!(
+            report.evaluation.continuous_scroll_p95_within_budget,
+            Some(true)
+        );
+        assert_eq!(
+            report.evaluation.continuous_scroll_zero_active_stalls,
+            Some(true)
+        );
 
         let md = format_native_latency_markdown(&report);
         assert!(md.contains("Native Frame-Presentation Latency"));
@@ -1367,8 +1508,14 @@ mod tests {
             DesktopBudgets::default(),
         );
         assert!(!report.evaluation.passed);
-        assert!(!report.evaluation.keystroke_present_within_budget);
-        assert!(!report.evaluation.continuous_scroll_zero_active_stalls);
+        assert_eq!(
+            report.evaluation.keystroke_present_within_budget,
+            Some(false)
+        );
+        assert_eq!(
+            report.evaluation.continuous_scroll_zero_active_stalls,
+            Some(false)
+        );
         assert_eq!(report.metrics.continuous_scroll_stalls_over_threshold, 2);
         assert_eq!(report.capture.continuous_scroll.active_stalls.len(), 2);
 
@@ -1481,8 +1628,8 @@ mod tests {
 
         // Good numbers prove nothing either while the rate is unknown.
         let unknown_but_fast = on_display(None, 7.0, 0.0, 8.333);
-        assert!(unknown_but_fast.keystroke_present_within_budget);
-        assert!(unknown_but_fast.continuous_scroll_p50_within_budget);
+        assert_eq!(unknown_but_fast.keystroke_present_within_budget, None);
+        assert_eq!(unknown_but_fast.continuous_scroll_p50_within_budget, None);
         assert_eq!(unknown_but_fast.verdict, NativeLatencyVerdict::Incomplete);
         assert_eq!(
             unknown_but_fast.incomplete_reasons,
@@ -1571,7 +1718,7 @@ mod tests {
             evaluation
                 .incomplete_reasons
                 .iter()
-                .any(|r| r.contains("only 0/5 discrete one-page scrolls"))
+                .any(|r| r.contains("only 0/30 discrete one-page scrolls"))
         );
         assert!(scroll_row(&report).ends_with("| **INCOMPLETE** |"));
 
@@ -1599,6 +1746,347 @@ mod tests {
         let evaluation = evaluate(lost_keystrokes);
         assert_eq!(evaluation.keystroke_verdict, Fail);
         assert_eq!(evaluation.verdict, Fail);
+    }
+
+    /// Every state of the keystrokes with every state of both scroll parts, in a run that can
+    /// prove a result and in runs that cannot. No field may say more than was measured.
+    #[test]
+    fn no_field_of_any_part_says_more_than_was_measured() {
+        use NativeLatencyVerdict::{Fail, Incomplete, Pass};
+        type Change = fn(&mut NativeLatencyCapture);
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+
+        fn slow_keys(c: &mut NativeLatencyCapture) {
+            for sample in &mut c.keystroke_samples {
+                sample.input_to_present_ms = 25.0;
+            }
+        }
+        fn lose_key(c: &mut NativeLatencyCapture) {
+            c.keystroke_samples[3].correlated = false;
+        }
+        fn wrong_text(c: &mut NativeLatencyCapture) {
+            c.observed_typed_text = "shlae".to_owned();
+            c.characters_in_order = false;
+        }
+        fn fallback_keys(c: &mut NativeLatencyCapture) {
+            c.keystroke_dispatch_mode = "composer_state_fallback".to_owned();
+        }
+        fn slow_frames(c: &mut NativeLatencyCapture) {
+            c.continuous_scroll.frame_intervals_ms = vec![20.0; 120];
+            c.continuous_scroll.stalls_over_threshold = 120;
+        }
+        fn lose_scroll(c: &mut NativeLatencyCapture) {
+            c.discrete_scroll_samples[3].correlated = false;
+        }
+        fn fallback_scroll(c: &mut NativeLatencyCapture) {
+            c.scroll_dispatch_mode = "scroller_state_fallback".to_owned();
+        }
+        fn motionless(c: &mut NativeLatencyCapture) {
+            c.continuous_scroll.scroll_position_changes = 0;
+        }
+
+        // Changes, verdict, then the checks: p95 within budget, text in order, all correlated.
+        let keystroke_states: [(&str, &[Change], NativeLatencyVerdict, [Option<bool>; 3]); 14] = [
+            ("measured", &[], Pass, [YES, YES, YES]),
+            ("slow", &[slow_keys], Fail, [NO, YES, YES]),
+            ("lost", &[lose_key], Fail, [None, YES, NO]),
+            ("slow, lost", &[slow_keys, lose_key], Fail, [NO, YES, NO]),
+            ("wrong", &[wrong_text], Fail, [YES, NO, YES]),
+            ("slow, wrong", &[slow_keys, wrong_text], Fail, [NO, NO, YES]),
+            ("fallback", &[fallback_keys], Incomplete, [None; 3]),
+            (
+                "fallback, slow",
+                &[fallback_keys, slow_keys],
+                Fail,
+                [NO, None, None],
+            ),
+            (
+                "fallback, lost",
+                &[fallback_keys, lose_key],
+                Fail,
+                [None, None, NO],
+            ),
+            (
+                "fallback, wrong",
+                &[fallback_keys, wrong_text],
+                Fail,
+                [None, NO, None],
+            ),
+            (
+                "on the tick",
+                &[|c| c.config.discrete_input_gap_ms = 0],
+                Incomplete,
+                [None; 3],
+            ),
+            (
+                "on the tick, slow",
+                &[|c| c.config.discrete_input_gap_ms = 0, slow_keys],
+                Fail,
+                [NO, None, None],
+            ),
+            (
+                "too few, slow",
+                &[slow_keys, |c| c.keystroke_samples.truncate(19)],
+                Incomplete,
+                [None; 3],
+            ),
+            (
+                "none",
+                &[|c| c.keystroke_samples.clear()],
+                Incomplete,
+                [None; 3],
+            ),
+        ];
+        // Changes, one-page verdict and check (all correlated), then the continuous verdict and
+        // its checks: p50, p95, no stalls.
+        type ScrollState<'a> = (
+            &'a str,
+            &'a [Change],
+            (NativeLatencyVerdict, Option<bool>),
+            (NativeLatencyVerdict, [Option<bool>; 3]),
+        );
+        let scroll_states: [ScrollState; 13] = [
+            ("measured", &[], (Pass, YES), (Pass, [YES; 3])),
+            ("slow", &[slow_frames], (Pass, YES), (Fail, [NO; 3])),
+            (
+                "stalled",
+                &[|c| c.continuous_scroll.stalls_over_threshold = 1],
+                (Pass, YES),
+                (Fail, [YES, YES, NO]),
+            ),
+            ("lost", &[lose_scroll], (Fail, NO), (Pass, [YES; 3])),
+            (
+                "slow, lost",
+                &[slow_frames, lose_scroll],
+                (Fail, NO),
+                (Fail, [NO; 3]),
+            ),
+            (
+                "motionless",
+                &[motionless],
+                (Pass, YES),
+                (Incomplete, [None; 3]),
+            ),
+            (
+                "motionless, slow",
+                &[motionless, slow_frames],
+                (Pass, YES),
+                (Fail, [NO; 3]),
+            ),
+            (
+                "fallback",
+                &[fallback_scroll],
+                (Incomplete, None),
+                (Incomplete, [None; 3]),
+            ),
+            (
+                "fallback, slow",
+                &[fallback_scroll, slow_frames],
+                (Incomplete, None),
+                (Fail, [NO; 3]),
+            ),
+            (
+                "fallback, lost",
+                &[fallback_scroll, lose_scroll],
+                (Fail, NO),
+                (Incomplete, [None; 3]),
+            ),
+            (
+                "too few one-page scrolls",
+                &[|c| c.discrete_scroll_samples.truncate(29)],
+                (Incomplete, None),
+                (Pass, [YES; 3]),
+            ),
+            (
+                "too few one-page scrolls, lost",
+                &[lose_scroll, |c| c.discrete_scroll_samples.truncate(29)],
+                (Incomplete, None),
+                (Pass, [YES; 3]),
+            ),
+            (
+                "none",
+                &[
+                    |c| c.discrete_scroll_samples.clear(),
+                    |c| c.continuous_scroll.frame_intervals_ms.clear(),
+                ],
+                (Incomplete, None),
+                (Incomplete, [None; 3]),
+            ),
+        ];
+        // The last three can prove nothing but wrong text.
+        let runs: [(&str, Change, bool); 4] = [
+            ("full run", |_| (), true),
+            ("short thread", |c| c.message_count = 9_999, false),
+            (
+                "unknown display",
+                |c| c.display_refresh_interval_ms = None,
+                false,
+            ),
+            (
+                "raised stall threshold",
+                |c| c.config.stall_threshold_ms = 1_000.0,
+                false,
+            ),
+        ];
+
+        for (run, change_run, run_counts) in runs {
+            for (keys, change_keys, keys_verdict, keys_checks) in keystroke_states {
+                for (scroll, change_scroll, one_page, continuous) in scroll_states {
+                    let case = format!("{run} / keystrokes: {keys} / scroll: {scroll}");
+                    let mut capture = sample_capture(&[7.0; 20], &[8.333; 120], true);
+                    change_run(&mut capture);
+                    for change in change_keys.iter().chain(change_scroll) {
+                        change(&mut capture);
+                    }
+                    let text_is_wrong = !capture.characters_in_order;
+                    let report = evaluate_native_latency_capture(
+                        capture,
+                        None,
+                        None,
+                        None,
+                        None,
+                        DesktopBudgets::default(),
+                    );
+
+                    let (keystrokes, one_page, continuous) = if run_counts {
+                        ((keys_verdict, keys_checks), one_page, continuous)
+                    } else {
+                        let keystrokes = if text_is_wrong {
+                            (Fail, [None, NO, None])
+                        } else {
+                            (Incomplete, [None; 3])
+                        };
+                        (keystrokes, (Incomplete, None), (Incomplete, [None; 3]))
+                    };
+                    let verdicts = [keystrokes.0, one_page.0, continuous.0];
+                    let overall = if verdicts.contains(&Fail) {
+                        Fail
+                    } else if verdicts.contains(&Incomplete) {
+                        Incomplete
+                    } else {
+                        Pass
+                    };
+
+                    let ev = &report.evaluation;
+                    assert_eq!(
+                        (
+                            ev.keystroke_verdict,
+                            [
+                                ev.keystroke_present_within_budget,
+                                ev.keystroke_ordered,
+                                ev.keystroke_all_correlated,
+                            ]
+                        ),
+                        keystrokes,
+                        "{case}: {ev:?}"
+                    );
+                    assert_eq!(
+                        (
+                            ev.discrete_scroll_verdict,
+                            ev.discrete_scroll_all_correlated
+                        ),
+                        one_page,
+                        "{case}: {ev:?}"
+                    );
+                    assert_eq!(
+                        (
+                            ev.continuous_scroll_verdict,
+                            [
+                                ev.continuous_scroll_p50_within_budget,
+                                ev.continuous_scroll_p95_within_budget,
+                                ev.continuous_scroll_zero_active_stalls,
+                            ]
+                        ),
+                        continuous,
+                        "{case}: {ev:?}"
+                    );
+                    assert_eq!(ev.verdict, overall, "{case}: {ev:?}");
+                    assert_eq!(ev.passed, overall == Pass, "{case}");
+                    assert_eq!(ev.failure_reasons.is_empty(), overall != Fail, "{case}");
+                    assert_eq!(
+                        ev.incomplete_reasons.is_empty(),
+                        !verdicts.contains(&Incomplete)
+                            && !keys.contains("fallback")
+                            && !keys.contains("tick")
+                            && !scroll.contains("fallback")
+                            && !scroll.contains("motionless"),
+                        "{case}: {ev:?}"
+                    );
+
+                    // The text report agrees with the JSON.
+                    let md = format_native_latency_markdown(&report);
+                    let status = |label: &str| {
+                        md.lines()
+                            .find(|line| line.starts_with(&format!("| **{label}")))
+                            .and_then(|line| line.rsplit("**").nth(1))
+                            .expect("report row")
+                    };
+                    assert_eq!(
+                        status("Keystroke -> Frame Presented**"),
+                        keystrokes.0.label(),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        status("Discrete 1-Page Scroll -> Frame Presented**"),
+                        match one_page.0 {
+                            Pass => "INFO",
+                            other => other.label(),
+                        },
+                        "{case}"
+                    );
+                    assert_eq!(
+                        status("Continuous Scroll Frame Interval"),
+                        continuous.0.label(),
+                        "{case}"
+                    );
+                    let order = match keystrokes.1[1] {
+                        Some(true) => "YES",
+                        Some(false) => "NO",
+                        None => "NOT PROVEN",
+                    };
+                    assert!(
+                        md.contains(&format!("- **Keystrokes in order:** {order} (")),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_with_a_changed_limit_is_not_a_budget_run() {
+        type Change = fn(&mut NativeLatencyBenchConfig, &mut DesktopBudgets);
+        let changes: [(&str, Change); 7] = [
+            ("stall threshold", |c, _| c.stall_threshold_ms = 1_000.0),
+            ("stall threshold", |c, _| c.stall_threshold_ms = 5.0),
+            ("frames to wait", |c, _| c.max_wait_frames_per_input = 600),
+            ("scroll distance", |c, _| {
+                c.continuous_scroll_px_per_frame = 1.0
+            }),
+            ("keystroke p95 budget", |_, b| {
+                b.keystroke_to_glyph_p95_ms = 50.0
+            }),
+            ("scroll p50 budget", |_, b| b.scroll_frame_p50_ms = 16.6),
+            ("scroll p95 budget", |_, b| b.scroll_frame_p95_ms = 50.0),
+        ];
+        for (name, change) in changes {
+            for (keystroke_ms, interval_ms) in [(7.0, 8.333), (60.0, 60.0)] {
+                let mut capture = sample_capture(&[keystroke_ms; 20], &[interval_ms; 120], true);
+                let mut budgets = DesktopBudgets::default();
+                change(&mut capture.config, &mut budgets);
+                let evaluation =
+                    evaluate_native_latency_capture(capture, None, None, None, None, budgets)
+                        .evaluation;
+                assert_eq!(evaluation.verdict, NativeLatencyVerdict::Incomplete);
+                assert!(evaluation.failure_reasons.is_empty(), "{evaluation:?}");
+                assert!(
+                    evaluation.incomplete_reasons[0]
+                        .starts_with(&format!("not a budget run: {name}")),
+                    "{evaluation:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1796,7 +2284,7 @@ mod tests {
             DesktopBudgets::default(),
         );
         assert!(!report.evaluation.passed);
-        assert!(!report.evaluation.keystroke_ordered);
+        assert_eq!(report.evaluation.keystroke_ordered, Some(false));
         assert!(
             report
                 .evaluation

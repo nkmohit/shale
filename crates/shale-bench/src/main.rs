@@ -16,14 +16,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, DesktopBudgets, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_KEYSTROKE_SAMPLES,
-    MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
-    SCROLL_P50_LIMIT_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
-    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, format_native_latency_json,
-    format_native_latency_markdown, format_soak_json, format_soak_markdown,
-    load_and_evaluate_capture_file, run_ci_suite, run_comparison, run_native_latency_benchmark,
-    run_soak_benchmark, run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
+    DEFAULT_SEED, DesktopBudgets, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_DISCRETE_SCROLL_SAMPLES,
+    MIN_KEYSTROKE_SAMPLES, MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig,
+    NativeLatencyHarnessConfig, SCROLL_P50_LIMIT_EXPLANATION, SLOW_RUN_FAILS_EXPLANATION,
+    SeedConfig, SeedPreset, SoakConfig, compare::apply_target_overrides, export_chatgpt_json,
+    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
+    format_compare_markdown, format_native_latency_json, format_native_latency_markdown,
+    format_soak_json, format_soak_markdown, load_and_evaluate_capture_file, run_ci_suite,
+    run_comparison, run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
+    run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -1094,10 +1095,12 @@ OPTIONS:
     --discrete-scrolls <N>      Discrete one-page scroll inputs to measure [default: 30]
     --scroll-warmup <N>         Discarded warmup scroll steps before measuring [default: 4]
     --continuous-frames <N>     Uninterrupted consecutive scroll frames to drive [default: 120]
-    --scroll-px <PX>            Vertical scroll pixels per continuous frame [default: 48]
+    --scroll-px <PX>            Vertical scroll pixels per continuous frame
+                                (another value is not a budget run, never a PASS) [default: 48]
     --discrete-gap-ms <MS>      Minimum delay between discrete inputs, plus a varying phase offset
                                 (0 = on the display tick, never a PASS) [default: 13]
-    --stall-threshold-ms <MS>   Active continuous-scroll stall threshold in ms [default: 12.0]
+    --stall-threshold-ms <MS>   Active continuous-scroll stall threshold in ms
+                                (another value is not a budget run, never a PASS) [default: 12.0]
     --timeout-ms <MS>           Max wall-clock wait for capture completion [default: 60000]
     --from-capture <PATH>       Evaluate an existing `SHALE_BENCH_LATENCY_OUT` JSON file offline.
                                 The report describes the capture, not this computer
@@ -1106,9 +1109,11 @@ OPTIONS:
     --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)
 
 VERDICT:
-    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames, when the display
-    refresh rate is unknown or too slow, and when the system held back frames (window in the
-    background, Low Power Mode, heat). Typed text that comes out wrong is a FAIL in every run.
+    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames,
+    when a limit was changed (not a budget run), when the display refresh rate is unknown, and when
+    the system held back frames (window in the background, Low Power Mode, heat).
+    {SLOW_RUN_FAILS_EXPLANATION}
+    Typed text that comes out wrong is a FAIL in every run.
     The scroll median may be up to 8.5 ms for the 8.3 ms target:
     {SCROLL_P50_LIMIT_EXPLANATION}"
     );
