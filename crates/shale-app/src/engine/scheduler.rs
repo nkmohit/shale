@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, NotificationLevel, ProviderId, ProviderKind, WindowId,
+    ConversationId, CoreEvent, CostPeriod, NotificationLevel, ProviderId, ProviderKind,
+    SearchIndexStatus, WindowId,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -166,6 +167,9 @@ struct SearchQueueState {
     /// Round-robin FIFO queue of windows with a pending search request.
     ready_windows: VecDeque<WindowId>,
     in_flight_window: Option<WindowId>,
+    /// Last known search index status, `None` until something has checked it. Kept
+    /// under this lock so that status changes and results are sent in order.
+    index_status: Option<SearchIndexStatus>,
 }
 
 /// Per-window latest-wins coordinator for `AppCommand::SearchConversations`.
@@ -314,7 +318,12 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
             let store = Arc::clone(&state.store);
             let q = req.query.clone();
             let limit = req.limit;
-            let res = tokio::task::spawn_blocking(move || store.search_messages(&q, limit)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                let reindex_progress = store.search_reindex_progress()?;
+                let (hits, elapsed_ms) = store.search_messages(&q, limit)?;
+                Ok::<_, shale_store::StoreError>((reindex_progress, hits, elapsed_ms))
+            })
+            .await;
 
             if state.shutdown.is_cancelled() {
                 return;
@@ -324,7 +333,11 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
             }
 
             match res {
-                Ok(Ok((hits, elapsed_ms))) => {
+                Ok(Ok((Some(percent), hits, elapsed_ms))) => {
+                    state.emit_incomplete_search_result(req, percent, hits, elapsed_ms);
+                }
+                Ok(Ok((None, hits, elapsed_ms))) => {
+                    state.search_index_found_complete();
                     state.emit_search_result_if_latest(
                         req.window_id,
                         req.request_seq,
@@ -552,6 +565,90 @@ impl EngineState {
             hits,
             elapsed_ms,
         });
+    }
+
+    /// Emits a result that can miss messages, after a status that says so.
+    ///
+    /// If the index update has finished since the search ran, the search is queued again
+    /// instead: windows repeat incomplete searches when they see
+    /// [`SearchIndexStatus::Ready`], so nobody would replace a result sent after it.
+    pub(super) fn emit_incomplete_search_result(
+        &self,
+        req: SearchRequest,
+        percent: u8,
+        hits: Vec<shale_core::SearchHit>,
+        elapsed_ms: u64,
+    ) {
+        let Ok(mut guard) = self.search.state.lock() else {
+            return;
+        };
+        // Reborrowed so that its fields can be used independently.
+        let queue = &mut *guard;
+        let window_id = req.window_id;
+        let Some(slot) = queue
+            .slots
+            .get_mut(&window_id)
+            .filter(|slot| slot.latest_engine_seq == req.engine_seq)
+        else {
+            return;
+        };
+        if queue.index_status == Some(SearchIndexStatus::Ready) {
+            // The search worker looks for queued searches after this one.
+            slot.pending = Some(req);
+            queue.ready_windows.push_back(window_id);
+            return;
+        }
+        let status = *queue
+            .index_status
+            .get_or_insert(if self.config.quick_ask_mode {
+                // Quick Ask processes leave the update to the next regular launch.
+                SearchIndexStatus::Paused
+            } else {
+                SearchIndexStatus::Updating { percent }
+            });
+        // Repeated on purpose: a window that has just opened may not know it yet.
+        self.emit(CoreEvent::SearchIndexStatusChanged { status });
+        self.emit(CoreEvent::SearchResults {
+            window_id,
+            request_seq: req.request_seq,
+            query: req.query,
+            hits,
+            elapsed_ms,
+        });
+    }
+
+    /// Records the search index status and tells every window if it changed.
+    pub(super) fn set_search_index_status(&self, status: SearchIndexStatus) {
+        let Ok(mut queue) = self.search.state.lock() else {
+            return;
+        };
+        let previous = queue.index_status.replace(status);
+        // Windows assume `Ready`, so the usual launch has nothing to announce.
+        if previous.unwrap_or_default() != status {
+            self.emit(CoreEvent::SearchIndexStatusChanged { status });
+        }
+    }
+
+    /// Leaves [`SearchIndexStatus::Paused`] once a search finds that another Shale
+    /// process has completed the update.
+    fn search_index_found_complete(&self) {
+        let paused = self
+            .search
+            .state
+            .lock()
+            .is_ok_and(|queue| queue.index_status == Some(SearchIndexStatus::Paused));
+        if paused {
+            self.set_search_index_status(SearchIndexStatus::Ready);
+        }
+    }
+
+    /// Repeats the search index status for a window that may have missed it.
+    pub(super) fn resend_search_index_status(&self) {
+        if let Ok(queue) = self.search.state.lock()
+            && let Some(status) = queue.index_status
+        {
+            self.emit(CoreEvent::SearchIndexStatusChanged { status });
+        }
     }
 
     pub(super) fn notify_search_error_if_latest(

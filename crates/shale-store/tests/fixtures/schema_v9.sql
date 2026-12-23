@@ -1,5 +1,4 @@
--- Frozen Shale schema version 9, as shipped by the pull request that added image
--- generation (#745).
+-- Frozen Shale schema version 9, as shipped by pull request #735.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -53,7 +52,7 @@ CREATE TABLE messages (
     latency_json     TEXT,
     status_json      TEXT NOT NULL,
     created_at       INTEGER NOT NULL
-, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER, generated_images INTEGER NOT NULL DEFAULT 0);
+, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER);
 
 CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at, seq);
 
@@ -83,7 +82,7 @@ CREATE TABLE arena_sessions (
     columns_json TEXT NOT NULL,
     winner       INTEGER,
     created_at   INTEGER NOT NULL
-, cost_columns_json TEXT NOT NULL DEFAULT '[]');
+);
 
 CREATE INDEX idx_arena_sessions_created ON arena_sessions(created_at DESC);
 
@@ -176,7 +175,7 @@ CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
 BEGIN
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
@@ -189,7 +188,7 @@ WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.seq;
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
@@ -245,6 +244,12 @@ CREATE INDEX idx_messages_in_progress
     ON messages(status)
     WHERE status IN ('pending', 'streaming');
 
+CREATE INDEX idx_messages_usage_period
+    ON messages(created_at, provider_id, model_id)
+    WHERE usage_input_tokens IS NOT NULL
+      AND provider_id IS NOT NULL
+      AND model_id IS NOT NULL;
+
 CREATE INDEX idx_knowledge_chunks_semantic_model
     ON knowledge_chunks(folder_id, semantic_model)
     WHERE semantic_vector_blob IS NOT NULL;
@@ -265,18 +270,6 @@ CREATE TABLE prompt_templates (
 
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 
-CREATE INDEX idx_messages_usage_period
-    ON messages(
-        created_at, provider_id, model_id, generated_images,
-        usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-        usage_cached_tokens, usage_cache_creation_tokens
-    )
-    WHERE usage_input_tokens IS NOT NULL
-      AND provider_id IS NOT NULL
-      AND model_id IS NOT NULL;
-
-CREATE INDEX idx_arena_sessions_cost ON arena_sessions(created_at, cost_columns_json);
-
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -286,4 +279,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (6, 'perf_sidebar_and_cost_indexes', 0),
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
-    (9, 'generated_images', 0);
+    (9, 'fts_unspaced_scripts', 0);

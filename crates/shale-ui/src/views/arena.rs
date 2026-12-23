@@ -16,29 +16,148 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, ElementId, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, ElementId, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
 
 use crate::motion::{
-    ARENA_COLUMN_SLIDE_PX, arena_column_total_duration, render_streaming_caret, staggered_ease_out,
+    ARENA_COLUMN_SLIDE_PX, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    arena_column_total_duration, render_streaming_caret, staggered_ease_out,
 };
 use crate::state::{
     AppMode, MIN_ARENA_COLUMNS, ModelPickerTarget, SettingsTab, compute_arena_badges,
     short_model_label,
 };
 use crate::theme::{
-    ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
+    provider_dot, tabular_mono_features,
 };
-use crate::views::ShaleRootView;
 use crate::views::generated_image::ImageOwner;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
 };
+use crate::views::{ShaleRootView, keyed_focus_handle};
+
+/// Minimum readable column width at 100% UI scale so model identities, badges, code blocks,
+/// and winner controls fit without clipping. Four columns must still fit side by side in the
+/// default 1360px secondary window, which leaves 273.5px per column with the sidebar expanded.
+const ARENA_BASE_MIN_COLUMN_WIDTH: f32 = 270.0;
+
+/// Column width at 100% UI scale once the track scrolls sideways. The columns no longer have to
+/// share the window, so they give code lines more room than the minimum.
+const ARENA_BASE_SCROLLING_COLUMN_WIDTH: f32 = 292.0;
+
+/// Outer horizontal chrome subtracted from the Arena workspace (`12px` padding × 2 + `1px` border × 2).
+const ARENA_TRACK_OUTER_INSET: f32 = 26.0;
+
+/// Responsive layout parameters for the Arena comparison view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ArenaLayoutMetrics {
+    pub(crate) available_width: f32,
+    pub(crate) min_col_width: f32,
+    pub(crate) col_width: f32,
+    pub(crate) horizontal_scroll: bool,
+    pub(crate) compact_header_status: bool,
+    pub(crate) compact_telemetry: bool,
+    pub(crate) compact_footer: bool,
+    pub(crate) compact_topbar: bool,
+}
+
+/// Computes responsive Arena column widths and horizontal-scroll activation for the current
+/// viewport width, sidebar state, column count, and UI font scale (`0.85..=1.40`).
+#[must_use]
+pub(crate) fn compute_arena_layout(
+    viewport_w: f32,
+    sidebar_collapsed: bool,
+    col_count: usize,
+    ui_font_scale: f32,
+) -> ArenaLayoutMetrics {
+    let sidebar_w = if sidebar_collapsed {
+        SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        SIDEBAR_EXPANDED_WIDTH
+    };
+    let scale = if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(0.85, 1.40)
+    } else {
+        1.0
+    };
+    let scale_up = scale.max(1.0);
+    let available_width = (viewport_w - sidebar_w - ARENA_TRACK_OUTER_INSET).max(200.0);
+    let min_col_width = (ARENA_BASE_MIN_COLUMN_WIDTH * scale_up).round();
+    let cols = col_count.max(1);
+    let horizontal_scroll = cols > 1 && available_width < min_col_width * cols as f32;
+    let col_width = if horizontal_scroll {
+        (ARENA_BASE_SCROLLING_COLUMN_WIDTH * scale_up)
+            .round()
+            .min(available_width)
+    } else {
+        available_width / cols as f32
+    };
+    let effective_col_width = col_width / scale_up;
+
+    ArenaLayoutMetrics {
+        available_width,
+        min_col_width,
+        col_width,
+        horizontal_scroll,
+        compact_header_status: effective_col_width < 320.0,
+        compact_telemetry: effective_col_width < 290.0,
+        compact_footer: effective_col_width < 250.0,
+        compact_topbar: viewport_w < 1180.0 || (viewport_w - sidebar_w) / scale_up < 920.0,
+    }
+}
+
+/// Returns whether the whole column is visible when the track is scrolled to `track_x`.
+#[must_use]
+fn is_arena_column_in_view(
+    column_index: usize,
+    track_x: f32,
+    col_width: f32,
+    available_width: f32,
+) -> bool {
+    let col_left = column_index as f32 * col_width;
+    col_left >= track_x - 2.0 && col_left + col_width <= track_x + available_width + 2.0
+}
+
+/// Computes the positive horizontal scroll offset (in pixels) that brings `column_index`
+/// squarely into the Arena viewport while staying clamped to `[0, max_scroll_x]`.
+#[must_use]
+pub(crate) fn arena_column_scroll_target_x(
+    column_index: usize,
+    col_width: f32,
+    available_width: f32,
+    col_count: usize,
+    measured_max_scroll_x: f32,
+) -> f32 {
+    let cols = col_count.max(1);
+    let clamped_idx = column_index.min(cols - 1);
+    let computed_max = (col_width * cols as f32 - available_width).max(0.0);
+    let max_scroll = if measured_max_scroll_x > 0.5 {
+        measured_max_scroll_x
+    } else {
+        computed_max
+    };
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let col_center = (clamped_idx as f32 + 0.5) * col_width;
+    (col_center - available_width * 0.5).clamp(0.0, max_scroll)
+}
+
+/// Focus handle of a column jump button, set up as a tab stop.
+///
+/// gpui ignores `tab_index` and `tab_stop` on an element that tracks an explicit handle, so the
+/// handle has to carry them.
+fn arena_nav_focus_handle(idx: usize, window: &mut Window, cx: &mut App) -> FocusHandle {
+    keyed_focus_handle(("focus-arena-col-nav", idx), window, cx)
+        .tab_index(0)
+        .tab_stop(true)
+}
 
 fn apply_arena_column_stagger<E>(
     el: E,
@@ -67,6 +186,50 @@ where
 }
 
 impl ShaleRootView {
+    /// Current horizontal position of the Arena column track, as a positive distance.
+    fn arena_track_x(&self) -> f32 {
+        (-f32::from(self.arena_track_scroll_handle.offset().x)).max(0.0)
+    }
+
+    /// Scrolls a column fully into view when the keyboard has just moved focus into it.
+    ///
+    /// Pointer focus is left alone: moving the track between mouse down and mouse up would slide
+    /// the pressed button away from the pointer and lose the click.
+    fn reveal_keyboard_focused_arena_column(
+        &self,
+        column_focus: &[FocusHandle],
+        layout: &ArenaLayoutMetrics,
+        window: &Window,
+        cx: &App,
+    ) {
+        let focused = window.focused(cx).map(|handle| handle.downgrade());
+        if self.arena_last_focused.replace(focused.clone()) == focused
+            || !layout.horizontal_scroll
+            || !window.last_input_was_keyboard()
+        {
+            return;
+        }
+        let Some(idx) = column_focus
+            .iter()
+            .position(|column| column.contains_focused(window, cx))
+        else {
+            return;
+        };
+        if !is_arena_column_in_view(
+            idx,
+            self.arena_track_x(),
+            layout.col_width,
+            layout.available_width,
+        ) {
+            self.scroll_arena_column_into_view(
+                idx,
+                layout.col_width,
+                layout.available_width,
+                column_focus.len(),
+            );
+        }
+    }
+
     pub(crate) fn render_arena(
         &self,
         window: &mut Window,
@@ -77,11 +240,6 @@ impl ShaleRootView {
         let reduced_motion = self.is_reduced_motion(cx);
         let entrance_gen = self.arena_entrance_generation;
         let vw: f32 = window.viewport_size().width.into();
-        let sidebar_w = if self.state.sidebar_collapsed {
-            48.0
-        } else {
-            240.0
-        };
         let sync_scroll = self.state.arena_sync_scroll;
         let diff_mode = self.state.arena_diff_mode;
         let session = self.state.arena_session.as_ref();
@@ -95,9 +253,21 @@ impl ShaleRootView {
             .unwrap_or_else(|| slots.as_ref().map_or(1, |s| s.len().max(1)));
         let can_remove_col = col_count > MIN_ARENA_COLUMNS;
         let is_arena_streaming = self.state.is_arena_streaming();
-        let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
-        let compact_col = col_w < 240.0;
-        let compact_topbar = vw < 1180.0;
+        let layout = compute_arena_layout(
+            vw,
+            self.state.sidebar_collapsed,
+            col_count,
+            self.state.ui_font_scale,
+        );
+        let compact_topbar = layout.compact_topbar;
+
+        // Reset any stale horizontal scroll offset when widening back to a non-scrolling layout.
+        if !layout.horizontal_scroll
+            && f32::from(self.arena_track_scroll_handle.offset().x).abs() > 0.5
+        {
+            self.arena_track_scroll_handle
+                .set_offset(point(px(0.), px(0.)));
+        }
 
         let winner_target = session.and_then(|s| {
             let idx = s.winner?;
@@ -118,21 +288,27 @@ impl ShaleRootView {
             });
 
         let top_bar = h_flex()
-            .h(px(40.))
+            .id("arena-top-bar")
+            .test_support()
+            .aria_label("Arena toolbar")
+            .w_full()
+            .min_h(px(40.))
+            .py(px(5.))
             .px(px(14.))
             .border_b_1()
             .border_color(p.border)
             .bg(p.surface)
             .items_center()
             .justify_between()
-            .gap(px(10.))
+            .flex_wrap()
+            .gap(px(8.))
             .flex_shrink_0()
             .min_w_0()
             .child(
                 h_flex()
                     .gap(px(8.))
                     .items_center()
-                    .min_w_0()
+                    .min_w(px(160.))
                     .flex_1()
                     .child(
                         Icon::new(IconName::LayoutDashboard)
@@ -168,7 +344,8 @@ impl ShaleRootView {
                 h_flex()
                     .gap(px(6.))
                     .items_center()
-                    .flex_shrink_0()
+                    .flex_wrap()
+                    .min_w_0()
                     .when_some(winner_target, |this, (winner_sess_id, winner_idx)| {
                         this.child(
                             Button::new("arena-copy-winner")
@@ -285,19 +462,50 @@ impl ShaleRootView {
             .iter()
             .any(|b| b.fastest_ttft || b.lowest_cost || b.highest_tps);
 
+        // Each column tracks focus so that it knows when one of its controls is focused. The column
+        // itself is not a tab stop.
+        let column_focus: Vec<FocusHandle> = (0..col_count)
+            .map(|idx| keyed_focus_handle(("focus-arena-column", idx), window, cx))
+            .collect();
+        self.reveal_keyboard_focused_arena_column(&column_focus, &layout, window, cx);
+
+        let current_track_x = self.arena_track_x();
+        let mut column_nav = if layout.horizontal_scroll {
+            Some(
+                h_flex()
+                    .id("arena-column-nav")
+                    .test_support()
+                    .aria_label("Arena columns navigation")
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .pb(px(8.))
+                    .flex_shrink_0(),
+            )
+        } else {
+            None
+        };
+
         let mut cols_row = div()
+            .id("arena-columns-track")
+            .test_support()
+            .aria_label("Arena columns track")
             .flex()
             .flex_row()
             .items_stretch()
-            .flex_1()
-            .h_full()
+            .size_full()
             .min_h_0()
-            .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.background)
-            .overflow_hidden();
+            .min_w_0()
+            .when(layout.horizontal_scroll, |this| {
+                // Without the axis restriction, gpui turns a vertical wheel over a reply into
+                // sideways movement of the whole track.
+                this.overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.arena_track_scroll_handle)
+                    .pb(px(10.))
+            });
 
         if let Some(sess) = session {
             let sess_id = sess.id;
@@ -365,7 +573,7 @@ impl ShaleRootView {
                                 .xsmall()
                                 .text_color(p.primary),
                         )
-                        .when(!compact_col, |this| {
+                        .when(!layout.compact_header_status, |this| {
                             this.child(
                                 div()
                                     .text_size(px(11.))
@@ -395,7 +603,7 @@ impl ShaleRootView {
                                 .xsmall()
                                 .text_color(p.danger),
                         )
-                        .when(!compact_col, |this| {
+                        .when(!layout.compact_header_status, |this| {
                             this.child(
                                 div()
                                     .text_size(px(11.))
@@ -437,6 +645,80 @@ impl ShaleRootView {
                     .cloned()
                     .unwrap_or_default();
 
+                if let Some(nav) = column_nav.take() {
+                    let is_visible = is_arena_column_in_view(
+                        idx,
+                        current_track_x,
+                        layout.col_width,
+                        layout.available_width,
+                    );
+                    let nav_focus = arena_nav_focus_handle(idx, window, cx);
+                    let nav_col_w = layout.col_width;
+                    let nav_avail_w = layout.available_width;
+                    column_nav = Some(
+                        nav.child(
+                            h_flex()
+                                .id(SharedString::from(format!("arena-col-nav-{idx}")))
+                                .test_support()
+                                .aria_label(format!(
+                                    "Jump to column {}: {}",
+                                    idx + 1,
+                                    col_model_label
+                                ))
+                                .track_focus(&nav_focus)
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if is_winner || is_visible {
+                                    p.primary.opacity(if is_visible { 0.55 } else { 0.35 })
+                                } else {
+                                    p.border
+                                })
+                                .bg(if is_visible {
+                                    p.primary.opacity(0.10)
+                                } else {
+                                    p.surface
+                                })
+                                .shale_focus_ring(p)
+                                .hover(|s| s.bg(p.sidebar_hover))
+                                .gap(px(5.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.scroll_arena_column_into_view(
+                                        idx,
+                                        nav_col_w,
+                                        nav_avail_w,
+                                        col_count,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(provider_dot(col.provider_kind, cx))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_visible {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(p.foreground)
+                                        .whitespace_nowrap()
+                                        .child(col_model_label.clone()),
+                                )
+                                .when(is_winner, |this| {
+                                    this.child(
+                                        Icon::new(IconName::StarFill)
+                                            .xsmall()
+                                            .text_color(p.primary),
+                                    )
+                                }),
+                        ),
+                    );
+                }
+
                 let ttft_str = col
                     .latency
                     .map(|l| format!("{}ms", l.ttft_ms))
@@ -444,7 +726,7 @@ impl ShaleRootView {
                 let tps_str = col
                     .latency
                     .map(|l| {
-                        if compact_col {
+                        if layout.compact_telemetry {
                             format!("{:.0}/s", l.tokens_per_sec)
                         } else {
                             format!("{:.0} tok/s", l.tokens_per_sec)
@@ -458,16 +740,25 @@ impl ShaleRootView {
                 let cost_str = col.cost_usd.map(format_usd).unwrap_or_else(|| "—".into());
 
                 let col_el = v_flex()
-                    .id(("arena-col", idx))
-                    .flex_1()
-                    .min_w_0()
+                    .id(SharedString::from(format!("arena-col-{idx}")))
+                    .test_support()
+                    .aria_label(format!("Arena column {}: {}", idx + 1, col_model_label))
+                    .track_focus(&column_focus[idx])
+                    .when(layout.horizontal_scroll, |this| {
+                        this.w(px(layout.col_width))
+                            .min_w(px(layout.col_width))
+                            .flex_shrink_0()
+                    })
+                    .when(!layout.horizontal_scroll, |this| this.flex_1().min_w_0())
                     .h_full()
                     .when(idx > 0, |this| this.border_l_1().border_color(p.border))
                     .when(is_winner, |this| this.border_t_2().border_color(p.primary))
                     .child(
-                        // Column header (40px)
+                        // Column header
                         h_flex()
-                            .h(px(40.))
+                            .w_full()
+                            .min_h(px(40.))
+                            .py(px(6.))
                             .px(px(10.))
                             .border_b_1()
                             .border_color(p.border_subtle)
@@ -485,11 +776,16 @@ impl ShaleRootView {
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
                                     .test_support()
-                                    .aria_label(format!("Choose model for column {}", idx + 1))
+                                    .aria_label(format!(
+                                        "Choose model for column {}: {}",
+                                        idx + 1,
+                                        col_model_label
+                                    ))
                                     .when(!is_arena_streaming, |el| {
                                         el.cursor_pointer().hover(|s| s.bg(p.sidebar_hover))
                                     })
-                                    .h(px(26.))
+                                    .min_h(px(26.))
+                                    .py(px(3.))
                                     .px(px(6.))
                                     .rounded(px(5.))
                                     .gap(px(6.))
@@ -509,6 +805,11 @@ impl ShaleRootView {
                                     .child(provider_dot(col.provider_kind, cx))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "arena-col-model-label-{idx}"
+                                            )))
+                                            .test_support()
+                                            .aria_label(col_model_label.clone())
                                             .flex_1()
                                             .min_w_0()
                                             .text_size(px(12.5))
@@ -564,14 +865,20 @@ impl ShaleRootView {
                     )
                     .when(any_column_has_badges, |this| {
                         let mut strip = h_flex()
-                            .h(px(26.))
+                            .id(SharedString::from(format!("arena-col-badges-{idx}")))
+                            .test_support()
+                            .aria_label(format!("Column {} badges", idx + 1))
+                            .w_full()
+                            .min_w_0()
+                            .min_h(px(28.))
                             .px(px(10.))
+                            .py(px(4.))
                             .gap(px(5.))
+                            .flex_wrap()
                             .border_b_1()
                             .border_color(p.border_subtle)
                             .bg(p.background.opacity(0.6))
                             .items_center()
-                            .overflow_hidden()
                             .flex_shrink_0();
                         if is_fastest_ttft {
                             strip = strip.child(
@@ -639,6 +946,9 @@ impl ShaleRootView {
                         if !is_fastest_ttft && !is_cheapest && !is_highest_tps && is_winner {
                             strip = strip.child(
                                 div()
+                                    .id(SharedString::from(format!("arena-badge-winner-{idx}")))
+                                    .test_support()
+                                    .aria_label("Selected Winner")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -650,6 +960,7 @@ impl ShaleRootView {
                                     .font_family(mono.clone())
                                     .text_color(p.primary)
                                     .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .child("Selected Winner"),
                             );
                         }
@@ -662,16 +973,22 @@ impl ShaleRootView {
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .w_full()
                             .overflow_hidden()
                             .child(
                                 v_flex()
                                     .id(SharedString::from(format!("arena-col-body-{idx}")))
+                                    .test_support()
+                                    .aria_label(format!("Column {} response body", idx + 1))
                                     .size_full()
-                                    .px(px(14.))
+                                    .min_w_0()
+                                    .px(px(12.))
                                     .pt(px(12.))
                                     .pb(px(22.))
                                     .overflow_y_scroll()
+                                    // Sideways swipes belong to the column track, not to the reply.
+                                    .restrict_scroll_to_axis()
                                     .track_scroll(&scroll_handle)
                                     .on_scroll(cx.listener(move |this, _, _, cx| {
                                         this.sync_arena_scroll_from(idx);
@@ -872,7 +1189,7 @@ impl ShaleRootView {
                                                 ))
                                                 .into_any_element()
                                         } else {
-                                            md.into_any_element()
+                                            div().w_full().min_w_0().child(md).into_any_element()
                                         }
                                     })
                                     .when_some(images_el, |this, images| this.child(images)),
@@ -889,22 +1206,28 @@ impl ShaleRootView {
                             .vertical_scrollbar(&scroll_handle),
                     )
                     .child(
-                        // Responsive telemetry strip (drops middle tok item when narrow < 240px)
+                        // Responsive telemetry strip that wraps instead of clipping at high zoom
                         if is_error
                             && col.latency.is_none()
                             && col.usage.is_none()
                             && col.cost_usd.is_none()
                         {
                             h_flex()
-                                .h(px(32.))
+                                .id(SharedString::from(format!("arena-col-telemetry-{idx}")))
+                                .test_support()
+                                .aria_label(format!("Column {} telemetry", idx + 1))
+                                .w_full()
+                                .min_w_0()
+                                .min_h(px(32.))
+                                .py(px(5.))
                                 .px(px(10.))
                                 .border_t_1()
                                 .border_color(p.border_subtle)
                                 .bg(p.surface)
                                 .items_center()
+                                .flex_wrap()
                                 .gap(px(5.))
                                 .flex_shrink_0()
-                                .overflow_hidden()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
@@ -913,15 +1236,21 @@ impl ShaleRootView {
                                 .child("Failed · no telemetry")
                         } else {
                             h_flex()
-                                .h(px(32.))
+                                .id(SharedString::from(format!("arena-col-telemetry-{idx}")))
+                                .test_support()
+                                .aria_label(format!("Column {} telemetry", idx + 1))
+                                .w_full()
+                                .min_w_0()
+                                .min_h(px(32.))
+                                .py(px(5.))
                                 .px(px(10.))
                                 .border_t_1()
                                 .border_color(p.border_subtle)
                                 .bg(p.surface)
                                 .items_center()
+                                .flex_wrap()
                                 .gap(px(5.))
                                 .flex_shrink_0()
-                                .overflow_hidden()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
@@ -935,7 +1264,7 @@ impl ShaleRootView {
                                         } else {
                                             p.muted_foreground
                                         })
-                                        .child(if compact_col {
+                                        .child(if layout.compact_telemetry {
                                             ttft_str
                                         } else {
                                             format!("TTFT {ttft_str}")
@@ -953,7 +1282,7 @@ impl ShaleRootView {
                                         })
                                         .child(tps_str),
                                 )
-                                .when(!compact_col, |this| {
+                                .when(!layout.compact_telemetry, |this| {
                                     this.child(div().text_color(p.border).child("·")).child(
                                         div()
                                             .whitespace_nowrap()
@@ -977,18 +1306,24 @@ impl ShaleRootView {
                         },
                     )
                     .child(
-                        // Column actions footer (compact labels at 1024px so both buttons stay 1-line)
+                        // Column actions footer
                         h_flex()
-                            .h(px(40.))
+                            .id(SharedString::from(format!("arena-col-footer-{idx}")))
+                            .test_support()
+                            .aria_label(format!("Column {} actions", idx + 1))
+                            .w_full()
+                            .min_w_0()
+                            .min_h(px(40.))
+                            .py(px(6.))
                             .px(px(8.))
                             .border_t_1()
                             .border_color(p.border_subtle)
                             .bg(p.surface)
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap(px(6.))
                             .flex_shrink_0()
-                            .overflow_hidden()
                             .child(
                                 Button::new(SharedString::from(format!("arena-pick-winner-{idx}")))
                                     .outline()
@@ -1002,7 +1337,7 @@ impl ShaleRootView {
                                     })
                                     .label(if is_winner {
                                         "Winner"
-                                    } else if compact_col {
+                                    } else if layout.compact_footer {
                                         "Win"
                                     } else {
                                         "Pick winner"
@@ -1030,7 +1365,7 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .disabled(!can_continue)
-                                .label(if compact_col {
+                                .label(if layout.compact_footer {
                                     "Chat →"
                                 } else {
                                     "Continue →"
@@ -1092,15 +1427,87 @@ impl ShaleRootView {
                         |c| c.display_name.clone(),
                     );
 
+                if let Some(nav) = column_nav.take() {
+                    let is_visible = is_arena_column_in_view(
+                        idx,
+                        current_track_x,
+                        layout.col_width,
+                        layout.available_width,
+                    );
+                    let nav_focus = arena_nav_focus_handle(idx, window, cx);
+                    let nav_col_w = layout.col_width;
+                    let nav_avail_w = layout.available_width;
+                    column_nav = Some(
+                        nav.child(
+                            h_flex()
+                                .id(SharedString::from(format!("arena-col-nav-{idx}")))
+                                .test_support()
+                                .aria_label(format!("Jump to column {}: {model_label}", idx + 1))
+                                .track_focus(&nav_focus)
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if is_visible {
+                                    p.primary.opacity(0.55)
+                                } else {
+                                    p.border
+                                })
+                                .bg(if is_visible {
+                                    p.primary.opacity(0.10)
+                                } else {
+                                    p.surface
+                                })
+                                .shale_focus_ring(p)
+                                .hover(|s| s.bg(p.sidebar_hover))
+                                .gap(px(5.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.scroll_arena_column_into_view(
+                                        idx,
+                                        nav_col_w,
+                                        nav_avail_w,
+                                        col_count,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(provider_dot(slot.provider_kind, cx))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_visible {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(p.foreground)
+                                        .whitespace_nowrap()
+                                        .child(model_label.clone()),
+                                ),
+                        ),
+                    );
+                }
+
                 let empty_col = v_flex()
-                    .id(("arena-empty-col", idx))
-                    .flex_1()
-                    .min_w_0()
+                    .id(SharedString::from(format!("arena-col-{idx}")))
+                    .test_support()
+                    .aria_label(format!("Arena slot {}: {model_label}", idx + 1))
+                    .track_focus(&column_focus[idx])
+                    .when(layout.horizontal_scroll, |this| {
+                        this.w(px(layout.col_width))
+                            .min_w(px(layout.col_width))
+                            .flex_shrink_0()
+                    })
+                    .when(!layout.horizontal_scroll, |this| this.flex_1().min_w_0())
                     .h_full()
                     .when(idx > 0, |this| this.border_l_1().border_color(p.border))
                     .child(
                         h_flex()
-                            .h(px(40.))
+                            .w_full()
+                            .min_h(px(40.))
+                            .py(px(6.))
                             .px(px(10.))
                             .border_b_1()
                             .border_color(p.border_subtle)
@@ -1119,7 +1526,8 @@ impl ShaleRootView {
                                         idx + 1
                                     ))
                                     .cursor_pointer()
-                                    .h(px(26.))
+                                    .min_h(px(26.))
+                                    .py(px(3.))
                                     .px(px(6.))
                                     .rounded(px(5.))
                                     .hover(|s| s.bg(p.sidebar_hover))
@@ -1137,6 +1545,11 @@ impl ShaleRootView {
                                     .child(provider_dot(slot.provider_kind, cx))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "arena-col-model-label-{idx}"
+                                            )))
+                                            .test_support()
+                                            .aria_label(model_label.clone())
                                             .flex_1()
                                             .min_w_0()
                                             .text_size(px(12.5))
@@ -1366,6 +1779,26 @@ impl ShaleRootView {
             ),
         );
 
+        let cols_viewport = div()
+            .id("arena-columns-viewport")
+            .test_support()
+            .aria_label("Arena columns viewport")
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.background)
+            .overflow_hidden()
+            .child(cols_row)
+            .when(layout.horizontal_scroll, |this| {
+                this.horizontal_scrollbar(&self.arena_track_scroll_handle)
+            });
+
         v_flex()
             .id("shale-arena-view")
             .test_support()
@@ -1376,7 +1809,16 @@ impl ShaleRootView {
             .min_w_0()
             .bg(p.background)
             .child(top_bar)
-            .child(div().flex_1().min_h_0().w_full().p(px(12.)).child(cols_row))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .p(px(12.))
+                    .when_some(column_nav, |this, nav| this.child(nav))
+                    .child(cols_viewport),
+            )
             .child(arena_composer)
     }
 }
@@ -1561,6 +2003,7 @@ fn render_arena_myers_diff(
 
     let mut rows = v_flex()
         .w_full()
+        .min_w_0()
         .rounded(px(6.))
         .border_1()
         .border_color(p.border)
@@ -1646,6 +2089,7 @@ fn render_arena_myers_diff(
             "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"
         ))
         .w_full()
+        .min_w_0()
         .gap(px(8.))
         .child(
             h_flex()
@@ -1813,5 +2257,59 @@ mod tests {
             cache.borrow().computations(),
             (ArenaDiffCache::CAP + 2) as u64
         );
+    }
+
+    #[test]
+    fn compute_arena_layout_keeps_four_columns_readable_at_narrow_widths_and_zoom() {
+        // The main (1440px) and default secondary (1360px) windows fit all 4 columns at 100%
+        // with the sidebar open, without horizontal scroll.
+        for vw in [1440.0, 1360.0] {
+            let wide = compute_arena_layout(vw, false, 4, 1.0);
+            assert!(!wide.horizontal_scroll, "4 columns must fit at {vw}px");
+            assert!(wide.col_width >= ARENA_BASE_MIN_COLUMN_WIDTH);
+        }
+
+        // 900px and 1024px with sidebar open activate horizontal scroll and preserve min width.
+        for vw in [900.0, 1024.0] {
+            let at_100 = compute_arena_layout(vw, false, 4, 1.0);
+            assert!(
+                at_100.horizontal_scroll,
+                "4 columns at {vw}px should scroll horizontally"
+            );
+            assert_eq!(at_100.col_width, ARENA_BASE_SCROLLING_COLUMN_WIDTH);
+
+            let at_140 = compute_arena_layout(vw, false, 4, 1.40);
+            assert!(at_140.horizontal_scroll);
+            assert!(
+                at_140.col_width > at_100.col_width,
+                "140% zoom must widen minimum column width ({} vs {})",
+                at_140.col_width,
+                at_100.col_width
+            );
+            assert!(at_140.col_width <= at_140.available_width);
+        }
+
+        // 2 columns at 900px fit side-by-side at 100% without horizontal scroll.
+        let two_cols = compute_arena_layout(900.0, false, 2, 1.0);
+        assert!(!two_cols.horizontal_scroll);
+        assert!(two_cols.col_width >= ARENA_BASE_MIN_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn arena_column_scroll_target_x_brings_every_column_into_viewport_and_clamps() {
+        let layout = compute_arena_layout(900.0, false, 4, 1.0);
+        let max_scroll = layout.col_width * 4.0 - layout.available_width;
+        for idx in 0..4 {
+            let target_x =
+                arena_column_scroll_target_x(idx, layout.col_width, layout.available_width, 4, 0.0);
+            assert!(target_x >= 0.0 && target_x <= max_scroll + 0.01);
+            let col_left = idx as f32 * layout.col_width - target_x;
+            let col_right = col_left + layout.col_width;
+            assert!(
+                col_left >= -0.5 && col_right <= layout.available_width + 0.5,
+                "column {idx} should sit inside viewport: [{col_left}, {col_right}] vs [0, {}]",
+                layout.available_width
+            );
+        }
     }
 }

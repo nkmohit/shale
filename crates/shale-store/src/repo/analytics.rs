@@ -17,7 +17,7 @@ use super::{enum_from_string, to_micros};
 
 // Generated images are stored in `messages.attachments_json` and
 // `arena_sessions.columns_json`. Both queries must stay answerable from an index
-// alone (see schema version 9), so that a summary never reads image data.
+// alone (see schema version 10), so that a summary never reads image data.
 fn message_cost_sql(price_changes: &[DateTime<Utc>]) -> String {
     let price_period = price_period_sql(price_changes);
     format!(

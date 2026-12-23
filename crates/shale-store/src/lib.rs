@@ -13,6 +13,7 @@
 pub mod db;
 pub mod error;
 pub mod export;
+mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
@@ -25,7 +26,7 @@ pub mod secrets;
 #[cfg(feature = "system-keyring")]
 mod split_secrets;
 
-pub use db::{Store, write_private_file, write_private_file_atomic};
+pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
@@ -49,7 +50,7 @@ pub use knowledge::{
     quantize_embedding,
 };
 pub use repo::DeletedUsageEntry;
-pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
+pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 
 #[cfg(feature = "system-keyring")]
