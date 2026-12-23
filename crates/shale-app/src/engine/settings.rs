@@ -12,7 +12,6 @@ use shale_providers::{UpdateChecker, UpdateStatus};
 use crate::cli::APP_VERSION;
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
-use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -102,23 +101,33 @@ pub(super) async fn handle_save_preferences(
     mut preferences: AppPreferences,
 ) {
     preferences.sanitize();
+    let listed_by_ui = preferences.always_allow_tools.clone();
+    state.bind_always_allow_preferences(&mut preferences);
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
     })
     .await
-    {
-        Ok(Ok(())) => {
+    .map_err(|err| err.to_string())
+    .and_then(|written| written.map_err(|err| err.to_string()));
+    match result {
+        Ok(()) => {
             state.set_cached_preferences(&preferences);
-            reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
+            state.adopt_always_allow_preferences(&preferences);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
+            // Withdrawn grants must ask again even though they are still on disk.
+            state.withdraw_unlisted_always_allow(&preferences);
+            if preferences.always_allow_tools != listed_by_ui {
+                // Windows still show the stale tools as allowed. Correct that list and
+                // leave their other unsaved settings as they are.
+                state.emit(CoreEvent::PreferencesLoaded { preferences });
+            }
         }
-        Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
     }
 }
 

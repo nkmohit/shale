@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +232,15 @@ pub struct AppPreferences {
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
+    /// SHA-256 fingerprint of what the user approved, per
+    /// [`Self::always_allow_tools`] key: the tool input schema and the server
+    /// transport, as in [`crate::McpToolSpec::saved_grant_binding`].
+    ///
+    /// Owned by the engine, which ignores the value in
+    /// [`AppCommand::SavePreferences`]. A key without a fingerprint (saved by an
+    /// older version, for example) never grants auto-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub always_allow_schema_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
@@ -263,6 +274,7 @@ impl Default for AppPreferences {
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -273,7 +285,8 @@ impl Default for AppPreferences {
 
 impl AppPreferences {
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
-    /// entries from [`Self::always_allow_tools`].
+    /// entries from [`Self::always_allow_tools`], along with fingerprints that
+    /// no longer belong to a listed tool.
     pub fn sanitize(&mut self) {
         if !self.ui_font_scale.is_finite() {
             self.ui_font_scale = 1.0;
@@ -339,6 +352,9 @@ impl AppPreferences {
             }
         }
         self.always_allow_tools = deduped;
+        let listed_tools = &self.always_allow_tools;
+        self.always_allow_schema_fingerprints
+            .retain(|key, _| listed_tools.contains(key));
     }
 }
 

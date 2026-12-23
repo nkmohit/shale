@@ -774,7 +774,6 @@ pub struct CoreEventEffect {
     pub sync_knowledge_embeddings: bool,
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
-    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
@@ -1862,6 +1861,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Tools shown as always allowed. For display only: this copy can be out of
+    /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
@@ -3335,16 +3336,8 @@ impl ShaleUiState {
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                mut tool_call,
+                tool_call,
             } => {
-                let auto_allow = self
-                    .always_allow_tools
-                    .contains(&tool_call.scoped_tool_key());
-                if auto_allow {
-                    tool_call.approval = shale_core::ToolApprovalState::Approved;
-                    effect.auto_approve_tool_call =
-                        Some((conversation_id, message_id, tool_call.id));
-                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -4620,6 +4613,8 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
