@@ -341,6 +341,14 @@ pub trait Transport: Send + Sync + 'static {
     /// in which the server did not advertise `listChanged`.
     fn stop_server_stream(&self) {}
 
+    /// Closes the stream while the server cannot be reached. Does nothing if
+    /// [`Self::open_server_stream`] was not called.
+    fn pause_server_stream(&self) {}
+
+    /// Reopens a paused stream, because the server answered again. Does
+    /// nothing if the stream is not paused.
+    fn resume_server_stream(self: Arc<Self>) {}
+
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 

@@ -19,7 +19,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
 use shale_core::mcp::strip_redacted_query;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
@@ -32,6 +32,8 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 pub(crate) const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long an abandoned `initialize` is awaited to end the session it opens.
+const ABANDONED_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
@@ -743,18 +745,48 @@ impl HttpTransport {
             .post_builder(body, with_session, timeout)
             .send()
             .await
-            .map_err(|err| {
-                if let Some(limit) = timeout
-                    && err.is_timeout()
-                {
-                    McpError::Timeout(limit)
-                } else if err.is_connect() {
-                    McpError::from(err)
-                } else {
-                    // The server may have received the message.
-                    McpError::ResponseLost(McpError::from(err).to_string())
+            .map_err(|err| post_error(err, timeout))?;
+        self.require_success(response, had_session).await
+    }
+
+    /// Sends `initialize` so that a session it opens is always either used or
+    /// ended, even if the caller gives up or the server is turned off first.
+    async fn post_initialize(&self, body: String) -> McpResult<OpenedSession> {
+        self.ensure_target_resolved(CONNECT_TIMEOUT).await?;
+        let request = self.post_builder(body, false, None);
+        let terminator = self.session_terminator();
+        let (mut result_tx, result_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let send = request.send();
+            tokio::pin!(send);
+            let sent = tokio::select! {
+                sent = &mut send => sent,
+                () = result_tx.closed() => {
+                    match tokio::time::timeout(ABANDONED_INITIALIZE_TIMEOUT, send).await {
+                        Ok(sent) => sent,
+                        Err(_) => return,
+                    }
                 }
-            })?;
+            };
+            // Without a receiver the value is dropped, which ends the session.
+            let _ = result_tx.send(sent.map(|response| OpenedSession::new(response, &terminator)));
+        });
+        result_rx
+            .await
+            .map_err(|_| McpError::ResponseLost("the request was abandoned".into()))?
+            .map_err(|err| post_error(err, None))
+    }
+
+    fn session_terminator(&self) -> SessionTerminator {
+        SessionTerminator {
+            client: self.client.clone(),
+            url: self.url.clone(),
+            headers: self.base_headers.clone(),
+        }
+    }
+
+    /// Maps non-success statuses to errors.
+    async fn require_success(&self, response: Response, had_session: bool) -> McpResult<Response> {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -903,6 +935,98 @@ impl HttpTransport {
     }
 }
 
+/// Classifies a `POST` that got no answer.
+fn post_error(err: reqwest::Error, timeout: Option<Duration>) -> McpError {
+    if let Some(limit) = timeout
+        && err.is_timeout()
+    {
+        McpError::Timeout(limit)
+    } else if err.is_connect() {
+        McpError::from(err)
+    } else {
+        // The server may have received the message.
+        McpError::ResponseLost(McpError::from(err).to_string())
+    }
+}
+
+/// The session id that an answer to `initialize` assigns, if it is valid.
+fn assigned_session_id(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+        .map(str::to_owned)
+}
+
+/// Builds the `DELETE` that ends a session, independently of the transport.
+struct SessionTerminator {
+    client: Client,
+    url: Url,
+    headers: HeaderMap,
+}
+
+impl SessionTerminator {
+    fn delete(&self, session: &str, protocol_version: Option<&str>) -> RequestBuilder {
+        let mut headers = self.headers.clone();
+        if let Ok(mut value) = HeaderValue::from_str(session) {
+            value.set_sensitive(true);
+            headers.insert(HeaderName::from_static(SESSION_HEADER), value);
+        }
+        if let Some(value) = protocol_version.and_then(|v| HeaderValue::from_str(v).ok()) {
+            headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+        }
+        self.client
+            .delete(self.url.clone())
+            .timeout(DELETE_TIMEOUT)
+            .headers(headers)
+    }
+}
+
+/// An answer to `initialize`. Dropping it before [`Self::claim`] ends the
+/// session on the server, because nobody else knows about it.
+struct OpenedSession {
+    response: Option<Response>,
+    session_id: Option<String>,
+    delete: Option<RequestBuilder>,
+}
+
+impl OpenedSession {
+    fn new(response: Response, terminator: &SessionTerminator) -> Self {
+        let session_id = response
+            .status()
+            .is_success()
+            .then(|| assigned_session_id(&response))
+            .flatten();
+        let delete = session_id.as_deref().map(|id| terminator.delete(id, None));
+        Self {
+            response: Some(response),
+            session_id,
+            delete,
+        }
+    }
+
+    /// Takes over the responsibility for ending the session.
+    fn claim(&mut self) -> Option<String> {
+        self.delete = None;
+        self.session_id.take()
+    }
+}
+
+impl Drop for OpenedSession {
+    fn drop(&mut self) {
+        if let Some(delete) = self.delete.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                if let Err(err) = delete.send().await {
+                    tracing::debug!(error = %err.without_url(), "unused mcp session DELETE failed");
+                }
+            });
+        }
+    }
+}
+
 async fn read_snippet(response: Response) -> String {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
@@ -930,23 +1054,36 @@ impl Transport for HttpTransport {
         let resumable = is_initialize || self.has_legacy_session();
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
         let mut session = self.session_id();
-        let response = self.post(body, !is_initialize, None).await?;
-        if is_initialize {
+        let response = if is_initialize {
+            let mut opened = self.post_initialize(body).await?;
+            if let Some(response) = opened.response.take_if(|r| !r.status().is_success()) {
+                self.require_success(response, false).await?;
+            }
             // Only an accepted `initialize` replaces the previous session. If
             // the server is down, the old id is kept: the server answers it
             // with `404` once it is back, which starts the next attempt.
-            session = response
-                .headers()
-                .get(SESSION_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
-                .map(str::to_owned);
-            *lock(&self.state) = SessionState {
-                session_id: session.clone(),
-                protocol_version: None,
-                handshake_incomplete: true,
-            };
-        }
+            {
+                let mut state = lock(&self.state);
+                // A shutdown sets `closed` before it takes the session out of
+                // `state`. So either this sees it and `opened` ends the
+                // session, or the shutdown finds the session and ends it.
+                if *self.closed.borrow() {
+                    return Err(McpError::NotConnected("disconnected".into()));
+                }
+                session = opened.claim();
+                *state = SessionState {
+                    session_id: session.clone(),
+                    protocol_version: None,
+                    handshake_incomplete: true,
+                };
+            }
+            opened
+                .response
+                .take()
+                .ok_or_else(|| McpError::Protocol("`initialize` was not accepted".into()))?
+        } else {
+            self.post(body, true, None).await?
+        };
         if response.status() == StatusCode::ACCEPTED {
             return Err(McpError::Protocol(
                 "server accepted a request without answering it".into(),
@@ -971,6 +1108,9 @@ impl Transport for HttpTransport {
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
+        if method == "notifications/initialized" && *self.closed.borrow() {
+            return Err(McpError::NotConnected("disconnected".into()));
+        }
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
         tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
             .await
@@ -993,33 +1133,33 @@ impl Transport for HttpTransport {
         self.abort_server_stream();
     }
 
+    fn pause_server_stream(&self) {
+        self.suspend_server_stream();
+    }
+
+    fn resume_server_stream(self: Arc<Self>) {
+        self.reopen_paused_server_stream();
+    }
+
     async fn shutdown(&self) {
         self.close_server_stream().await;
-        let session = lock(&self.state).session_id.take();
-        if session.is_none() {
+        let (session, protocol_version) = {
+            let mut state = lock(&self.state);
+            (state.session_id.take(), state.protocol_version.clone())
+        };
+        let Some(session) = session else {
             return;
-        }
+        };
         if let Err(err) = self.ensure_target_resolved(DELETE_TIMEOUT).await {
             tracing::debug!(error = %err, "mcp session DELETE blocked by DNS policy");
             self.events.send_closed("disconnected".into());
             return;
         }
-        // Restore the session id just for the DELETE request.
-        let builder = self.client.delete(self.url.clone()).timeout(DELETE_TIMEOUT);
-        let mut headers = self.base_headers.clone();
-        if let Some(id) = session
-            && let Ok(mut value) = HeaderValue::from_str(&id)
-        {
-            value.set_sensitive(true);
-            headers.insert(HeaderName::from_static(SESSION_HEADER), value);
-        }
-        if let Some(version) = lock(&self.state).protocol_version.clone()
-            && let Ok(value) = HeaderValue::from_str(&version)
-        {
-            headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
-        }
+        let delete = self
+            .session_terminator()
+            .delete(&session, protocol_version.as_deref());
         // Servers may answer 405 when clients cannot terminate sessions.
-        if let Err(err) = builder.headers(headers).send().await {
+        if let Err(err) = delete.send().await {
             tracing::debug!(error = %err.without_url(), "mcp session DELETE failed");
         }
         self.events.send_closed("disconnected".into());

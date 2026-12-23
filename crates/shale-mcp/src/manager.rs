@@ -125,7 +125,7 @@ impl ServerEntry {
             return McpServerStatus::Connecting;
         }
         if let Some(client) = &self.client {
-            return match client.closed_reason() {
+            return match client.closed_reason().or_else(|| client.stopped_reason()) {
                 Some(reason) => McpServerStatus::Error(scrub_server_secrets(&self.config, &reason)),
                 None => McpServerStatus::Connected {
                     tool_count: client.tools().len(),

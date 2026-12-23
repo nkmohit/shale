@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::error::{McpError, McpResult};
+use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::{CONNECT_TIMEOUT, HttpTransport, LAST_EVENT_ID_HEADER, ReplyBudget, SseParser};
 use crate::transport::{MAX_MESSAGE_BYTES, TOOLS_LIST_CHANGED_METHOD};
 
@@ -31,7 +31,10 @@ const MIN_RECONNECT_PAUSE: Duration = Duration::from_millis(100);
 /// Longest pause between resumes of a response the user is waiting for.
 const MAX_RESUME_PAUSE: Duration = Duration::from_secs(5);
 /// Longest pause between background attempts to reach the server.
-pub(crate) const MAX_BACKGROUND_PAUSE: Duration = Duration::from_secs(60);
+const MAX_BACKGROUND_PAUSE: Duration = Duration::from_secs(60);
+/// Failed background attempts in a row before Shale stops trying, which takes
+/// about five minutes.
+pub(crate) const MAX_BACKGROUND_ATTEMPTS: u32 = 12;
 /// A server stream that stayed open this long counts as healthy even if it was
 /// silent, so an idle timeout in a proxy does not grow the reconnect delay.
 const STABLE_SERVER_STREAM: Duration = Duration::from_secs(30);
@@ -39,13 +42,14 @@ const STABLE_SERVER_STREAM: Duration = Duration::from_secs(30);
 /// Why a `GET` did not produce an event stream.
 #[derive(Debug)]
 enum StreamOpenError {
-    /// Worth retrying: network failure, overload, or a conflict with a
-    /// previous connection the server has not noticed is gone.
+    /// Worth retrying, see [`FailureKind::Temporary`].
     Transient(String),
-    /// `404` while using a session id: the session no longer exists.
+    /// `404` while using a session id: the session no longer exists, or the
+    /// server has no `GET` route at all.
     SessionGone,
-    /// An answer that is final for a stream that never worked, but that a
-    /// proxy may also give for a while when the server behind it is down.
+    /// The credentials are no longer accepted (`401` or `403`).
+    Refused(String),
+    /// Another answer that repeating the same `GET` does not change.
     Rejected(String),
     /// The server does not offer this stream (`405` or `501`).
     NotOffered(String),
@@ -54,7 +58,10 @@ enum StreamOpenError {
 impl StreamOpenError {
     fn into_reason(self) -> String {
         match self {
-            Self::Transient(reason) | Self::Rejected(reason) | Self::NotOffered(reason) => reason,
+            Self::Transient(reason)
+            | Self::Refused(reason)
+            | Self::Rejected(reason)
+            | Self::NotOffered(reason) => reason,
             Self::SessionGone => "the MCP session expired".to_owned(),
         }
     }
@@ -72,6 +79,31 @@ struct ResumeProgress {
 #[derive(Default)]
 pub(crate) struct ServerStreamSlot {
     task: Option<JoinHandle<()>>,
+    /// The server advertised messages for this stream.
+    wanted: bool,
+    /// Not being read until the server answers a request again.
+    paused: bool,
+}
+
+/// Counts failed background attempts in a row and ends them at a limit.
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundRetries {
+    failures: u32,
+}
+
+impl BackgroundRetries {
+    /// Records a failure. Returns the pause before the next attempt, or `None`
+    /// when there must not be another one.
+    pub(crate) fn next_pause(&mut self, retry: Option<Duration>) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        (self.failures < MAX_BACKGROUND_ATTEMPTS)
+            .then(|| reconnect_pause(retry, MAX_BACKGROUND_PAUSE, self.failures - 1))
+    }
+
+    /// Forgets earlier failures. Returns whether there were any.
+    pub(crate) fn reset(&mut self) -> bool {
+        std::mem::take(&mut self.failures) > 0
+    }
 }
 
 /// Exponential backoff starting at `first` and never exceeding `max`.
@@ -84,11 +116,7 @@ fn backoff(first: Duration, max: Duration, attempt: u32) -> Duration {
 /// Doubles up to `ceiling` and is never shorter than the server's `retry`.
 /// Up to a quarter of it is random, so that clients cut off by the same outage
 /// do not all come back at the same moment.
-pub(crate) fn reconnect_pause(
-    retry: Option<Duration>,
-    ceiling: Duration,
-    attempt: u32,
-) -> Duration {
+fn reconnect_pause(retry: Option<Duration>, ceiling: Duration, attempt: u32) -> Duration {
     let floor = retry.unwrap_or(DEFAULT_RETRY).max(MIN_RECONNECT_PAUSE);
     let ceiling = ceiling.max(floor);
     let grown = backoff(floor, ceiling, attempt);
@@ -126,14 +154,14 @@ async fn send_stream_request(
     let reason = format!("GET returned HTTP {}", status.as_u16());
     Err(match status {
         StatusCode::NOT_FOUND if had_session => StreamOpenError::SessionGone,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS => {
-            StreamOpenError::Transient(reason)
-        }
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             StreamOpenError::NotOffered(reason)
         }
-        _ if status.is_server_error() => StreamOpenError::Transient(reason),
-        _ => StreamOpenError::Rejected(reason),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StreamOpenError::Refused(reason),
+        _ => match FailureKind::of_status(status.as_u16()) {
+            FailureKind::Temporary => StreamOpenError::Transient(reason),
+            FailureKind::Final => StreamOpenError::Rejected(reason),
+        },
     })
 }
 
@@ -231,7 +259,7 @@ impl HttpTransport {
             response = resumed.map_err(|reason| {
                 McpError::ResponseLost(format!(
                     "event stream ended before the response arrived and could not be \
-                     resumed ({reason}); the request may still have taken effect on the server"
+                     resumed ({reason})"
                 ))
             })?;
         }
@@ -311,14 +339,36 @@ impl HttpTransport {
         // The task holds only a weak reference, so dropping the transport
         // without a shutdown still ends the stream.
         let task = tokio::spawn(read_server_stream(Arc::downgrade(self)));
+        slot.wanted = true;
+        slot.paused = false;
         if let Some(previous) = slot.task.replace(task) {
             previous.abort();
         }
     }
 
+    /// Stops reading the standalone server stream until
+    /// [`Self::reopen_paused_server_stream`].
+    pub(crate) fn suspend_server_stream(&self) {
+        let mut slot = self.server_stream_slot();
+        slot.paused = slot.wanted;
+        if let Some(task) = slot.task.take() {
+            task.abort();
+        }
+    }
+
+    /// Reads the standalone server stream again if it was suspended, or if its
+    /// reader gave up after too many failures.
+    pub(crate) fn reopen_paused_server_stream(self: &Arc<Self>) {
+        let paused = std::mem::take(&mut self.server_stream_slot().paused);
+        if paused {
+            self.spawn_server_stream();
+        }
+    }
+
     /// Stops reading the standalone server stream. It may be opened again.
     pub(crate) fn abort_server_stream(&self) {
-        if let Some(task) = self.server_stream_slot().task.take() {
+        let slot = std::mem::take(&mut *self.server_stream_slot());
+        if let Some(task) = slot.task {
             task.abort();
         }
     }
@@ -338,8 +388,10 @@ impl HttpTransport {
     }
 
     /// Asks the client to list tools again because a `list_changed` may have
-    /// been missed. If the session is gone, that request also re-initializes
-    /// it, which in turn opens a new server stream.
+    /// been missed or the server may be gone. If the session is gone, that
+    /// request also re-initializes it, which in turn opens a new server stream.
+    /// If the server cannot be reached or refuses Shale, the client finds out
+    /// and tells the user.
     fn request_tool_resync(&self) {
         self.events
             .send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
@@ -355,15 +407,19 @@ impl Drop for HttpTransport {
 /// Reads the standalone server stream until the server stops offering it or
 /// the transport goes away.
 ///
-/// During an outage it keeps trying. If the session is gone it also keeps
-/// asking for a tool refresh, which starts a new session as soon as the server
-/// answers again; the handshake then replaces this task.
+/// It only decides about the stream. Whether the server itself still works is
+/// for the client to find out, so the first failure in a row and every final
+/// answer request a tool refresh. If that fails too, the client suspends this
+/// task and takes over the retries. If the refresh starts a new session, the
+/// handshake replaces this task.
 async fn read_server_stream(transport: Weak<HttpTransport>) {
     let mut parser = SseParser::new(MAX_MESSAGE_BYTES);
     let mut budget = ReplyBudget::renewing();
     let mut first_attempt = true;
     let mut opened_before = false;
     let mut unhealthy_streak = 0u32;
+    let mut failed_opens = BackgroundRetries::default();
+    let mut resync_requested = false;
     loop {
         let last_event_id = parser.last_event_id_header();
         let resuming = last_event_id.is_some();
@@ -381,10 +437,11 @@ async fn read_server_stream(transport: Weak<HttpTransport>) {
             Ok((request, had_session)) => send_stream_request(request, had_session).await,
             Err(err) => Err(err),
         };
-        let mut healthy = false;
-        match opened {
+        let error = match opened {
             Ok(response) => {
                 opened_before = true;
+                failed_opens.reset();
+                resync_requested = false;
                 if !first_attempt && !resuming {
                     // Nothing replays what was sent while disconnected.
                     let Some(transport) = transport.upgrade() else {
@@ -392,45 +449,74 @@ async fn read_server_stream(transport: Weak<HttpTransport>) {
                     };
                     transport.request_tool_resync();
                 }
+                first_attempt = false;
                 let opened_at = Instant::now();
                 let Some(received) =
                     forward_server_messages(&transport, response, &mut parser, &mut budget).await
                 else {
                     return;
                 };
-                healthy = received || opened_at.elapsed() >= STABLE_SERVER_STREAM;
+                parser.start_new_connection();
+                unhealthy_streak = if received || opened_at.elapsed() >= STABLE_SERVER_STREAM {
+                    0
+                } else {
+                    unhealthy_streak.saturating_add(1)
+                };
+                let pause = reconnect_pause(parser.retry(), MAX_BACKGROUND_PAUSE, unhealthy_streak);
+                tokio::time::sleep(pause).await;
+                continue;
             }
-            Err(StreamOpenError::Transient(reason)) => {
+            Err(error) => error,
+        };
+        first_attempt = false;
+        let Some(owner) = transport.upgrade() else {
+            return;
+        };
+        match error {
+            StreamOpenError::Transient(reason) => {
                 tracing::debug!(%reason, "mcp server stream unavailable; will retry");
+                if !std::mem::replace(&mut resync_requested, true) {
+                    owner.request_tool_resync();
+                }
+            }
+            StreamOpenError::Refused(reason) => {
+                tracing::debug!(%reason, "mcp server stream refused");
+                owner.request_tool_resync();
+                return;
             }
             // The server may only have refused the event id, so try once more
             // with a fresh stream before giving up.
-            Err(err) if resuming => {
-                tracing::debug!(reason = %err.into_reason(), "mcp server stream not resumable");
+            error if resuming => {
+                tracing::debug!(reason = %error.into_reason(), "mcp server stream not resumable");
                 parser.forget_event_id();
             }
-            Err(StreamOpenError::SessionGone) => {
-                let Some(transport) = transport.upgrade() else {
-                    return;
-                };
-                transport.request_tool_resync();
+            // The stream worked before, so a proxy may be answering for a
+            // server that is down.
+            StreamOpenError::SessionGone if opened_before => {
+                if !std::mem::replace(&mut resync_requested, true) {
+                    owner.request_tool_resync();
+                }
             }
-            Err(StreamOpenError::Rejected(reason)) if opened_before => {
-                tracing::debug!(%reason, "mcp server stream refused; will retry");
+            // Either the session expired, and the refresh starts a new one with
+            // a new stream, or the server has no `GET` route.
+            StreamOpenError::SessionGone => {
+                owner.request_tool_resync();
+                return;
             }
-            Err(StreamOpenError::Rejected(reason) | StreamOpenError::NotOffered(reason)) => {
+            StreamOpenError::Rejected(reason) | StreamOpenError::NotOffered(reason) => {
                 tracing::debug!(%reason, "mcp server offers no standalone event stream");
+                if opened_before {
+                    owner.request_tool_resync();
+                }
                 return;
             }
         }
-        first_attempt = false;
-        parser.start_new_connection();
-        unhealthy_streak = if healthy {
-            0
-        } else {
-            unhealthy_streak.saturating_add(1)
+        let Some(pause) = failed_opens.next_pause(parser.retry()) else {
+            tracing::debug!("giving up on the mcp server stream until the next successful call");
+            owner.server_stream_slot().paused = true;
+            return;
         };
-        let pause = reconnect_pause(parser.retry(), MAX_BACKGROUND_PAUSE, unhealthy_streak);
+        drop(owner);
         tokio::time::sleep(pause).await;
     }
 }
@@ -480,6 +566,21 @@ mod tests {
         assert_eq!(backoff(first, max, 3), Duration::from_millis(800));
         assert_eq!(backoff(first, max, 6), max);
         assert_eq!(backoff(first, max, u32::MAX), max);
+    }
+
+    #[test]
+    fn background_attempts_grow_apart_and_end() {
+        let mut retries = BackgroundRetries::default();
+        assert!(!retries.reset());
+        let pauses: Vec<Duration> = std::iter::from_fn(|| retries.next_pause(None)).collect();
+        assert_eq!(pauses.len(), MAX_BACKGROUND_ATTEMPTS as usize - 1);
+        assert!(pauses[0] < Duration::from_secs(2));
+        let total: Duration = pauses.iter().sum();
+        assert!((240..=420).contains(&total.as_secs()), "{total:?}");
+        // Only a success allows more attempts.
+        assert_eq!(retries.next_pause(None), None);
+        assert!(retries.reset());
+        assert!(retries.next_pause(None).is_some());
     }
 
     #[test]

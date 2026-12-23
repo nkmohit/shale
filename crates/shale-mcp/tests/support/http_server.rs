@@ -60,6 +60,10 @@ pub struct ServerState {
     pub offer_server_stream: AtomicBool,
     /// Advertises `tools.listChanged` but answers `GET` with `405`.
     pub advertise_list_changed: AtomicBool,
+    /// Status given to every `GET`, like a server without a `GET` route, or 0.
+    pub get_status: AtomicU16,
+    /// Milliseconds between opening a session and answering `initialize`.
+    pub initialize_delay_ms: AtomicUsize,
     server_stream: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// Name of a tool listed in addition to the fixed ones.
     pub added_tool: Mutex<Option<String>>,
@@ -106,6 +110,8 @@ impl TestHttpServer {
             undelivered_replies: Mutex::new(HashMap::new()),
             offer_server_stream: AtomicBool::new(false),
             advertise_list_changed: AtomicBool::new(false),
+            get_status: AtomicU16::new(0),
+            initialize_delay_ms: AtomicUsize::new(0),
             server_stream: Mutex::new(None),
             added_tool: Mutex::new(None),
         });
@@ -162,6 +168,10 @@ impl TestHttpServer {
 
     pub fn end_outage(&self) {
         self.state.outage_status.store(0, Ordering::SeqCst);
+    }
+
+    pub fn open_sessions(&self) -> usize {
+        self.state.sessions.lock().unwrap().len()
     }
 
     /// Forgets every session so the next request gets `404`.
@@ -247,6 +257,9 @@ fn handle_get(state: &Arc<ServerState>, headers: &HeaderMap, session: Option<Str
         header_str(headers, "mcp-protocol-version").unwrap_or("-"),
         header_str(headers, "accept").unwrap_or("-"),
     ));
+    if let Ok(status) = StatusCode::from_u16(state.get_status.load(Ordering::SeqCst)) {
+        return status.into_response();
+    }
     let known = session.is_some_and(|s| state.sessions.lock().unwrap().contains(&s));
     if !known {
         return StatusCode::NOT_FOUND.into_response();
@@ -292,6 +305,19 @@ fn dropped_call_response(state: &ServerState, name: &str, id: &Value, reply: Val
                 Err(io::Error::other("connection dropped"))
             }));
             event_stream(Body::from_stream(chunks))
+        }
+        // The connection closes without any answer to the `POST`.
+        "drop_before_answer" => std::panic::resume_unwind(Box::new("connection dropped")),
+        "drop_json_body" => {
+            let chunks = stream::iter([Ok("{\"jsonrpc\":")]).chain(stream::once(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(io::Error::other("connection dropped"))
+            }));
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(chunks),
+            )
+                .into_response()
         }
         "drop_into_outage" => {
             state
@@ -458,6 +484,8 @@ async fn handle_request(
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(session.clone());
             state.uninitialized.lock().unwrap().insert(session.clone());
+            let delay = state.initialize_delay_ms.load(Ordering::SeqCst) as u64;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             let list_changed = state.offer_server_stream.load(Ordering::SeqCst)
                 || state.advertise_list_changed.load(Ordering::SeqCst);
             let tools = if list_changed {
@@ -494,6 +522,8 @@ async fn handle_request(
                 "drop_without_get",
                 "drop_and_expire_session",
                 "drop_into_outage",
+                "drop_before_answer",
+                "drop_json_body",
             ];
             let added = state.added_tool.lock().unwrap().clone();
             for name in dropping.into_iter().map(str::to_owned).chain(added) {

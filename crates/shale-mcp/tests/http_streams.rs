@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use serde_json::json;
-use shale_core::{ToolCallOutput, ToolCallRecord};
+use shale_core::{McpServerStatus, ToolCallOutput, ToolCallRecord};
 use shale_mcp::http::HttpTransport;
 use shale_mcp::transport::{Transport, transport_event_channel};
 use shale_mcp::{MAX_CONSECUTIVE_FAILURES, McpError, McpManager};
@@ -235,6 +235,138 @@ async fn server_without_a_stream_is_asked_once_and_keeps_working() {
     assert_eq!(count_lines(&server, "GET "), 1);
     assert!(!call(&manager, "read_file").await.content.is_empty());
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_without_a_get_route_is_asked_once_and_stays_connected() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    server
+        .state
+        .advertise_list_changed
+        .store(true, Ordering::SeqCst);
+    server.state.get_status.store(404, Ordering::SeqCst);
+    let manager = connect(&server).await;
+    // The `404` could also mean an expired session, so tools are listed once.
+    assert!(eventually(WAIT, || count_lines(&server, "request tools/list") == 2).await);
+
+    // Longer than the first two reconnect delays.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count_lines(&server, "GET "), 1);
+    assert_eq!(count_lines(&server, "request tools/list"), 2);
+    assert_eq!(server.state.init_count.load(Ordering::SeqCst), 1);
+    assert!(is_connected(&manager));
+    manager.shutdown().await;
+}
+
+fn is_connected(manager: &McpManager) -> bool {
+    matches!(
+        manager.status("srv"),
+        Some(McpServerStatus::Connected { .. })
+    )
+}
+
+#[tokio::test]
+async fn refusal_while_idle_is_shown_and_not_repeated() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        server
+            .state
+            .offer_server_stream
+            .store(true, Ordering::SeqCst);
+        let manager = connect(&server).await;
+        assert!(eventually(WAIT, || count_lines(&server, "GET ") == 1).await);
+        server.begin_outage(status);
+        assert!(
+            eventually(WAIT, || !is_connected(&manager)).await,
+            "{status}"
+        );
+        let Some(McpServerStatus::Error(reason)) = manager.status("srv") else {
+            panic!("{status}: {:?}", manager.status("srv"));
+        };
+        assert!(reason.contains("credentials"), "{reason}");
+
+        // One `GET`, and one refresh that confirms the refusal.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(count_lines(&server, "outage GET"), 1, "{status}");
+        assert_eq!(count_lines(&server, "outage POST"), 1, "{status}");
+
+        // A call tries again. The old session is still valid, so the server
+        // stream has to be opened again as well.
+        server.end_outage();
+        let output = call(&manager, "drop_stream").await;
+        assert!(!output.is_error, "{output:?}");
+        assert!(is_connected(&manager));
+        let opened = "GET session=sess-1 proto=2025-03-26 accept=text/event-stream last-event-id=";
+        assert!(
+            eventually(WAIT, || {
+                let lines = server.state.log_lines();
+                lines.iter().filter(|line| *line == opened).count() == 2
+            })
+            .await,
+            "{status}: {:?}",
+            server.state.log_lines()
+        );
+        assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn broken_post_warns_that_the_call_may_have_taken_effect() {
+    for tool in ["drop_before_answer", "drop_json_body"] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        let manager = connect(&server).await;
+        let output = call(&manager, tool).await;
+        assert!(output.is_error, "{tool}: {output:?}");
+        assert!(
+            output.content.contains("may still have taken effect"),
+            "{tool}: {output:?}"
+        );
+        assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1, "{tool}");
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn session_opened_while_turning_the_server_off_is_ended() {
+    // The call either learns that the server is off, or was stopped before.
+    for call_is_stopped in [false, true] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        let manager = connect(&server).await;
+        server.expire_sessions();
+        server
+            .state
+            .initialize_delay_ms
+            .store(400, Ordering::SeqCst);
+        let running = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { call(&manager, "drop_stream").await }
+        });
+        let initializing = || server.state.init_count.load(Ordering::SeqCst) == 2;
+        assert!(eventually(WAIT, initializing).await);
+        if call_is_stopped {
+            running.abort();
+        }
+        manager.disconnect("srv").await;
+
+        let ended = || server.state.log_contains("DELETE session=sess-2");
+        assert!(
+            eventually(WAIT, ended).await,
+            "{:?}",
+            server.state.log_lines()
+        );
+        if !call_is_stopped {
+            assert!(running.await.unwrap().is_error);
+        }
+        assert_eq!(server.open_sessions(), 0);
+        let initialized = "notification notifications/initialized";
+        assert_eq!(count_lines(&server, initialized), 1);
+        assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// Takes an idle server down behind a proxy that answers `404`, and waits
