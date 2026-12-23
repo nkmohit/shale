@@ -24,7 +24,8 @@ use crate::catalog::{gemini_fallback_catalog, gemini_max_output, gemini_supports
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
+    inline_image, is_bidi_control, next_synthetic_call_id, sanitize_body_text, system_text,
+    tool_message_as_user, tool_replay_state, tool_result, xml_escape_text,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -313,7 +314,14 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
 
     for msg in &req.messages {
         match msg.role {
-            Role::System | Role::Tool => {}
+            Role::System => {}
+            Role::Tool => {
+                push_turn(
+                    &mut turns,
+                    "user",
+                    build_user_parts(&tool_message_as_user(msg))?,
+                );
+            }
             Role::User => {
                 push_turn(&mut turns, "user", build_user_parts(msg)?);
             }
@@ -472,13 +480,6 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     Ok(parts)
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn sanitize_attr_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -486,30 +487,6 @@ fn sanitize_attr_value(raw: &str) -> String {
             continue;
         }
         out.push(c);
-    }
-    out
-}
-
-fn sanitize_body_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn xml_escape_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
     }
     out
 }
@@ -1437,6 +1414,7 @@ impl SseDecoder for GeminiSseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::tool_row_fixtures;
 
     #[test]
     fn sanitizes_openapi_schema() {
@@ -1513,5 +1491,44 @@ mod tests {
         let contents = body["contents"].as_array().expect("contents array");
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
+    }
+
+    fn serialized(history: Vec<Message>) -> Vec<Value> {
+        let params = shale_core::ModelParams::default();
+        serialize_contents(&ChatRequest::new("gemini-2.5-flash", history, params))
+            .expect("serialize contents")
+    }
+
+    #[test]
+    fn imported_tool_row_reaches_the_model_as_user_text() {
+        let contents = serialized(tool_row_fixtures::imported_history());
+        let roles: Vec<_> = contents.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "model", "user"]);
+        tool_row_fixtures::assert_framed(
+            contents[0]["parts"][1]["text"].as_str().expect("tool text"),
+        );
+        let parts = contents
+            .iter()
+            .filter_map(|m| m["parts"].as_array())
+            .flatten();
+        assert!(parts.into_iter().all(|p| p.get("text").is_some()));
+    }
+
+    #[test]
+    fn imported_tool_row_never_becomes_an_unpaired_function_response() {
+        let contents = serialized(tool_row_fixtures::native_call_then_tool_row());
+        assert_eq!(contents.len(), 3);
+        let parts = contents[2]["parts"].as_array().expect("user parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            parts[0]["functionResponse"]["response"]["output"],
+            "native output"
+        );
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("imported output"))
+        );
+        assert_eq!(parts[2]["text"], "Continue");
     }
 }

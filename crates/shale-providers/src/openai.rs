@@ -27,7 +27,7 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
     assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    object_schema, parse_tool_arguments, system_text, tool_message_as_user, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -324,16 +324,30 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         out.push(json!({ "role": "system", "content": sys }));
     }
 
+    // Whether the last entry of `out` is a user message that holds tool-row text.
+    let mut last_is_tool_text = false;
     for msg in &req.messages {
         match msg.role {
-            Role::System | Role::Tool => {}
+            Role::System => {}
+            Role::Tool => {
+                let tool_text = serialize_user_message(&tool_message_as_user(msg))?;
+                push_or_merge_user_message(&mut out, tool_text);
+                last_is_tool_text = true;
+            }
             Role::User => {
-                out.push(serialize_user_message(msg)?);
+                let user = serialize_user_message(msg)?;
+                if last_is_tool_text {
+                    push_or_merge_user_message(&mut out, user);
+                } else {
+                    out.push(user);
+                }
+                last_is_tool_text = false;
             }
             Role::Assistant => {
                 if !assistant_has_payload(msg) {
                     continue;
                 }
+                last_is_tool_text = false;
                 for round in assistant_replay_rounds(msg) {
                     if round.tool_calls.is_empty() {
                         if !round.text.trim().is_empty() {
@@ -388,6 +402,43 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         }
     }
     Ok(out)
+}
+
+/// Appends `message` (a serialized user message), folding it into a directly
+/// preceding user message.
+///
+/// Tool rows are sent as user text, which would put two user messages in a row.
+/// Chat templates on Ollama, LM Studio and other compatible servers can reject
+/// histories whose user and assistant roles do not alternate.
+fn push_or_merge_user_message(out: &mut Vec<Value>, mut message: Value) {
+    fn into_parts(content: Value) -> Vec<Value> {
+        match content {
+            Value::Array(parts) => parts,
+            Value::String(text) if text.is_empty() => Vec::new(),
+            text => vec![json!({ "type": "text", "text": text })],
+        }
+    }
+
+    let Some(previous) = out.last_mut().filter(|m| m["role"] == "user") else {
+        out.push(message);
+        return;
+    };
+    let merged = match (previous["content"].take(), message["content"].take()) {
+        // Keep plain strings where possible: text-only servers reject content parts.
+        (Value::String(first), Value::String(second)) => {
+            if first.is_empty() || second.is_empty() {
+                Value::String(first + &second)
+            } else {
+                Value::String(format!("{first}\n\n{second}"))
+            }
+        }
+        (first, second) => {
+            let mut parts = into_parts(first);
+            parts.extend(into_parts(second));
+            Value::Array(parts)
+        }
+    };
+    previous["content"] = merged;
 }
 
 fn serialize_user_message(msg: &Message) -> Result<Value, ProviderError> {
@@ -1247,6 +1298,7 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::tool_row_fixtures;
 
     #[test]
     fn inline_think_scope_matches_provider_and_model() {
@@ -1320,5 +1372,65 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    fn serialized(history: Vec<Message>) -> Vec<Value> {
+        serialize_messages(&ChatRequest::new(
+            "gpt-4o",
+            history,
+            shale_core::ModelParams::default(),
+        ))
+        .expect("serialize messages")
+    }
+
+    fn roles(messages: &[Value]) -> Vec<&str> {
+        messages.iter().filter_map(|m| m["role"].as_str()).collect()
+    }
+
+    #[test]
+    fn imported_tool_row_reaches_the_model_as_user_text() {
+        let messages = serialized(tool_row_fixtures::imported_history());
+        assert_eq!(roles(&messages), ["user", "assistant", "user"]);
+        let text = messages[0]["content"]
+            .as_str()
+            .expect("plain string content");
+        assert!(text.starts_with("What's the weather?\n\n"), "{text}");
+        tool_row_fixtures::assert_framed(text);
+        assert!(messages.iter().all(|m| m.get("tool_calls").is_none()));
+    }
+
+    #[test]
+    fn imported_tool_row_never_becomes_an_unpaired_tool_result() {
+        let messages = serialized(tool_row_fixtures::native_call_then_tool_row());
+        assert_eq!(roles(&messages), ["user", "assistant", "tool", "user"]);
+        assert_eq!(messages[2]["tool_call_id"], "call_native");
+        assert_eq!(messages[2]["content"], "native output");
+        let text = messages[3]["content"]
+            .as_str()
+            .expect("plain string content");
+        assert!(
+            text.contains("imported output") && text.ends_with("\n\nContinue"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn merging_tool_text_with_an_image_message_keeps_every_part() {
+        let image = json!([{ "type": "image_url", "image_url": { "url": "data:," } }]);
+        let mut out = vec![json!({ "role": "user", "content": "tool text" })];
+        push_or_merge_user_message(&mut out, json!({ "role": "user", "content": image }));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["content"][0]["text"], "tool text");
+        assert_eq!(out[0]["content"][1]["type"], "image_url");
+    }
+
+    #[test]
+    fn consecutive_user_rows_without_tool_text_stay_separate() {
+        let conv = shale_core::ConversationId::new();
+        let messages = serialized(vec![
+            Message::user(conv, None, "one"),
+            Message::user(conv, None, "two"),
+        ]);
+        assert_eq!(roles(&messages), ["user", "user"]);
     }
 }
