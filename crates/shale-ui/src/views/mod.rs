@@ -6,13 +6,14 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod lazy_inputs;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
 pub mod thread;
-mod titlebar;
+pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
 
@@ -29,7 +30,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -42,6 +43,7 @@ use shale_core::{
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::lazy_inputs::{McpEditorInputs, PresetEditorInputs, PromptEditorInputs};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -60,12 +62,16 @@ use crate::state::{
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    apply_typography_settings, builtin_all_themes, builtin_theme_by_name,
+    is_high_contrast_theme_name, is_shale_theme_applied,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
+
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -125,46 +131,6 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
 
-/// Lazily allocated Settings -> Presets editor form inputs.
-pub(crate) struct PresetEditorInputs {
-    pub(crate) name: Entity<InputState>,
-    pub(crate) desc: Entity<InputState>,
-    pub(crate) icon: Entity<InputState>,
-    pub(crate) model: Entity<InputState>,
-    pub(crate) temp: Entity<InputState>,
-    pub(crate) top_p: Entity<InputState>,
-    pub(crate) max_tokens: Entity<InputState>,
-    pub(crate) prompt: Entity<TextareaState>,
-}
-
-/// Lazily allocated Settings -> Prompts editor & JSON import/export inputs.
-pub(crate) struct PromptEditorInputs {
-    pub(crate) cmd: Entity<InputState>,
-    pub(crate) title: Entity<InputState>,
-    pub(crate) desc: Entity<InputState>,
-    pub(crate) body: Entity<TextareaState>,
-    pub(crate) json_io: Entity<TextareaState>,
-}
-
-/// Lazily allocated Settings -> MCP Servers add/edit form inputs.
-pub(crate) struct McpEditorInputs {
-    pub(crate) name: Entity<InputState>,
-    pub(crate) cmd: Entity<InputState>,
-    pub(crate) args: Entity<InputState>,
-    pub(crate) timeout: Entity<InputState>,
-    pub(crate) secret_rows: Vec<McpSecretRowInput>,
-}
-
-/// Lazily allocated Settings -> Data & Knowledge Base path/endpoint inputs.
-pub(crate) struct DataSettingsInputs {
-    pub(crate) knowledge_folder: Entity<InputState>,
-    pub(crate) knowledge_embed_endpoint: Entity<InputState>,
-    pub(crate) knowledge_embed_model: Entity<InputState>,
-    pub(crate) import_path: Entity<InputState>,
-    pub(crate) external_config_path: Entity<InputState>,
-    pub(crate) export_path: Entity<InputState>,
-}
-
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -180,7 +146,10 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
+    /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
+    arena_last_focused: RefCell<Option<WeakFocusHandle>>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
@@ -201,19 +170,25 @@ pub struct ShaleRootView {
     pub(crate) top_p_slider: Entity<SliderState>,
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
     pub(crate) provider_url_inputs: HashMap<ProviderId, Entity<InputState>>,
-    pub(crate) data_inputs: Option<DataSettingsInputs>,
+    pub(crate) knowledge_folder_input: Option<Entity<InputState>>,
+    pub(crate) knowledge_embed_endpoint_input: Option<Entity<InputState>>,
+    pub(crate) knowledge_embed_model_input: Option<Entity<InputState>>,
+    pub(crate) import_path_input: Option<Entity<InputState>>,
+    pub(crate) external_config_path_input: Option<Entity<InputState>>,
+    pub(crate) export_path_input: Option<Entity<InputState>>,
     pub(crate) monthly_budget_input: Option<Entity<InputState>>,
     pub(crate) editing_preset_id: Option<PresetId>,
-    pub(crate) preset_inputs: Option<PresetEditorInputs>,
+    pub(crate) preset_editor_inputs: Option<PresetEditorInputs>,
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
     pub(crate) preset_editor_provider: Option<ProviderKind>,
     pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) preset_editor_mcp_servers: Vec<String>,
     pub(crate) editing_prompt_id: Option<String>,
-    pub(crate) prompt_inputs: Option<PromptEditorInputs>,
+    pub(crate) prompt_editor_inputs: Option<PromptEditorInputs>,
     pub(crate) prompt_editor_category: PromptCategory,
     pub(crate) prompt_editor_is_global: bool,
-    pub(crate) mcp_inputs: Option<McpEditorInputs>,
+    pub(crate) mcp_editor_inputs: Option<McpEditorInputs>,
+    pub(crate) mcp_secret_rows: Vec<McpSecretRowInput>,
     pub(crate) mcp_form_transport: McpFormTransport,
     pub(crate) editing_mcp_server_id: Option<String>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
@@ -233,7 +208,7 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for ShaleRootView {
@@ -261,33 +236,39 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(matched) = builtin_all_themes()
-            .into_iter()
-            .find(|t| t.name == state.active_theme_name)
-        {
-            apply_shale_theme_with_typography(
-                &matched,
-                state.ui_font_scale,
-                state.prose_size_px,
-                state.code_size_px,
-                cx,
-            );
-        } else if state.is_dark {
-            apply_shale_dark(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
-                cx,
-            );
-        } else {
-            apply_shale_light(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
-                cx,
-            );
+        if !is_shale_theme_applied(
+            &state.active_theme_name,
+            state.is_dark,
+            state.ui_font_scale,
+            state.prose_size_px,
+            state.code_size_px,
+            cx,
+        ) {
+            if let Some(matched) = builtin_theme_by_name(&state.active_theme_name) {
+                apply_shale_theme_with_typography(
+                    &matched,
+                    state.ui_font_scale,
+                    state.prose_size_px,
+                    state.code_size_px,
+                    cx,
+                );
+            } else if state.is_dark {
+                apply_shale_dark(cx);
+                apply_typography_settings(
+                    state.prose_size_px,
+                    state.code_size_px,
+                    state.ui_font_scale,
+                    cx,
+                );
+            } else {
+                apply_shale_light(cx);
+                apply_typography_settings(
+                    state.prose_size_px,
+                    state.code_size_px,
+                    state.ui_font_scale,
+                    cx,
+                );
+            }
         }
         crate::theme::set_always_visible_focus_rings_global(state.always_visible_focus_rings, cx);
 
@@ -302,6 +283,7 @@ impl ShaleRootView {
         let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
             .map(|_| ScrollHandle::new())
             .collect();
+        let arena_track_scroll_handle = ScrollHandle::new();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
@@ -337,7 +319,7 @@ impl ShaleRootView {
                 .default_value(top_p_default)
         });
 
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = Vec::with_capacity(8);
 
         // Sidebar filter sync
         subscriptions.push(cx.subscribe_in(
@@ -559,7 +541,9 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
+            arena_track_scroll_handle,
             arena_last_offsets,
+            arena_last_focused: RefCell::default(),
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
             sidebar_search_input,
@@ -580,19 +564,25 @@ impl ShaleRootView {
             top_p_slider,
             provider_key_inputs: HashMap::new(),
             provider_url_inputs: HashMap::new(),
-            data_inputs: None,
+            knowledge_folder_input: None,
+            knowledge_embed_endpoint_input: None,
+            knowledge_embed_model_input: None,
+            import_path_input: None,
+            external_config_path_input: None,
+            export_path_input: None,
             monthly_budget_input: None,
             editing_preset_id: None,
-            preset_inputs: None,
+            preset_editor_inputs: None,
             preset_editor_hotkey_slot: None,
             preset_editor_provider: None,
             preset_editor_reasoning_effort: None,
             preset_editor_mcp_servers: Vec::new(),
             editing_prompt_id: None,
-            prompt_inputs: None,
+            prompt_editor_inputs: None,
             prompt_editor_category: PromptCategory::Custom,
             prompt_editor_is_global: true,
-            mcp_inputs: None,
+            mcp_editor_inputs: None,
+            mcp_secret_rows: Vec::new(),
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
             approval_preview_cache: RefCell::default(),
@@ -605,656 +595,15 @@ impl ShaleRootView {
             toast_timer_task: None,
             _subscriptions: subscriptions,
         };
+        // Pre-warm the two lightweight global popover inputs whose `&self`
+        // accessors are read directly before opening in existing call sites;
+        // all 49 remaining secondary inputs stay deferred until first open.
+        view.ensure_palette_input(window, cx);
+        view.ensure_model_picker_input(window, cx);
+        view.ensure_visible_inputs(window, cx);
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view
-    }
-
-    /// Total number of `InputState` / `TextareaState` entities currently materialized
-    /// on this view (used to verify lazy allocation keeps empty-window footprint minimal).
-    #[must_use]
-    pub fn allocated_input_entity_count(&self) -> usize {
-        let mut count = 2; // sidebar_search_input + composer_input
-        count += usize::from(self.new_folder_input.is_some());
-        count += usize::from(self.rename_input.is_some());
-        count += usize::from(self.arena_composer_input.is_some());
-        count += usize::from(self.quick_ask_input.is_some());
-        count += usize::from(self.palette_input.is_some());
-        count += usize::from(self.model_picker_input.is_some());
-        count += usize::from(self.global_search_input.is_some());
-        count += usize::from(self.in_chat_find_input.is_some());
-        count += usize::from(self.zed_theme_input.is_some());
-        count += usize::from(self.max_tokens_input.is_some());
-        count += usize::from(self.inspector_system_prompt_input.is_some());
-        count += usize::from(self.monthly_budget_input.is_some());
-        count += self.provider_key_inputs.len() + self.provider_url_inputs.len();
-        if self.data_inputs.is_some() {
-            count += 6;
-        }
-        if self.preset_inputs.is_some() {
-            count += 8;
-        }
-        if self.prompt_inputs.is_some() {
-            count += 5;
-        }
-        if let Some(mcp) = &self.mcp_inputs {
-            count += 4 + mcp.secret_rows.len() * 2;
-        }
-        if let Some(vars) = &self.active_prompt_vars {
-            count += vars.inputs.len();
-        }
-        count
-    }
-
-    /// Lazily materializes all inputs required for the currently visible mode,
-    /// settings tab, inspector, sidebar inline editors, and overlays.
-    pub(crate) fn ensure_visible_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.standalone_quick_ask || self.state.quick_ask_open {
-            self.ensure_quick_ask_input(window, cx);
-        }
-        if self.state.command_palette_open {
-            self.ensure_palette_input(window, cx);
-        }
-        if self.state.model_picker_target.is_some() {
-            self.ensure_model_picker_input(window, cx);
-        }
-        if self.state.global_search_open {
-            self.ensure_global_search_input(window, cx);
-        }
-        if self.state.in_chat_find_open {
-            self.ensure_in_chat_find_input(window, cx);
-        }
-        if self.state.creating_folder {
-            self.ensure_new_folder_input(window, cx);
-        }
-        if self.state.renaming_folder_id.is_some() || self.state.renaming_conversation_id.is_some()
-        {
-            self.ensure_rename_input(window, cx);
-        }
-        match self.state.mode {
-            AppMode::Chat => {
-                if !self.state.inspector_collapsed {
-                    self.ensure_max_tokens_input(window, cx);
-                }
-                if self.state.inspector_system_prompt_open {
-                    self.ensure_inspector_system_prompt_input(window, cx);
-                }
-            }
-            AppMode::Arena => {
-                self.ensure_arena_composer_input(window, cx);
-            }
-            AppMode::Settings => match self.state.settings_tab {
-                SettingsTab::Providers => self.ensure_provider_inputs(window, cx),
-                SettingsTab::Mcp => {
-                    self.ensure_mcp_inputs(window, cx);
-                    self.ensure_data_inputs(window, cx);
-                }
-                SettingsTab::Appearance => {
-                    self.ensure_zed_theme_input(window, cx);
-                }
-                SettingsTab::Presets => {
-                    self.ensure_preset_inputs(window, cx);
-                }
-                SettingsTab::Prompts => {
-                    self.ensure_prompt_inputs(window, cx);
-                }
-                SettingsTab::UsageCost => {
-                    self.ensure_monthly_budget_input(window, cx);
-                }
-                SettingsTab::Data => {
-                    self.ensure_data_inputs(window, cx);
-                }
-                SettingsTab::General | SettingsTab::Keybindings => {}
-            },
-        }
-    }
-
-    pub(crate) fn ensure_new_folder_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.new_folder_input {
-            return existing.clone();
-        }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name..."));
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_new_folder(window, cx);
-                }
-            },
-        ));
-        self.new_folder_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_rename_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.rename_input {
-            return existing.clone();
-        }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_rename(window, cx);
-                }
-            },
-        ));
-        self.rename_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_arena_composer_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some(existing) = &self.arena_composer_input {
-            return existing.clone();
-        }
-        let enter_sends = self.state.send_mode == SendMode::EnterSends;
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Send one prompt to all Arena columns...")
-                .auto_grow(1, 4)
-                .soft_wrap(true)
-                .submit_on_enter(enter_sends)
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, shift } = event {
-                    let should_send = match this.state.send_mode {
-                        SendMode::EnterSends => *secondary || !*shift,
-                        SendMode::ModEnterSends => *secondary,
-                    };
-                    if should_send {
-                        this.submit_arena(window, cx);
-                    }
-                }
-            },
-        ));
-        self.arena_composer_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_quick_ask_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.quick_ask_input {
-            return existing.clone();
-        }
-        let qa_default = self.state.quick_ask.prompt.clone();
-        let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Ask Shale...");
-            if !qa_default.is_empty() {
-                s = s.default_value(qa_default);
-            }
-            s
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    let live = state.read(cx).value().to_string();
-                    this.state.quick_ask.prompt = live;
-                    if !this.state.quick_ask.is_streaming
-                        && this
-                            .state
-                            .quick_ask
-                            .answered_prompt
-                            .as_deref()
-                            .map(str::trim)
-                            != Some(this.state.quick_ask.prompt.trim())
-                    {
-                        this.state.quick_ask.clear_answer();
-                    }
-                    cx.notify();
-                }
-                InputEvent::PressEnter { secondary, .. } => {
-                    if *secondary {
-                        this.promote_quick_ask(window, cx);
-                    } else {
-                        this.submit_quick_ask(window, cx);
-                    }
-                }
-                _ => {}
-            },
-        ));
-        self.quick_ask_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_palette_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.palette_input {
-            return existing.clone();
-        }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type a command, model, preset, or theme...")
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.state.command_palette_query = state.read(cx).value().to_string();
-                    this.state.command_palette_selected = 0;
-                    this.state.command_palette_no_match_feedback = false;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.execute_selected_palette_entry(window, cx);
-                }
-                _ => {}
-            },
-        ));
-        self.palette_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_model_picker_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.model_picker_input {
-            return existing.clone();
-        }
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter models or providers..."));
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.state.model_picker_query = state.read(cx).value().to_string();
-                    this.state.model_picker_selected = 0;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.apply_selected_model_picker_option(window, cx);
-                }
-                _ => {}
-            },
-        ));
-        self.model_picker_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_global_search_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.global_search_input {
-            return existing.clone();
-        }
-        let search_default = self.state.search_query.clone();
-        let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Search all conversations...");
-            if !search_default.is_empty() {
-                s = s.default_value(search_default);
-            }
-            s
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    let query = state.read(cx).value().to_string();
-                    this.state.search_query = query.clone();
-                    this.state.global_search_selected = 0;
-                    this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    if !this.state.filtered_search_hits().is_empty() {
-                        this.open_selected_global_search_hit(window, cx);
-                    } else {
-                        let query = state.read(cx).value().to_string();
-                        this.state.search_query = query.clone();
-                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            },
-        ));
-        self.global_search_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_in_chat_find_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.in_chat_find_input {
-            return existing.clone();
-        }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation..."));
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
-                    let query = state.read(cx).value().to_string();
-                    this.apply_in_chat_find_query_change(query, cx);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { shift, .. } => {
-                    if *shift {
-                        this.in_chat_find_prev(cx);
-                    } else {
-                        this.in_chat_find_next(cx);
-                    }
-                }
-                _ => {}
-            },
-        ));
-        self.in_chat_find_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_zed_theme_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some(existing) = &self.zed_theme_input {
-            return existing.clone();
-        }
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder(r##"{"name":"One","themes":[{"name":"One Dark","appearance":"dark","style":{"background":"#282c33"}}]}"##)
-                .auto_grow(3, 8)
-                .soft_wrap(true)
-        });
-        self.zed_theme_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_max_tokens_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.max_tokens_input {
-            return existing.clone();
-        }
-        let max_tok_str = self
-            .state
-            .model_params
-            .max_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "8192".into());
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("8192")
-                .default_value(max_tok_str)
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    if let Ok(parsed) = state.read(cx).value().trim().parse::<u32>()
-                        && this.state.model_params.max_tokens != Some(parsed)
-                    {
-                        this.state.model_params.max_tokens = Some(parsed);
-                        this.persist_preferences();
-                    }
-                    cx.notify();
-                }
-            },
-        ));
-        self.max_tokens_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_inspector_system_prompt_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        if let Some(existing) = &self.inspector_system_prompt_input {
-            return existing.clone();
-        }
-        let initial_sys_prompt = self
-            .state
-            .model_params
-            .system_prompt
-            .clone()
-            .or_else(|| self.state.active_preset().map(|p| p.system_prompt.clone()))
-            .unwrap_or_default();
-        let input = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("System prompt instructions for this thread...")
-                .auto_grow(3, 8)
-                .soft_wrap(true);
-            if !initial_sys_prompt.is_empty() {
-                s = s.default_value(initial_sys_prompt);
-            }
-            s
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, input_state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let raw = input_state.read(cx).value().to_string();
-                    this.state.model_params.system_prompt = if raw.trim().is_empty() {
-                        None
-                    } else {
-                        Some(raw)
-                    };
-                    cx.notify();
-                }
-            },
-        ));
-        self.inspector_system_prompt_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_monthly_budget_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(existing) = &self.monthly_budget_input {
-            return existing.clone();
-        }
-        let budget_str = format!("{:.2}", self.state.monthly_budget_usd);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("25.00")
-                .default_value(budget_str)
-        });
-        self._subscriptions.push(cx.subscribe_in(
-            &input,
-            window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    if let Ok(parsed) = state.read(cx).value().trim().parse::<f64>()
-                        && parsed.is_finite()
-                        && parsed >= 0.0
-                        && (this.state.monthly_budget_usd - parsed).abs() > 1e-6
-                    {
-                        this.state.monthly_budget_usd = parsed;
-                        this.persist_preferences();
-                    }
-                    cx.notify();
-                }
-            },
-        ));
-        self.monthly_budget_input = Some(input.clone());
-        input
-    }
-
-    pub(crate) fn ensure_data_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data_inputs.is_some() {
-            return;
-        }
-        let knowledge_folder =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
-        self._subscriptions.push(cx.subscribe_in(
-            &knowledge_folder,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_add_knowledge_folder(window, cx);
-                }
-            },
-        ));
-        let embed_endpoint_default = self.state.knowledge_embeddings.endpoint_url.clone();
-        let knowledge_embed_endpoint = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("http://127.0.0.1:11434/v1");
-            if !embed_endpoint_default.is_empty() {
-                input.set_value(embed_endpoint_default, window, cx);
-            }
-            input
-        });
-        let embed_model_default = self.state.knowledge_embeddings.model.clone();
-        let knowledge_embed_model = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("nomic-embed-text");
-            if !embed_model_default.is_empty() {
-                input.set_value(embed_model_default, window, cx);
-            }
-            input
-        });
-        let import_path = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
-            )
-        });
-        let external_config_path = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("/path/to/claude_desktop_config.json or mcp.json")
-        });
-        let export_path = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional custom path (blank = safe Downloads/<title>.md)")
-        });
-        self.data_inputs = Some(DataSettingsInputs {
-            knowledge_folder,
-            knowledge_embed_endpoint,
-            knowledge_embed_model,
-            import_path,
-            external_config_path,
-            export_path,
-        });
-    }
-
-    pub(crate) fn ensure_preset_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preset_inputs.is_some() {
-            return;
-        }
-        let name = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. SQL Architect)"));
-        let desc = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Short description of this persona"));
-        let icon =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Icon (e.g. bot, terminal)"));
-        let model = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Default model ID (blank = current)")
-        });
-        let temp = cx.new(|cx| InputState::new(window, cx).placeholder("Temp (0.0–2.0)"));
-        let top_p = cx.new(|cx| InputState::new(window, cx).placeholder("Top-p (0.0–1.0)"));
-        let max_tokens = cx.new(|cx| InputState::new(window, cx).placeholder("Max tokens"));
-        let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("System prompt instructions...")
-                .auto_grow(2, 5)
-                .soft_wrap(true)
-        });
-        self.preset_inputs = Some(PresetEditorInputs {
-            name,
-            desc,
-            icon,
-            model,
-            temp,
-            top_p,
-            max_tokens,
-            prompt,
-        });
-    }
-
-    pub(crate) fn ensure_prompt_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_inputs.is_some() {
-            return;
-        }
-        let cmd = cx.new(|cx| InputState::new(window, cx).placeholder("/slug (e.g. /pr-summary)"));
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title (e.g. PR Summary)"));
-        let desc = cx.new(|cx| InputState::new(window, cx).placeholder("Short description"));
-        let body = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Prompt template body. Use {{variable}} or {{variable|default=...}} (built-ins: {{date}}, {{model}}, {{clipboard}}).")
-                .auto_grow(3, 7)
-                .soft_wrap(true)
-        });
-        let json_io = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Paste PromptLibraryExport JSON or click Export JSON...")
-                .auto_grow(3, 6)
-                .soft_wrap(true)
-        });
-        self.prompt_inputs = Some(PromptEditorInputs {
-            cmd,
-            title,
-            desc,
-            body,
-            json_io,
-        });
-    }
-
-    pub(crate) fn ensure_mcp_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_inputs.is_some() {
-            return;
-        }
-        let name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. sqlite)"));
-        let cmd = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Command or URL (e.g. npx -y @modelcontextprotocol/server-memory)")
-        });
-        let args = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Arguments (optional, e.g. -y @modelcontextprotocol/server-memory)")
-        });
-        let timeout =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)"));
-        let secret_rows = vec![Self::make_mcp_secret_row(
-            "",
-            self.mcp_form_transport,
-            false,
-            window,
-            cx,
-        )];
-        self.mcp_inputs = Some(McpEditorInputs {
-            name,
-            cmd,
-            args,
-            timeout,
-            secret_rows,
-        });
     }
 
     /// Number of expanded tool-output previews currently cached on this view.
@@ -1277,8 +626,8 @@ impl ShaleRootView {
         state.standalone_quick_ask = true;
         state.sync_quick_ask_model();
         let mut view = Self::with_state(state, on_command, window, cx);
-        let qa = view.ensure_quick_ask_input(window, cx);
-        qa.update(cx, |input, cx| input.focus(window, cx));
+        let qa_input = view.ensure_quick_ask_input(window, cx);
+        qa_input.update(cx, |input, cx| input.focus(window, cx));
         view
     }
 
@@ -1292,7 +641,10 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let effect = self.state.apply_core_event(event);
+        let mut effect = self.state.apply_core_event(event);
+        if let Some(text) = effect.restore_composer_text.take() {
+            self.replace_composer_text(text, window, cx);
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -1327,34 +679,45 @@ impl ShaleRootView {
             );
         }
         if let Some((theme_name, is_dark, scale)) = effect.apply_preferences_theme {
-            if let Some(matched) = builtin_all_themes()
-                .into_iter()
-                .chain(self.state.custom_themes.iter().cloned())
-                .find(|t| t.name == theme_name)
-            {
-                apply_shale_theme_with_typography(
-                    &matched,
-                    scale,
-                    self.state.prose_size_px,
-                    self.state.code_size_px,
-                    cx,
-                );
-            } else if is_dark {
-                apply_shale_dark(cx);
-                apply_typography_settings(
-                    self.state.prose_size_px,
-                    self.state.code_size_px,
-                    scale,
-                    cx,
-                );
-            } else {
-                apply_shale_light(cx);
-                apply_typography_settings(
-                    self.state.prose_size_px,
-                    self.state.code_size_px,
-                    scale,
-                    cx,
-                );
+            if !is_shale_theme_applied(
+                &theme_name,
+                is_dark,
+                scale,
+                self.state.prose_size_px,
+                self.state.code_size_px,
+                cx,
+            ) {
+                if let Some(matched) = builtin_theme_by_name(&theme_name).or_else(|| {
+                    self.state
+                        .custom_themes
+                        .iter()
+                        .find(|t| t.name == theme_name)
+                        .cloned()
+                }) {
+                    apply_shale_theme_with_typography(
+                        &matched,
+                        scale,
+                        self.state.prose_size_px,
+                        self.state.code_size_px,
+                        cx,
+                    );
+                } else if is_dark {
+                    apply_shale_dark(cx);
+                    apply_typography_settings(
+                        self.state.prose_size_px,
+                        self.state.code_size_px,
+                        scale,
+                        cx,
+                    );
+                } else {
+                    apply_shale_light(cx);
+                    apply_typography_settings(
+                        self.state.prose_size_px,
+                        self.state.code_size_px,
+                        scale,
+                        cx,
+                    );
+                }
             }
             crate::theme::set_always_visible_focus_rings_global(
                 self.state.always_visible_focus_rings,
@@ -1377,18 +740,18 @@ impl ShaleRootView {
                 monthly_budget_input.update(cx, |s, cx| s.set_value(formatted, window, cx));
             }
         }
-        if effect.sync_knowledge_embeddings
-            && let Some(data) = &self.data_inputs
-        {
-            let endpoint = self.state.knowledge_embeddings.endpoint_url.clone();
-            if data.knowledge_embed_endpoint.read(cx).value().as_ref() != endpoint.as_str() {
-                data.knowledge_embed_endpoint
-                    .update(cx, |s, cx| s.set_value(endpoint, window, cx));
+        if effect.sync_knowledge_embeddings {
+            if let Some(endpoint_input) = &self.knowledge_embed_endpoint_input {
+                let endpoint = self.state.knowledge_embeddings.endpoint_url.clone();
+                if endpoint_input.read(cx).value().as_ref() != endpoint.as_str() {
+                    endpoint_input.update(cx, |s, cx| s.set_value(endpoint, window, cx));
+                }
             }
-            let model = self.state.knowledge_embeddings.model.clone();
-            if data.knowledge_embed_model.read(cx).value().as_ref() != model.as_str() {
-                data.knowledge_embed_model
-                    .update(cx, |s, cx| s.set_value(model, window, cx));
+            if let Some(model_input) = &self.knowledge_embed_model_input {
+                let model = self.state.knowledge_embeddings.model.clone();
+                if model_input.read(cx).value().as_ref() != model.as_str() {
+                    model_input.update(cx, |s, cx| s.set_value(model, window, cx));
+                }
             }
         }
         if effect.sync_provider_urls {
@@ -1407,15 +770,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
-                parent_id,
+                parent_id: None,
                 content: pending.content,
                 attachments: pending.attachments,
                 provider_id: pending.provider_id,
@@ -1425,12 +782,16 @@ impl ShaleRootView {
                 use_knowledge: pending.use_knowledge,
             });
         }
+        if effect.repeat_global_search {
+            let cmd = self.state.repeat_global_search(50);
+            self.emit_command(cmd);
+        }
         if effect.open_quick_ask {
             cx.activate(true);
             window.activate_window();
             if self.state.standalone_quick_ask {
-                let qa = self.ensure_quick_ask_input(window, cx);
-                qa.update(cx, |input, cx| input.focus(window, cx));
+                let qa_input = self.ensure_quick_ask_input(window, cx);
+                qa_input.update(cx, |input, cx| input.focus(window, cx));
             } else {
                 self.open_quick_ask(window, cx);
             }
@@ -1566,17 +927,17 @@ impl ShaleRootView {
         });
     }
 
-    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
-    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    /// Validates a new global Quick Ask shortcut and requests it with
+    /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
+    ///
+    /// The saved shortcut stays as it is until the engine reports the new one in
+    /// [`CoreEvent::PreferencesLoaded`]. The system may still reject it, and any
+    /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
         match crate::state::validate_global_shortcut_input(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
-                self.state.global_quick_ask_shortcut = canonical.clone();
-                self.state.global_hotkey_status.shortcut =
-                    crate::state::format_global_shortcut_display(&canonical);
-                self.persist_preferences();
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });
@@ -1641,6 +1002,12 @@ impl ShaleRootView {
     pub fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vw: f32 = window.viewport_size().width.into();
         self.state.toggle_inspector_for_width(vw);
+        if !self.effective_inspector_collapsed(window) {
+            self.ensure_max_tokens_input(window, cx);
+            if self.state.inspector_system_prompt_open {
+                self.ensure_inspector_system_prompt_input(window, cx);
+            }
+        }
         self.persist_preferences();
         cx.notify();
     }
@@ -1663,9 +1030,12 @@ impl ShaleRootView {
         }
         if mode == AppMode::Arena {
             self.state.sync_default_arena_slots();
+            self.ensure_arena_composer_input(window, cx);
             if !was_arena {
                 self.bump_arena_entrance_generation();
             }
+        } else if mode == AppMode::Settings {
+            self.ensure_settings_tab_inputs(self.state.settings_tab, window, cx);
         }
         cx.notify();
     }
@@ -1705,8 +1075,8 @@ impl ShaleRootView {
         self.state.quick_ask_open = true;
         self.state.quick_ask.model_picker_open = false;
         self.state.sync_quick_ask_model();
-        let qa = self.ensure_quick_ask_input(window, cx);
-        qa.update(cx, |input, cx| input.focus(window, cx));
+        let qa_input = self.ensure_quick_ask_input(window, cx);
+        qa_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
@@ -2038,9 +1408,18 @@ impl ShaleRootView {
         }
     }
 
-    /// Lazily materializes and synchronizes `provider_key_inputs` and `provider_url_inputs`
-    /// for all providers currently in `state.providers`.
-    pub(crate) fn ensure_provider_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Synchronizes `provider_key_inputs` and `provider_url_inputs` by [`ProviderId`] so multiple
+    /// `OpenAiCompatible` provider instances coexist cleanly without clobbering each other.
+    ///
+    /// This replaces typed base URLs with the saved ones, so call it only after the provider list
+    /// changes. It never creates inputs: the engine sends the provider list to every window at
+    /// startup, long before anyone opens Settings. Rendering the Providers tab creates the missing
+    /// ones from the current list through [`Self::ensure_provider_inputs`].
+    pub(crate) fn sync_provider_url_widgets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active_ids: HashSet<ProviderId> = self.state.providers.iter().map(|c| c.id).collect();
         self.provider_key_inputs
             .retain(|id, _| active_ids.contains(id));
@@ -2048,53 +1427,13 @@ impl ShaleRootView {
             .retain(|id, _| active_ids.contains(id));
 
         for cfg in &self.state.providers {
-            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Enter API key (stored in OS keychain)")
-                        .masked(true)
-                })
-            });
-
-            if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
+            if let Some(url_input) = self.provider_url_inputs.get(&cfg.id)
+                && url_input.read(cx).value().as_ref() != cfg.base_url.as_str()
+            {
                 let target_url = cfg.base_url.clone();
-                if url_input.read(cx).value().as_ref() != target_url.as_str() {
-                    url_input.update(cx, |input, cx| {
-                        input.set_value(target_url, window, cx);
-                    });
-                }
-            } else {
-                let target_url = cfg.base_url.clone();
-                let placeholder = cfg.kind.default_base_url();
-                let url_input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(placeholder)
-                        .default_value(target_url)
-                });
-                self.provider_url_inputs.insert(cfg.id, url_input);
+                url_input.update(cx, |input, cx| input.set_value(target_url, window, cx));
             }
         }
-    }
-
-    /// Synchronizes `provider_key_inputs` and `provider_url_inputs` by [`ProviderId`].
-    ///
-    /// When `Settings → Providers` is closed and no provider inputs have been
-    /// materialized yet, this is a no-op so startup `ProvidersUpdated` events
-    /// never eagerly allocate off-screen `InputState` entities.
-    pub(crate) fn sync_provider_url_widgets(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let settings_providers_visible = self.state.mode == AppMode::Settings
-            && self.state.settings_tab == SettingsTab::Providers;
-        if !settings_providers_visible
-            && self.provider_key_inputs.is_empty()
-            && self.provider_url_inputs.is_empty()
-        {
-            return;
-        }
-        self.ensure_provider_inputs(window, cx);
     }
 
     /// Installs a curated provider preset by emitting [`AppCommand::InstallProviderPreset`]
@@ -2169,6 +1508,16 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Clears the sidebar filter and returns focus to its input so the user can type again.
+    pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `sync_live_input_values` copies the cleared value into the state on the next render.
+        self.sidebar_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Commits an inline rename for either a sidebar folder or conversation.
     pub(crate) fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.rename_input.clone() else {
@@ -2221,13 +1570,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_data_inputs(window, cx);
-        let input = self
-            .data_inputs
-            .as_ref()
-            .expect("data_inputs initialized")
-            .knowledge_folder
-            .clone();
+        let input = self.ensure_knowledge_folder_input(window, cx);
         let path = input.read(cx).value().trim().to_owned();
         if path.is_empty() {
             self.state.push_notification(
@@ -2248,23 +1591,52 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns the embedding endpoint and model as currently typed, or the saved values while the
+    /// Data tab has not been opened and its inputs do not exist yet.
+    fn typed_knowledge_embedding_fields(&self, cx: &Context<Self>) -> (String, String) {
+        let endpoint = self
+            .knowledge_embed_endpoint_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .unwrap_or_else(|| self.state.knowledge_embeddings.endpoint_url.clone());
+        let model = self
+            .knowledge_embed_model_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .unwrap_or_else(|| self.state.knowledge_embeddings.model.clone());
+        (endpoint, model)
+    }
+
+    /// Requests a test of the embedding endpoint and model as currently typed,
+    /// without saving them. The engine reports the result as a notification.
+    pub(crate) fn test_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let (endpoint_url, model) = self.typed_knowledge_embedding_fields(cx);
+        let mut config = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url,
+            model,
+        };
+        config.sanitize();
+        if config.is_configured() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Testing embeddings",
+                format!("Requesting a test vector from {}.", config.model),
+            );
+            self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Embeddings endpoint required",
+                "Enter an endpoint URL and a model name to test.",
+            );
+        }
+        cx.notify();
+    }
+
     /// Saves the optional semantic embedding endpoint and model inputs to persisted preferences.
     pub(crate) fn save_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = &self.data_inputs else {
-            return;
-        };
-        let endpoint = data
-            .knowledge_embed_endpoint
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
-        let model = data
-            .knowledge_embed_model
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
+        let (endpoint, model) = self.typed_knowledge_embedding_fields(cx);
         self.state.knowledge_embeddings.endpoint_url = endpoint;
         self.state.knowledge_embeddings.model = model;
         self.state.knowledge_embeddings.sanitize();
@@ -2286,13 +1658,7 @@ impl ShaleRootView {
 
     /// Emits [`AppCommand::ImportAuto`] for universal 8-format chat archive migration.
     pub(crate) fn submit_import_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_data_inputs(window, cx);
-        let input = self
-            .data_inputs
-            .as_ref()
-            .expect("data_inputs initialized")
-            .import_path
-            .clone();
+        let input = self.ensure_import_path_input(window, cx);
         let source_path = input.read(cx).value().trim().to_owned();
         if source_path.is_empty() {
             self.state.push_notification(
@@ -2314,13 +1680,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_data_inputs(window, cx);
-        let input = self
-            .data_inputs
-            .as_ref()
-            .expect("data_inputs initialized")
-            .external_config_path
-            .clone();
+        let input = self.ensure_external_config_path_input(window, cx);
         let source_path = input.read(cx).value().trim().to_owned();
         if source_path.is_empty() {
             self.state.push_notification(
@@ -2343,15 +1703,19 @@ impl ShaleRootView {
         self.preset_editor_provider = None;
         self.preset_editor_reasoning_effort = None;
         self.preset_editor_mcp_servers.clear();
-        if let Some(p) = &self.preset_inputs {
-            p.name.update(cx, |s, cx| s.set_value("", window, cx));
-            p.desc.update(cx, |s, cx| s.set_value("", window, cx));
-            p.icon.update(cx, |s, cx| s.set_value("", window, cx));
-            p.model.update(cx, |s, cx| s.set_value("", window, cx));
-            p.temp.update(cx, |s, cx| s.set_value("", window, cx));
-            p.top_p.update(cx, |s, cx| s.set_value("", window, cx));
-            p.max_tokens.update(cx, |s, cx| s.set_value("", window, cx));
-            p.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(inputs) = &self.preset_editor_inputs {
+            inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.desc.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.icon.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.model.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.temp.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.top_p.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs
+                .max_tokens
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            inputs
+                .prompt
+                .update(cx, |s, cx| s.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -2363,27 +1727,29 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_preset_inputs(window, cx);
         self.editing_preset_id = Some(preset.id);
         self.preset_editor_hotkey_slot = preset.hotkey_slot;
         self.preset_editor_provider = preset.default_provider;
         self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
-        let p = self
-            .preset_inputs
+        self.ensure_preset_editor_inputs(window, cx);
+        let inputs = self
+            .preset_editor_inputs
             .as_ref()
-            .expect("preset_inputs initialized");
-        p.name
+            .expect("preset editor inputs initialized");
+        inputs
+            .name
             .update(cx, |s, cx| s.set_value(preset.name.clone(), window, cx));
-        p.desc.update(cx, |s, cx| {
+        inputs.desc.update(cx, |s, cx| {
             s.set_value(preset.description.clone(), window, cx)
         });
-        p.icon
+        inputs
+            .icon
             .update(cx, |s, cx| s.set_value(preset.icon.clone(), window, cx));
-        p.model.update(cx, |s, cx| {
+        inputs.model.update(cx, |s, cx| {
             s.set_value(preset.default_model.clone().unwrap_or_default(), window, cx)
         });
-        p.temp.update(cx, |s, cx| {
+        inputs.temp.update(cx, |s, cx| {
             s.set_value(
                 preset
                     .default_params
@@ -2394,7 +1760,7 @@ impl ShaleRootView {
                 cx,
             )
         });
-        p.top_p.update(cx, |s, cx| {
+        inputs.top_p.update(cx, |s, cx| {
             s.set_value(
                 preset
                     .default_params
@@ -2405,7 +1771,7 @@ impl ShaleRootView {
                 cx,
             )
         });
-        p.max_tokens.update(cx, |s, cx| {
+        inputs.max_tokens.update(cx, |s, cx| {
             s.set_value(
                 preset
                     .default_params
@@ -2416,10 +1782,10 @@ impl ShaleRootView {
                 cx,
             )
         });
-        p.prompt.update(cx, |s, cx| {
+        inputs.prompt.update(cx, |s, cx| {
             s.set_value(preset.system_prompt.clone(), window, cx)
         });
-        p.name.update(cx, |s, cx| s.focus(window, cx));
+        inputs.name.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -2474,12 +1840,12 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_preset_inputs(window, cx);
-        let p = self
-            .preset_inputs
+        self.ensure_preset_editor_inputs(window, cx);
+        let inputs = self
+            .preset_editor_inputs
             .as_ref()
-            .expect("preset_inputs initialized");
-        let name = p.name.read(cx).value().trim().to_owned();
+            .expect("preset editor inputs initialized");
+        let name = inputs.name.read(cx).value().trim().to_owned();
         if name.is_empty() {
             self.state.push_notification(
                 NotificationLevel::Warning,
@@ -2489,10 +1855,10 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        let desc = p.desc.read(cx).value().trim().to_owned();
-        let icon = p.icon.read(cx).value().trim().to_owned();
-        let model_raw = p.model.read(cx).value().trim().to_owned();
-        let temp_raw = p.temp.read(cx).value().trim().to_owned();
+        let desc = inputs.desc.read(cx).value().trim().to_owned();
+        let icon = inputs.icon.read(cx).value().trim().to_owned();
+        let model_raw = inputs.model.read(cx).value().trim().to_owned();
+        let temp_raw = inputs.temp.read(cx).value().trim().to_owned();
         let temp = if temp_raw.is_empty() {
             None
         } else {
@@ -2513,7 +1879,7 @@ impl ShaleRootView {
                 }
             }
         };
-        let top_p_raw = p.top_p.read(cx).value().trim().to_owned();
+        let top_p_raw = inputs.top_p.read(cx).value().trim().to_owned();
         let top_p = if top_p_raw.is_empty() {
             None
         } else {
@@ -2534,7 +1900,7 @@ impl ShaleRootView {
                 }
             }
         };
-        let max_tokens_raw = p.max_tokens.read(cx).value().trim().to_owned();
+        let max_tokens_raw = inputs.max_tokens.read(cx).value().trim().to_owned();
         let max_tokens = if max_tokens_raw.is_empty() {
             None
         } else {
@@ -2551,7 +1917,7 @@ impl ShaleRootView {
                 }
             }
         };
-        let prompt = p.prompt.read(cx).value().trim().to_owned();
+        let prompt = inputs.prompt.read(cx).value().trim().to_owned();
 
         let is_editing = self.editing_preset_id.is_some();
         let preset_id = self.editing_preset_id.unwrap_or_default();
@@ -2613,6 +1979,7 @@ impl ShaleRootView {
             self.state.inspector_collapsed = false;
             self.state.inspector_user_pinned_open = true;
             self.state.inspector_system_prompt_open = true;
+            self.ensure_max_tokens_input(window, cx);
             let sys_input = self.ensure_inspector_system_prompt_input(window, cx);
             self.sync_model_param_widgets(window, cx);
             sys_input.update(cx, |s, cx| s.focus(window, cx));
@@ -2697,11 +2064,11 @@ impl ShaleRootView {
         self.editing_prompt_id = None;
         self.prompt_editor_category = PromptCategory::Custom;
         self.prompt_editor_is_global = true;
-        if let Some(p) = &self.prompt_inputs {
-            p.cmd.update(cx, |s, cx| s.set_value("", window, cx));
-            p.title.update(cx, |s, cx| s.set_value("", window, cx));
-            p.desc.update(cx, |s, cx| s.set_value("", window, cx));
-            p.body.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(inputs) = &self.prompt_editor_inputs {
+            inputs.cmd.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.title.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.desc.update(cx, |s, cx| s.set_value("", window, cx));
+            inputs.body.update(cx, |s, cx| s.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -2713,23 +2080,27 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_prompt_inputs(window, cx);
         self.editing_prompt_id = Some(tpl.id.clone());
         self.prompt_editor_category = tpl.category;
         self.prompt_editor_is_global = tpl.is_global;
-        let p = self
-            .prompt_inputs
+        self.ensure_prompt_editor_inputs(window, cx);
+        let inputs = self
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs initialized");
-        p.cmd
+            .expect("prompt editor inputs initialized");
+        inputs
+            .cmd
             .update(cx, |s, cx| s.set_value(tpl.command.clone(), window, cx));
-        p.title
+        inputs
+            .title
             .update(cx, |s, cx| s.set_value(tpl.title.clone(), window, cx));
-        p.desc
+        inputs
+            .desc
             .update(cx, |s, cx| s.set_value(tpl.description.clone(), window, cx));
-        p.body
+        inputs
+            .body
             .update(cx, |s, cx| s.set_value(tpl.body.clone(), window, cx));
-        p.title.update(cx, |s, cx| s.focus(window, cx));
+        inputs.title.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -2739,15 +2110,15 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_prompt_inputs(window, cx);
-        let p = self
-            .prompt_inputs
+        self.ensure_prompt_editor_inputs(window, cx);
+        let inputs = self
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs initialized");
-        let cmd = p.cmd.read(cx).value().trim().to_owned();
-        let title = p.title.read(cx).value().trim().to_owned();
-        let desc = p.desc.read(cx).value().trim().to_owned();
-        let body = p.body.read(cx).value().trim().to_owned();
+            .expect("prompt editor inputs initialized");
+        let cmd = inputs.cmd.read(cx).value().trim().to_owned();
+        let title = inputs.title.read(cx).value().trim().to_owned();
+        let desc = inputs.desc.read(cx).value().trim().to_owned();
+        let body = inputs.body.read(cx).value().trim().to_owned();
 
         let mut tpl = PromptTemplate::new(cmd, title, body);
         if let Some(ref existing_id) = self.editing_prompt_id {
@@ -2816,15 +2187,15 @@ impl ShaleRootView {
 
     /// Exports the current prompt library to JSON in the Settings -> Prompts IO textarea and clipboard.
     pub(crate) fn export_prompts_to_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_prompt_inputs(window, cx);
         match self.state.prompt_library.export_json() {
             Ok(json) => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json.clone()));
-                self.prompt_inputs
-                    .as_ref()
-                    .expect("prompt_inputs initialized")
-                    .json_io
-                    .update(cx, |s, cx| s.set_value(json, window, cx));
+                self.ensure_prompt_editor_inputs(window, cx);
+                if let Some(inputs) = &self.prompt_editor_inputs {
+                    inputs
+                        .json_io
+                        .update(cx, |s, cx| s.set_value(json, window, cx));
+                }
                 self.state.push_notification(
                     NotificationLevel::Success,
                     "Prompt library exported",
@@ -2849,11 +2220,11 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_prompt_inputs(window, cx);
+        self.ensure_prompt_editor_inputs(window, cx);
         let json_io = self
-            .prompt_inputs
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs initialized")
+            .expect("prompt editor inputs initialized")
             .json_io
             .clone();
         let raw = json_io.read(cx).value().trim().to_owned();
@@ -2884,17 +2255,14 @@ impl ShaleRootView {
     }
 
     /// Creates a key + masked-value secret row for the MCP add/edit form.
-    fn make_mcp_secret_row(
+    pub(crate) fn make_mcp_secret_row(
         key: &str,
         transport: McpFormTransport,
         is_existing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
-        let key_placeholder = match transport {
-            McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
-            McpFormTransport::Http => "Header-Name (e.g. Authorization)",
-        };
+        let key_placeholder = mcp_secret_key_placeholder(transport);
         let val_placeholder = if is_existing {
             "Leave blank to keep existing secret"
         } else {
@@ -2919,33 +2287,23 @@ impl ShaleRootView {
 
     /// Appends a fresh empty key + masked-value row to the MCP secrets list.
     pub(crate) fn add_mcp_secret_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_mcp_inputs(window, cx);
         let row = Self::make_mcp_secret_row("", self.mcp_form_transport, false, window, cx);
-        self.mcp_inputs
-            .as_mut()
-            .expect("mcp_inputs initialized")
-            .secret_rows
-            .push(row);
+        self.mcp_secret_rows.push(row);
         cx.notify();
     }
 
     /// Removes the MCP secret row at `idx` (leaving 0 rows if the user removes the last secret).
     pub(crate) fn remove_mcp_secret_row(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(mcp) = &mut self.mcp_inputs
-            && idx < mcp.secret_rows.len()
-        {
-            mcp.secret_rows.remove(idx);
+        if idx < self.mcp_secret_rows.len() {
+            self.mcp_secret_rows.remove(idx);
             cx.notify();
         }
     }
 
-    /// Collects non-empty keys and their masked values from the MCP form secret rows.
+    /// Collects non-empty keys and their masked values from [`Self::mcp_secret_rows`].
     fn collect_mcp_secret_rows(&self, cx: &Context<Self>) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        let Some(mcp) = &self.mcp_inputs else {
-            return map;
-        };
-        for row in &mcp.secret_rows {
+        for row in &self.mcp_secret_rows {
             let key = row.key_input.read(cx).value().trim().to_owned();
             if key.is_empty() {
                 continue;
@@ -2956,13 +2314,63 @@ impl ShaleRootView {
         map
     }
 
-    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form.
+    /// Refreshes transport-specific placeholders on the MCP endpoint and existing secret key inputs
+    /// without clearing user-typed values or modifying masked secret values.
+    fn sync_mcp_form_transport_placeholders(
+        &self,
+        transport: McpFormTransport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_placeholder = mcp_target_placeholder(transport);
+        if let Some(inputs) = &self.mcp_editor_inputs {
+            inputs.cmd.update(cx, |s, cx| {
+                s.set_placeholder(target_placeholder, window, cx)
+            });
+        }
+        let key_placeholder = mcp_secret_key_placeholder(transport);
+        for row in &self.mcp_secret_rows {
+            row.key_input
+                .update(cx, |s, cx| s.set_placeholder(key_placeholder, window, cx));
+        }
+    }
+
+    /// Resets the MCP add/edit form fields, secret rows, and transport placeholders back to Stdio.
+    fn reset_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp_form_transport = McpFormTransport::Stdio;
+        let Some(inputs) = &self.mcp_editor_inputs else {
+            // The form was never opened. Opening it creates blank Stdio fields.
+            self.mcp_secret_rows.clear();
+            return;
+        };
+        inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs.cmd.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+        });
+        inputs.args.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs
+            .timeout
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
+            "",
+            McpFormTransport::Stdio,
+            false,
+            window,
+            cx,
+        )];
+    }
+
+    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form and
+    /// refreshes transport-specific placeholders on existing inputs.
     pub(crate) fn set_mcp_form_transport(
         &mut self,
         transport: McpFormTransport,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.mcp_form_transport = transport;
+        self.sync_mcp_form_transport_placeholders(transport, window, cx);
         cx.notify();
     }
 
@@ -2988,32 +2396,35 @@ impl ShaleRootView {
             return;
         };
 
-        self.ensure_mcp_inputs(window, cx);
+        self.ensure_mcp_editor_inputs(window, cx);
+        let inputs = self
+            .mcp_editor_inputs
+            .as_ref()
+            .expect("MCP editor inputs initialized");
+        let name_in = inputs.name.clone();
+        let cmd_in = inputs.cmd.clone();
+        let args_in = inputs.args.clone();
+        let timeout_in = inputs.timeout.clone();
+
         self.editing_mcp_server_id = Some(cfg.id.clone());
+        name_in.update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
         let timeout_str = cfg
             .tool_timeout_secs
             .map(|secs| secs.to_string())
             .unwrap_or_default();
-        let (mcp_name, mcp_cmd, mcp_args, mcp_timeout) = {
-            let mcp = self.mcp_inputs.as_ref().expect("mcp_inputs initialized");
-            (
-                mcp.name.clone(),
-                mcp.cmd.clone(),
-                mcp.args.clone(),
-                mcp.timeout.clone(),
-            )
-        };
-        mcp_name.update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
-        mcp_timeout.update(cx, |s, cx| s.set_value(timeout_str, window, cx));
+        timeout_in.update(cx, |s, cx| s.set_value(timeout_str, window, cx));
 
-        let new_rows = match cfg.transport {
+        match cfg.transport {
             McpTransport::Stdio { command, args, env } => {
                 self.mcp_form_transport = McpFormTransport::Stdio;
                 let quoted_cmd = quote_mcp_arg(&command);
                 let quoted_args = join_mcp_args(&args);
-                mcp_cmd.update(cx, |s, cx| s.set_value(quoted_cmd, window, cx));
-                mcp_args.update(cx, |s, cx| s.set_value(quoted_args, window, cx));
-                if env.is_empty() {
+                cmd_in.update(cx, |s, cx| {
+                    s.set_value(quoted_cmd, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+                });
+                args_in.update(cx, |s, cx| s.set_value(quoted_args, window, cx));
+                self.mcp_secret_rows = if env.is_empty() {
                     vec![Self::make_mcp_secret_row(
                         "",
                         McpFormTransport::Stdio,
@@ -3027,13 +2438,16 @@ impl ShaleRootView {
                             Self::make_mcp_secret_row(k, McpFormTransport::Stdio, true, window, cx)
                         })
                         .collect()
-                }
+                };
             }
             McpTransport::Http { url, headers } => {
                 self.mcp_form_transport = McpFormTransport::Http;
-                mcp_cmd.update(cx, |s, cx| s.set_value(url, window, cx));
-                mcp_args.update(cx, |s, cx| s.set_value("", window, cx));
-                if headers.is_empty() {
+                cmd_in.update(cx, |s, cx| {
+                    s.set_value(url, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Http), window, cx);
+                });
+                args_in.update(cx, |s, cx| s.set_value("", window, cx));
+                self.mcp_secret_rows = if headers.is_empty() {
                     vec![Self::make_mcp_secret_row(
                         "",
                         McpFormTransport::Http,
@@ -3048,11 +2462,8 @@ impl ShaleRootView {
                             Self::make_mcp_secret_row(k, McpFormTransport::Http, true, window, cx)
                         })
                         .collect()
-                }
+                };
             }
-        };
-        if let Some(mcp) = &mut self.mcp_inputs {
-            mcp.secret_rows = new_rows;
         }
         cx.notify();
     }
@@ -3060,19 +2471,7 @@ impl ShaleRootView {
     /// Cancels editing an MCP server and clears all form fields.
     pub(crate) fn cancel_edit_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_mcp_server_id = None;
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        if let Some(mcp) = &self.mcp_inputs {
-            mcp.name.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.cmd.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.args.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.timeout.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        if self.mcp_inputs.is_some() {
-            let row = Self::make_mcp_secret_row("", McpFormTransport::Stdio, false, window, cx);
-            if let Some(mcp) = &mut self.mcp_inputs {
-                mcp.secret_rows = vec![row];
-            }
-        }
+        self.reset_mcp_form(window, cx);
         cx.notify();
     }
 
@@ -3096,16 +2495,15 @@ impl ShaleRootView {
     /// Adds or updates an MCP server via [`AppCommand::SaveMcpServer`], routing env/header secrets
     /// to the engine's OS keychain store and storing only a redacted copy in UI state.
     pub(crate) fn submit_add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_mcp_inputs(window, cx);
-        let (name, raw_target, raw_args, raw_timeout) = {
-            let mcp = self.mcp_inputs.as_ref().expect("mcp_inputs initialized");
-            (
-                mcp.name.read(cx).value().trim().to_owned(),
-                mcp.cmd.read(cx).value().trim().to_owned(),
-                mcp.args.read(cx).value().trim().to_owned(),
-                mcp.timeout.read(cx).value().trim().to_owned(),
-            )
-        };
+        self.ensure_mcp_editor_inputs(window, cx);
+        let inputs = self
+            .mcp_editor_inputs
+            .as_ref()
+            .expect("MCP editor inputs initialized");
+        let name = inputs.name.read(cx).value().trim().to_owned();
+        let raw_target = inputs.cmd.read(cx).value().trim().to_owned();
+        let raw_args = inputs.args.read(cx).value().trim().to_owned();
+        let raw_timeout = inputs.timeout.read(cx).value().trim().to_owned();
         let secrets = self.collect_mcp_secret_rows(cx);
 
         if name.is_empty() || raw_target.is_empty() {
@@ -3186,7 +2584,6 @@ impl ShaleRootView {
             }
         };
 
-        let is_edit = self.editing_mcp_server_id.is_some();
         let mut target_changed_with_kept_secrets = false;
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
@@ -3229,17 +2626,7 @@ impl ShaleRootView {
         };
         let redacted = config.redacted_for_ui();
 
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        if let Some(mcp) = &self.mcp_inputs {
-            mcp.name.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.cmd.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.args.update(cx, |s, cx| s.set_value("", window, cx));
-            mcp.timeout.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        let fresh_row = Self::make_mcp_secret_row("", McpFormTransport::Stdio, false, window, cx);
-        if let Some(mcp) = &mut self.mcp_inputs {
-            mcp.secret_rows = vec![fresh_row];
-        }
+        self.reset_mcp_form(window, cx);
 
         if let Some((existing_cfg, _)) = self.state.mcp_servers.iter_mut().find(|(c, _)| c.id == id)
         {
@@ -3254,22 +2641,13 @@ impl ShaleRootView {
         if target_changed_with_kept_secrets {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "MCP server updated (target changed)",
+                "MCP server target changed",
                 format!(
-                    "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    "Existing secrets of \"{name}\" are kept for the new target. Remove or rotate them if they should not be shared."
                 ),
             );
-        } else {
-            self.state.push_notification(
-                NotificationLevel::Success,
-                if is_edit {
-                    "MCP server updated"
-                } else {
-                    "MCP server added"
-                },
-                format!("Saved MCP server \"{name}\"."),
-            );
         }
+        // The engine reports success once the keychain has accepted the secrets.
         cx.notify();
     }
 
@@ -4025,8 +3403,8 @@ impl ShaleRootView {
         if !self.state.quick_ask.is_streaming {
             self.state.quick_ask.error = None;
         }
-        let qa = self.ensure_quick_ask_input(window, cx);
-        qa.update(cx, |input, cx| input.focus(window, cx));
+        let qa_input = self.ensure_quick_ask_input(window, cx);
+        qa_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
@@ -4175,14 +3553,7 @@ impl ShaleRootView {
                 preset_id: self.state.active_preset_id,
             });
         } else {
-            self.emit_command(AppCommand::PromoteQuickAsk {
-                prompt,
-                response,
-                provider,
-                model_id,
-                usage,
-                latency,
-            });
+            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
         if self.state.standalone_quick_ask {
@@ -4192,6 +3563,37 @@ impl ShaleRootView {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
+    /// registers it in `pending_conversation_id` on the initiating window so the
+    /// multi-window `ConversationLoaded` filter switches this window directly to
+    /// the promoted thread while leaving other windows on their own selections.
+    pub(crate) fn emit_promote_to_chat(
+        &mut self,
+        prompt: String,
+        response: String,
+        provider: ProviderKind,
+        model_id: String,
+        usage: Option<shale_core::TokenUsage>,
+        latency: Option<shale_core::ResponseLatency>,
+    ) -> ConversationId {
+        let conversation_id = ConversationId::new();
+        if !self.state.standalone_quick_ask {
+            self.state.pending_conversation_id = Some(conversation_id);
+            self.state.highlighted_message_id = None;
+            self.active_prompt_vars = None;
+        }
+        self.emit_command(AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conversation_id),
+            prompt,
+            response,
+            provider,
+            model_id,
+            usage,
+            latency,
+        });
+        conversation_id
     }
 
     /// Transfers Quick Ask's prompt into the Arena composer and opens Arena mode (#29).
@@ -4371,6 +3773,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.model_picker_target.is_none() {
+            return;
+        }
         let query = self
             .model_picker_input
             .as_ref()
@@ -4687,17 +4092,17 @@ impl ShaleRootView {
             self.state.bump_sidebar_generation();
         }
         if self.state.in_chat_find_open
-            && let Some(input) = &self.in_chat_find_input
+            && let Some(find_input) = &self.in_chat_find_input
         {
-            let live = input.read(cx).value().to_string();
+            let live = find_input.read(cx).value().to_string();
             if live != self.state.in_chat_find_query {
                 self.apply_in_chat_find_query_change(live, cx);
             }
         }
         if self.state.quick_ask_open
-            && let Some(input) = &self.quick_ask_input
+            && let Some(qa_input) = &self.quick_ask_input
         {
-            let live = input.read(cx).value().to_string();
+            let live = qa_input.read(cx).value().to_string();
             if live != self.state.quick_ask.prompt {
                 self.state.quick_ask.prompt = live;
                 if !self.state.quick_ask.is_streaming
@@ -4714,9 +4119,9 @@ impl ShaleRootView {
             }
         }
         if self.state.inspector_system_prompt_open
-            && let Some(input) = &self.inspector_system_prompt_input
+            && let Some(sys_input) = &self.inspector_system_prompt_input
         {
-            let live_sys = input.read(cx).value();
+            let live_sys = sys_input.read(cx).value();
             let desired = if live_sys.trim().is_empty() {
                 None
             } else {
@@ -4877,6 +4282,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.apply_selected_model_picker_option(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4904,6 +4310,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.execute_selected_palette_entry(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4936,6 +4343,7 @@ impl ShaleRootView {
                 "enter" => {
                     if !self.state.filtered_search_hits().is_empty() {
                         self.open_selected_global_search_hit(window, cx);
+                        window.prevent_default();
                         cx.stop_propagation();
                     }
                 }
@@ -4964,8 +4372,8 @@ impl ShaleRootView {
                 "escape" => {
                     if self.state.quick_ask.model_picker_open {
                         self.state.quick_ask.model_picker_open = false;
-                        let input = self.ensure_quick_ask_input(window, cx);
-                        input.update(cx, |input, cx| input.focus(window, cx));
+                        let qa_input = self.ensure_quick_ask_input(window, cx);
+                        qa_input.update(cx, |input, cx| input.focus(window, cx));
                         window.prevent_default();
                         cx.notify();
                     } else {
@@ -5011,14 +4419,12 @@ impl ShaleRootView {
         }
 
         if self.state.mode == AppMode::Chat && !self.state.sidebar_collapsed {
-            let sidebar_inline_input_focused = self
-                .rename_input
-                .as_ref()
-                .is_some_and(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx))
-                || self
-                    .new_folder_input
-                    .as_ref()
-                    .is_some_and(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx));
+            let sidebar_inline_input_focused =
+                self.rename_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                }) || self.new_folder_input.as_ref().is_some_and(|input| {
+                    input.read(cx).focus_handle(cx).contains_focused(window, cx)
+                });
             let sidebar_list_active = self.focus_handle.is_focused(window)
                 || self.sidebar_list_focus.is_focused(window)
                 || self
@@ -5058,9 +4464,37 @@ impl ShaleRootView {
     }
 
     pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.editing_message_id = None;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(draft) = self.state.end_message_edit() {
+            self.replace_composer_text(draft, window, cx);
+        }
+    }
+
+    /// Loads `message_id` into the composer for Edit & Branch, setting any unsent draft aside.
+    pub(crate) fn start_edit_and_branch(
+        &mut self,
+        message_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self.composer_input.read(cx).value();
+        if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
+            self.replace_composer_text(content, window, cx);
+            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
+    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 
@@ -5074,6 +4508,31 @@ impl ShaleRootView {
     #[must_use]
     pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
         self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the tracked horizontal [`ScrollHandle`] for the Arena column track.
+    #[must_use]
+    pub fn arena_track_scroll_handle(&self) -> &ScrollHandle {
+        &self.arena_track_scroll_handle
+    }
+
+    /// Scrolls the horizontal Arena column track so `column_index` sits cleanly inside the viewport.
+    pub fn scroll_arena_column_into_view(
+        &self,
+        column_index: usize,
+        col_width: f32,
+        available_width: f32,
+        col_count: usize,
+    ) {
+        let target_x = crate::views::arena::arena_column_scroll_target_x(
+            column_index,
+            col_width,
+            available_width,
+            col_count,
+            f32::from(self.arena_track_scroll_handle.max_offset().x),
+        );
+        self.arena_track_scroll_handle
+            .set_offset(point(px(-target_x), px(0.)));
     }
 
     /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
@@ -5114,154 +4573,138 @@ impl ShaleRootView {
         &self.sidebar_list_state
     }
 
-    /// Returns the Sidebar `+ Folder` [`InputState`] entity (lazily created when adding a folder).
+    /// Returns the Sidebar `+ Folder` [`InputState`] entity.
     #[must_use]
     pub fn new_folder_input(&self) -> &Entity<InputState> {
         self.new_folder_input
             .as_ref()
-            .expect("new_folder_input is allocated when creating a folder")
+            .expect("new_folder_input is initialized when creating a sidebar folder")
     }
 
-    /// Returns the Sidebar inline rename [`InputState`] entity (lazily created when renaming).
+    /// Returns the Sidebar inline rename [`InputState`] entity.
     #[must_use]
     pub fn rename_input(&self) -> &Entity<InputState> {
         self.rename_input
             .as_ref()
-            .expect("rename_input is allocated when renaming a folder or thread")
+            .expect("rename_input is initialized when renaming a folder or conversation")
     }
 
-    /// Returns the Knowledge Base add-folder [`InputState`] entity (lazily created in Settings -> Data).
+    /// Returns the Knowledge Base add-folder [`InputState`] entity.
     #[must_use]
     pub fn knowledge_folder_input(&self) -> &Entity<InputState> {
-        &self
-            .data_inputs
+        self.knowledge_folder_input
             .as_ref()
-            .expect("data_inputs allocated when Settings -> Data/MCP is open")
-            .knowledge_folder
+            .expect("knowledge_folder_input is initialized when Settings → Data is opened")
     }
 
-    /// Returns the Universal Auto-Import path [`InputState`] entity (lazily created in Settings -> Data).
+    /// Returns the Universal Auto-Import path [`InputState`] entity.
     #[must_use]
     pub fn import_path_input(&self) -> &Entity<InputState> {
-        &self
-            .data_inputs
+        self.import_path_input
             .as_ref()
-            .expect("data_inputs allocated when Settings -> Data/MCP is open")
-            .import_path
+            .expect("import_path_input is initialized when Settings → Data is opened")
     }
 
-    /// Returns the External IDE/App Config path [`InputState`] entity (lazily created in Settings -> Data/MCP).
+    /// Returns the External IDE/App Config path [`InputState`] entity.
     #[must_use]
     pub fn external_config_path_input(&self) -> &Entity<InputState> {
-        &self
-            .data_inputs
-            .as_ref()
-            .expect("data_inputs allocated when Settings -> Data/MCP is open")
-            .external_config_path
+        self.external_config_path_input.as_ref().expect(
+            "external_config_path_input is initialized when Settings → Data or MCP is opened",
+        )
     }
 
-    /// Returns the custom export path [`InputState`] entity (lazily created in Settings -> Data).
+    /// Returns the custom export path [`InputState`] entity.
     #[must_use]
     pub fn export_path_input(&self) -> &Entity<InputState> {
-        &self
-            .data_inputs
+        self.export_path_input
             .as_ref()
-            .expect("data_inputs allocated when Settings -> Data/MCP is open")
-            .export_path
+            .expect("export_path_input is initialized when Settings → Data is opened")
     }
 
-    /// Returns the monthly USD budget [`InputState`] entity (lazily created in Settings -> Usage & Cost).
+    /// Returns the monthly USD budget [`InputState`] entity.
     #[must_use]
     pub fn monthly_budget_input(&self) -> &Entity<InputState> {
         self.monthly_budget_input
             .as_ref()
-            .expect("monthly_budget_input allocated when Settings -> Usage & Cost is open")
+            .expect("monthly_budget_input is initialized when Settings → Usage & Cost is opened")
     }
 
-    /// Returns the custom preset name [`InputState`] entity (lazily created in Settings -> Presets).
+    /// Returns the custom preset name [`InputState`] entity.
     #[must_use]
     pub fn new_preset_name_input(&self) -> &Entity<InputState> {
         &self
-            .preset_inputs
+            .preset_editor_inputs
             .as_ref()
-            .expect("preset_inputs allocated when Settings -> Presets is open")
+            .expect("preset_editor_inputs are initialized when Settings → Presets is opened")
             .name
     }
 
-    /// Returns the custom preset prompt [`TextareaState`] entity (lazily created in Settings -> Presets).
+    /// Returns the custom preset prompt [`TextareaState`] entity.
     #[must_use]
     pub fn new_preset_prompt_input(&self) -> &Entity<TextareaState> {
         &self
-            .preset_inputs
+            .preset_editor_inputs
             .as_ref()
-            .expect("preset_inputs allocated when Settings -> Presets is open")
+            .expect("preset_editor_inputs are initialized when Settings → Presets is opened")
             .prompt
     }
 
-    /// Returns the new MCP server name [`InputState`] entity (lazily created in Settings -> MCP).
+    /// Returns the new MCP server name [`InputState`] entity.
     #[must_use]
     pub fn new_mcp_name_input(&self) -> &Entity<InputState> {
         &self
-            .mcp_inputs
+            .mcp_editor_inputs
             .as_ref()
-            .expect("mcp_inputs allocated when Settings -> MCP is open")
+            .expect("mcp_editor_inputs are initialized when Settings → MCP Servers is opened")
             .name
     }
 
-    /// Returns the new MCP server command/URL [`InputState`] entity (lazily created in Settings -> MCP).
+    /// Returns the new MCP server command/URL [`InputState`] entity.
     #[must_use]
     pub fn new_mcp_cmd_input(&self) -> &Entity<InputState> {
         &self
-            .mcp_inputs
+            .mcp_editor_inputs
             .as_ref()
-            .expect("mcp_inputs allocated when Settings -> MCP is open")
+            .expect("mcp_editor_inputs are initialized when Settings → MCP Servers is opened")
             .cmd
     }
 
-    /// Returns the MCP server stdio arguments [`InputState`] entity (lazily created in Settings -> MCP).
+    /// Returns the MCP server stdio arguments [`InputState`] entity.
     #[must_use]
     pub fn new_mcp_args_input(&self) -> &Entity<InputState> {
         &self
-            .mcp_inputs
+            .mcp_editor_inputs
             .as_ref()
-            .expect("mcp_inputs allocated when Settings -> MCP is open")
+            .expect("mcp_editor_inputs are initialized when Settings → MCP Servers is opened")
             .args
     }
 
-    /// Returns the MCP server tool timeout [`InputState`] entity (lazily created in Settings -> MCP).
+    /// Returns the MCP server tool timeout [`InputState`] entity.
     #[must_use]
     pub fn new_mcp_timeout_input(&self) -> &Entity<InputState> {
         &self
-            .mcp_inputs
+            .mcp_editor_inputs
             .as_ref()
-            .expect("mcp_inputs allocated when Settings -> MCP is open")
+            .expect("mcp_editor_inputs are initialized when Settings → MCP Servers is opened")
             .timeout
     }
 
     /// Returns the number of secret key/value rows in the MCP add/edit form.
     #[must_use]
     pub fn mcp_secret_row_count(&self) -> usize {
-        self.mcp_inputs
-            .as_ref()
-            .map_or(0, |mcp| mcp.secret_rows.len())
+        self.mcp_secret_rows.len()
     }
 
     /// Returns the key [`InputState`] entity for the MCP secret row at `idx`.
     #[must_use]
     pub fn mcp_secret_key_input(&self, idx: usize) -> Option<&Entity<InputState>> {
-        self.mcp_inputs
-            .as_ref()
-            .and_then(|mcp| mcp.secret_rows.get(idx))
-            .map(|r| &r.key_input)
+        self.mcp_secret_rows.get(idx).map(|r| &r.key_input)
     }
 
     /// Returns the masked value [`InputState`] entity for the MCP secret row at `idx`.
     #[must_use]
     pub fn mcp_secret_value_input(&self, idx: usize) -> Option<&Entity<InputState>> {
-        self.mcp_inputs
-            .as_ref()
-            .and_then(|mcp| mcp.secret_rows.get(idx))
-            .map(|r| &r.value_input)
+        self.mcp_secret_rows.get(idx).map(|r| &r.value_input)
     }
 
     /// Returns the currently selected transport mode in the MCP add/edit form.
@@ -5288,29 +4731,29 @@ impl ShaleRootView {
         &self.top_p_slider
     }
 
-    /// Returns the Inspector max-tokens [`InputState`] entity (lazily created when inspector opens).
+    /// Returns the Inspector max-tokens [`InputState`] entity.
     #[must_use]
     pub fn max_tokens_input(&self) -> &Entity<InputState> {
         self.max_tokens_input
             .as_ref()
-            .expect("max_tokens_input allocated when Inspector is visible")
+            .expect("max_tokens_input is initialized when the Inspector is opened")
     }
 
-    /// Returns the Inspector inline system prompt [`TextareaState`] entity (lazily created when opened).
+    /// Returns the Inspector inline system prompt [`TextareaState`] entity.
     #[must_use]
     pub fn inspector_system_prompt_input(&self) -> &Entity<TextareaState> {
         self.inspector_system_prompt_input
             .as_ref()
-            .expect("inspector_system_prompt_input allocated when system prompt editor is open")
+            .expect("inspector_system_prompt_input is initialized when the Inspector system prompt editor is opened")
     }
 
     /// Returns the Settings -> Prompts command slug [`InputState`] entity.
     #[must_use]
     pub fn prompt_cmd_input(&self) -> &Entity<InputState> {
         &self
-            .prompt_inputs
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs allocated when Settings -> Prompts is open")
+            .expect("prompt_editor_inputs are initialized when Settings → Prompts is opened")
             .cmd
     }
 
@@ -5318,9 +4761,9 @@ impl ShaleRootView {
     #[must_use]
     pub fn prompt_title_input(&self) -> &Entity<InputState> {
         &self
-            .prompt_inputs
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs allocated when Settings -> Prompts is open")
+            .expect("prompt_editor_inputs are initialized when Settings → Prompts is opened")
             .title
     }
 
@@ -5328,9 +4771,9 @@ impl ShaleRootView {
     #[must_use]
     pub fn prompt_body_input(&self) -> &Entity<TextareaState> {
         &self
-            .prompt_inputs
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs allocated when Settings -> Prompts is open")
+            .expect("prompt_editor_inputs are initialized when Settings → Prompts is opened")
             .body
     }
 
@@ -5338,9 +4781,9 @@ impl ShaleRootView {
     #[must_use]
     pub fn prompt_json_io_input(&self) -> &Entity<TextareaState> {
         &self
-            .prompt_inputs
+            .prompt_editor_inputs
             .as_ref()
-            .expect("prompt_inputs allocated when Settings -> Prompts is open")
+            .expect("prompt_editor_inputs are initialized when Settings → Prompts is opened")
             .json_io
     }
 
@@ -5354,9 +4797,9 @@ impl ShaleRootView {
     #[must_use]
     pub fn new_preset_temp_input(&self) -> &Entity<InputState> {
         &self
-            .preset_inputs
+            .preset_editor_inputs
             .as_ref()
-            .expect("preset_inputs allocated when Settings -> Presets is open")
+            .expect("preset_editor_inputs are initialized when Settings → Presets is opened")
             .temp
     }
 
@@ -5369,12 +4812,12 @@ impl ShaleRootView {
             .unwrap_or_default()
     }
 
-    /// Returns the Arena composer [`TextareaState`] entity (lazily created in Arena mode).
+    /// Returns the Arena composer [`TextareaState`] entity.
     #[must_use]
     pub fn arena_composer_input(&self) -> &Entity<TextareaState> {
         self.arena_composer_input
             .as_ref()
-            .expect("arena_composer_input allocated when Arena mode is open")
+            .expect("arena_composer_input is initialized when Arena mode is opened")
     }
 
     /// Returns the Zed theme JSON [`TextareaState`] entity in Settings -> Appearance.
@@ -5382,7 +4825,7 @@ impl ShaleRootView {
     pub fn zed_theme_input(&self) -> &Entity<TextareaState> {
         self.zed_theme_input
             .as_ref()
-            .expect("zed_theme_input allocated when Settings -> Appearance is open")
+            .expect("zed_theme_input is initialized when Settings → Appearance is opened")
     }
 
     /// Returns the main chat composer [`TextareaState`] entity.
@@ -5391,36 +4834,44 @@ impl ShaleRootView {
         &self.composer_input
     }
 
-    /// Returns the Quick Ask [`InputState`] entity (lazily created when Quick Ask opens).
+    /// Returns the Quick Ask [`InputState`] entity.
     #[must_use]
     pub fn quick_ask_input(&self) -> &Entity<InputState> {
         self.quick_ask_input
             .as_ref()
-            .expect("quick_ask_input allocated when Quick Ask is open")
+            .expect("quick_ask_input is initialized when Quick Ask is opened")
     }
 
-    /// Returns the Command Palette [`InputState`] entity (lazily created when Command Palette opens).
+    /// Returns the Command Palette [`InputState`] entity.
     #[must_use]
     pub fn palette_input(&self) -> &Entity<InputState> {
         self.palette_input
             .as_ref()
-            .expect("palette_input allocated when Command Palette is open")
+            .expect("palette_input is initialized when the Command Palette is opened")
     }
 
-    /// Returns the Model Picker search [`InputState`] entity (lazily created when Model Picker opens).
+    /// Returns the Model Picker search [`InputState`] entity.
     #[must_use]
     pub fn model_picker_input(&self) -> &Entity<InputState> {
         self.model_picker_input
             .as_ref()
-            .expect("model_picker_input allocated when Model Picker is open")
+            .expect("model_picker_input is initialized when the Model Picker is opened")
     }
 
-    /// Returns the In-Chat Find [`InputState`] entity (lazily created when In-Chat Find opens).
+    /// Returns the In-Chat Find [`InputState`] entity.
     #[must_use]
     pub fn in_chat_find_input(&self) -> &Entity<InputState> {
         self.in_chat_find_input
             .as_ref()
-            .expect("in_chat_find_input allocated when In-Chat Find is open")
+            .expect("in_chat_find_input is initialized when In-Chat Find is opened")
+    }
+
+    /// Returns the Global Search [`InputState`] entity.
+    #[must_use]
+    pub fn global_search_input(&self) -> &Entity<InputState> {
+        self.global_search_input
+            .as_ref()
+            .expect("global_search_input is initialized when Global Search is opened")
     }
 
     /// Returns a read-only reference to the current [`ShaleUiState`].
@@ -5444,7 +4895,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
-        self.state.editing_message_id = None;
+        self.cancel_edit_and_branch(window, cx);
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
@@ -5504,7 +4955,11 @@ impl ShaleRootView {
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
-        if let Some(target_id) = self.state.editing_message_id.take()
+        // The edit is consumed by this send, so hand the composer back to the draft it replaced.
+        let editing_target = self.state.editing_message_id;
+        self.cancel_edit_and_branch(window, cx);
+
+        if let Some(target_id) = editing_target
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
                 let conv_id = tree.conversation().id;
                 let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
@@ -5536,10 +4991,11 @@ impl ShaleRootView {
         // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
@@ -5652,10 +5108,8 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.arena_composer_input.clone() else {
-            return;
-        };
-        let prompt = input.read(cx).value().trim().to_owned();
+        let arena_input = self.ensure_arena_composer_input(window, cx);
+        let prompt = arena_input.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
             return;
         }
@@ -5674,7 +5128,7 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_arena_over_budget_confirm = false;
-        input.update(cx, |s, cx| s.set_value("", window, cx));
+        arena_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.state.arena_slots = targets.clone();
 
         self.emit_command(AppCommand::RunArena { prompt, targets });
@@ -5898,8 +5352,8 @@ impl Render for ShaleRootView {
                 .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                     if this.state.quick_ask.model_picker_open {
                         this.state.quick_ask.model_picker_open = false;
-                        let input = this.ensure_quick_ask_input(window, cx);
-                        input.update(cx, |input, cx| input.focus(window, cx));
+                        let qa_input = this.ensure_quick_ask_input(window, cx);
+                        qa_input.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                     } else {
                         this.dismiss_quick_ask(window, cx);
@@ -6088,13 +5542,7 @@ impl Render for ShaleRootView {
                     .find(|m| m.role == shale_core::Role::User)
                 {
                     let id = last_user.id;
-                    let text = last_user.content.clone();
-                    this.state.editing_message_id = Some(id);
-                    this.composer_input.update(cx, |s, cx| {
-                        s.set_value(text, window, cx);
-                        s.focus(window, cx);
-                    });
-                    cx.notify();
+                    this.start_edit_and_branch(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
@@ -6182,8 +5630,8 @@ impl Render for ShaleRootView {
                 {
                     if this.state.quick_ask.model_picker_open {
                         this.state.quick_ask.model_picker_open = false;
-                        let input = this.ensure_quick_ask_input(window, cx);
-                        input.update(cx, |input, cx| input.focus(window, cx));
+                        let qa_input = this.ensure_quick_ask_input(window, cx);
+                        qa_input.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                         return;
                     }
@@ -6401,6 +5849,22 @@ pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) 
     };
 
     Some(path.to_string_lossy().into_owned())
+}
+
+/// Returns the transport-specific placeholder for the MCP command/endpoint input.
+pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "Command (e.g. npx -y @modelcontextprotocol/server-memory)",
+        McpFormTransport::Http => "Endpoint URL (e.g. https://mcp.example.com/mcp)",
+    }
+}
+
+/// Returns the transport-specific placeholder for an MCP secret row key input.
+pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
+        McpFormTransport::Http => "Header-Name (e.g. Authorization)",
+    }
 }
 
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.
@@ -6673,5 +6137,22 @@ mod mcp_form_tests {
         )];
         assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
         assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
+    }
+
+    #[test]
+    fn mcp_placeholders_match_transport_mode() {
+        let stdio_target = mcp_target_placeholder(McpFormTransport::Stdio);
+        let http_target = mcp_target_placeholder(McpFormTransport::Http);
+        assert!(stdio_target.contains("npx"));
+        assert!(!stdio_target.contains("https://"));
+        assert!(http_target.contains("https://"));
+        assert!(!http_target.contains("npx"));
+
+        let stdio_key = mcp_secret_key_placeholder(McpFormTransport::Stdio);
+        let http_key = mcp_secret_key_placeholder(McpFormTransport::Http);
+        assert!(stdio_key.contains("ENV_KEY"));
+        assert!(!stdio_key.contains("Header"));
+        assert!(http_key.contains("Header-Name"));
+        assert!(!http_key.contains("ENV_KEY"));
     }
 }

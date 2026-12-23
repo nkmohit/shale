@@ -264,8 +264,159 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 ///
 /// Guarantees that concurrent readers or crashes never observe a truncated file
 /// and that the file is never world-readable at any point during creation.
+///
+/// Replaces an existing regular file. Use [`write_private_file_unique`] unless the user
+/// confirmed that.
 pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
     let path = path.as_ref();
+    let tmp = write_private_temp_sibling(path, contents)?;
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    tmp.persist(path)
+}
+
+/// Highest number that [`write_private_file_unique`] tries before it gives up.
+const MAX_NUMBERED_NAME: u32 = 9_999;
+
+/// Longest file name, in bytes, that common file systems accept.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Like [`write_private_file_atomic`], but never replaces an existing file.
+///
+/// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
+/// that was written. A symbolic link or non-regular file at `path` itself is an error.
+///
+/// The file gets its final name only when it is complete. The exception is where the system
+/// refuses both the no-replace rename and its replacement, if any: there, an empty file
+/// briefly holds the name. `persist_over_placeholder` lists these cases.
+pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
+    let path = path.as_ref();
+    let mut tmp = write_private_temp_sibling(path, contents)?;
+
+    for number in 1..=MAX_NUMBERED_NAME {
+        let candidate = if number == 1 {
+            path.to_path_buf()
+        } else {
+            numbered_path(path, number)
+        };
+        match tmp.persist_new(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if is_name_taken(&e, &candidate) => {}
+            // The systems report "not supported" with different errors, so every other
+            // error leads to the second method. It fails too if the problem is real, and
+            // that ends the export: only a taken name may lead to the next number.
+            Err(_) => {
+                if tmp.persist_over_placeholder(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name left for {}", path.display()),
+    )))
+}
+
+/// Returns `true` if creating `path` failed with `error` because something has that name.
+///
+/// Windows reports a folder with that name as "access denied", not as "already exists".
+/// Without anything at `path`, "access denied" is a real permission problem.
+fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => true,
+        std::io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Returns `path` with ` (number)` before its extension, shortening the stem if the name
+/// would otherwise be too long for the file system.
+fn numbered_path(path: &Path, number: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut suffix = format!(" ({number})");
+    if let Some(extension) = path.extension() {
+        suffix.push('.');
+        suffix.push_str(&extension.to_string_lossy());
+    }
+    let stem_limit = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let stem = &stem[..stem.floor_char_boundary(stem_limit)];
+    path.with_file_name(format!("{stem}{suffix}"))
+}
+
+/// Deletes the file at `path` on drop while armed.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    /// Moves the file to `destination`, replacing a regular file there.
+    fn persist(mut self, destination: &Path) -> StoreResult<()> {
+        std::fs::rename(&self.path, destination)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Moves the file to `destination` in one step that fails if the name is taken.
+    ///
+    /// Uses a no-replace rename. On Linux, `tempfile` tries a hard link where that is not
+    /// supported. On macOS it does not, because macOS reports that with another error.
+    fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
+        let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
+        // This guard deletes the file. It must survive a taken name for the next attempt.
+        tmp.disable_cleanup(true);
+        tmp.persist_noclobber(destination).map_err(|e| e.error)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Like [`Self::persist_new`], for the cases where that does not work: on macOS a file
+    /// system without a no-replace rename (exFAT, NFS), on Linux one that has no hard links
+    /// either, and on Windows a temporary or final path that is too long for `tempfile`.
+    ///
+    /// Returns `false` if the name is taken. An error never means that: a folder can allow
+    /// creating files but not renaming or deleting them, and then the placeholder itself
+    /// stays and would look like a taken name.
+    ///
+    /// Claims the name with an exclusive create, so parallel exports cannot pick the same
+    /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
+    /// the empty file behind, and a file that another program puts there is replaced.
+    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
+        let mut reserve = std::fs::OpenOptions::new();
+        reserve.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            reserve.mode(0o600);
+        }
+        match reserve.open(destination) {
+            Ok(file) => drop(file),
+            Err(e) if is_name_taken(&e, destination) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let mut placeholder = TempFileGuard {
+            path: destination.to_path_buf(),
+            armed: true,
+        };
+        std::fs::rename(&self.path, destination)?;
+        placeholder.armed = false;
+        self.armed = false;
+        Ok(true)
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Checks the export destination `path`, creates its folder if needed, and writes
+/// `contents` to a new private temporary file next to it.
+fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -314,21 +465,9 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         Err(e) => return Err(StoreError::Io(e)),
     }
 
-    struct TempGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
     let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
     let tmp_path = parent.join(tmp_name);
-    let mut guard = TempGuard {
+    let guard = TempFileGuard {
         path: tmp_path.clone(),
         armed: true,
     };
@@ -348,109 +487,45 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     }
     file.write_all(contents)?;
     file.sync_all()?;
-    drop(file);
-
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    std::fs::rename(&tmp_path, path)?;
-    guard.armed = false;
-    Ok(())
+    Ok(guard)
 }
 
-/// File-size threshold below which a database uses the compact empty/small-DB
-/// SQLite page-cache and mmap profile (4 MiB).
-const SMALL_DB_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Pragmas applied before `journal_mode = WAL` so transient lock contention
+/// waits cleanly and first-run WAL creation avoids an unnecessary FULL fsync.
+const PRE_WAL_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;";
 
-/// File-size threshold above which a database uses the high-throughput large-DB
-/// SQLite page-cache and mmap profile (32 MiB).
-const LARGE_DB_MIN_BYTES: u64 = 32 * 1024 * 1024;
+/// Non-journal pragmas applied after `journal_mode = WAL`.
+const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -64000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;";
 
-/// Upper bound on SQLite WAL retention after checkpoints (64 MiB).
-const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
-
-/// Number of read-only SQLite connection slots in the lazy WAL read pool for
+/// Number of read-only SQLite connections kept in the WAL read pool for
 /// file-backed databases.
 const READ_POOL_SIZE: usize = 4;
 
-/// Adaptive SQLite per-connection memory pragma profile scaled to on-disk DB size.
+/// Pragmas applied to each read-only WAL pool connection.
 ///
-/// Keeping cache and mmap ceilings bounded on empty and small workspaces avoids
-/// pinning tens of MiB of SQLite page caches and virtual mmap tables across
-/// idle connections while preserving high throughput on large multi-100k-row
-/// databases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SqliteMemoryProfile {
-    /// Primary writer `PRAGMA cache_size` value (negative = KiB cap).
-    pub writer_cache_size_kib: i64,
-    /// Primary writer `PRAGMA mmap_size` in bytes (`0` disables mmap).
-    pub writer_mmap_size_bytes: i64,
-    /// Read-only pool connection `PRAGMA cache_size` value (negative = KiB cap).
-    pub reader_cache_size_kib: i64,
-    /// Read-only pool connection `PRAGMA mmap_size` in bytes (`0` disables mmap).
-    pub reader_mmap_size_bytes: i64,
-}
-
-impl SqliteMemoryProfile {
-    /// Selects a SQLite memory profile based on the combined DB + WAL byte size.
-    #[must_use]
-    pub const fn for_db_bytes(total_bytes: u64) -> Self {
-        if total_bytes < SMALL_DB_MAX_BYTES {
-            Self {
-                writer_cache_size_kib: -2_000,
-                writer_mmap_size_bytes: 0,
-                reader_cache_size_kib: -2_000,
-                reader_mmap_size_bytes: 0,
-            }
-        } else if total_bytes < LARGE_DB_MIN_BYTES {
-            Self {
-                writer_cache_size_kib: -8_000,
-                writer_mmap_size_bytes: 33_554_432,
-                reader_cache_size_kib: -8_000,
-                reader_mmap_size_bytes: 33_554_432,
-            }
-        } else {
-            Self {
-                writer_cache_size_kib: -16_000,
-                writer_mmap_size_bytes: 134_217_728,
-                reader_cache_size_kib: -16_000,
-                reader_mmap_size_bytes: 268_435_456,
-            }
-        }
-    }
-
-    /// Profile for private `:memory:` databases.
-    #[must_use]
-    pub const fn in_memory() -> Self {
-        Self {
-            writer_cache_size_kib: -4_000,
-            writer_mmap_size_bytes: 0,
-            reader_cache_size_kib: -4_000,
-            reader_mmap_size_bytes: 0,
-        }
-    }
-
-    /// Inspects the database file and WAL sidecar on disk and selects a profile.
-    #[must_use]
-    pub fn for_path(path: &Path) -> Self {
-        Self::for_db_bytes(db_footprint_bytes(path))
-    }
-}
-
-fn db_footprint_bytes(path: &Path) -> u64 {
-    let main_bytes = std::fs::metadata(path).map_or(0, |m| m.len());
-    let wal_bytes = std::fs::metadata(sidecar_path(path, "-wal")).map_or(0, |m| m.len());
-    main_bytes.saturating_add(wal_bytes)
-}
+/// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
+/// `query_only = ON` enforces read-only semantics at the SQLite layer in
+/// addition to `SQLITE_OPEN_READ_ONLY`.
+const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA query_only = ON;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -64000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;";
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
-/// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
-/// transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors (SQLite can return
-/// `SQLITE_BUSY` immediately without invoking the busy handler when multiple
-/// connections simultaneously attempt a `DELETE -> WAL` journal transition on
-/// a brand-new database file).
-fn apply_connection_pragmas(conn: &Connection, profile: SqliteMemoryProfile) -> StoreResult<()> {
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+/// Sets `busy_timeout` and `synchronous = NORMAL` first, then retries
+/// `PRAGMA journal_mode = WAL` on transient `SQLITE_BUSY` / `SQLITE_LOCKED`
+/// errors (SQLite can return `SQLITE_BUSY` immediately without invoking the
+/// busy handler when multiple connections simultaneously attempt a
+/// `DELETE -> WAL` journal transition on a brand-new database file).
+fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
+    conn.execute_batch(PRE_WAL_PRAGMAS)?;
 
     const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
@@ -468,61 +543,17 @@ fn apply_connection_pragmas(conn: &Connection, profile: SqliteMemoryProfile) -> 
         }
     }
 
-    let post_wal = format!(
-        "PRAGMA foreign_keys = ON;\n\
-         PRAGMA synchronous = NORMAL;\n\
-         PRAGMA cache_size = {};\n\
-         PRAGMA temp_store = MEMORY;\n\
-         PRAGMA mmap_size = {};\n\
-         PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};",
-        profile.writer_cache_size_kib, profile.writer_mmap_size_bytes,
-    );
-    conn.execute_batch(&post_wal)?;
+    conn.execute_batch(POST_WAL_PRAGMAS)?;
     Ok(())
 }
 
-/// Applies read-only pragmas to a lazily opened WAL read-pool connection.
+/// Fixed-capacity pool of read-only SQLite connections for concurrent WAL reads.
 ///
-/// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
-/// `query_only = ON` enforces read-only semantics at the SQLite layer in
-/// addition to `SQLITE_OPEN_READ_ONLY`.
-fn apply_read_only_pragmas(conn: &Connection, profile: SqliteMemoryProfile) -> StoreResult<()> {
-    let pragmas = format!(
-        "PRAGMA busy_timeout = 5000;\n\
-         PRAGMA query_only = ON;\n\
-         PRAGMA foreign_keys = ON;\n\
-         PRAGMA cache_size = {};\n\
-         PRAGMA temp_store = MEMORY;\n\
-         PRAGMA mmap_size = {};",
-        profile.reader_cache_size_kib, profile.reader_mmap_size_bytes,
-    );
-    conn.execute_batch(&pragmas)?;
-    Ok(())
-}
-
-/// RAII guard holding an initialized read-only SQLite connection from [`ReadPool`].
-struct ReadConnGuard<'a> {
-    guard: MutexGuard<'a, Option<Connection>>,
-}
-
-impl std::ops::Deref for ReadConnGuard<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_ref()
-            .expect("ReadConnGuard always holds an initialized SQLite connection")
-    }
-}
-
-/// Lazily scaled fixed-capacity pool of read-only SQLite connections for
-/// concurrent WAL reads.
-///
-/// Slots start empty (`None`) so opening an empty or idle database incurs zero
-/// extra SQLite connections, schema caches, or mmap regions. Checkout prefers
-/// the lowest-index already-open uncontended slot (so sequential reads reuse a
-/// single connection), lazily materializes additional slots only under true
-/// read concurrency, and falls back to a blocking lock when all slots are busy.
+/// Connections are opened lazily on demand so cold startup never pays to open
+/// and configure `READ_POOL_SIZE` read-only handles before the first UI frame.
+/// Checkout prefers an already-open uncontended slot first, then lazily opens
+/// an uninitialized slot when concurrent readers arrive, and falls back to a
+/// blocking lock only when all slots are busy.
 struct ReadPool {
     path: PathBuf,
     slots: Vec<Mutex<Option<Connection>>>,
@@ -531,8 +562,8 @@ struct ReadPool {
 }
 
 impl ReadPool {
-    fn lazy(path: PathBuf, max_size: usize) -> Self {
-        let count = max_size.max(1);
+    fn new(path: PathBuf, size: usize) -> Self {
+        let count = size.max(1);
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
             slots.push(Mutex::new(None));
@@ -545,7 +576,14 @@ impl ReadPool {
         }
     }
 
-    fn capacity(&self) -> usize {
+    fn open_connection(&self) -> StoreResult<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags)?;
+        conn.execute_batch(READ_ONLY_PRAGMAS)?;
+        Ok(conn)
+    }
+
+    fn len(&self) -> usize {
         self.slots.len()
     }
 
@@ -553,67 +591,54 @@ impl ReadPool {
         self.open_count.load(Ordering::Relaxed)
     }
 
-    fn open_reader_conn(&self) -> StoreResult<Connection> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&self.path, flags)?;
-        let profile = SqliteMemoryProfile::for_path(&self.path);
-        apply_read_only_pragmas(&conn, profile)?;
-        Ok(conn)
-    }
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        let len = self.slots.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
 
-    fn ensure_open<'a>(
-        &self,
-        mut guard: MutexGuard<'a, Option<Connection>>,
-    ) -> StoreResult<ReadConnGuard<'a>> {
-        if guard.is_none() {
-            let conn = self.open_reader_conn()?;
-            *guard = Some(conn);
-            self.open_count.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(ReadConnGuard { guard })
-    }
-
-    fn checkout(&self) -> StoreResult<ReadConnGuard<'_>> {
-        // 1. Prefer reusing an already-open, uncontended slot from lowest index
-        // so sequential reads stay on a single warm SQLite connection.
-        for slot in &self.slots {
-            match slot.try_lock() {
-                Ok(guard) if guard.is_some() => return Ok(ReadConnGuard { guard }),
-                Ok(_) | Err(TryLockError::WouldBlock) => continue,
-                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
-            }
-        }
-
-        // 2. No already-open slot was free; lazily open an unused slot on demand.
-        for slot in &self.slots {
-            match slot.try_lock() {
-                Ok(guard) => return self.ensure_open(guard),
+        // Pass 1: prefer an already-open uncontended connection so light read
+        // workloads do not open unnecessary SQLite handles.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(guard) => {
+                    if let Some(conn) = guard.as_ref() {
+                        return f(conn);
+                    }
+                }
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
             }
         }
 
-        // 3. All slots are busy under heavy concurrency: wait round-robin.
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
-        let guard = self.slots[idx]
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
-        self.ensure_open(guard)
-    }
-
-    /// Drops any uncontended idle reader connections so SQLite frees their
-    /// schema caches, lookaside buffers, and page caches.
-    fn release_idle_connections(&self) -> usize {
-        let mut closed = 0usize;
-        for slot in &self.slots {
-            if let Ok(mut guard) = slot.try_lock()
-                && guard.take().is_some()
-            {
-                self.open_count.fetch_sub(1, Ordering::Relaxed);
-                closed += 1;
+        // Pass 2: lazily open an uncontended empty slot to serve concurrent reads.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(mut guard) => {
+                    if guard.is_none() {
+                        let conn = self.open_connection()?;
+                        *guard = Some(conn);
+                        self.open_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let conn = guard.as_ref().expect("slot initialized");
+                    return f(conn);
+                }
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
             }
         }
-        closed
+
+        // Pass 3: all slots are busy; wait on our round-robin slot.
+        let mut guard = self.slots[start]
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        if guard.is_none() {
+            let conn = self.open_connection()?;
+            *guard = Some(conn);
+            self.open_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let conn = guard.as_ref().expect("slot initialized");
+        f(conn)
     }
 }
 
@@ -627,18 +652,20 @@ const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
 /// Handle to the local Shale database.
 ///
 /// `Store` is `Send + Sync`: writes serialize through a single writer
-/// `Mutex<Connection>`, while file-backed databases also maintain a lazily
-/// scaled pool of read-only WAL connections so concurrent reads (search, tree
-/// loads, sidebar listings, knowledge queries, cost summaries) never block
-/// behind active writes or stall streaming checkpoints, without opening unused
-/// connections on an idle or empty workspace. In-memory (`:memory:`) stores
+/// `Mutex<Connection>`, while file-backed databases also maintain a small pool
+/// of read-only WAL connections so concurrent reads (search, tree loads,
+/// sidebar listings, knowledge queries, cost summaries) never block behind
+/// active writes or stall streaming checkpoints. In-memory (`:memory:`) stores
 /// fall back cleanly to the primary connection for all queries.
 /// Every method is synchronous and must not be called from a UI thread.
 pub struct Store {
     conn: Mutex<Connection>,
     read_pool: Option<ReadPool>,
-    memory_profile: SqliteMemoryProfile,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes changes to MCP servers, which span SQLite and the secret store.
+    /// Always taken before `conn`, and the only lock of this type that may be
+    /// held while the OS keychain waits for the user.
+    pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
 }
@@ -648,8 +675,6 @@ impl std::fmt::Debug for Store {
         f.debug_struct("Store")
             .field("path", &self.path)
             .field("read_pool_size", &self.read_pool_size())
-            .field("open_read_connections", &self.open_read_connections())
-            .field("memory_profile", &self.memory_profile)
             .finish()
     }
 }
@@ -677,9 +702,12 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent)?;
         }
-        reject_symlink_or_non_file(path)?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+        #[cfg(not(unix))]
+        {
+            reject_symlink_or_non_file(path)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+            }
         }
         #[cfg(unix)]
         prepare_private_db_file(path)?;
@@ -712,30 +740,20 @@ impl Store {
         secrets: Arc<dyn SecretStore>,
         path: Option<PathBuf>,
     ) -> StoreResult<Self> {
-        let memory_profile = match &path {
-            Some(db_path) => SqliteMemoryProfile::for_path(db_path),
-            None => SqliteMemoryProfile::in_memory(),
-        };
-        apply_connection_pragmas(&conn, memory_profile)?;
+        apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
+        seed_defaults_on_conn(&mut conn)?;
         let read_pool = path
             .as_ref()
-            .map(|db_path| ReadPool::lazy(db_path.clone(), READ_POOL_SIZE));
-        let store = Self {
+            .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
+        Ok(Self {
             conn: Mutex::new(conn),
             read_pool,
-            memory_profile,
             secrets,
+            mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
-        };
-        store.seed_defaults()?;
-        // Release temporary migration/seeding B-tree pages from the writer heap.
-        let _ = store.with_conn(|conn| {
-            conn.execute_batch("PRAGMA shrink_memory;")?;
-            Ok(())
-        });
-        Ok(store)
+        })
     }
 
     /// Filesystem path of the database, or `None` for in-memory stores.
@@ -744,38 +762,17 @@ impl Store {
         self.path.as_deref()
     }
 
-    /// Configured maximum number of read-only WAL connections in the lazy read
-    /// pool (`0` for in-memory stores, which fall back to the primary connection).
+    /// Maximum number of dedicated read-only WAL connections in the read pool
+    /// (`0` for in-memory stores, which fall back to the primary connection).
     #[must_use]
     pub fn read_pool_size(&self) -> usize {
-        self.read_pool.as_ref().map_or(0, ReadPool::capacity)
+        self.read_pool.as_ref().map_or(0, ReadPool::len)
     }
 
-    /// Number of read-only WAL connections currently open in the lazy read pool.
+    /// Number of read-only WAL pool connections currently opened lazily.
     #[must_use]
-    pub fn open_read_connections(&self) -> usize {
+    pub fn open_read_pool_connections(&self) -> usize {
         self.read_pool.as_ref().map_or(0, ReadPool::open_count)
-    }
-
-    /// Adaptive SQLite memory pragma profile selected when this store was opened.
-    #[must_use]
-    pub fn memory_profile(&self) -> SqliteMemoryProfile {
-        self.memory_profile
-    }
-
-    /// Releases unused SQLite heap pages (`PRAGMA shrink_memory`) on the primary
-    /// connection and closes any uncontended idle connections in the lazy read
-    /// pool, returning the number of reader connections closed.
-    ///
-    /// Uses non-blocking `try_lock` so active queries are never stalled; closed
-    /// readers reopen transparently on the next read.
-    pub fn release_idle_memory(&self) -> usize {
-        if let Ok(conn) = self.conn.try_lock() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
-        }
-        self.read_pool
-            .as_ref()
-            .map_or(0, ReadPool::release_idle_connections)
     }
 
     /// The secret store used for API keys and MCP secret values.
@@ -820,8 +817,7 @@ impl Store {
         f: impl FnOnce(&Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
         if let Some(pool) = &self.read_pool {
-            let guard = pool.checkout()?;
-            f(&guard)
+            pool.with_conn(f)
         } else {
             let guard = self.lock()?;
             f(&guard)
@@ -860,59 +856,71 @@ impl Store {
             Ok(out)
         })
     }
+}
 
-    /// Seeds built-in presets and default provider configs exactly once.
-    ///
-    /// A flag in `app_settings` records completion so presets or providers the
-    /// user later deletes are never resurrected. Each flag is checked on the
-    /// primary connection (avoiding eager reader-pool warm-up during `Store::open`)
-    /// and re-checked inside a `BEGIN IMMEDIATE` transaction so concurrent
-    /// first-run opens never race.
-    fn seed_defaults(&self) -> StoreResult<()> {
-        let has_presets =
-            self.with_conn(|conn| crate::repo::get_setting_tx(conn, SEED_PRESETS_FLAG))?;
-        if has_presets.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PRESETS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
-                    crate::repo::upsert_preset_tx(tx, preset, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PRESETS_FLAG, "1")
-            })?;
+/// Checks which one-time seed flags are already recorded in `app_settings`
+/// using a single query on the primary connection.
+fn existing_seed_flags(conn: &Connection) -> StoreResult<(bool, bool, bool)> {
+    let mut stmt = conn.prepare("SELECT key FROM app_settings WHERE key IN (?1, ?2, ?3)")?;
+    let mut rows = stmt.query(rusqlite::params![
+        SEED_PRESETS_FLAG,
+        SEED_PROVIDERS_FLAG,
+        SEED_PROMPT_TEMPLATES_FLAG
+    ])?;
+    let mut has_presets = false;
+    let mut has_providers = false;
+    let mut has_prompts = false;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        if key == SEED_PRESETS_FLAG {
+            has_presets = true;
+        } else if key == SEED_PROVIDERS_FLAG {
+            has_providers = true;
+        } else if key == SEED_PROMPT_TEMPLATES_FLAG {
+            has_prompts = true;
         }
-        let has_providers =
-            self.with_conn(|conn| crate::repo::get_setting_tx(conn, SEED_PROVIDERS_FLAG))?;
-        if has_providers.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROVIDERS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, cfg) in shale_core::ProviderConfig::default_configs()
-                    .iter()
-                    .enumerate()
-                {
-                    crate::repo::upsert_provider_config_tx(tx, cfg, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROVIDERS_FLAG, "1")
-            })?;
-        }
-        let has_templates =
-            self.with_conn(|conn| crate::repo::get_setting_tx(conn, SEED_PROMPT_TEMPLATES_FLAG))?;
-        if has_templates.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for template in shale_core::builtin_prompt_templates() {
-                    crate::repo::upsert_prompt_template_tx(tx, &template)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
-            })?;
-        }
-        Ok(())
     }
+    Ok((has_presets, has_providers, has_prompts))
+}
+
+/// Seeds built-in presets, default provider configs, and starter `/` prompt
+/// templates exactly once directly on the open writer connection.
+///
+/// Existing databases complete with a single read query and zero write
+/// transactions; fresh databases seed all missing sets inside a single
+/// `BEGIN IMMEDIATE` transaction (re-checking flags inside the transaction so
+/// concurrent first-run opens never race).
+fn seed_defaults_on_conn(conn: &mut Connection) -> StoreResult<()> {
+    let (has_presets, has_providers, has_prompts) = existing_seed_flags(conn)?;
+    if has_presets && has_providers && has_prompts {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (has_presets, has_providers, has_prompts) = existing_seed_flags(&tx)?;
+    if !has_presets {
+        for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
+            crate::repo::upsert_preset_tx(&tx, preset, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PRESETS_FLAG, "1")?;
+    }
+    if !has_providers {
+        for (idx, cfg) in shale_core::ProviderConfig::default_configs()
+            .iter()
+            .enumerate()
+        {
+            crate::repo::upsert_provider_config_tx(&tx, cfg, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROVIDERS_FLAG, "1")?;
+    }
+    if !has_prompts {
+        for template in shale_core::builtin_prompt_templates() {
+            crate::repo::upsert_prompt_template_tx(&tx, &template)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROMPT_TEMPLATES_FLAG, "1")?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -924,8 +932,97 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
+    use super::{Store, is_name_taken, write_private_temp_sibling};
     use crate::MemorySecretStore;
+
+    #[test]
+    fn access_denied_means_taken_only_if_the_name_exists_491() {
+        use std::io::{Error, ErrorKind};
+
+        let dir = tempdir().unwrap();
+        // Windows answers an exclusive create over a folder with "access denied".
+        let folder = dir.path().join("main (2).py");
+        std::fs::create_dir(&folder).unwrap();
+        let free = dir.path().join("main (3).py");
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(is_name_taken(&denied, &folder));
+        assert!(!is_name_taken(&denied, &free), "a real permission error");
+        assert!(is_name_taken(&ErrorKind::AlreadyExists.into(), &folder));
+        assert!(!is_name_taken(&ErrorKind::NotFound.into(), &folder));
+    }
+
+    /// Checks both ways to give an export its final name. Each must refuse a taken name,
+    /// keep the temporary file for the next attempt, and then move it to a free name.
+    #[test]
+    fn exports_get_their_final_name_without_replacing_anything_491() {
+        for use_placeholder in [false, true] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("notes.md");
+            std::fs::write(&file, "original").unwrap();
+            let folder = dir.path().join("notes (2).md");
+            std::fs::create_dir(&folder).unwrap();
+            let free = dir.path().join("notes (3).md");
+
+            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let tmp_path = tmp.path.clone();
+            let mut persist = |destination: &std::path::Path| {
+                if use_placeholder {
+                    return tmp.persist_over_placeholder(destination).unwrap();
+                }
+                match tmp.persist_new(destination) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        assert!(is_name_taken(&err, destination), "{err:?}");
+                        false
+                    }
+                }
+            };
+            for taken in [&file, &folder] {
+                assert!(!persist(taken));
+                assert!(tmp_path.exists());
+            }
+            assert!(persist(&free));
+            drop(tmp);
+
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+            assert!(folder.is_dir());
+            assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
+            assert!(!tmp_path.exists());
+        }
+    }
+
+    /// In a folder that allows creating files but not deleting them, the placeholder cannot
+    /// be removed. It must not count as a taken name, or every number leaves an empty file.
+    /// Only macOS can set up such a folder without root, with an access control list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_stops_in_a_folder_that_forbids_deleting_491() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "original").unwrap();
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        chmod(&["+a", "everyone deny delete_child"]);
+        let result = super::write_private_file_unique(dir.path().join("notes.md"), b"export");
+        // Lets the temporary folder be deleted, also if an assertion below fails.
+        chmod(&["-N"]);
+
+        let Err(crate::StoreError::Io(err)) = result else {
+            panic!("expected an I/O error, got {result:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let original = std::fs::read_to_string(dir.path().join("notes.md")).unwrap();
+        assert_eq!(original, "original");
+        assert!(dir.path().join("notes (2).md").exists());
+        // The original, one placeholder and the temporary file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {
@@ -1171,104 +1268,53 @@ mod tests {
     }
 
     #[test]
-    fn empty_db_uses_bounded_pragmas_and_lazy_read_pool_scales_and_trims() {
+    fn lazy_read_pool_opens_on_demand_and_scales_under_concurrency() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("lazy_empty_budget.db");
+        let db_path = dir.path().join("lazy_pool.db");
 
+        // Fresh open: migrations and default seeding run on the writer connection
+        // without eagerly opening any WAL read-pool connections.
         let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
-
-        // Configured capacity stays 4, but Store::open opens 0 read-only connections on an empty DB.
         assert_eq!(store.read_pool_size(), super::READ_POOL_SIZE);
-        assert_eq!(store.open_read_connections(), 0);
+        assert_eq!(store.open_read_pool_connections(), 0);
 
-        // Empty DB selects the compact cache/mmap profile (2 MiB cache cap, mmap disabled).
-        let profile = store.memory_profile();
-        assert_eq!(profile, super::SqliteMemoryProfile::for_db_bytes(0));
-        assert_eq!(profile.writer_cache_size_kib, -2_000);
-        assert_eq!(profile.writer_mmap_size_bytes, 0);
-        assert_eq!(profile.reader_cache_size_kib, -2_000);
-        assert_eq!(profile.reader_mmap_size_bytes, 0);
+        // Sequential reads lazily open and reuse a single read-pool connection.
+        assert!(!store.list_presets().unwrap().is_empty());
+        assert!(!store.list_provider_configs().unwrap().is_empty());
+        assert!(!store.list_prompt_templates().unwrap().is_empty());
+        assert_eq!(store.open_read_pool_connections(), 1);
 
-        // Verify SQLite pragmas applied on the writer connection match the bounded empty profile.
-        let (writer_cache, writer_mmap): (i64, i64) = store
-            .with_conn(|conn| {
-                let cache: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
-                let mmap: i64 = conn.query_row("PRAGMA mmap_size;", [], |r| r.get(0))?;
-                Ok((cache, mmap))
-            })
-            .unwrap();
-        assert_eq!(writer_cache, -2_000);
-        assert_eq!(writer_mmap, 0);
-
-        // Sequential reads materialize and reuse only a single read-pool connection.
-        for _ in 0..8 {
-            assert!(store.list_conversations().unwrap().is_empty());
-            assert!(!store.list_presets().unwrap().is_empty());
-            assert!(!store.list_provider_configs().unwrap().is_empty());
-        }
-        assert_eq!(
-            store.open_read_connections(),
-            1,
-            "sequential reads must reuse slot 0 rather than warming all 4 reader connections"
-        );
-
-        // Verify reader pragma matches the compact empty-DB profile.
-        let (reader_cache, reader_mmap): (i64, i64) = store
-            .with_read_conn(|conn| {
-                let cache: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
-                let mmap: i64 = conn.query_row("PRAGMA mmap_size;", [], |r| r.get(0))?;
-                Ok((cache, mmap))
-            })
-            .unwrap();
-        assert_eq!(reader_cache, -2_000);
-        assert_eq!(reader_mmap, 0);
-
-        // Concurrent overlapping reads lazily scale up a second reader connection on demand.
+        // Concurrent readers scale up by opening a second slot without blocking.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let hold_store = Arc::clone(&store);
+        let s1 = Arc::clone(&store);
         let holder = thread::spawn(move || {
-            hold_store
-                .with_read_conn(|conn| {
-                    let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
-                    entered_tx.send(()).unwrap();
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("second reader should complete while slot 0 is held");
-                    Ok(())
-                })
-                .unwrap();
+            s1.with_read_conn(|conn| {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release holder");
+                let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+                Ok(())
+            })
+            .unwrap();
         });
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("first reader acquired slot 0");
-
-        assert!(store.list_conversations().unwrap().is_empty());
-        assert_eq!(
-            store.open_read_connections(),
-            2,
-            "overlapping concurrent read should lazily open slot 1"
-        );
+            .expect("first reader entered");
+        assert_eq!(store.count_messages().unwrap(), 0);
+        assert_eq!(store.open_read_pool_connections(), 2);
         release_tx.send(()).unwrap();
-        holder.join().expect("holder thread panicked");
+        holder.join().unwrap();
+        drop(store);
 
-        // Releasing idle memory drops all uncontended reader connections and shrinks writer heap.
-        let closed = store.release_idle_memory();
-        assert_eq!(closed, 2);
-        assert_eq!(store.open_read_connections(), 0);
-
-        // Subsequent reads reopen lazily and succeed.
-        assert!(!store.list_presets().unwrap().is_empty());
-        assert_eq!(store.open_read_connections(), 1);
-
-        // Medium and large DB profiles preserve scaled cache & mmap budgets.
-        let med = super::SqliteMemoryProfile::for_db_bytes(8 * 1024 * 1024);
-        assert_eq!(med.reader_cache_size_kib, -8_000);
-        assert_eq!(med.reader_mmap_size_bytes, 33_554_432);
-
-        let large = super::SqliteMemoryProfile::for_db_bytes(64 * 1024 * 1024);
-        assert_eq!(large.writer_cache_size_kib, -16_000);
-        assert_eq!(large.reader_cache_size_kib, -16_000);
-        assert_eq!(large.reader_mmap_size_bytes, 268_435_456);
+        // Reopening an existing database also starts with 0 read-pool connections.
+        let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        assert_eq!(reopened.open_read_pool_connections(), 0);
+        assert_eq!(
+            reopened.schema_version().unwrap(),
+            crate::migrations::latest_version()
+        );
+        assert_eq!(reopened.open_read_pool_connections(), 1);
     }
 }

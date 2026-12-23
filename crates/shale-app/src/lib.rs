@@ -1,12 +1,23 @@
 //! Desktop runtime, CLI, process RSS telemetry, demo seeder, and async
 //! background engine for Shale.
 
+/// Reverse-DNS application identifier shared by every Shale window.
+///
+/// Linux shells match a running window to its launcher by this id: GPUI writes it
+/// as the Wayland `xdg_toplevel` app id and as the X11 `WM_CLASS` instance and class.
+/// It must equal the basename and `StartupWMClass` of
+/// `packaging/linux/dev.shale.app.desktop`. On Windows it is the AppUserModelID.
+pub const APP_ID: &str = "dev.shale.app";
+
+/// User-visible application name registered with the operating system.
+pub const APP_NAME: &str = "Shale";
+
 pub mod cli;
 pub mod demo;
 pub mod engine;
 pub mod hotkey;
-pub mod portal_dbus;
 pub mod rss;
+pub mod startup_trace;
 
 pub use cli::{
     APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,
@@ -15,17 +26,21 @@ pub use cli::{
 pub use demo::seed_demo_data;
 pub use engine::{
     DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL, DEFAULT_STREAM_PERSIST_INTERVAL,
-    ENGINE_BLOCKING_KEEP_ALIVE, ENGINE_MAX_BLOCKING_THREADS, ENGINE_WORKER_THREADS, EngineConfig,
-    EngineHandle, LazyEventBroadcaster, ShaleEngine, build_engine_runtime, resolve_secret_store,
+    EngineConfig, EngineHandle, ShaleEngine, persisted_quick_ask_shortcut, resolve_secret_store,
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,
     DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,
-    HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind,
-    MockHotkeyBackend, MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID,
-    RegisteredShortcut, RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    HotkeyCommand, HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyReply,
+    HotkeyRequest, HotkeyRequestSender, KeyCode, LinuxSessionKind, MockHotkeyBackend,
+    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut,
+    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
     WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
     parse_xdg_trigger,
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;
+pub use startup_trace::{
+    SHALE_STARTUP_TRACE_ENV, StartupPhaseSample, StartupTracer, startup_trace_enabled_from_env,
+    startup_trace_enabled_from_value,
+};

@@ -48,6 +48,7 @@ impl ShaleRootView {
         };
 
         let active_preset_id = self.state.active_preset_id;
+        let presets = self.state.presets.clone();
         let center_w = self.estimated_center_width(window);
         let stack_cards = center_w < 620.0;
 
@@ -187,7 +188,7 @@ impl ShaleRootView {
         );
 
         let mut preset_row = h_flex().gap_2().flex_wrap().justify_center();
-        for preset in self.state.presets.iter().take(5) {
+        for preset in presets.into_iter().take(5) {
             let preset_id = preset.id;
             let is_active = active_preset_id == Some(preset_id);
             let slot_label = preset.hotkey_slot.map(|s| {
@@ -202,6 +203,7 @@ impl ShaleRootView {
                 Some(slot) => format!("{name} ({slot})"),
                 None => name.clone(),
             };
+            let preset_clone = preset;
 
             preset_row = preset_row.child(
                 div()
@@ -232,17 +234,9 @@ impl ShaleRootView {
                     .flex()
                     .items_center()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(selected) = this
-                            .state
-                            .presets
-                            .iter()
-                            .find(|p| p.id == preset_id)
-                            .cloned()
-                        {
-                            this.apply_preset_and_sync(&selected, window, cx);
-                            this.emit_command(AppCommand::SelectPreset { preset_id });
-                            cx.notify();
-                        }
+                        this.apply_preset_and_sync(&preset_clone, window, cx);
+                        this.emit_command(AppCommand::SelectPreset { preset_id });
+                        cx.notify();
                     }))
                     .child(
                         div()

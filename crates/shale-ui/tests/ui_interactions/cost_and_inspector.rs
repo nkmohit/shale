@@ -339,12 +339,12 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
         // Switching models through the composer model picker popover must leave historical
         // session cost unchanged on every switch.
         let initial_model = view.read(cx).state().active_model_id.clone();
+        let search_input = view.read(cx).model_picker_input().clone();
         let mut saw_different_model = false;
         for query in ["gpt-4.1", "gemini", "claude"] {
             window.click("composer-model-picker", cx);
             window.render_frame(cx);
             assert!(window.try_find("model-picker-popover").is_some());
-            let search_input = view.read(cx).model_picker_input().clone();
             search_input.update(cx, |s, cx| s.set_value(query, window, cx));
             window.render_frame(cx);
             window.press("enter", cx);

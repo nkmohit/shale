@@ -51,11 +51,11 @@ impl ShaleRootView {
         let is_streaming = qa.is_streaming;
         let reduced_motion = self.is_reduced_motion(cx);
         let show_answer_pane = has_response || is_streaming || error_text.is_some();
-        let quick_ask_input = self
-            .quick_ask_input
-            .as_ref()
-            .expect("quick_ask_input initialized when Quick Ask is visible");
-        let is_focused = quick_ask_input.read(cx).focus_handle(cx).is_focused(window);
+        let is_focused = self
+            .quick_ask_input()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let latency_label = qa
             .latency
             .map(|l| format!("{}ms · {:.0} tok/s", l.ttft_ms, l.tokens_per_sec));
@@ -85,7 +85,7 @@ impl ShaleRootView {
                     .child(shale_strata_mark(18., p.primary, p.muted_foreground))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(quick_ask_input)
+                            Input::new(self.quick_ask_input())
                                 .id("quick-ask-input")
                                 .appearance(false)
                                 .large()
@@ -158,7 +158,7 @@ impl ShaleRootView {
                         .px(px(18.))
                         .py(px(8.))
                         .gap(px(8.))
-                        .bg(p.warning.opacity(0.10))
+                        .bg(p.warning_tint(0.10))
                         .border_t_1()
                         .border_color(p.warning.opacity(0.35))
                         .items_center()
@@ -179,7 +179,7 @@ impl ShaleRootView {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(12.))
-                                        .text_color(p.warning)
+                                        .text_color(p.warning_on_tint)
                                         .child(format!(
                                             "{provider_label} has no API key configured. Switch models or add a key in Settings."
                                         )),
