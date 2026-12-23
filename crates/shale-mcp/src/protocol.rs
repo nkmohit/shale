@@ -10,23 +10,15 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{McpError, McpResult};
 use crate::output::truncate_utf8;
-use crate::transport::TransportBinding;
 
 /// Modern (handshake-free) revisions the client can speak, oldest first.
 pub const MODERN_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
 
-/// Newest legacy revision whose client requirements are met on every transport.
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
-/// Legacy revisions accepted from `initialize` on every transport, oldest first.
-///
-/// `2025-11-25` is missing because over Streamable HTTP it requires clients to
-/// honor the SSE `retry` field and poll for the rest of a response, which
-/// [`crate::http::HttpTransport`] does not do.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", PROTOCOL_VERSION];
-/// Legacy revisions accepted from `initialize` over stdio, oldest first. The
-/// unmet `2025-11-25` requirement concerns HTTP only, so stdio can offer it.
-pub const STDIO_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", PROTOCOL_VERSION, "2025-11-25"];
+/// Legacy revision requested in `initialize`, the newest one implemented.
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+/// Legacy revisions accepted from `initialize`, oldest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL_VERSION];
 
 pub(crate) const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
@@ -54,22 +46,6 @@ pub(crate) fn is_modern_error_code(code: i64) -> bool {
         code,
         HEADER_MISMATCH | MISSING_REQUIRED_CLIENT_CAPABILITY | UNSUPPORTED_PROTOCOL_VERSION
     )
-}
-
-/// Legacy revisions the client may negotiate over `binding`, oldest first.
-pub(crate) fn legacy_versions(binding: TransportBinding) -> &'static [&'static str] {
-    match binding {
-        TransportBinding::Stdio => STDIO_PROTOCOL_VERSIONS,
-        TransportBinding::StreamableHttp => SUPPORTED_PROTOCOL_VERSIONS,
-    }
-}
-
-/// Newest legacy revision to request in `initialize`.
-pub(crate) fn newest_legacy_version(binding: TransportBinding) -> &'static str {
-    legacy_versions(binding)
-        .last()
-        .copied()
-        .unwrap_or(PROTOCOL_VERSION)
 }
 
 /// Newest modern revision, used for the first request to an unknown server.
@@ -168,6 +144,8 @@ pub(crate) struct Discovery {
     pub supported: Vec<String>,
     pub server_name: Option<String>,
     pub supports_tools: bool,
+    /// The server reports tool changes to subscribers.
+    pub tools_list_changed: bool,
 }
 
 impl Discovery {
@@ -189,6 +167,8 @@ impl Discovery {
             supports_tools: result
                 .pointer("/capabilities/tools")
                 .is_some_and(Value::is_object),
+            tools_list_changed: result.pointer("/capabilities/tools/listChanged")
+                == Some(&Value::Bool(true)),
         })
     }
 }
@@ -221,25 +201,21 @@ mod tests {
         );
         let found = Discovery::parse(&json!({
             "supportedVersions": ["2026-07-28", 3, "bad\nversion"],
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {"listChanged": true}},
             "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "srv"}}
         }))
         .unwrap();
         assert_eq!(found.supported, ["2026-07-28"]);
         assert_eq!(found.server_name.as_deref(), Some("srv"));
-        assert!(found.supports_tools);
+        assert!(found.supports_tools && found.tools_list_changed);
     }
 
     #[test]
     fn mutual_version_prefers_the_newest() {
         let offered = ["2025-03-26", "2025-11-25", "2025-06-18"].map(str::to_owned);
         assert_eq!(
-            newest_mutual(legacy_versions(TransportBinding::Stdio), &offered),
+            newest_mutual(SUPPORTED_PROTOCOL_VERSIONS, &offered),
             Some("2025-11-25")
-        );
-        assert_eq!(
-            newest_mutual(legacy_versions(TransportBinding::StreamableHttp), &offered),
-            Some("2025-06-18")
         );
         assert_eq!(newest_mutual(MODERN_PROTOCOL_VERSIONS, &offered), None);
     }

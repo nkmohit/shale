@@ -38,6 +38,8 @@ pub struct ServerState {
     /// When set, `DELETE` logs `DELETE hang` and does not answer. Used to hold
     /// `client.close()` open after a fatal `tools/call`.
     pub hang_delete: AtomicBool,
+    /// The only protocol version the server speaks.
+    pub protocol_version: Mutex<&'static str>,
 }
 
 impl ServerState {
@@ -75,6 +77,7 @@ impl TestHttpServer {
             required_auth: required_auth.map(str::to_owned),
             root,
             hang_delete: AtomicBool::new(false),
+            protocol_version: Mutex::new("2025-03-26"),
         });
         let app = Router::new()
             .route("/mcp", any(mcp_endpoint))
@@ -283,7 +286,7 @@ async fn handle_request(
                 StatusCode::OK,
                 Some(("mcp-session-id", session)),
                 &reply(json!({
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": *state.protocol_version.lock().unwrap(),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "shale-http-reference", "version": "0.1.0"}
                 })),

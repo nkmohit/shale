@@ -263,7 +263,7 @@ async fn http_modern_requests_are_stateless_and_mirror_the_body() {
 }
 
 #[tokio::test]
-async fn http_legacy_server_falls_back_and_is_offered_an_implemented_version() {
+async fn http_legacy_server_falls_back_to_initialize() {
     let fx = StdioFixture::new();
     let server = TestHttpServer::start(fx.root.clone(), None).await;
     let client = McpClient::connect(&http(&server.url()), ClientOptions::default())
@@ -271,8 +271,25 @@ async fn http_legacy_server_falls_back_and_is_offered_an_implemented_version() {
         .unwrap();
     assert_eq!(client.protocol_version().as_deref(), Some("2025-03-26"));
     assert!(server.state.log_contains("server/discover rejected"));
-    // 2025-11-25 needs SSE polling, which the HTTP transport lacks.
-    assert!(server.state.log_contains("requested version 2025-06-18"));
+    assert!(server.state.log_contains("requested version 2025-11-25"));
+    client.close().await;
+}
+
+#[tokio::test]
+async fn http_server_that_speaks_only_2025_11_25_connects() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    *server.state.protocol_version.lock().unwrap() = "2025-11-25";
+    let client = McpClient::connect(&http(&server.url()), ClientOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(client.protocol_version().as_deref(), Some("2025-11-25"));
+    assert!(client.has_tool("read_file"));
+    assert!(
+        server
+            .state
+            .log_contains("request tools/list proto=2025-11-25")
+    );
     client.close().await;
 }
 
@@ -321,5 +338,111 @@ async fn http_header_mismatch_refreshes_tools_without_resending_the_call() {
     // The refreshed definition names the new header, so a new call succeeds.
     let out = call(&manager, "query", json!({"region": "eu"}), LONG).await;
     assert_eq!(out.content, r#"region="eu""#);
+    manager.shutdown().await;
+}
+
+// ---- subscriptions/listen -------------------------------------------------
+
+async fn sees_extra_tool(manager: &McpManager) -> bool {
+    eventually(LONG, || {
+        manager.tools().iter().any(|t| t.name == "extra_tool")
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stdio_modern_and_dual_era_servers_report_tool_changes() {
+    for era in ["modern", "dual"] {
+        let fx = StdioFixture::new();
+        let manager = connected_manager(fx.config("srv", &["--era", era])).await;
+        assert!(
+            eventually(LONG, || fx.log_contains("modern subscriptions/listen")).await,
+            "{era}: no subscription"
+        );
+        assert!(!manager.tools().iter().any(|t| t.name == "extra_tool"));
+        call(&manager, "add_tool", json!({}), LONG).await;
+        assert!(
+            sees_extra_tool(&manager).await,
+            "{era}: {:?}",
+            fx.log_lines()
+        );
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn stdio_subscription_ended_by_the_server_is_reopened() {
+    for how in ["response", "cancelled"] {
+        let fx = StdioFixture::new();
+        let manager = connected_manager(fx.config("srv", &["--era", "modern"])).await;
+        assert!(eventually(LONG, || fx.log_contains("modern subscriptions/listen")).await);
+        call(&manager, "end_subscription", json!({"how": how}), LONG).await;
+        assert!(
+            sees_extra_tool(&manager).await,
+            "{how}: {:?}",
+            fx.log_lines()
+        );
+        assert_eq!(count(&fx, "modern subscriptions/listen"), 2, "{how}");
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn http_modern_server_reports_tool_changes_and_stream_closes_on_disconnect() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    let manager = connected_manager(http(&server.url())).await;
+    let open_streams = || server.state.open_streams.load(Ordering::SeqCst);
+    assert!(eventually(LONG, || open_streams() == 1).await);
+
+    server.state.extra_tool.store(true, Ordering::SeqCst);
+    server.state.announce_tool_change();
+    assert!(sees_extra_tool(&manager).await);
+    // The long-lived stream must not hold up ordinary calls.
+    let out = call(&manager, "query", json!({}), LONG).await;
+    assert!(!out.is_error);
+
+    manager.disconnect("srv").await;
+    assert!(
+        eventually(LONG, || open_streams() == 0).await,
+        "the subscription stream was left open"
+    );
+    assert_eq!(server.state.count("modern subscriptions/listen"), 1);
+    assert_eq!(server.state.count("notification"), 0);
+}
+
+#[tokio::test]
+async fn http_dropped_subscription_is_reopened_and_missed_changes_are_read() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    let manager = connected_manager(http(&server.url())).await;
+    let open_streams = || server.state.open_streams.load(Ordering::SeqCst);
+    assert!(eventually(LONG, || open_streams() == 1).await);
+
+    // The change happens while disconnected, so it is never announced.
+    server.state.extra_tool.store(true, Ordering::SeqCst);
+    server.state.drop_streams();
+    assert!(sees_extra_tool(&manager).await);
+    assert_eq!(server.state.count("modern subscriptions/listen"), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_server_without_subscriptions_is_asked_only_once() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    server
+        .state
+        .refuse_subscriptions
+        .store(true, Ordering::SeqCst);
+    let manager = connected_manager(http(&server.url())).await;
+    assert!(
+        eventually(LONG, || {
+            server.state.count("modern subscriptions/listen") == 1
+        })
+        .await
+    );
+    // Longer than the first reconnect delay.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(server.state.count("modern subscriptions/listen"), 1);
+    let out = call(&manager, "query", json!({}), LONG).await;
+    assert!(!out.is_error);
     manager.shutdown().await;
 }

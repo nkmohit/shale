@@ -19,6 +19,7 @@ pub mod output;
 pub mod protocol;
 mod proxy_dns;
 pub mod stdio;
+mod subscription;
 pub mod transport;
 
 pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH};
@@ -31,10 +32,7 @@ pub use output::{
     MAX_OUTPUT_BYTES, TOOL_OUTPUT_OMITTED_PREFIX, TRUNCATION_MARKER, ToolOutputBudget,
     ToolOutputBudgetReport, apply_tool_output_budget, format_tool_result, truncate_utf8,
 };
-pub use protocol::{
-    MODERN_PROTOCOL_VERSIONS, PROTOCOL_VERSION, STDIO_PROTOCOL_VERSIONS,
-    SUPPORTED_PROTOCOL_VERSIONS,
-};
+pub use protocol::{MODERN_PROTOCOL_VERSIONS, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use transport::{
     LineRead, MAX_MESSAGE_BYTES, MAX_NOTIFICATION_METHOD_BYTES, MAX_NOTIFICATION_PARAMS_BYTES,
     OVERSIZED_PREFIX_BYTES, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportBinding, TransportEvent,

@@ -33,6 +33,7 @@ enum Era {
 
 const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const SUBSCRIPTION_ID_KEY: &str = "io.modelcontextprotocol/subscriptionId";
 
 struct Config {
     era: Era,
@@ -52,6 +53,8 @@ struct Server {
     cancelled: Mutex<HashSet<String>>,
     extra_tool: AtomicBool,
     initialized: AtomicBool,
+    /// Id of the open `subscriptions/listen` request.
+    subscription: Mutex<Option<Value>>,
 }
 
 impl Server {
@@ -104,10 +107,15 @@ impl Server {
             specs.push(tools::extra_tool_spec());
         }
         if self.config.era != Era::Legacy {
-            for name in ["needs_state", "needs_input", "loops_forever"] {
+            for name in [
+                "needs_state",
+                "needs_input",
+                "loops_forever",
+                "end_subscription",
+            ] {
                 specs.push(json!({
                     "name": name,
-                    "description": "Answers with an `input_required` result.",
+                    "description": "Exercises behavior specific to modern servers.",
                     "inputSchema": {"type": "object", "properties": {}}
                 }));
             }
@@ -175,13 +183,42 @@ impl Server {
                     "requestState": "opaque"
                 }),
             ),
+            // Adds a tool without announcing it, then ends the subscription in
+            // the way `args.how` selects. Only a client that subscribes again
+            // and rereads the list can find the tool.
+            "end_subscription" => {
+                self.extra_tool.store(true, Ordering::SeqCst);
+                self.respond(id, tools::text_result("ended"));
+                let Some(subscription) = self.subscription.lock().unwrap().take() else {
+                    return;
+                };
+                if args["how"] == "response" {
+                    let meta = json!({SUBSCRIPTION_ID_KEY: subscription});
+                    self.respond(&subscription, json!({"_meta": meta}));
+                } else {
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": subscription}
+                    }));
+                }
+            }
             "add_tool" => {
                 self.extra_tool.store(true, Ordering::SeqCst);
                 self.respond(id, tools::text_result("added extra_tool"));
-                self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/tools/list_changed"
-                }));
+                if self.config.era == Era::Legacy {
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    }));
+                } else if let Some(subscription) = &*self.subscription.lock().unwrap() {
+                    // Modern servers must not notify clients that did not ask.
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed",
+                        "params": {"_meta": {SUBSCRIPTION_ID_KEY: subscription}}
+                    }));
+                }
             }
             other => match tools::call_sync_tool(&self.config.root, other, &args) {
                 Some(Ok(result)) => self.respond(id, result),
@@ -249,7 +286,7 @@ impl Server {
                     id,
                     json!({
                         "supportedVersions": self.config.versions,
-                        "capabilities": {"tools": {}},
+                        "capabilities": {"tools": {"listChanged": true}},
                         "_meta": {
                             "io.modelcontextprotocol/serverInfo":
                                 {"name": "shale-reference-modern", "version": "0.1.0"}
@@ -258,6 +295,17 @@ impl Server {
                         "cacheScope": "private"
                     }),
                 ),
+                "subscriptions/listen" if self.config.era != Era::Legacy => {
+                    *self.subscription.lock().unwrap() = Some(id.clone());
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/subscriptions/acknowledged",
+                        "params": {
+                            "_meta": {SUBSCRIPTION_ID_KEY: id},
+                            "notifications": params["notifications"]
+                        }
+                    }));
+                }
                 "initialize" => {
                     self.initialized.store(true, Ordering::SeqCst);
                     self.log("initialize");
@@ -375,6 +423,7 @@ fn main() {
         cancelled: Mutex::new(HashSet::new()),
         extra_tool: AtomicBool::new(false),
         initialized: AtomicBool::new(false),
+        subscription: Mutex::new(None),
     });
     std::thread::sleep(server.config.startup_delay);
     // Noisy startup output that is deliberately not JSON-RPC.

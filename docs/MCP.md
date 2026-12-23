@@ -4,12 +4,10 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 **Supported protocol revisions:** Shale speaks both protocol eras and detects which one a server implements.
 
-| Era | stdio | Streamable HTTP |
-| --- | --- | --- |
-| Modern (stateless, no handshake) | `2026-07-28` | `2026-07-28` |
-| Legacy (`initialize` handshake) | requests `2025-11-25`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` | requests `2025-06-18`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18` |
-
-`2025-11-25` is not offered over HTTP because it requires clients to honor the SSE `retry` field and poll for the rest of a response, which Shale does not do yet.
+| Era | Versions |
+| --- | --- |
+| Modern (stateless, no handshake) | `2026-07-28` |
+| Legacy (`initialize` handshake) | requests `2025-11-25`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` |
 
 ---
 
@@ -84,12 +82,12 @@ The result is remembered while the app runs, so a legacy server is probed only o
 
 The legacy handshake is:
 
-1. Client sends `initialize` with the newest legacy version from the table above and empty client capabilities (no unsolicited roots/sampling/elicitation).
+1. Client sends `initialize` (`protocolVersion: "2025-11-25"`) and empty client capabilities (no unsolicited roots/sampling/elicitation).
 2. Server responds with negotiated version and capabilities.
 3. Client sends `notifications/initialized`.
 4. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
 
-In both eras, if the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and refreshes whenever the server emits `notifications/tools/list_changed`. Modern servers send that notification only to clients that open `subscriptions/listen`, which Shale does not do yet, so their tool list is read when connecting.
+In both eras, if the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and refreshes whenever the server emits `notifications/tools/list_changed`. Legacy servers send that notification unprompted. Modern servers send it only to subscribers, so if one advertises `tools.listChanged`, Shale keeps a `subscriptions/listen` request open. When the subscription ends, Shale opens a new one after 1 second (up to 60 seconds after repeated failures) and lists the tools again, because changes may have been missed. Disconnecting closes it.
 
 A modern server may answer `tools/call` with `input_required`. Shale resends the approved call, up to 3 times, if the server only wants its own `requestState` back. Requests for user input are not supported and are reported as a tool error.
 

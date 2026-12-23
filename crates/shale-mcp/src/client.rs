@@ -27,11 +27,12 @@ use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
 use crate::mirror::{ToolHeaderBindings, tool_header_bindings};
 use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::protocol::{
-    self, Discovery, HEADER_MISMATCH, MODERN_PROTOCOL_VERSIONS, ResultType, is_modern_error_code,
-    is_modern_version, legacy_versions, newest_legacy_version, newest_modern_version,
+    self, Discovery, HEADER_MISMATCH, MODERN_PROTOCOL_VERSIONS, PROTOCOL_VERSION, ResultType,
+    SUPPORTED_PROTOCOL_VERSIONS, is_modern_error_code, is_modern_version, newest_modern_version,
     newest_mutual, no_common_version, parse_versions, result_type, with_request_meta,
 };
 use crate::stdio::StdioTransport;
+use crate::subscription::ToolSubscription;
 use crate::transport::{
     TOOLS_LIST_CHANGED_METHOD, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportBinding,
     TransportEvent, TransportEventReceiver, transport_event_channel,
@@ -71,15 +72,15 @@ fn is_valid_tool_name(name: &str) -> bool {
 /// Used so abandoning an in-flight JSON-RPC request (Stop drops the
 /// `tools/call` future) tells the server to stop. The guard is disarmed when
 /// the request completes or times out, so those paths keep their own reason.
-struct CancelNotifyOnDrop {
-    transport: Arc<dyn Transport>,
-    id: u64,
-    reason: &'static str,
-    armed: bool,
+pub(crate) struct CancelNotifyOnDrop {
+    pub transport: Arc<dyn Transport>,
+    pub id: u64,
+    pub reason: &'static str,
+    pub armed: bool,
 }
 
 impl CancelNotifyOnDrop {
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -169,6 +170,16 @@ struct ClientState {
     protocol_version: Option<String>,
     server_name: Option<String>,
     supports_tools: bool,
+    /// A modern server that offers `tools/list_changed` to subscribers.
+    can_subscribe: bool,
+}
+
+/// The tool-list subscription of a modern connection.
+#[derive(Default)]
+struct SubscriptionSlot {
+    active: Option<ToolSubscription>,
+    /// Set by `close` so a concurrent renegotiation cannot reopen it.
+    closed: bool,
 }
 
 const MAX_PROGRESS_EXTENDED_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
@@ -190,11 +201,12 @@ impl Drop for ProgressWaiterGuard<'_> {
 pub struct McpClient {
     server_id: String,
     transport: Arc<dyn Transport>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
     session_generation: AtomicU64,
+    subscription: Mutex<SubscriptionSlot>,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
 }
@@ -278,11 +290,12 @@ impl McpClient {
             transport,
             // The probe takes id 0, so a legacy session numbers its requests
             // from 1 whether or not it was probed.
-            next_id: AtomicU64::new(u64::from(known_legacy)),
+            next_id: Arc::new(AtomicU64::new(u64::from(known_legacy))),
             options,
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
             session_generation: AtomicU64::new(0),
+            subscription: Mutex::new(SubscriptionSlot::default()),
             reinit: tokio::sync::Mutex::new(()),
             changes,
         });
@@ -398,7 +411,7 @@ impl McpClient {
     /// refuses it.
     async fn handshake(&self, known_legacy: bool) -> McpResult<()> {
         let outcome = if known_legacy {
-            match self.initialize(self.newest_legacy()).await {
+            match self.initialize(PROTOCOL_VERSION).await {
                 Err(err) if refuses_initialize(&err) => {
                     tracing::debug!(
                         server = %self.server_id,
@@ -415,11 +428,31 @@ impl McpClient {
         outcome.map_err(|err| match err {
             McpError::VersionRejected { supported } => no_common_version(&supported),
             other => other,
-        })
+        })?;
+        self.renew_subscription();
+        Ok(())
     }
 
-    fn newest_legacy(&self) -> &'static str {
-        newest_legacy_version(self.transport.binding())
+    /// Replaces the tool-list subscription to match the negotiated protocol.
+    ///
+    /// Called before tools are listed, so that a change made in between is
+    /// reported rather than missed.
+    fn renew_subscription(&self) {
+        let version = self
+            .modern_version()
+            .filter(|_| lock(&self.state).can_subscribe);
+        let mut slot = lock(&self.subscription);
+        slot.active = None;
+        if let Some(version) = version
+            && !slot.closed
+        {
+            slot.active = Some(ToolSubscription::start(
+                self.server_id.clone(),
+                Arc::clone(&self.transport),
+                Arc::clone(&self.next_id),
+                version,
+            ));
+        }
     }
 
     /// Detects the server's era and completes the matching setup.
@@ -432,7 +465,7 @@ impl McpClient {
             Probe::Legacy { conclusive } => conclusive,
             modern => return self.adopt(modern).await,
         };
-        match self.initialize(self.newest_legacy()).await {
+        match self.initialize(PROTOCOL_VERSION).await {
             // The probe may have gone unanswered only because a modern server
             // was still starting. It is responding now, so ask again.
             Err(err) if !conclusive && refuses_initialize(&err) => {
@@ -488,7 +521,7 @@ impl McpClient {
         let (offered, discovery) = match probe {
             Probe::Modern(discovery) => (discovery.supported.clone(), Some(discovery)),
             Probe::Rejected(supported) => (supported, None),
-            Probe::Legacy { .. } => return self.initialize(self.newest_legacy()).await,
+            Probe::Legacy { .. } => return self.initialize(PROTOCOL_VERSION).await,
         };
         if let Some(version) = newest_mutual(MODERN_PROTOCOL_VERSIONS, &offered) {
             let discovery = match discovery {
@@ -503,11 +536,12 @@ impl McpClient {
             state.protocol_version = Some(version.to_owned());
             state.server_name = discovery.server_name;
             state.supports_tools = discovery.supports_tools;
+            state.can_subscribe = discovery.supports_tools && discovery.tools_list_changed;
             return Ok(());
         }
         // A dual-era server whose modern revisions are all unknown to Shale can
         // still be reached through a legacy revision it lists.
-        match newest_mutual(legacy_versions(self.transport.binding()), &offered) {
+        match newest_mutual(SUPPORTED_PROTOCOL_VERSIONS, &offered) {
             Some(version) => self.initialize(version).await,
             None => Err(no_common_version(&offered)),
         }
@@ -534,7 +568,7 @@ impl McpClient {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        if !legacy_versions(self.transport.binding()).contains(&version.as_str()) {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
             let offered = parse_versions(&json!([version])).unwrap_or_default();
             return Err(no_common_version(&offered));
         }
@@ -551,6 +585,7 @@ impl McpClient {
         state.supports_tools = result
             .pointer("/capabilities/tools")
             .is_some_and(Value::is_object);
+        state.can_subscribe = false; // legacy servers notify without being asked
         Ok(())
     }
 
@@ -971,6 +1006,14 @@ impl McpClient {
 
     /// Shuts the transport down and marks the client closed.
     pub async fn close(&self) {
+        let subscription = {
+            let mut slot = lock(&self.subscription);
+            slot.closed = true;
+            slot.active.take()
+        };
+        if let Some(subscription) = subscription {
+            subscription.stop().await;
+        }
         self.transport.shutdown().await;
         self.mark_closed("disconnected");
     }
@@ -1037,6 +1080,23 @@ async fn event_loop(
                                 debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                             }
                         }
+                        "notifications/subscriptions/acknowledged" => {
+                            let missed_changes = lock(&client.subscription)
+                                .active
+                                .as_ref()
+                                .is_some_and(|s| s.acknowledged(params.as_ref()));
+                            if missed_changes {
+                                tools_dirty = true;
+                                if refresh_fut.is_none() && debounce_sleep.is_none() {
+                                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                                }
+                            }
+                        }
+                        "notifications/cancelled" => {
+                            if let Some(subscription) = &lock(&client.subscription).active {
+                                subscription.cancelled_by_server(params.as_ref());
+                            }
+                        }
                         "notifications/progress" => {
                             if let Some(token) = params
                                 .as_ref()
@@ -1100,7 +1160,6 @@ async fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::PROTOCOL_VERSION;
     use crate::transport::TransportEventSender;
     use async_trait::async_trait;
 

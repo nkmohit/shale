@@ -8,17 +8,18 @@
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use super::tools;
 
@@ -32,10 +33,35 @@ pub struct ModernState {
     pub legacy: AtomicBool,
     /// Expect `region` in the `Mcp-Param-Zone` header instead of `-Region`.
     pub renamed_header: AtomicBool,
+    /// Reject `subscriptions/listen` as an unknown method.
+    pub refuse_subscriptions: AtomicBool,
+    pub extra_tool: AtomicBool,
+    /// Number of subscription streams currently held open by clients.
+    pub open_streams: AtomicUsize,
+    /// Wakes subscription streams: `true` announces a change, `false` drops
+    /// the connection without a response.
+    streams: broadcast::Sender<bool>,
     log: Mutex<Vec<String>>,
 }
 
+/// Counts one open subscription stream until the client or server closes it.
+struct OpenStream(Arc<ModernState>);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.open_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl ModernState {
+    pub fn announce_tool_change(&self) {
+        let _ = self.streams.send(true);
+    }
+
+    pub fn drop_streams(&self) {
+        let _ = self.streams.send(false);
+    }
+
     fn record(&self, line: String) {
         self.log.lock().unwrap().push(line);
     }
@@ -72,6 +98,10 @@ impl ModernHttpServer {
             supported: Mutex::new(supported.iter().map(|v| (*v).to_owned()).collect()),
             legacy: AtomicBool::new(false),
             renamed_header: AtomicBool::new(false),
+            refuse_subscriptions: AtomicBool::new(false),
+            extra_tool: AtomicBool::new(false),
+            open_streams: AtomicUsize::new(0),
+            streams: broadcast::channel(16).0,
             log: Mutex::new(Vec::new()),
         });
         let app = Router::new()
@@ -186,7 +216,50 @@ async fn endpoint(
         }
     }
     state.record(format!("modern {method}"));
+    if method == "subscriptions/listen" && !state.refuse_subscriptions.load(Ordering::SeqCst) {
+        return subscription_stream(&state, &id, &params["notifications"]);
+    }
     respond(&state, &method, &id, params).await
+}
+
+fn subscription_stream(state: &Arc<ModernState>, id: &Value, filter: &Value) -> Response {
+    let meta = json!({"io.modelcontextprotocol/subscriptionId": id});
+    let event = |message: Value| format!("data: {message}\n\n");
+    let acknowledged = event(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/subscriptions/acknowledged",
+        "params": {"_meta": meta, "notifications": filter}
+    }));
+    let changed = event(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed",
+        "params": {"_meta": meta}
+    }));
+    state.open_streams.fetch_add(1, Ordering::SeqCst);
+    let open = OpenStream(Arc::clone(state));
+    let commands = state.streams.subscribe();
+    let body = futures::stream::unfold(
+        (Some(acknowledged), commands, open),
+        move |(first, mut commands, open)| {
+            let changed = changed.clone();
+            async move {
+                let text = match first {
+                    Some(text) => text,
+                    None if commands.recv().await == Ok(true) => changed,
+                    None => return None,
+                };
+                Some((
+                    Ok::<_, std::convert::Infallible>(text),
+                    (None, commands, open),
+                ))
+            }
+        },
+    );
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(body),
+    )
+        .into_response()
 }
 
 async fn respond(state: &ModernState, method: &str, id: &Value, params: &Value) -> Response {
@@ -198,7 +271,7 @@ async fn respond(state: &ModernState, method: &str, id: &Value, params: &Value) 
         }),
         "server/discover" => json!({
             "supportedVersions": *state.supported.lock().unwrap(),
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {"listChanged": true}},
             "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "modern-http", "version": "0"}}
         }),
         "tools/list" => json!({"tools": [
@@ -240,6 +313,12 @@ async fn respond(state: &ModernState, method: &str, id: &Value, params: &Value) 
             );
         }
     };
+    if method == "tools/list" && state.extra_tool.load(Ordering::SeqCst) {
+        result["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(tools::extra_tool_spec());
+    }
     result["resultType"] = json!("complete");
     reply(
         StatusCode::OK,
