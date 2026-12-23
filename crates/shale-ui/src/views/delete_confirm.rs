@@ -180,7 +180,7 @@ impl ShaleRootView {
         match pending.target {
             DeleteTarget::Conversation {
                 conversation_id, ..
-            } => self.delete_conversation(conversation_id, cx),
+            } => self.delete_conversation(conversation_id, window, cx),
             DeleteTarget::ApiKey {
                 provider_id,
                 provider,
@@ -236,7 +236,12 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    fn delete_conversation(&mut self, conversation_id: ConversationId, cx: &mut Context<Self>) {
+    fn delete_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.state.conversations.retain(|c| c.id != conversation_id);
         self.state.bump_sidebar_generation();
         if self
@@ -247,6 +252,7 @@ impl ShaleRootView {
         {
             self.state.active_tree = None;
             self.state.invalidate_active_path_cache();
+            self.cancel_edit_and_branch(window, cx);
             self.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
         self.state.active_thread_menu_id = None;
