@@ -71,7 +71,7 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
     }
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
@@ -358,7 +358,15 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
 }
 
 /// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
+///
+/// * `secure_delete = ON` overwrites deleted rows and freed pages with zeros.
+///   `FAST` is not enough: it leaves old bytes in pages on the freelist.
+/// * `journal_size_limit` (16 MiB) shrinks the `-wal` file on the first commit
+///   after a checkpoint resets it. Without it the file keeps the size of the
+///   largest transaction until exit.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
+PRAGMA secure_delete = ON;
+PRAGMA journal_size_limit = 16777216;
 PRAGMA synchronous = NORMAL;
 PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
@@ -372,13 +380,29 @@ const READ_POOL_SIZE: usize = 4;
 ///
 /// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
 /// `query_only = ON` enforces read-only semantics at the SQLite layer in
-/// addition to `SQLITE_OPEN_READ_ONLY`.
+/// addition to `SQLITE_OPEN_READ_ONLY`. `secure_delete` and
+/// `journal_size_limit` are absent because they only affect writes.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
 PRAGMA query_only = ON;
 PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
+
+/// Selects incremental auto-vacuum for a database that has no pages yet, then
+/// switches it to WAL.
+///
+/// SQLite only accepts a new `auto_vacuum` mode before the first page is
+/// written, and switching to WAL writes that page, so the order matters. An
+/// existing database is converted later by
+/// [`crate::maintenance::StorageMaintenance`], because that needs a `VACUUM`.
+fn enable_auto_vacuum_and_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    if page_count == 0 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+}
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
@@ -392,7 +416,7 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
 
     const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
-        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+        match enable_auto_vacuum_and_wal(conn) {
             Ok(()) => break,
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if matches!(
@@ -457,6 +481,25 @@ impl ReadPool {
     }
 }
 
+/// Counts one thread waiting for the writer connection until dropped.
+///
+/// Background compaction polls the count and aborts as soon as it is non-zero,
+/// so a long `VACUUM` gives way to user writes.
+pub(crate) struct WaitingWriter<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingWriter<'a> {
+    pub(crate) fn register(waiting_writers: &'a AtomicUsize) -> Self {
+        waiting_writers.fetch_add(1, Ordering::SeqCst);
+        Self(waiting_writers)
+    }
+}
+
+impl Drop for WaitingWriter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Setting flag recording that built-in presets were seeded once.
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
@@ -475,6 +518,7 @@ const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
 /// Every method is synchronous and must not be called from a UI thread.
 pub struct Store {
     conn: Mutex<Connection>,
+    waiting_writers: Arc<AtomicUsize>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
     path: Option<PathBuf>,
@@ -556,6 +600,7 @@ impl Store {
         };
         let store = Self {
             conn: Mutex::new(conn),
+            waiting_writers: Arc::new(AtomicUsize::new(0)),
             read_pool,
             secrets,
             path,
@@ -600,7 +645,18 @@ impl Store {
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        match self.conn.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let _waiting = WaitingWriter::register(&self.waiting_writers);
         self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    /// Number of threads currently blocked on the writer connection.
+    pub(crate) fn waiting_writers(&self) -> &Arc<AtomicUsize> {
+        &self.waiting_writers
     }
 
     /// Runs `f` with exclusive access to the primary (writer) connection.

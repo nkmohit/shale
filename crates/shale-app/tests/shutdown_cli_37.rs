@@ -551,10 +551,12 @@ fn corrupt_btree_interior_detected_by_quick_check_and_quarantined() {
     }
 
     // Corrupt interior B-tree pages while preserving the 100-byte SQLite header
-    // magic so PRAGMA quick_check / SQLite B-tree validation catches it.
+    // magic so PRAGMA quick_check / SQLite B-tree validation catches it. Page 2
+    // of an auto-vacuum database is the pointer map, so the first B-tree page
+    // after the schema is page 3.
     let mut raw = fs::read(&db_path).expect("read db");
-    assert!(raw.len() > 8192, "expected multi-page sqlite db");
-    for byte in &mut raw[4096..8192] {
+    assert!(raw.len() > 12288, "expected multi-page sqlite db");
+    for byte in &mut raw[8192..12288] {
         *byte = 0xFF;
     }
     fs::write(&db_path, &raw).expect("write corrupted interior db");

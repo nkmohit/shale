@@ -20,6 +20,7 @@ system-keyring = ["dep:keyring"]
 chrono.workspace = true
 dirs.workspace = true
 flate2.workspace = true
+fs4.workspace = true
 keyring = { workspace = true, optional = true }
 rusqlite.workspace = true
 serde.workspace = true

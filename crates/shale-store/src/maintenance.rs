@@ -1,0 +1,543 @@
+//! Background storage maintenance: purging deleted words from the FTS5 indexes,
+//! WAL truncation, returning freed pages to the filesystem, and the one-time
+//! compaction of databases created before incremental auto-vacuum was enabled.
+//!
+//! Every connection sets `secure_delete`, so deleting a row overwrites it with
+//! zeros. Three steps remain before the content has left the files, and
+//! [`StorageMaintenance::run`] does all of them: the FTS5 segments that still
+//! hold the deleted words are merged, the changed pages are written from the
+//! WAL to the main file, and the `-wal` file with the older copies is truncated.
+//!
+//! Interruption is safe at every point. Each step is an ordinary SQLite
+//! transaction, so a crash or power loss leaves either the old or the new state.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::db::{Store, sidecar_path};
+use crate::error::{StoreError, StoreResult};
+use crate::integrity::{IntegrityCheckCancel, is_interrupted_store_error, is_locked_store_error};
+
+/// Value of `PRAGMA auto_vacuum` for incremental mode.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// Pages released per `incremental_vacuum` transaction (1 MiB of 4 KiB pages),
+/// small enough that a waiting user write is not noticeably delayed.
+const VACUUM_BATCH_PAGES: i64 = 256;
+
+/// Freed pages are kept for reuse until they reach this count or a tenth of the
+/// file. The freelist changes with every FTS5 merge, so returning every page at
+/// once would only move data around. Freed pages are already zeroed.
+const MIN_RECLAIM_PAGES: i64 = 256;
+
+/// FTS5 index pages written per merge step.
+const FTS_MERGE_PAGES: i64 = 256;
+
+/// Virtual machine steps between checks for cancellation or a waiting writer.
+const PROGRESS_CHECK_STEPS: i32 = 1_000;
+
+/// Free space required beyond the estimated size of the compaction copies.
+const COMPACTION_SPACE_MARGIN: u64 = 256 * 1024 * 1024;
+
+/// Delay before another attempt after compaction was put off.
+const COMPACTION_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// Pause that lets a waiting writer take the connection between two batches.
+const WRITER_YIELD: Duration = Duration::from_millis(5);
+
+/// Upper bound of `total_changes` for an FTS5 merge step that found no work.
+const FTS_MERGE_IDLE_CHANGES: u64 = 2;
+
+/// What one maintenance pass did about the one-time full compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionOutcome {
+    /// The database already uses incremental auto-vacuum, or no attempt is due.
+    #[default]
+    NotNeeded,
+    /// The file was rewritten without free pages or remnants of old deletes.
+    Completed,
+    /// A user write or shutdown took priority. The database is unchanged.
+    Interrupted,
+    /// Too little free disk space, or free space could not be determined.
+    InsufficientSpace,
+}
+
+/// Summary of one [`StorageMaintenance::run`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaintenanceReport {
+    /// Result of the one-time full compaction.
+    pub compaction: CompactionOutcome,
+    /// FTS5 indexes from which the words of deleted rows were removed.
+    pub purged_fts_indexes: usize,
+    /// Pages returned by incremental vacuum.
+    pub released_pages: i64,
+    /// Whether the `-wal` file was fully written back and truncated.
+    pub wal_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompactionSchedule {
+    /// Check, and compact if needed, once this instant has passed.
+    NotBefore(Instant),
+    /// The database is known to use incremental auto-vacuum.
+    Finished,
+}
+
+/// Decides on each periodic call whether the database needs maintenance.
+///
+/// Calls block on disk I/O and must run on a background thread.
+#[derive(Debug)]
+pub struct StorageMaintenance {
+    compaction: CompactionSchedule,
+    /// Set until a pass gets through all of its work, so that work left by an
+    /// earlier session or an interrupted pass is found even if the WAL is empty.
+    unfinished: bool,
+    available_space: fn(&Path) -> std::io::Result<u64>,
+}
+
+impl Default for StorageMaintenance {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StorageMaintenance {
+    /// Creates a scheduler that inspects the database on its first pass.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            compaction: CompactionSchedule::NotBefore(Instant::now()),
+            unfinished: true,
+            available_space: |path| fs4::available_space(path),
+        }
+    }
+
+    /// Runs one maintenance pass.
+    ///
+    /// Does nothing for in-memory or dropped stores, after cancellation, or
+    /// when nothing was written since the last complete pass.
+    pub fn run(
+        &mut self,
+        store: &Weak<Store>,
+        cancel: &IntegrityCheckCancel,
+    ) -> StoreResult<MaintenanceReport> {
+        let mut report = MaintenanceReport::default();
+        let Some(store) = store.upgrade() else {
+            return Ok(report);
+        };
+        let Some(path) = store.path() else {
+            return Ok(report);
+        };
+        if cancel.is_cancelled() {
+            return Ok(report);
+        }
+
+        let wal_has_content =
+            std::fs::metadata(sidecar_path(path, "-wal")).is_ok_and(|metadata| metadata.len() > 0);
+        let compaction_due = matches!(
+            self.compaction,
+            CompactionSchedule::NotBefore(due) if Instant::now() >= due
+        );
+        if !wal_has_content && !compaction_due && !self.unfinished {
+            return Ok(report);
+        }
+
+        self.unfinished = true;
+        let mut conn = open_maintenance_connection(path)?;
+        let Some(purged_fts_indexes) = purge_deleted_fts_entries(&store, cancel)? else {
+            return Ok(report);
+        };
+        report.purged_fts_indexes = purged_fts_indexes;
+
+        if compaction_due {
+            // Set the retry first so that an error is not retried every pass.
+            self.compaction =
+                CompactionSchedule::NotBefore(Instant::now() + COMPACTION_RETRY_DELAY);
+            if auto_vacuum_mode(&conn)? == AUTO_VACUUM_INCREMENTAL {
+                self.compaction = CompactionSchedule::Finished;
+            } else {
+                report.compaction = self.compact(&store, path, &mut conn, cancel)?;
+                if report.compaction == CompactionOutcome::Completed {
+                    self.compaction = CompactionSchedule::Finished;
+                }
+            }
+        }
+
+        // Without auto-vacuum single pages cannot be returned. The compaction
+        // schedule covers such a database instead.
+        if matches!(self.compaction, CompactionSchedule::Finished) {
+            let Some(released_pages) = release_free_pages(&store, cancel)? else {
+                return Ok(report);
+            };
+            report.released_pages = released_pages;
+        }
+
+        if !cancel.is_cancelled() {
+            report.wal_truncated = truncate_wal(&conn)?;
+            self.unfinished = !report.wal_truncated;
+        }
+        Ok(report)
+    }
+
+    /// Rewrites a database that predates incremental auto-vacuum.
+    ///
+    /// SQLite can switch modes only with a full `VACUUM`. That also drops the
+    /// content that earlier versions left in free and partly filled pages. It
+    /// copies index segments byte for byte, so the FTS5 purge has to run first.
+    fn compact(
+        &self,
+        store: &Store,
+        path: &Path,
+        conn: &mut Connection,
+        cancel: &IntegrityCheckCancel,
+    ) -> StoreResult<CompactionOutcome> {
+        if !self.has_space_for_compaction(path, conn)? {
+            return Ok(CompactionOutcome::InsufficientSpace);
+        }
+        // Holding the writer mutex makes user writes wait instead of failing
+        // with SQLITE_BUSY when the busy timeout runs out. A waiting write
+        // makes the progress handler abort the VACUUM, which rolls back.
+        let vacuum_result = store.with_conn(|_writer| {
+            let waiting_writers = Arc::clone(store.waiting_writers());
+            let cancel = cancel.clone();
+            conn.progress_handler(
+                PROGRESS_CHECK_STEPS,
+                Some(move || waiting_writers.load(Ordering::SeqCst) > 0 || cancel.is_cancelled()),
+            )?;
+            // The temporary copy goes to disk: temp_store = MEMORY would hold
+            // the whole database in RAM.
+            let result = conn.execute_batch(
+                "PRAGMA temp_store = FILE;
+                 PRAGMA auto_vacuum = INCREMENTAL;
+                 VACUUM;",
+            );
+            conn.progress_handler(0, None::<fn() -> bool>)?;
+            Ok(result?)
+        });
+        match vacuum_result {
+            Ok(()) => Ok(CompactionOutcome::Completed),
+            Err(err) if is_interrupted_store_error(&err) || is_locked_store_error(&err) => {
+                Ok(CompactionOutcome::Interrupted)
+            }
+            Err(err) if is_disk_full(&err) => Ok(CompactionOutcome::InsufficientSpace),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Checks free space for the two copies `VACUUM` writes: one in the
+    /// temporary directory and one in the `-wal` file. Both directories may be
+    /// on the same volume, so the database volume must have room for both.
+    fn has_space_for_compaction(&self, path: &Path, conn: &Connection) -> StoreResult<bool> {
+        let page_count: u64 = pragma_i64(conn, "page_count")?.try_into().unwrap_or(0);
+        let page_size: u64 = pragma_i64(conn, "page_size")?.try_into().unwrap_or(0);
+        let database_bytes = page_count.saturating_mul(page_size);
+        let temporary_bytes = database_bytes.saturating_add(COMPACTION_SPACE_MARGIN);
+        let combined_bytes = temporary_bytes.saturating_add(database_bytes);
+
+        let database_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for (dir, required) in [
+            (database_dir.to_path_buf(), combined_bytes),
+            (sqlite_temp_dir(), temporary_bytes),
+        ] {
+            match (self.available_space)(&dir) {
+                Ok(available) if available >= required => {}
+                Ok(available) => {
+                    tracing::info!(
+                        available,
+                        required,
+                        "database compaction postponed: not enough free disk space"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => {
+                    tracing::info!(
+                        error = %err,
+                        "database compaction postponed: free disk space is unknown"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Opens a separate connection so that aborting maintenance can never abort a
+/// user's statement. The short busy timeout keeps a pass from queueing behind
+/// other work, because the next pass retries anyway.
+fn open_maintenance_connection(path: &Path) -> StoreResult<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 250;
+         PRAGMA secure_delete = ON;",
+    )?;
+    Ok(conn)
+}
+
+fn pragma_i64(conn: &Connection, name: &str) -> StoreResult<i64> {
+    Ok(conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))?)
+}
+
+fn auto_vacuum_mode(conn: &Connection) -> StoreResult<i64> {
+    pragma_i64(conn, "auto_vacuum")
+}
+
+/// Directory in which SQLite creates temporary files, following the search
+/// order of its Unix and Windows backends.
+fn sqlite_temp_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        ["SQLITE_TMPDIR", "TMPDIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .chain(["/var/tmp", "/usr/tmp", "/tmp"].map(PathBuf::from))
+            .find(|dir| dir.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// Lets a blocked writer proceed before maintenance takes the connection again.
+fn yield_to_writers(store: &Store) {
+    if store.waiting_writers().load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(WRITER_YIELD);
+    }
+}
+
+/// Merges the segments of every queued FTS5 index in short transactions, which
+/// drops the entries of deleted rows. Returns the number of indexes purged, or
+/// `None` if cancelled.
+///
+/// This is the incremental form of FTS5's `optimize`. The page count is always
+/// negative, which means "merge all segments", so segments written between two
+/// steps are included. A step without work proves that a single segment is
+/// left, and the queue entry is removed in that same transaction, so a delete
+/// that happens at the same time is never missed.
+fn purge_deleted_fts_entries(
+    store: &Store,
+    cancel: &IntegrityCheckCancel,
+) -> StoreResult<Option<usize>> {
+    let queued = store.with_conn(|conn| {
+        let mut statement = conn.prepare("SELECT fts_table FROM fts_purge_queue")?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    })?;
+
+    let mut purged = 0;
+    for fts_table in ["messages_fts", "knowledge_chunks_fts"] {
+        if !queued.iter().any(|name| name == fts_table) {
+            continue;
+        }
+        let merge_sql = format!("INSERT INTO {fts_table}({fts_table}, rank) VALUES('merge', ?1)");
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let finished = store.with_tx(|tx| {
+                let before = tx.total_changes();
+                tx.execute(&merge_sql, [-FTS_MERGE_PAGES])?;
+                let finished = tx.total_changes() - before < FTS_MERGE_IDLE_CHANGES;
+                if finished {
+                    tx.execute(
+                        "DELETE FROM fts_purge_queue WHERE fts_table = ?1",
+                        [fts_table],
+                    )?;
+                }
+                Ok(finished)
+            })?;
+            if finished {
+                purged += 1;
+                break;
+            }
+            yield_to_writers(store);
+        }
+    }
+    Ok(Some(purged))
+}
+
+/// Returns freed pages to the filesystem in short transactions, once enough
+/// have accumulated. Returns the number of pages, or `None` if cancelled.
+fn release_free_pages(store: &Store, cancel: &IntegrityCheckCancel) -> StoreResult<Option<i64>> {
+    let (free_pages, page_count) = store.with_conn(|conn| {
+        Ok((
+            pragma_i64(conn, "freelist_count")?,
+            pragma_i64(conn, "page_count")?,
+        ))
+    })?;
+    if free_pages < MIN_RECLAIM_PAGES && free_pages.saturating_mul(10) < page_count {
+        return Ok(Some(0));
+    }
+
+    let mut released = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let (before, after) = store.with_conn(|conn| {
+            let before = pragma_i64(conn, "freelist_count")?;
+            // The pragma frees one page per returned row, so every row has to
+            // be read. `execute_batch` would stop after the first.
+            let mut statement =
+                conn.prepare(&format!("PRAGMA incremental_vacuum({VACUUM_BATCH_PAGES})"))?;
+            let mut rows = statement.query([])?;
+            while rows.next()?.is_some() {}
+            drop(rows);
+            drop(statement);
+            Ok((before, pragma_i64(conn, "freelist_count")?))
+        })?;
+        released += (before - after).max(0);
+        if after == 0 || after >= before {
+            return Ok(Some(released));
+        }
+        yield_to_writers(store);
+    }
+}
+
+/// Writes the WAL back and truncates it. Returns `false` if a reader or writer
+/// was in the way.
+///
+/// `TRUNCATE` blocks writers while it copies, so a `PASSIVE` checkpoint, which
+/// does not, copies most of the content first.
+fn truncate_wal(conn: &Connection) -> StoreResult<bool> {
+    for mode in ["PASSIVE", "TRUNCATE"] {
+        let sql = format!("PRAGMA wal_checkpoint({mode})");
+        let result: rusqlite::Result<i64> = conn.query_row(&sql, [], |row| row.get(0));
+        match result.map_err(StoreError::from) {
+            Ok(0) => {}
+            Ok(_) => return Ok(false),
+            Err(err) if is_locked_store_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+fn is_disk_full(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _))
+            if ffi_err.code == rusqlite::ErrorCode::DiskFull
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::{Conversation, Message, SecretStore};
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+    use crate::db::WaitingWriter;
+    use crate::secrets::MemorySecretStore;
+
+    /// Opens a store on a database that was created without auto-vacuum, as
+    /// every Shale version before schema V9 did.
+    fn open_store_without_auto_vacuum() -> (TempDir, Arc<Store>) {
+        let dir = tempdir().expect("create tempdir");
+        let path = dir.path().join("legacy.db");
+        Connection::open(&path)
+            .and_then(|conn| conn.execute_batch("CREATE TABLE placeholder (id INTEGER);"))
+            .expect("create database without auto-vacuum");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open(&path, secrets).expect("open store"));
+
+        let conversation = Conversation::new("Kept chat");
+        store
+            .create_conversation(&conversation)
+            .expect("create conversation");
+        let messages: Vec<Message> = (0..200)
+            .map(|i| Message::user(conversation.id, None, format!("kept message number {i}")))
+            .collect();
+        store.insert_messages(&messages).expect("insert messages");
+        (dir, store)
+    }
+
+    fn auto_vacuum_on_disk(store: &Store) -> i64 {
+        let conn = Connection::open(store.path().expect("file-backed store")).expect("open");
+        auto_vacuum_mode(&conn).expect("read auto_vacuum")
+    }
+
+    #[test]
+    fn compaction_gives_way_to_a_waiting_writer_and_is_retried() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let weak = Arc::downgrade(&store);
+        let cancel = IntegrityCheckCancel::new();
+        let mut maintenance = StorageMaintenance::new();
+        maintenance.available_space = |_| Ok(u64::MAX);
+
+        let waiting = WaitingWriter::register(store.waiting_writers());
+        let report = maintenance.run(&weak, &cancel).expect("interrupted pass");
+        assert_eq!(report.compaction, CompactionOutcome::Interrupted);
+        assert_eq!(auto_vacuum_on_disk(&store), 0, "database must be unchanged");
+        crate::integrity::quick_check_store(&store).expect("database stays healthy");
+        drop(waiting);
+
+        let report = maintenance.run(&weak, &cancel).expect("pass before retry");
+        assert_eq!(
+            report.compaction,
+            CompactionOutcome::NotNeeded,
+            "the retry must wait for its delay"
+        );
+
+        maintenance.compaction = CompactionSchedule::NotBefore(Instant::now());
+        let report = maintenance.run(&weak, &cancel).expect("retried pass");
+        assert_eq!(report.compaction, CompactionOutcome::Completed);
+        assert_eq!(auto_vacuum_on_disk(&store), AUTO_VACUUM_INCREMENTAL);
+        crate::integrity::quick_check_store(&store).expect("database stays healthy");
+    }
+
+    #[test]
+    fn compaction_is_skipped_when_disk_space_is_short_or_unknown() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let weak = Arc::downgrade(&store);
+        let probes: [fn(&Path) -> std::io::Result<u64>; 2] = [
+            |_| Ok(COMPACTION_SPACE_MARGIN),
+            |_| Err(std::io::Error::other("no free space information")),
+        ];
+        for available_space in probes {
+            let mut maintenance = StorageMaintenance::new();
+            maintenance.available_space = available_space;
+            let report = maintenance
+                .run(&weak, &IntegrityCheckCancel::new())
+                .expect("maintenance pass");
+            assert_eq!(report.compaction, CompactionOutcome::InsufficientSpace);
+            assert!(report.wal_truncated, "the WAL is truncated regardless");
+            assert_eq!(auto_vacuum_on_disk(&store), 0);
+        }
+    }
+
+    #[test]
+    fn blocked_store_writes_are_counted_as_waiting() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let writer = store
+            .with_conn(|_conn| {
+                let blocked_store = Arc::clone(&store);
+                let writer =
+                    std::thread::spawn(move || blocked_store.set_setting("test.key", "value"));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while store.waiting_writers().load(Ordering::SeqCst) == 0 {
+                    assert!(Instant::now() < deadline, "writer was never counted");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(writer)
+            })
+            .expect("hold writer connection");
+        writer.join().expect("join writer").expect("write succeeds");
+        assert_eq!(store.waiting_writers().load(Ordering::SeqCst), 0);
+    }
+}
