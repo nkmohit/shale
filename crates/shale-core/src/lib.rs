@@ -22,6 +22,7 @@ pub mod provider;
 pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
+pub mod tool_media;
 pub mod tree;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
@@ -77,8 +78,8 @@ pub use mcp::{
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
@@ -106,6 +107,11 @@ pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
+};
+pub use tool_media::{
+    ImageInfo, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
+    MAX_TOOL_IMAGES_PER_CALL, MAX_TOOL_OUTPUT_PARTS, ToolImage, ToolImageError, ToolOutputPart,
+    decode_untrusted_base64, inspect_image, sniff_audio_mime, trim_tool_images,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,

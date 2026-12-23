@@ -221,6 +221,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
         content: "contents of a".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     asst1.tool_calls.push(rec1);
 
@@ -274,6 +275,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
         content: "contents of b".into(),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     asst2.tool_calls.push(rec2);
 

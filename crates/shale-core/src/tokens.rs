@@ -276,6 +276,12 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
         total = total.saturating_add(estimate_json_tokens(&tool_call.arguments));
         if let Some(output) = &tool_call.output {
             total = total.saturating_add(estimate_tokens(&output.content));
+            total = total.saturating_add(
+                output
+                    .images()
+                    .count()
+                    .saturating_mul(IMAGE_ATTACHMENT_ESTIMATE_TOKENS),
+            );
         }
     }
 

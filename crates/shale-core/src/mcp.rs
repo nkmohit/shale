@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::ToolCallId;
+use crate::tool_media::{ToolImage, ToolOutputPart};
 
 /// Placeholder substituted for redacted credential values in logs and URLs.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -286,6 +287,20 @@ pub struct ToolCallOutput {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
+    /// Images, audio, and links from the result. `content` has a text
+    /// placeholder for each, so it is complete on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ToolOutputPart>,
+}
+
+impl ToolCallOutput {
+    /// Images in the order the tool returned them.
+    pub fn images(&self) -> impl Iterator<Item = &ToolImage> {
+        self.parts.iter().filter_map(|part| match part {
+            ToolOutputPart::Image(image) => Some(image),
+            _ => None,
+        })
+    }
 }
 
 /// Full audit record of a model-initiated tool invocation.

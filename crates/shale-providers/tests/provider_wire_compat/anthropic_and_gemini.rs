@@ -126,6 +126,7 @@ async fn anthropic_interleaved_thinking_and_content_block_start_input() {
             content: out_text.into(),
             is_error: false,
             structured_content: None,
+            parts: Vec::new(),
         });
         asst.tool_calls.push(rec);
     }

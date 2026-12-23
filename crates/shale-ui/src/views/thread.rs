@@ -30,7 +30,9 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::rich_blocks::uuid_element_key;
-use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+use crate::views::{
+    ShaleRootView, approval_args, keyed_focus_handle, tool_images, tool_output_preview,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -1847,6 +1849,15 @@ fn render_tool_call_card(
                 None
             };
             let view_copy_output = view.clone();
+            // Shown whether or not the text is expanded: for a screenshot tool,
+            // the image is the result.
+            let image_tiles: Vec<_> = output
+                .images()
+                .enumerate()
+                .map(|(image_ix, image)| {
+                    tool_images::render_tool_image(view, (tc_id, image_ix), image, p, cx)
+                })
+                .collect();
             this.child(
                 v_flex()
                     .px(px(12.))
@@ -1894,6 +1905,15 @@ fn render_tool_call_card(
                             )
                             .child(duration_label),
                     )
+                    .when(!image_tiles.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(image_tiles),
+                        )
+                    })
                     .when_some(expanded_preview, |el, preview| {
                         let truncation_note = preview.truncation_label();
                         let preview_text = preview.text;

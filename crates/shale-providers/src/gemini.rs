@@ -22,9 +22,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking};
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
-    assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, ToolImageRules,
+    ToolImages, ToolResult, args_object, assistant_has_payload, assistant_replay_rounds,
+    attachment_text, bare_model, call_id, inline_image, may_be_tool_image_rejection,
+    next_synthetic_call_id, system_text, tool_image_label, tool_replay_state,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -38,6 +39,12 @@ use crate::traits::{
 };
 
 const MAX_MODEL_PAGES: usize = 20;
+
+/// Gemini does not accept GIF.
+const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
+    mime_types: &["image/png", "image/jpeg", "image/webp"],
+    allow_in_errors: true,
+};
 
 /// Maximum nesting depth permitted when sanitizing a tool JSON Schema into the
 /// OpenAPI 3.0 subset accepted by Gemini `parameters`.
@@ -181,6 +188,7 @@ impl GeminiProvider {
         &self,
         req: &ChatRequest,
         thinking_mode: ThinkingMode,
+        tool_images: &ToolImages,
     ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
 
@@ -191,7 +199,10 @@ impl GeminiProvider {
             );
         }
 
-        body.insert("contents".into(), Value::Array(serialize_contents(req)?));
+        body.insert(
+            "contents".into(),
+            Value::Array(serialize_contents(req, tool_images)?),
+        );
 
         let mut gen_cfg = Map::new();
         if let Some(temp) = req.params.temperature {
@@ -289,7 +300,36 @@ fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     }
 }
 
-fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+fn inline_data_part(mime_type: &str, data_base64: &str) -> Value {
+    json!({
+        "inlineData": {
+            "mimeType": mime_type,
+            "data": data_base64,
+        }
+    })
+}
+
+/// Tool images as ordinary user parts, for requests that cannot nest them
+/// inside `functionResponse`.
+fn labeled_image_parts(wire_name: &str, result: &ToolResult<'_>) -> Vec<Value> {
+    if result.images.is_empty() {
+        return Vec::new();
+    }
+    let label = tool_image_label(wire_name, result.images.len());
+    std::iter::once(json!({ "text": label }))
+        .chain(
+            result
+                .images
+                .iter()
+                .map(|img| inline_data_part(img.mime_type, &img.data_base64)),
+        )
+        .collect()
+}
+
+fn serialize_contents(
+    req: &ChatRequest,
+    tool_images: &ToolImages,
+) -> Result<Vec<Value>, ProviderError> {
     struct Turn {
         role: &'static str,
         parts: Vec<Value>,
@@ -310,6 +350,8 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     };
 
     let requires_sig = is_gemini_3(&req.model);
+    // `functionResponse.parts` was introduced with Gemini 3; earlier models reject it.
+    let nests_images = is_gemini_3(&req.model);
 
     for msg in &req.messages {
         match msg.role {
@@ -344,18 +386,23 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                             push_turn(&mut turns, "model", vec![json!({ "text": round.text })]);
                         }
                         let mut block = String::from(FALLBACK_TOOL_RESULT_PREAMBLE);
+                        let mut image_parts = Vec::new();
                         for tc in round.tool_calls {
-                            let (res, is_error) = tool_result(tc);
+                            let result = tool_images.result(tc);
+                            let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                            image_parts.extend(labeled_image_parts(&wire_name, &result));
                             let cid = call_id(tc);
                             block.push('\n');
                             block.push_str(&format_fallback_tool_result(
                                 &tc.tool_name,
                                 &cid,
-                                &res,
-                                is_error,
+                                &result.text,
+                                result.is_error,
                             ));
                         }
-                        push_turn(&mut turns, "user", vec![json!({ "text": block })]);
+                        let mut parts = vec![json!({ "text": block })];
+                        parts.extend(image_parts);
+                        push_turn(&mut turns, "user", parts);
                         continue;
                     }
 
@@ -392,20 +439,34 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                     push_turn(&mut turns, "model", model_parts);
 
                     if !round.tool_calls.is_empty() {
-                        let response_parts: Vec<Value> = round
+                        // Kept after all responses so they stay adjacent to their calls.
+                        let mut image_parts = Vec::new();
+                        let mut response_parts: Vec<Value> = round
                             .tool_calls
                             .iter()
                             .map(|tc| {
                                 let wire_name =
                                     req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
                                 let cid = call_id(tc);
-                                let (text, is_error) = tool_result(tc);
-                                let response_obj = if is_error {
-                                    json!({ "error": text })
-                                } else {
-                                    json!({ "output": text })
-                                };
+                                let result = tool_images.result(tc);
                                 let mut fr = Map::new();
+                                if nests_images && !result.images.is_empty() {
+                                    let nested = result
+                                        .images
+                                        .iter()
+                                        .map(|img| {
+                                            inline_data_part(img.mime_type, &img.data_base64)
+                                        })
+                                        .collect();
+                                    fr.insert("parts".into(), Value::Array(nested));
+                                } else {
+                                    image_parts.extend(labeled_image_parts(&wire_name, &result));
+                                }
+                                let response_obj = if result.is_error {
+                                    json!({ "error": result.text })
+                                } else {
+                                    json!({ "output": result.text })
+                                };
                                 fr.insert("name".into(), Value::String(wire_name));
                                 fr.insert("response".into(), response_obj);
                                 if !cid.starts_with(SYNTHETIC_CALL_PREFIX) {
@@ -414,6 +475,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                                 json!({ "functionResponse": Value::Object(fr) })
                             })
                             .collect();
+                        response_parts.extend(image_parts);
                         push_turn(&mut turns, "user", response_parts);
                     }
                 }
@@ -458,12 +520,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     }
     for att in &msg.attachments {
         if let Some(img) = inline_image(att)? {
-            parts.push(json!({
-                "inlineData": {
-                    "mimeType": img.mime_type,
-                    "data": img.data_base64,
-                }
-            }));
+            parts.push(inline_data_part(img.mime_type, img.data_base64));
         }
     }
     if parts.is_empty() {
@@ -971,8 +1028,9 @@ impl LlmProvider for GeminiProvider {
             ThinkingMode::Budget
         };
 
+        let mut tool_images = ToolImages::select(&req, TOOL_IMAGE_RULES);
         let resp = loop {
-            let body = self.build_request_body(&req, mode)?;
+            let body = self.build_request_body(&req, mode, &tool_images)?;
             let sent_thinking = body
                 .get("generationConfig")
                 .and_then(|gc| gc.get("thinkingConfig"))
@@ -991,6 +1049,13 @@ impl LlmProvider for GeminiProvider {
             .await
             {
                 Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if !tool_images.is_empty() && may_be_tool_image_rejection(status, message) => {
+                    tracing::debug!(status, "retrying Gemini request without tool images");
+                    tool_images = ToolImages::default();
+                }
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -1497,7 +1562,7 @@ mod tests {
         let req = ChatRequest::new("gemini-2.5-flash", vec![summary, follow_up], params);
 
         let body = provider
-            .build_request_body(&req, ThinkingMode::Disabled)
+            .build_request_body(&req, ThinkingMode::Disabled, &ToolImages::default())
             .expect("build request body");
         let sys_text = body["systemInstruction"]["parts"][0]["text"]
             .as_str()

@@ -25,9 +25,10 @@ use crate::catalog::{
     is_openai_reasoning_model, local_model, openai_meta,
 };
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    ALLOWED_IMAGE_MIMES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules,
+    ToolImages, assistant_has_payload, assistant_replay_rounds, attachment_text, call_id,
+    inline_image, may_be_tool_image_rejection, next_synthetic_call_id, object_schema,
+    parse_tool_arguments, system_text, tool_image_label,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -39,6 +40,11 @@ use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+};
+
+const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
+    mime_types: ALLOWED_IMAGE_MIMES,
+    allow_in_errors: true,
 };
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
@@ -231,6 +237,7 @@ impl OpenAiProvider {
         &self,
         req: &ChatRequest,
         opts: OpenAiRequestOptions,
+        tool_images: &ToolImages,
     ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
@@ -239,7 +246,7 @@ impl OpenAiProvider {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
-        let messages = serialize_messages(req)?;
+        let messages = serialize_messages(req, tool_images)?;
         body.insert("messages".into(), Value::Array(messages));
 
         let is_reasoning_family =
@@ -318,7 +325,10 @@ impl Default for OpenAiRequestOptions {
     }
 }
 
-fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+fn serialize_messages(
+    req: &ChatRequest,
+    tool_images: &ToolImages,
+) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(sys) = system_text(&req.params, &req.messages) {
         out.push(json!({ "role": "system", "content": sys }));
@@ -374,13 +384,34 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                             "content": content_val,
                             "tool_calls": calls,
                         }));
+                        // Chat Completions takes only text in `tool` messages, and every
+                        // call must be answered before any other message. Images follow
+                        // the whole round in one user message.
+                        let mut image_parts = Vec::new();
                         for tc in round.tool_calls {
-                            let (result_text, _is_err) = tool_result(tc);
+                            let result = tool_images.result(tc);
                             out.push(json!({
                                 "role": "tool",
                                 "tool_call_id": call_id(tc),
-                                "content": result_text,
+                                "content": result.text,
                             }));
+                            if !result.images.is_empty() {
+                                let wire_name =
+                                    req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                                image_parts.push(json!({
+                                    "type": "text",
+                                    "text": tool_image_label(&wire_name, result.images.len()),
+                                }));
+                                image_parts.extend(
+                                    result
+                                        .images
+                                        .iter()
+                                        .map(|img| image_part(img.mime_type, &img.data_base64)),
+                                );
+                            }
+                        }
+                        if !image_parts.is_empty() {
+                            out.push(json!({ "role": "user", "content": image_parts }));
                         }
                     }
                 }
@@ -388,6 +419,15 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         }
     }
     Ok(out)
+}
+
+fn image_part(mime_type: &str, data_base64: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{mime_type};base64,{data_base64}"),
+        }
+    })
 }
 
 fn serialize_user_message(msg: &Message) -> Result<Value, ProviderError> {
@@ -414,12 +454,7 @@ fn serialize_user_message(msg: &Message) -> Result<Value, ProviderError> {
         parts.push(json!({ "type": "text", "text": text }));
     }
     for img in images {
-        parts.push(json!({
-            "type": "image_url",
-            "image_url": {
-                "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-            }
-        }));
+        parts.push(image_part(img.mime_type, img.data_base64));
     }
     Ok(json!({ "role": "user", "content": parts }))
 }
@@ -476,8 +511,9 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let mut opts = OpenAiRequestOptions::default();
+        let mut tool_images = ToolImages::select(&req, TOOL_IMAGE_RULES);
         let resp = loop {
-            let body = self.build_request_body(&req, opts)?;
+            let body = self.build_request_body(&req, opts, &tool_images)?;
             let sent_stream_options = body.get("stream_options").is_some();
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
             let sent_temperature = body.get("temperature").is_some();
@@ -496,6 +532,17 @@ impl LlmProvider for OpenAiProvider {
             .await
             {
                 Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if !tool_images.is_empty() && may_be_tool_image_rejection(status, message) => {
+                    tracing::debug!(
+                        provider = self.label(),
+                        status,
+                        "retrying OpenAI-compatible request without tool images"
+                    );
+                    tool_images = ToolImages::default();
+                }
                 Err(ProviderError::Http {
                     status: status @ (400 | 422),
                     ref message,

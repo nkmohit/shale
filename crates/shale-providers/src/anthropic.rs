@@ -19,10 +19,10 @@ use crate::catalog::{
     anthropic_max_output, anthropic_model, anthropic_supports_thinking,
 };
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
-    tool_result,
+    ALLOWED_IMAGE_MIMES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules,
+    ToolImages, args_object, assistant_has_payload, assistant_replay_rounds, attachment_text,
+    bare_model, call_id, inline_image, may_be_tool_image_rejection, next_synthetic_call_id,
+    object_schema, parse_tool_arguments, system_text, tool_replay_state,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -40,6 +40,12 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_MODEL_PAGES: usize = 20;
 const MAX_ACTIVE_BLOCKS: usize = 256;
+
+/// Anthropic rejects a `tool_result` that has `is_error: true` and non-text content.
+const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
+    mime_types: ALLOWED_IMAGE_MIMES,
+    allow_in_errors: false,
+};
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -313,6 +319,7 @@ impl AnthropicProvider {
             body: Value::Object(body),
             sent_prior_turn_thinking: serialized.sent_prior_turn_thinking,
             sent_any_thinking: serialized.sent_any_thinking,
+            sent_tool_images: serialized.sent_tool_images,
         })
     }
 }
@@ -329,12 +336,14 @@ struct BuiltRequestBody {
     body: Value,
     sent_prior_turn_thinking: bool,
     sent_any_thinking: bool,
+    sent_tool_images: bool,
 }
 
 struct SerializedMessages {
     messages: Vec<Value>,
     sent_prior_turn_thinking: bool,
     sent_any_thinking: bool,
+    sent_tool_images: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -346,6 +355,7 @@ struct RequestOptions {
     allow_output_config: bool,
     allow_prior_turn_thinking: bool,
     allow_thinking_blocks: bool,
+    allow_tool_images: bool,
     max_tokens_override: Option<u32>,
 }
 
@@ -359,6 +369,7 @@ impl Default for RequestOptions {
             allow_output_config: true,
             allow_prior_turn_thinking: true,
             allow_thinking_blocks: true,
+            allow_tool_images: true,
             max_tokens_override: None,
         }
     }
@@ -461,6 +472,11 @@ fn serialize_messages(
     let model_supports_thinking = anthropic_supports_thinking(&req.model);
     let mut sent_prior_turn_thinking = false;
     let mut sent_any_thinking = false;
+    let tool_images = if opts.allow_tool_images {
+        ToolImages::select(req, TOOL_IMAGE_RULES)
+    } else {
+        ToolImages::default()
+    };
 
     for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
@@ -550,12 +566,23 @@ fn serialize_messages(
                             .tool_calls
                             .iter()
                             .map(|tc| {
-                                let (content, is_error) = tool_result(tc);
+                                let result = tool_images.result(tc);
+                                let content =
+                                    if result.images.is_empty() {
+                                        Value::String(result.text)
+                                    } else {
+                                        let mut blocks =
+                                            vec![json!({ "type": "text", "text": result.text })];
+                                        blocks.extend(result.images.iter().map(|img| {
+                                            image_block(img.mime_type, &img.data_base64)
+                                        }));
+                                        Value::Array(blocks)
+                                    };
                                 json!({
                                     "type": "tool_result",
                                     "tool_use_id": call_id(tc),
                                     "content": content,
-                                    "is_error": is_error,
+                                    "is_error": result.is_error,
                                 })
                             })
                             .collect();
@@ -598,6 +625,7 @@ fn serialize_messages(
         messages,
         sent_prior_turn_thinking,
         sent_any_thinking,
+        sent_tool_images: !tool_images.is_empty(),
     })
 }
 
@@ -605,18 +633,22 @@ fn serialize_messages(
 /// since Anthropic rejects empty text blocks (`text: ""`) with HTTP 400.
 const EMPTY_USER_MESSAGE_PLACEHOLDER: &str = "[empty message]";
 
+fn image_block(mime_type: &str, data_base64: &str) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": mime_type,
+            "data": data_base64,
+        }
+    })
+}
+
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
         if let Some(img) = inline_image(att)? {
-            blocks.push(json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": img.mime_type,
-                    "data": img.data_base64,
-                }
-            }));
+            blocks.push(image_block(img.mime_type, img.data_base64));
         }
     }
     let mut text = msg.content.clone();
@@ -758,6 +790,13 @@ impl LlmProvider for AnthropicProvider {
             .await
             {
                 Ok(r) => break r,
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if built.sent_tool_images && may_be_tool_image_rejection(status, message) => {
+                    tracing::debug!(status, "retrying Anthropic request without tool images");
+                    opts.allow_tool_images = false;
+                }
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,

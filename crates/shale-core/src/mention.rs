@@ -214,9 +214,15 @@ pub fn encode_base64(input: &[u8]) -> String {
 /// invalid base64 or invalid UTF-8).
 #[must_use]
 pub fn decode_base64_utf8(raw_b64: &str) -> Option<String> {
+    String::from_utf8(decode_base64(raw_b64)?).ok()
+}
+
+/// Decodes a padded standard RFC 4648 base64 string (returns `None` if invalid).
+#[must_use]
+pub fn decode_base64(raw_b64: &str) -> Option<Vec<u8>> {
     let trimmed = raw_b64.trim();
     if trimmed.is_empty() {
-        return Some(String::new());
+        return Some(Vec::new());
     }
     if !trimmed.is_ascii() || !trimmed.len().is_multiple_of(4) {
         return None;
@@ -262,7 +268,7 @@ pub fn decode_base64_utf8(raw_b64: &str) -> Option<String> {
         }
     }
 
-    String::from_utf8(decoded).ok()
+    Some(decoded)
 }
 
 fn clamp_to_char_boundary(text: &str, byte_idx: usize) -> usize {

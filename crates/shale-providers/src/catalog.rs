@@ -469,6 +469,21 @@ pub fn gemini_fallback_catalog() -> Vec<ModelInfo> {
         .collect()
 }
 
+/// Whether a model accepts images, judged by provider and name alone.
+///
+/// For models that no discovered catalog lists.
+#[must_use]
+pub fn model_name_supports_vision(kind: ProviderKind, id: &str) -> bool {
+    match kind {
+        ProviderKind::Anthropic | ProviderKind::Google => true,
+        ProviderKind::OpenAi => openai_meta(id).vision,
+        ProviderKind::Ollama | ProviderKind::LmStudio => {
+            local_model(kind, id, None).supports_vision
+        }
+        ProviderKind::OpenRouter | ProviderKind::OpenAiCompatible => compat_meta(id).vision,
+    }
+}
+
 /// Heuristic capabilities for local (Ollama / LM Studio) model names.
 pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u32>) -> ModelInfo {
     let lower = id.to_ascii_lowercase();

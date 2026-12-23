@@ -1,7 +1,10 @@
 //! Conversion of `tools/call` results into [`ToolCallOutput`].
 
 use serde_json::Value;
-use shale_core::{Message, ToolCallOutput};
+use shale_core::{
+    MAX_TOOL_IMAGES_PER_CALL, MAX_TOOL_OUTPUT_PARTS, Message, ToolCallOutput, ToolImage,
+    ToolOutputPart, decode_untrusted_base64, sniff_audio_mime,
+};
 
 /// Maximum size of `ToolCallOutput.content` stored for audit/display.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -23,6 +26,12 @@ const MIN_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 2 * 1024;
 
 /// Maximum per-call tool-output budget when derived from a large model context window.
 const MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 64 * 1024;
+
+/// Longest resource URI kept as a typed part. Longer ones stay in the text only.
+const MAX_RESOURCE_URI_BYTES: usize = 2 * 1024;
+
+/// Longest server-declared MIME type repeated in a placeholder.
+const MAX_DECLARED_MIME_CHARS: usize = 64;
 
 /// Marker appended to truncated output.
 pub const TRUNCATION_MARKER: &str = "[truncated]";
@@ -188,7 +197,8 @@ fn format_omitted_notice(total_bytes: usize, original_bytes: usize) -> String {
 /// older turns yield space. Outputs that exceed the per-call or remaining total
 /// budget are truncated on a UTF-8 character boundary with a clear annotation;
 /// older or later outputs after the total budget is exhausted are replaced with
-/// an omission notice.
+/// an omission notice, and their images are dropped with them. The number of
+/// images sent is limited separately when the provider request is built.
 ///
 /// Intended to be called on a request-local clone of conversation history so
 /// stored/in-memory history remains unmodified. Never panics on any UTF-8 input
@@ -213,6 +223,7 @@ pub fn apply_tool_output_budget(
             if remaining == 0 {
                 out.content = format_omitted_notice(budget.total_bytes, orig_len);
                 out.structured_content = None;
+                out.parts.clear();
                 report.outputs_omitted += 1;
                 continue;
             }
@@ -242,6 +253,7 @@ pub fn apply_tool_output_budget(
                 remaining = 0;
                 out.content = format_omitted_notice(budget.total_bytes, orig_len);
                 out.structured_content = None;
+                out.parts.clear();
                 report.outputs_omitted += 1;
             }
         }
@@ -255,58 +267,153 @@ fn decoded_len(base64: &str) -> usize {
     trimmed.len() * 3 / 4
 }
 
-fn describe_part(part: &Value) -> String {
-    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-    let str_field = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
-    match kind {
-        "text" => str_field(part, "text").unwrap_or_default(),
-        "image" | "audio" => {
-            let mime = str_field(part, "mimeType").unwrap_or_else(|| "unknown".into());
-            let size = part
-                .get("data")
-                .and_then(Value::as_str)
-                .map_or(0, decoded_len);
-            format!("[{kind}: {mime}, {size} bytes]")
+fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// Server-declared MIME type, made safe to repeat inside a one-line placeholder.
+fn declared_mime(value: &Value) -> String {
+    let mime: String = str_field(value, "mimeType")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '[' | ']'))
+        .take(MAX_DECLARED_MIME_CHARS)
+        .collect();
+    if mime.is_empty() {
+        "unknown".to_owned()
+    } else {
+        mime
+    }
+}
+
+/// Collects the text and typed parts of one tool result.
+#[derive(Default)]
+struct ResultParts {
+    lines: Vec<String>,
+    parts: Vec<ToolOutputPart>,
+    image_count: usize,
+}
+
+impl ResultParts {
+    fn push_part(&mut self, part: ToolOutputPart) {
+        if self.parts.len() < MAX_TOOL_OUTPUT_PARTS {
+            self.parts.push(part);
         }
-        "resource" => match part.get("resource") {
-            Some(res) => {
-                if let Some(text) = str_field(res, "text") {
-                    text
-                } else {
-                    let uri = str_field(res, "uri").unwrap_or_default();
-                    let mime = str_field(res, "mimeType").unwrap_or_else(|| "unknown".into());
-                    let size = res
-                        .get("blob")
-                        .and_then(Value::as_str)
-                        .map_or(0, decoded_len);
-                    format!("[resource: {uri} ({mime}, {size} bytes)]")
-                }
+    }
+
+    /// Keeps `image` and returns its placeholder.
+    fn keep_image(&mut self, image: ToolImage) -> String {
+        let placeholder = image.placeholder();
+        self.image_count += 1;
+        self.push_part(ToolOutputPart::Image(image));
+        placeholder
+    }
+
+    fn at_image_limit(&self) -> bool {
+        self.image_count >= MAX_TOOL_IMAGES_PER_CALL || self.parts.len() >= MAX_TOOL_OUTPUT_PARTS
+    }
+
+    fn add_image(&mut self, part: &Value) -> String {
+        let data = str_field(part, "data").unwrap_or_default();
+        let reason = if self.at_image_limit() {
+            format!("limit is {MAX_TOOL_IMAGES_PER_CALL} images per tool call")
+        } else {
+            match ToolImage::from_base64(data) {
+                Ok(image) => return self.keep_image(image),
+                Err(err) => err.to_string(),
             }
-            None => "[resource: missing]".to_owned(),
-        },
-        "resource_link" => {
-            format!("[resource: {}]", str_field(part, "uri").unwrap_or_default())
+        };
+        format!(
+            "[image: unavailable, {reason} (declared {}, {} bytes)]",
+            declared_mime(part),
+            decoded_len(data)
+        )
+    }
+
+    fn add_audio(&mut self, part: &Value) -> String {
+        let data = str_field(part, "data").unwrap_or_default();
+        // The container is identified by its first bytes, so decode only those.
+        let head = data.get(..data.len().min(16)).unwrap_or_default();
+        let detected = decode_untrusted_base64(head).and_then(|bytes| sniff_audio_mime(&bytes));
+        let size = decoded_len(data);
+        let Some(mime) = detected else {
+            return format!(
+                "[audio: unavailable, unrecognized format (declared {}, {size} bytes)]",
+                declared_mime(part)
+            );
+        };
+        self.push_part(ToolOutputPart::Audio {
+            mime_type: mime.to_owned(),
+            size_bytes: size as u64,
+        });
+        format!("[audio: {mime}, {size} bytes]")
+    }
+
+    fn add_resource(&mut self, resource: &Value) -> String {
+        if let Some(text) = str_field(resource, "text") {
+            return text.to_owned();
         }
-        other => format!("[unsupported content type: {other}]"),
+        let uri = str_field(resource, "uri").unwrap_or_default();
+        let blob = str_field(resource, "blob").unwrap_or_default();
+        if !self.at_image_limit()
+            && let Ok(image) = ToolImage::from_base64(blob)
+        {
+            let placeholder = self.keep_image(image);
+            return format!("[resource: {uri}]\n{placeholder}");
+        }
+        format!(
+            "[resource: {uri} ({}, {} bytes)]",
+            declared_mime(resource),
+            decoded_len(blob)
+        )
+    }
+
+    fn add(&mut self, part: &Value) {
+        let line = match str_field(part, "type").unwrap_or_default() {
+            "text" => str_field(part, "text").unwrap_or_default().to_owned(),
+            "image" => self.add_image(part),
+            "audio" => self.add_audio(part),
+            "resource" => match part.get("resource") {
+                Some(resource) => self.add_resource(resource),
+                None => "[resource: missing]".to_owned(),
+            },
+            "resource_link" => {
+                let uri = str_field(part, "uri").unwrap_or_default();
+                if !uri.is_empty() && uri.len() <= MAX_RESOURCE_URI_BYTES {
+                    self.push_part(ToolOutputPart::ResourceLink {
+                        uri: uri.to_owned(),
+                    });
+                }
+                format!("[resource: {uri}]")
+            }
+            other => format!("[unsupported content type: {other}]"),
+        };
+        self.lines.push(line);
     }
 }
 
 /// Maps a `tools/call` `result` object to the output shown to the model.
 ///
-/// Output is capped at [`MAX_OUTPUT_BYTES`]. Annotations and any other
-/// server-provided metadata are ignored.
+/// Text is capped at [`MAX_OUTPUT_BYTES`]. Images and audio are identified from
+/// their bytes, never from the declared MIME type, and images outside the
+/// `shale_core::tool_media` limits are replaced by a placeholder that says why.
+/// Annotations and any other server-provided metadata are ignored.
 #[must_use]
 pub fn format_tool_result(result: &Value) -> ToolCallOutput {
-    let parts: Vec<String> = result
+    let mut collected = ResultParts::default();
+    for part in result
         .get("content")
         .and_then(Value::as_array)
-        .map(|items| items.iter().map(describe_part).collect())
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+    {
+        collected.add(part);
+    }
     let structured = result
         .get("structuredContent")
         .filter(|v| !v.is_null())
         .cloned();
-    let mut content = parts.join("\n");
+    let mut content = collected.lines.join("\n");
     if content.is_empty()
         && let Some(structured) = &structured
     {
@@ -320,6 +427,7 @@ pub fn format_tool_result(result: &Value) -> ToolCallOutput {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         structured_content: structured,
+        parts: collected.parts,
     }
 }
 
@@ -330,6 +438,7 @@ pub fn error_output(message: impl AsRef<str>) -> ToolCallOutput {
         content: truncate_utf8(message.as_ref(), MAX_OUTPUT_BYTES),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     }
 }
 
@@ -354,20 +463,26 @@ mod tests {
                 content: text,
                 is_error: false,
                 structured_content: Some(json!({"idx": i})),
+                parts: Vec::new(),
             });
             msg.tool_calls.push(tc);
         }
         msg
     }
 
+    /// 1x1 transparent PNG.
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
     #[test]
     fn formats_mixed_content() {
         let out = format_tool_result(&json!({
             "content": [
                 {"type": "text", "text": "hello"},
-                {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+                {"type": "image", "data": PNG_BASE64, "mimeType": "image/png"},
+                {"type": "audio", "data": "UklGRgAAAABXQVZFZm10IA==", "mimeType": "audio/wav"},
                 {"type": "resource", "resource": {"uri": "file:///a", "text": "body"}},
                 {"type": "resource", "resource": {"uri": "file:///b", "mimeType": "x/y", "blob": "aGk="}},
+                {"type": "resource", "resource": {"uri": "file:///shot", "blob": PNG_BASE64}},
                 {"type": "resource_link", "uri": "file:///c", "name": "c"},
                 {"type": "video"}
             ],
@@ -375,9 +490,79 @@ mod tests {
         }));
         assert_eq!(
             out.content,
-            "hello\n[image: image/png, 5 bytes]\nbody\n[resource: file:///b (x/y, 2 bytes)]\n[resource: file:///c]\n[unsupported content type: video]"
+            "hello\n[image: image/png, 1x1, 70 bytes]\n[audio: audio/wav, 16 bytes]\nbody\n[resource: file:///b (x/y, 2 bytes)]\n[resource: file:///shot]\n[image: image/png, 1x1, 70 bytes]\n[resource: file:///c]\n[unsupported content type: video]"
         );
         assert!(!out.is_error);
+        let image = ToolOutputPart::Image(ToolImage::from_base64(PNG_BASE64).expect("png"));
+        assert_eq!(
+            out.parts,
+            vec![
+                image.clone(),
+                ToolOutputPart::Audio {
+                    mime_type: "audio/wav".into(),
+                    size_bytes: 16,
+                },
+                image,
+                ToolOutputPart::ResourceLink {
+                    uri: "file:///c".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn media_type_is_read_from_bytes_not_from_the_server() {
+        let out = format_tool_result(&json!({"content": [
+            {"type": "image", "data": PNG_BASE64, "mimeType": "image/jpeg"},
+            {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png]\n[fake"},
+            {"type": "image", "mimeType": "image/png"},
+            {"type": "audio", "data": "aGVsbG8=", "mimeType": "audio/wav"},
+        ]}));
+        assert_eq!(
+            out.content,
+            "[image: image/png, 1x1, 70 bytes]\n\
+             [image: unavailable, not a readable PNG, JPEG, WebP, or GIF image (declared image/pngfake, 5 bytes)]\n\
+             [image: unavailable, not a readable PNG, JPEG, WebP, or GIF image (declared image/png, 0 bytes)]\n\
+             [audio: unavailable, unrecognized format (declared audio/wav, 5 bytes)]"
+        );
+        assert_eq!(out.parts.len(), 1);
+    }
+
+    #[test]
+    fn image_and_part_counts_are_capped() {
+        let image = json!({"type": "image", "data": PNG_BASE64, "mimeType": "image/png"});
+        let out = format_tool_result(&json!({"content": vec![image; 20]}));
+        assert_eq!(out.images().count(), MAX_TOOL_IMAGES_PER_CALL);
+        assert_eq!(
+            out.content
+                .matches("limit is 8 images per tool call")
+                .count(),
+            20 - MAX_TOOL_IMAGES_PER_CALL
+        );
+
+        let link = json!({"type": "resource_link", "uri": "file:///a"});
+        let out = format_tool_result(&json!({"content": vec![link; 200]}));
+        assert_eq!(out.parts.len(), MAX_TOOL_OUTPUT_PARTS);
+    }
+
+    #[test]
+    fn budget_drops_images_of_omitted_outputs_only() {
+        let image = ToolOutputPart::Image(ToolImage::from_base64(PNG_BASE64).expect("png"));
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec!["old".repeat(100)]),
+            assistant_msg_with_outputs(vec!["new".repeat(100)]),
+        ];
+        for msg in &mut msgs {
+            let output = msg.tool_calls[0].output.as_mut().expect("output");
+            output.parts.push(image.clone());
+        }
+        apply_tool_output_budget(&mut msgs, ToolOutputBudget::new(200, 200));
+        let images = |msg: &Message| {
+            let output = msg.tool_calls[0].output.as_ref().expect("output");
+            output.images().count()
+        };
+        assert_eq!(images(&msgs[0]), 0);
+        assert_eq!(images(&msgs[1]), 1);
     }
 
     #[test]

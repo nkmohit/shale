@@ -31,7 +31,9 @@ use std::sync::Arc;
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 
 pub use anthropic::AnthropicProvider;
-pub use catalog::{anthropic_fallback_catalog, gemini_fallback_catalog};
+pub use catalog::{
+    anthropic_fallback_catalog, gemini_fallback_catalog, model_name_supports_vision,
+};
 pub use coalesce::{
     CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,
     StreamSummary, coalesce_stream,
@@ -47,7 +49,8 @@ pub use config_import::{
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_IMAGE_BASE64_PER_REQUEST,
+    MAX_TOOL_IMAGES_PER_REQUEST,
 };
 pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient};
 pub use error::{ProviderError, ProviderResult, redact};

@@ -208,6 +208,31 @@ impl EngineState {
             .and_then(|map| find_limit(map.get(&provider)?))
     }
 
+    /// Whether `model_id` accepts images: from the discovered catalog when it
+    /// lists the model, otherwise from what its name says.
+    pub(super) fn model_supports_vision(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> bool {
+        let find = |models: &[ModelInfo]| -> Option<bool> {
+            let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .or_else(|| models.iter().find(|m| m.id == bare))
+                .map(|m| m.supports_vision)
+        };
+        provider_id
+            .and_then(|pid| {
+                let catalog = self.model_catalog_by_provider.lock().ok()?;
+                find(catalog.get(&pid)?)
+            })
+            .or_else(|| find(self.model_catalog.lock().ok()?.get(&provider)?))
+            .unwrap_or_else(|| shale_providers::model_name_supports_vision(provider, model_id))
+    }
+
     pub(super) fn cached_context_window(
         &self,
         provider_id: Option<ProviderId>,

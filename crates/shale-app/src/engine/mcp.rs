@@ -7,8 +7,9 @@ use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
-    NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    AppPreferences, ConversationId, CoreEvent, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, McpServerConfig,
+    Message, MessageId, NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    trim_tool_images,
 };
 use shale_mcp::DEFAULT_CALL_TIMEOUT;
 use shale_providers::ChatRequest;
@@ -84,6 +85,7 @@ pub(super) async fn record_refused_tool_call(
         content: reason.to_owned(),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     });
     record.finished_at = Some(Utc::now());
     assistant_msg.tool_calls.push(record.clone());
@@ -226,6 +228,7 @@ pub(super) async fn execute_round_tool_calls(
                 content: format!("Error: unknown tool `{wire_name}`"),
                 is_error: true,
                 structured_content: None,
+                parts: Vec::new(),
             });
             failed.finished_at = Some(Utc::now());
             assistant_msg.tool_calls.push(failed.clone());
@@ -337,6 +340,7 @@ pub(super) async fn execute_round_tool_calls(
                                     content: format!("Tool execution failed: {err}"),
                                     is_error: true,
                                     structured_content: None,
+                                    parts: Vec::new(),
                                 });
                                 err_rec.finished_at = Some(Utc::now());
                                 err_rec
@@ -346,6 +350,10 @@ pub(super) async fn execute_round_tool_calls(
                 };
 
                 assistant_msg.tool_calls[idx] = completed.clone();
+                let trimmed = trim_tool_images(
+                    &mut assistant_msg.tool_calls,
+                    MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
+                );
                 persist_tool_calls(
                     state,
                     conversation_id,
@@ -358,9 +366,18 @@ pub(super) async fn execute_round_tool_calls(
                 state.record_tool_call_and_emit(
                     conversation_id,
                     message_id,
-                    completed.clone(),
+                    assistant_msg.tool_calls[idx].clone(),
                     false,
                 );
+                // Older calls that lost their images must match what was stored.
+                for older in trimmed.into_iter().filter(|&older| older != idx) {
+                    state.record_tool_call_and_emit(
+                        conversation_id,
+                        message_id,
+                        assistant_msg.tool_calls[older].clone(),
+                        false,
+                    );
+                }
                 round_records.push(completed);
                 if ctx.cancel.is_cancelled() {
                     break;
@@ -374,6 +391,7 @@ pub(super) async fn execute_round_tool_calls(
                     content: format!("Tool call rejected: {err}"),
                     is_error: true,
                     structured_content: None,
+                    parts: Vec::new(),
                 });
                 record.finished_at = Some(Utc::now());
                 assistant_msg.tool_calls.push(record.clone());
@@ -436,6 +454,7 @@ pub(super) fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallReco
         content: "Generation stopped by user.".into(),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     });
     stopped.finished_at = Some(Utc::now());
     stopped

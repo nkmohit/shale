@@ -273,6 +273,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
+                .with_vision(state.model_supports_vision(
+                    effective_provider_id,
+                    provider_kind,
+                    &model_id,
+                ))
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
                     provider_kind,
