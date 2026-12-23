@@ -35,8 +35,8 @@ use super::providers::{
     handle_save_api_key, handle_save_provider_config,
 };
 use super::quick_ask::{
-    PromoteQuickAskRequest, dispatch_cancel_quick_ask, dispatch_run_quick_ask,
-    handle_promote_quick_ask,
+    PromoteQuickAskRequest, QuickAskStreamRequest, dispatch_cancel_quick_ask,
+    dispatch_run_quick_ask, handle_promote_quick_ask,
 };
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
@@ -172,6 +172,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::RunQuickAsk {
+            window_id,
             request_id,
             prompt,
             provider_id,
@@ -181,18 +182,25 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             dispatch_run_quick_ask(
                 state,
-                request_id,
-                prompt,
-                provider_id,
-                provider,
-                model_id,
-                params,
+                QuickAskStreamRequest {
+                    window_id,
+                    request_id,
+                    prompt,
+                    provider_id,
+                    provider,
+                    model_id,
+                    params,
+                },
             );
         }
-        AppCommand::CancelQuickAsk { request_id } => {
-            dispatch_cancel_quick_ask(state, request_id);
+        AppCommand::CancelQuickAsk {
+            window_id,
+            request_id,
+        } => {
+            dispatch_cancel_quick_ask(state, window_id, request_id);
         }
         AppCommand::PromoteQuickAsk {
+            window_id,
             conversation_id,
             prompt,
             response,
@@ -201,9 +209,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             usage,
             latency,
         } => {
-            // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
-            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
-            dispatch_cancel_quick_ask(state, None);
+            // Stop this window's in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
+            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive
+            // within a window, but another window may still be waiting for its own answer.
+            dispatch_cancel_quick_ask(state, window_id, None);
             state.next_selection_seq();
             let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
             let s = Arc::clone(state);

@@ -160,6 +160,7 @@ mod tests {
     fn promote_quick_ask_preserves_optional_conversation_id() {
         let conv_id = ConversationId::new();
         let cmd = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: Some(conv_id),
             prompt: "What is WAL?".into(),
             response: "Write-ahead logging.".into(),
@@ -179,6 +180,7 @@ mod tests {
         ));
 
         let unallocated = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Hi".into(),
             response: "Hello".into(),

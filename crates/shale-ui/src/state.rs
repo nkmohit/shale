@@ -657,6 +657,8 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
@@ -2838,6 +2840,14 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
     /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
     /// unsent draft (`current_text` plus the staged attachments) aside.
     ///
@@ -3274,23 +3284,25 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -3305,8 +3317,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
