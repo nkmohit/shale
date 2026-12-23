@@ -70,6 +70,19 @@ const ALLOWED_ENV_NAMES: &[&str] = &[
     "LANG",
     "TERM",
     "TMPDIR",
+    // Linux and BSD desktop session, which `XDG_*` alone describes only in part.
+    // These hold addresses and paths, never key material. Name each one here:
+    // forwarding more of the host environment could expose secrets.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    "DISPLAY",
+    #[cfg(all(unix, not(target_os = "macos")))]
+    "WAYLAND_DISPLAY",
+    #[cfg(all(unix, not(target_os = "macos")))]
+    "XAUTHORITY",
+    #[cfg(all(unix, not(target_os = "macos")))]
+    "DBUS_SESSION_BUS_ADDRESS",
+    #[cfg(all(unix, not(target_os = "macos")))]
+    "SSH_AUTH_SOCK",
     // Windows equivalents required for processes to start at all.
     "SYSTEMROOT",
     "USERPROFILE",
@@ -1646,6 +1659,34 @@ mod tests {
         let path = env[OsStr::new("PATH")].to_string_lossy().replace('\\', "/");
         assert!(path.starts_with("/usr/bin"));
         assert!(path.contains("/tmp/shale-test-user/.cargo/bin"));
+    }
+
+    #[test]
+    fn child_env_forwards_only_named_desktop_session_vars() {
+        let session = [
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XAUTHORITY", "/run/user/1000/xauth"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent"),
+        ];
+        let mut vars = host(&session);
+        // Similar names that are not on the list must stay behind.
+        vars.extend(host(&[
+            ("SSH_AUTH_TOKEN", "secret"),
+            ("DBUS_SESSION_SECRET", "secret"),
+            ("DISPLAY_PASSWORD", "secret"),
+            ("GITHUB_TOKEN", "secret"),
+        ]));
+        let env = build_child_env(vars, &BTreeMap::new()).unwrap();
+
+        let mut expected = BTreeMap::new();
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            expected.extend(host(&session));
+        }
+        let mut forwarded = env;
+        forwarded.remove(OsStr::new("PATH"));
+        assert_eq!(forwarded, expected);
     }
 
     #[test]

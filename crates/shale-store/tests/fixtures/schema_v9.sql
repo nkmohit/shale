@@ -1,4 +1,4 @@
--- Frozen Shale schema version 9, as shipped by pull request #776.
+-- Frozen Shale schema version 9, as shipped by pull request #735.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -52,7 +52,7 @@ CREATE TABLE messages (
     latency_json     TEXT,
     status_json      TEXT NOT NULL,
     created_at       INTEGER NOT NULL
-, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER, usage_ledger_id INTEGER);
+, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER);
 
 CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at, seq);
 
@@ -82,7 +82,7 @@ CREATE TABLE arena_sessions (
     columns_json TEXT NOT NULL,
     winner       INTEGER,
     created_at   INTEGER NOT NULL
-, usage_ledger_ids_json TEXT NOT NULL DEFAULT '{}');
+);
 
 CREATE INDEX idx_arena_sessions_created ON arena_sessions(created_at DESC);
 
@@ -175,7 +175,7 @@ CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
 BEGIN
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
@@ -188,7 +188,7 @@ WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.seq;
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
@@ -270,22 +270,6 @@ CREATE TABLE prompt_templates (
 
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 
-CREATE TABLE usage_ledger (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    source                TEXT NOT NULL,
-    provider_id           TEXT NOT NULL,
-    model_id              TEXT NOT NULL,
-    occurred_at           INTEGER NOT NULL,
-    input_tokens          INTEGER NOT NULL DEFAULT 0,
-    output_tokens         INTEGER NOT NULL DEFAULT 0,
-    reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
-    cached_tokens         INTEGER NOT NULL DEFAULT 0,
-    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd              REAL
-);
-
-CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);
-
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -295,4 +279,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (6, 'perf_sidebar_and_cost_indexes', 0),
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
-    (9, 'usage_ledger', 0);
+    (9, 'fts_unspaced_scripts', 0);

@@ -284,9 +284,9 @@ fn promoted_quick_ask_shows_usage_without_counting_it_twice() {
 }
 
 #[test]
-fn v9_migration_seeds_the_ledger_from_messages_and_arena_sessions() {
+fn v10_migration_seeds_the_ledger_from_messages_and_arena_sessions() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("pre-v9.db");
+    let db_path = dir.path().join("pre-v10.db");
     let tree = chat_tree();
     let conv_id = tree.conversation().id;
     let reply = tree.all_messages().find(|m| m.usage.is_some()).unwrap();
@@ -299,10 +299,7 @@ fn v9_migration_seeds_the_ledger_from_messages_and_arena_sessions() {
                 applied_at INTEGER NOT NULL);",
         )
         .unwrap();
-        for m in migrations::MIGRATIONS
-            .iter()
-            .take_while(|m| m.name != "usage_ledger")
-        {
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 8) {
             conn.execute_batch(m.sql).unwrap();
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",

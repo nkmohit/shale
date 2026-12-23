@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use rusqlite::Connection;
+use rusqlite::functions::FunctionFlags;
 use shale_store::{MemorySecretStore, Store, migrations};
 use tempfile::tempdir;
 
@@ -86,9 +87,15 @@ const SHIPPED: &[ShippedMigration] = &[
     },
     ShippedMigration {
         version: 9,
-        name: "usage_ledger",
-        hash: 0xe1d3_8409_eb21_a5ff,
+        name: "fts_unspaced_scripts",
+        hash: 0x24be_3c8a_7599_adbf,
         schema: include_str!("fixtures/schema_v9.sql"),
+    },
+    ShippedMigration {
+        version: 10,
+        name: "usage_ledger",
+        hash: 0xe5e8_66b2_ea16_81ef,
+        schema: include_str!("fixtures/schema_v10.sql"),
     },
 ];
 
@@ -189,6 +196,15 @@ fn every_shipped_schema_upgrades_to_the_fresh_schema() {
             // would otherwise differ from the LF text compiled into the crate.
             conn.execute_batch(&shipped.schema.replace("\r\n", "\n"))
                 .unwrap();
+            // The triggers call this function since version 9. Shale registers the real
+            // one, which returns text like LEGACY_ROWS unchanged.
+            conn.create_scalar_function(
+                "shale_fts_text",
+                1,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                |ctx| ctx.get::<String>(0),
+            )
+            .unwrap();
             conn.execute_batch(LEGACY_ROWS).unwrap();
             assert_eq!(migrations::current_version(&conn).unwrap(), version);
         }
