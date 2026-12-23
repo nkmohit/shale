@@ -1,5 +1,15 @@
 use super::*;
 
+/// Whether a test may register a real system-wide shortcut. Only CI does.
+///
+/// On Windows a registration is exclusive: with Shale open the test would fail, and a Shale that
+/// starts during the test could not get its shortcut. macOS lets several programs share one, but a
+/// test run on a developer's Mac should not listen for a real shortcut either.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn registers_real_shortcuts() -> bool {
+    std::env::var_os("CI").is_some()
+}
+
 #[test]
 fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
     let qa = GlobalShortcut::default_quick_ask();
@@ -66,9 +76,7 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(granted_mac.availability(), BackendAvailability::Available);
         if granted_mac.start(mac_sink).is_ok() {
-            // This registers a real system-wide shortcut. Only CI does that, so that running the
-            // tests never takes the shortcut away from a developer who is using it.
-            if std::env::var_os("CI").is_some() {
+            if registers_real_shortcuts() {
                 let mac_reg = granted_mac
                     .register(&ShortcutBinding::default_quick_ask())
                     .expect("mac register");
@@ -119,20 +127,22 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(win_backend.availability(), BackendAvailability::Available);
         win_backend.start(win_sink).expect("win start");
-        win_backend
-            .register(&ShortcutBinding::default_quick_ask())
-            .expect("win register");
-        let atom = win_backend
-            .atom_id_for(QUICK_ASK_SHORTCUT_ID)
-            .expect("atom id assigned");
-        assert!(win_backend.dispatch_wm_hotkey(atom));
-        assert!(matches!(
-            win_rx.try_recv(),
-            Ok(HotkeyEvent::Triggered {
-                backend: BackendKind::Windows,
-                ..
-            })
-        ));
+        if registers_real_shortcuts() {
+            win_backend
+                .register(&ShortcutBinding::default_quick_ask())
+                .expect("win register");
+            let atom = win_backend
+                .atom_id_for(QUICK_ASK_SHORTCUT_ID)
+                .expect("atom id assigned");
+            assert!(win_backend.dispatch_wm_hotkey(atom));
+            assert!(matches!(
+                win_rx.try_recv(),
+                Ok(HotkeyEvent::Triggered {
+                    backend: BackendKind::Windows,
+                    ..
+                })
+            ));
+        }
         win_backend.stop().expect("win stop");
     }
     #[cfg(not(target_os = "windows"))]
@@ -190,18 +200,20 @@ fn windows_backend_rejects_duplicate_registration_and_degrades_when_station_miss
         let mut win_backend = WindowsBackend::with_availability(true);
         let (sink, _rx) = shale_app::hotkey::HotkeyEventSink::channel();
         win_backend.start(sink).expect("win start");
-        win_backend
-            .register(&ShortcutBinding::default_quick_ask())
-            .expect("first register");
-        assert!(matches!(
-            win_backend.register(&ShortcutBinding::new(
-                "second",
-                HotkeyAction::NewConversation,
-                parse_shortcut("Ctrl+Shift+Space").expect("dup"),
-                "Second"
-            )),
-            Err(HotkeyError::Conflict { .. })
-        ));
+        if registers_real_shortcuts() {
+            win_backend
+                .register(&ShortcutBinding::default_quick_ask())
+                .expect("first register");
+            assert!(matches!(
+                win_backend.register(&ShortcutBinding::new(
+                    "second",
+                    HotkeyAction::NewConversation,
+                    parse_shortcut("Ctrl+Shift+Space").expect("dup"),
+                    "Second"
+                )),
+                Err(HotkeyError::Conflict { .. })
+            ));
+        }
         win_backend.stop().expect("win stop");
     }
 
