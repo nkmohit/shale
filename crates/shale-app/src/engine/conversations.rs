@@ -285,6 +285,77 @@ pub(super) async fn handle_select_branch_node(
     }
 }
 
+/// Activates the branch containing `message_id` without stopping a live stream.
+///
+/// A stream addresses its message by ID, so it can keep running on a branch that is no longer
+/// active. To stay safe alongside it, this works on a snapshot, switches the cached tree in
+/// place, and overlays the live stream buffer onto the emitted tree.
+pub(super) async fn handle_reveal_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    selection_seq: u64,
+) {
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+    state.flush_dirty_active_streams().await;
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    let pre_load_terminal_seq = state.current_terminal_seq();
+    let epoch = state.tree_cache_epoch();
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let (mut tree, loaded_from_store) = match cached {
+            Some(tree) => (tree, false),
+            None => (store.load_tree(conversation_id)?, true),
+        };
+        let on_active_path = tree
+            .current_active_path()
+            .iter()
+            .any(|msg| msg.id == message_id);
+        if !on_active_path {
+            let leaf = tree.switch_to_branch(message_id)?;
+            store.set_active_leaf(conversation_id, Some(leaf))?;
+        }
+        Ok::<_, shale_store::StoreError>((tree, loaded_from_store, !on_active_path))
+    })
+    .await
+    {
+        Ok(Ok((tree, loaded_from_store, switched))) => {
+            if loaded_from_store {
+                state.cache_tree_if_fresh(tree.clone(), epoch);
+            } else if switched {
+                state.activate_cached_branch(conversation_id, message_id);
+            }
+            if switched {
+                state.emit(CoreEvent::ConversationUpdated {
+                    conversation: tree.conversation().clone(),
+                });
+            }
+            state.overlay_and_emit_selected_conversation(
+                tree,
+                conversation_id,
+                selection_seq,
+                pre_load_terminal_seq,
+            );
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Could Not Show Message",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "reveal_message panicked"),
+    }
+}
+
 pub(super) async fn handle_fork_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,

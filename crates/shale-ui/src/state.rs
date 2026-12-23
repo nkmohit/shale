@@ -734,6 +734,8 @@ pub struct CoreEventEffect {
     pub extra_remeasure_rows: Vec<usize>,
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
+    /// Message on an inactive branch that the view must ask the engine to reveal.
+    pub reveal_message: Option<(ConversationId, MessageId)>,
     pub imported_theme: Option<ShaleThemeTokens>,
     pub apply_preferences_theme: Option<(String, bool, f32)>,
     pub sync_send_mode: Option<SendMode>,
@@ -2612,6 +2614,23 @@ impl ShaleUiState {
                 self.active_tree = Some(*tree);
                 self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
+                let scroll_target = self.pending_scroll_message_id.take();
+                if let Some(target_id) = scroll_target
+                    && self.active_row_index(target_id).is_none()
+                {
+                    // Search covers every branch, so the target can be on an inactive one. Show
+                    // that branch right away and have the engine activate it too. The target
+                    // stays pending because the engine answers with another load.
+                    let switched = self
+                        .active_tree
+                        .as_mut()
+                        .is_some_and(|tree| tree.switch_to_branch(target_id).is_ok());
+                    if switched {
+                        self.rebuild_active_path_cache();
+                        self.pending_scroll_message_id = Some(target_id);
+                        effect.reveal_message = Some((loaded_id, target_id));
+                    }
+                }
                 self.touch_active_conversation_citations();
                 if switched_conversation {
                     let _ = self.enforce_message_citations_cap();
@@ -2620,20 +2639,22 @@ impl ShaleUiState {
                     self.reconcile_artifact_pane_for_active_branch();
                 }
                 let count = self.active_message_count();
-                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
-                    self.active_row_index(target_id).map(|ix| (target_id, ix))
-                });
+                let target_row =
+                    scroll_target.and_then(|target_id| self.active_row_index(target_id));
                 self.editing_message_id = None;
-                if let Some((target_id, row_ix)) = target_row {
-                    self.highlighted_message_id = Some(target_id);
+                if let Some(row_ix) = target_row {
                     effect.scroll_to_row = Some(row_ix);
                     effect.scroll_to_end = false;
                 } else {
-                    self.highlighted_message_id = None;
                     effect.scroll_to_end = true;
                 }
+                self.highlighted_message_id = None;
                 if self.in_chat_find_open {
                     self.recompute_in_chat_find_matches();
+                }
+                // Set last: an open find bar would otherwise move the highlight to its own match.
+                if target_row.is_some() {
+                    self.highlighted_message_id = scroll_target;
                 }
                 if self.pending_send.is_some() {
                     effect.flush_pending_send = Some(loaded_id);

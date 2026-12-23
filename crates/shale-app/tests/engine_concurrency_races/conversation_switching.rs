@@ -479,3 +479,132 @@ async fn rapid_select_conversation_enforces_latest_selection_wins() {
 
     handle.shutdown();
 }
+
+/// Opening a search hit on an abandoned branch (#471) activates that branch, while the reply
+/// streaming on the previously active branch runs to completion.
+#[tokio::test]
+async fn reveal_message_on_inactive_branch_keeps_the_live_stream_running() {
+    let gate = Arc::new(Notify::new());
+    let (base_url, _reqs, server_task) = spawn_gated_sse_server(vec![ScriptedResponse {
+        steps: vec![
+            SseStep::Delta {
+                text: "Alpha ",
+                reasoning: None,
+            },
+            SseStep::WaitGate(Arc::clone(&gate)),
+            SseStep::Delta {
+                text: "Omega",
+                reasoning: None,
+            },
+        ],
+    }])
+    .await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(Duration::from_secs(60)),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url).await;
+
+    // The original question and its answer were abandoned by an edit, which is now active.
+    let mut conv = Conversation::new("Edited thread");
+    let conv_id = conv.id;
+    let original = Message::user(conv_id, None, "original wording");
+    let original_reply = Message::assistant(
+        conv_id,
+        Some(original.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "original answer",
+        MessageStatus::Complete,
+    );
+    let edited = Message::user(conv_id, None, "edited wording");
+    conv.active_leaf = Some(edited.id);
+    let (original_id, original_reply_id) = (original.id, original_reply.id);
+    let tree =
+        shale_core::ConversationTree::from_messages(conv, vec![original, original_reply, edited])
+            .expect("valid tree");
+    store.save_tree(&tree).expect("save tree");
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "follow up".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send message");
+    let streaming_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::StreamDelta { message_id, .. } => Some(message_id),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RevealMessage {
+            conversation_id: conv_id,
+            message_id: original_id,
+        })
+        .expect("reveal message");
+    let revealed = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        CoreEvent::StreamFinished { status, .. } => {
+            panic!("revealing a message must not end the stream (status={status:?})")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        revealed.conversation().active_leaf,
+        Some(original_reply_id),
+        "the branch containing the hit must become active"
+    );
+    let live = revealed.get(streaming_id).expect("streaming message");
+    assert_eq!(live.status, MessageStatus::Streaming);
+    assert_eq!(live.content, "Alpha ");
+
+    gate.notify_one();
+    let status = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::StreamFinished {
+            message_id, status, ..
+        } if message_id == streaming_id => Some(status),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, MessageStatus::Complete);
+
+    // Both the finished reply and the revealed branch survive, in SQLite and in the tree cache.
+    let stored = store.load_tree(conv_id).expect("load tree");
+    assert_eq!(stored.conversation().active_leaf, Some(original_reply_id));
+    assert_eq!(
+        stored.get(streaming_id).expect("stored reply").content,
+        "Alpha Omega"
+    );
+    // Revealing a message that is already on the active path leaves the leaf alone.
+    handle
+        .send(AppCommand::RevealMessage {
+            conversation_id: conv_id,
+            message_id: original_id,
+        })
+        .expect("reveal message again");
+    let cached = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(cached.conversation().active_leaf, Some(original_reply_id));
+    let reply = cached.get(streaming_id).expect("cached reply");
+    assert_eq!(reply.content, "Alpha Omega");
+    assert_eq!(reply.status, MessageStatus::Complete);
+
+    server_task.abort();
+}

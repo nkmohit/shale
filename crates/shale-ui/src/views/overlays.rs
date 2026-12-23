@@ -601,17 +601,27 @@ impl ShaleRootView {
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
         self.state.pending_conversation_id = Some(conv_id);
-        self.emit_command(AppCommand::SelectConversation {
-            conversation_id: conv_id,
-        });
-        if self
+        // Rows exist only for the active branch, but search also returns messages on inactive
+        // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
+        let loaded_tree = self
             .state
             .active_tree
             .as_ref()
-            .is_some_and(|tree| tree.conversation().id == conv_id)
-            && let Some(row_ix) = self.state.active_row_index(msg_id)
-        {
-            self.state.pending_scroll_message_id = None;
+            .filter(|tree| tree.conversation().id == conv_id);
+        let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
+        let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
+        if known_message && active_row.is_none() {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id: conv_id,
+                message_id: msg_id,
+            });
+        } else {
+            self.emit_command(AppCommand::SelectConversation {
+                conversation_id: conv_id,
+            });
+        }
+        // The scroll target stays pending so that the reload keeps the highlight and position.
+        if let Some(row_ix) = active_row {
             self.scroller.update(cx, |s, cx| {
                 s.scroll_to_item(row_ix, cx);
             });

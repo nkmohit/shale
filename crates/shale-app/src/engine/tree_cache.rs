@@ -105,6 +105,13 @@ impl TreeCache {
         }
     }
 
+    fn activate_branch(&mut self, conversation_id: ConversationId, message_id: MessageId) {
+        if let Some(entry) = self.entries.get_mut(&conversation_id) {
+            // The entry only lacks `message_id` if it was replaced since the caller looked it up.
+            let _ = entry.tree.switch_to_branch(message_id);
+        }
+    }
+
     fn update_message(&mut self, conversation_id: ConversationId, msg: &Message) {
         if let Some(entry) = self.entries.get_mut(&conversation_id)
             && let Some(slot) = entry.tree.get_mut(msg.id)
@@ -309,6 +316,20 @@ impl EngineState {
     pub(super) fn update_cached_conversation(&self, conversation: &Conversation) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_conversation(conversation);
+        }
+    }
+
+    /// Switches the cached tree to the branch containing `message_id` in place.
+    ///
+    /// The entry is never taken out or overwritten, so tokens that a live stream appends to
+    /// it meanwhile are kept.
+    pub(super) fn activate_cached_branch(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.activate_branch(conversation_id, message_id);
         }
     }
 

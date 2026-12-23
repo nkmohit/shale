@@ -578,6 +578,15 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
+    /// Brings `message_id` onto the active path so it can be shown (e.g. an opened search hit).
+    ///
+    /// Unlike [`AppCommand::SelectBranchNode`], this never stops a reply that is streaming in
+    /// the conversation: the stream keeps writing to its own branch. The active leaf is left
+    /// alone when `message_id` is already on the active path.
+    RevealMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
     /// Forks a new conversation from the path ending at `pivot_message_id`.
     ForkConversation {
         conversation_id: ConversationId,

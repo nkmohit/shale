@@ -1049,6 +1049,12 @@ impl ShaleRootView {
             self.bump_arena_entrance_generation();
         }
         let effect = self.state.apply_core_event(event);
+        if let Some((conversation_id, message_id)) = effect.reveal_message {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id,
+                message_id,
+            });
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
