@@ -216,14 +216,13 @@ impl ShaleRootView {
                                         && matches!(col.status, MessageStatus::Complete)
                                         && !col.content.trim().is_empty()
                                     {
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: s.prompt.clone(),
-                                            response: col.content.clone(),
-                                            provider: col.provider_kind,
-                                            model_id: col.model_id.clone(),
-                                            usage: None,
-                                            latency: None,
-                                        });
+                                        let prompt = s.prompt.clone();
+                                        let response = col.content.clone();
+                                        let provider = col.provider_kind;
+                                        let model_id = col.model_id.clone();
+                                        this.emit_promote_to_chat(
+                                            prompt, response, provider, model_id, None, None,
+                                        );
                                         this.set_mode(AppMode::Chat, window, cx);
                                     }
                                 })),
@@ -903,7 +902,7 @@ impl ShaleRootView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
-                                .text_color(p.danger.opacity(0.85))
+                                .text_color(p.danger)
                                 .child("Failed · no telemetry")
                         } else {
                             h_flex()
@@ -1037,14 +1036,13 @@ impl ShaleRootView {
                                             && matches!(c.status, MessageStatus::Complete)
                                             && !c.content.trim().is_empty()
                                         {
-                                            this.emit_command(AppCommand::PromoteQuickAsk {
-                                                prompt: s.prompt.clone(),
-                                                response: c.content.clone(),
-                                                provider: c.provider_kind,
-                                                model_id: c.model_id.clone(),
-                                                usage: None,
-                                                latency: None,
-                                            });
+                                            let prompt = s.prompt.clone();
+                                            let response = c.content.clone();
+                                            let provider = c.provider_kind;
+                                            let model_id = c.model_id.clone();
+                                            this.emit_promote_to_chat(
+                                                prompt, response, provider, model_id, None, None,
+                                            );
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }
                                     },
@@ -1072,12 +1070,12 @@ impl ShaleRootView {
                 let status_label = self
                     .state
                     .provider_readiness_label(slot.provider_id, slot.provider_kind);
-                let status_color = if is_ready {
-                    p.success
+                let (status_color, status_text) = if is_ready {
+                    (p.success, p.success)
                 } else if slot.provider_kind.is_local() {
-                    p.tertiary
+                    (p.tertiary, p.tertiary)
                 } else {
-                    p.warning
+                    (p.warning, p.warning_on_tint)
                 };
                 let provider_label = slot
                     .provider_id
@@ -1217,7 +1215,7 @@ impl ShaleRootView {
                                             .text_size(px(10.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .font_family(mono.clone())
-                                            .text_color(status_color)
+                                            .text_color(status_text)
                                             .whitespace_nowrap()
                                             .child(status_label),
                                     ),
@@ -1550,6 +1548,10 @@ fn render_arena_myers_diff(
     let removed = diff.stats.removed;
     let unchanged = diff.stats.equal;
 
+    // Arena columns sit on `p.background`, so tinted rows composite over it.
+    let added_colors = p.diff_row_colors(p.success, p.background);
+    let removed_colors = p.diff_row_colors(p.danger, p.background);
+
     let mut rows = v_flex()
         .w_full()
         .rounded(px(6.))
@@ -1558,12 +1560,12 @@ fn render_arena_myers_diff(
         .overflow_hidden();
 
     for (line_idx, line) in diff.lines.iter().take(240).enumerate() {
-        let (gutter, line_no, text, row_bg, accent, text_color) = match line {
+        let (gutter, line_no, text, tinted, accent, text_color) = match line {
             DiffLine::Added { new_line, content } => (
                 "+",
                 format!("{new_line:>3}"),
                 content.as_str(),
-                p.success.opacity(0.13),
+                Some(added_colors),
                 Some(p.success),
                 p.foreground,
             ),
@@ -1571,9 +1573,9 @@ fn render_arena_myers_diff(
                 "-",
                 format!("{old_line:>3}"),
                 content.as_str(),
-                p.danger.opacity(0.13),
+                Some(removed_colors),
                 Some(p.danger),
-                p.muted_foreground,
+                removed_colors.muted_text,
             ),
             DiffLine::Equal {
                 new_line, content, ..
@@ -1581,7 +1583,7 @@ fn render_arena_myers_diff(
                 " ",
                 format!("{new_line:>3}"),
                 content.as_str(),
-                p.background,
+                None,
                 None,
                 p.muted_foreground,
             ),
@@ -1597,7 +1599,7 @@ fn render_arena_myers_diff(
                     .px(px(6.))
                     .py(px(2.))
                     .gap(px(6.))
-                    .bg(row_bg)
+                    .bg(tinted.map_or(p.background, |c| c.tint))
                     .when_some(accent, |this, color| this.border_l_2().border_color(color))
                     .items_start()
                     .font_family(mono.clone())
@@ -1608,7 +1610,7 @@ fn render_arena_myers_diff(
                         div()
                             .w(px(22.))
                             .text_right()
-                            .text_color(p.tertiary)
+                            .text_color(tinted.map_or(p.tertiary, |c| c.muted_text))
                             .flex_shrink_0()
                             .child(line_no),
                     )
@@ -1616,7 +1618,7 @@ fn render_arena_myers_diff(
                         div()
                             .w(px(10.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(accent.unwrap_or(p.tertiary))
+                            .text_color(tinted.map_or(p.tertiary, |c| c.accent_text))
                             .flex_shrink_0()
                             .child(gutter),
                     )
