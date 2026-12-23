@@ -116,8 +116,20 @@ fn edits_and_deletes_keep_the_index_in_sync() {
     assert!(snippets(&store, "天气").is_empty());
 }
 
+/// Runs the background re-index to its end and returns the rewritten row count.
+fn finish_reindex(store: &Store) -> usize {
+    let mut updated = 0;
+    loop {
+        let batch = store.reindex_unspaced_text_batch().unwrap();
+        updated += batch.updated;
+        if batch.finished {
+            return updated;
+        }
+    }
+}
+
 #[test]
-fn v8_database_is_reindexed_on_open() {
+fn v8_database_is_reindexed_in_the_background() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("upgrade-v8.db");
     let conv = Conversation::new("Upgrade");
@@ -170,13 +182,26 @@ fn v8_database_is_reindexed_on_open() {
         }
     }
 
-    // The second open must find nothing left to migrate and still be writable.
-    for _ in 0..2 {
+    {
+        // Opening leaves the old rows alone, so it stays fast. Search still works
+        // for other text, and new messages are found right away.
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        assert!(snippets(&store, "编程").is_empty());
+        assert_eq!(snippets(&store, "borrow").len(), 1);
+        store
+            .insert_messages(&[Message::user(conv.id, None, "今天天气很好")])
+            .unwrap();
+        assert_eq!(snippets(&store, "天气").len(), 1);
+    }
+
+    // Only the first open has rows left to convert, and only the old Chinese one.
+    for expected_updates in [1, 0] {
         let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
         assert_eq!(
             store.schema_version().unwrap(),
             migrations::latest_version()
         );
+        assert_eq!(finish_reindex(&store), expected_updates);
         for query in ["编程", "Rust", "検索", "borrow"] {
             assert_eq!(snippets(&store, query).len(), 1, "{query}");
         }
@@ -188,6 +213,57 @@ fn v8_database_is_reindexed_on_open() {
     let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
     assert_eq!(store.recover_interrupted_messages().unwrap(), 1);
     assert_eq!(snippets(&store, "回答").len(), 1);
+}
+
+#[test]
+fn interrupted_reindex_resumes_where_it_stopped() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("resume.db");
+    let open = || Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    let conv = Conversation::new("Resume");
+    // More than one batch of rows.
+    let messages: Vec<Message> = (0..1_200)
+        .map(|i| Message::user(conv.id, None, format!("第{i}条编程")))
+        .collect();
+    {
+        let store = open();
+        store.create_conversation(&conv).unwrap();
+        store.insert_messages(&messages).unwrap();
+        // A fresh database has nothing to convert.
+        assert!(store.reindex_unspaced_text_batch().unwrap().finished);
+    }
+    {
+        // Put the index back into the state that version 8 left behind.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "UPDATE messages_fts SET content = replace(content, ' ', '');
+             INSERT INTO app_settings (key, value)
+             SELECT 'search.unspaced_reindex_before', MAX(seq) + 1 FROM messages;",
+        )
+        .unwrap();
+    }
+
+    let first = {
+        let store = open();
+        let batch = store.reindex_unspaced_text_batch().unwrap();
+        assert!(!batch.finished);
+        assert!(batch.updated > 0 && batch.updated < messages.len());
+        // Newest first.
+        assert_eq!(snippets(&store, "\"第1199条\"").len(), 1);
+        assert!(snippets(&store, "\"第0条\"").is_empty());
+        batch.updated
+    };
+
+    // Changes made between batches keep the index in sync.
+    let store = open();
+    store
+        .update_message_content(messages[0].id, "今天天气很好", None)
+        .unwrap();
+    assert_eq!(first + finish_reindex(&store), messages.len() - 1);
+    assert_eq!(snippets(&store, "\"第1条\"").len(), 1);
+    assert!(snippets(&store, "\"第0条\"").is_empty());
+    assert_eq!(snippets(&store, "天气").len(), 1);
+    assert!(store.reindex_unspaced_text_batch().unwrap().finished);
 }
 
 /// Run with `--release -- --ignored --nocapture`, like the English 100k test.

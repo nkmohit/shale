@@ -397,9 +397,12 @@ CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug
 /// character per token, so words inside an unspaced sentence can be found.
 ///
 /// `shale_fts_text` is the application-defined function from [`crate::fts_text`].
-/// The triggers are otherwise identical to version 5. Only rows that contain
-/// such text are re-indexed; `messages_fts` holds its own copy of the content,
-/// so the `messages` table is not touched and in-progress rows stay unindexed.
+/// The triggers are otherwise identical to version 5.
+///
+/// Rows indexed before this version are not converted here, because that can take
+/// seconds and migrations run before the first window opens. The setting written
+/// at the end (`fts_text::REINDEX_BEFORE_SETTING_KEY`) marks them as pending for
+/// `Store::reindex_unspaced_text_batch`, which the app runs in the background.
 const V9_FTS_UNSPACED_SCRIPTS: &str = r#"
 DROP TRIGGER IF EXISTS messages_fts_insert;
 DROP TRIGGER IF EXISTS messages_fts_update;
@@ -424,9 +427,10 @@ BEGIN
     VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
-UPDATE messages_fts
-SET content = shale_fts_text(content)
-WHERE shale_fts_text(content) != content;
+INSERT OR REPLACE INTO app_settings (key, value)
+SELECT 'search.unspaced_reindex_before', CAST(MAX(seq) + 1 AS TEXT)
+FROM messages
+HAVING MAX(seq) IS NOT NULL;
 "#;
 
 /// All migrations in ascending version order.

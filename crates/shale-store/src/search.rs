@@ -11,8 +11,8 @@ use shale_core::SearchHit;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::fts_text::{is_unspaced_script, separate_unspaced_scripts};
-use crate::repo::{enum_from_string, from_micros};
+use crate::fts_text::{REINDEX_BEFORE_SETTING_KEY, is_unspaced_script, separate_unspaced_scripts};
+use crate::repo::{enum_from_string, from_micros, get_setting_tx, set_setting_tx};
 
 /// Marker inserted before a matched term in [`SearchHit::snippet`].
 pub const SNIPPET_OPEN: &str = "<mark>";
@@ -25,6 +25,11 @@ const MAX_TERMS: usize = 16;
 /// one is its own index token and costs a posting list scan, so a pasted
 /// paragraph would otherwise take seconds.
 const MAX_UNSPACED_CHARS: usize = 64;
+/// Maximum number of rows one [`Store::reindex_unspaced_text_batch`] call visits.
+const REINDEX_BATCH_ROWS: usize = 500;
+/// Number of characters after which such a batch ends early, so that a batch of
+/// long messages does not hold the write lock for long either.
+const REINDEX_BATCH_CHARS: i64 = 100_000;
 /// Maximum number of snippet tokens.
 const SNIPPET_TOKENS: u32 = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
@@ -96,6 +101,15 @@ pub fn sanitize_fts_query(input: &str) -> Option<String> {
     } else {
         Some(terms.join(" "))
     }
+}
+
+/// Result of one [`Store::reindex_unspaced_text_batch`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexBatch {
+    /// Number of index rows this batch rewrote.
+    pub updated: usize,
+    /// `true` once no rows are left to visit.
+    pub finished: bool,
 }
 
 impl Store {
@@ -177,6 +191,69 @@ impl Store {
         })?;
 
         Ok((hits, elapsed_ms(started)))
+    }
+
+    /// Converts the next batch of search index rows written before schema version 9
+    /// to one token per unspaced-script character, newest messages first.
+    ///
+    /// Call it repeatedly until [`ReindexBatch::finished`], with pauses in between
+    /// so other writers get their turn. Each batch commits together with its
+    /// progress, so stopping at any point is safe and a later call, also after a
+    /// restart, carries on from there. Until then, searches for such text can miss
+    /// messages that have not been visited yet. Message rows are never modified.
+    pub fn reindex_unspaced_text_batch(&self) -> StoreResult<ReindexBatch> {
+        const DONE: ReindexBatch = ReindexBatch {
+            updated: 0,
+            finished: true,
+        };
+        // Nearly every launch ends here, without taking the write lock.
+        if self.get_setting(REINDEX_BEFORE_SETTING_KEY)?.is_none() {
+            return Ok(DONE);
+        }
+        self.with_tx(|tx| {
+            // Read again under the write lock: another process may have advanced it.
+            let Some(raw) = get_setting_tx(tx, REINDEX_BEFORE_SETTING_KEY)? else {
+                return Ok(DONE);
+            };
+            // Visiting a row twice is harmless, so start over on a damaged value.
+            let before = raw.parse::<i64>().unwrap_or(i64::MAX);
+
+            let mut lowest = None;
+            let mut visited = 0;
+            let mut chars = 0;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, length(content) FROM messages_fts
+                     WHERE rowid < ?1 ORDER BY rowid DESC",
+                )?;
+                let mut rows = stmt.query(params![before])?;
+                while visited < REINDEX_BATCH_ROWS
+                    && chars < REINDEX_BATCH_CHARS
+                    && let Some(row) = rows.next()?
+                {
+                    lowest = Some(row.get::<_, i64>(0)?);
+                    chars += row.get::<_, i64>(1)?;
+                    visited += 1;
+                }
+            }
+            let Some(lowest) = lowest else {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    params![REINDEX_BEFORE_SETTING_KEY],
+                )?;
+                return Ok(DONE);
+            };
+            let updated = tx.execute(
+                "UPDATE messages_fts SET content = shale_fts_text(content)
+                 WHERE rowid >= ?1 AND rowid < ?2 AND shale_fts_text(content) != content",
+                params![lowest, before],
+            )?;
+            set_setting_tx(tx, REINDEX_BEFORE_SETTING_KEY, &lowest.to_string())?;
+            Ok(ReindexBatch {
+                updated,
+                finished: false,
+            })
+        })
     }
 
     /// Merges FTS5 b-tree segments for optimal full-text query latency after bulk writes.

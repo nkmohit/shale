@@ -21,6 +21,12 @@ use rusqlite::functions::FunctionFlags;
 /// Name of the SQL function used by the `messages_fts` triggers and migrations.
 const FTS_TEXT_SQL_FUNCTION: &str = "shale_fts_text";
 
+/// Setting that marks a pending re-index of rows written before schema version 9.
+///
+/// Holds the exclusive upper bound of the `messages.seq` values still to convert,
+/// and is absent once nothing is left. Schema version 9 writes it.
+pub(crate) const REINDEX_BEFORE_SETTING_KEY: &str = "search.unspaced_reindex_before";
+
 /// Returns `true` for characters of scripts whose words are not delimited by
 /// spaces, plus Hangul, where particles are attached to the word they follow.
 ///

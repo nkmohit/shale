@@ -216,6 +216,8 @@ cargo build --release -p shale-app --locked
 ./target/release/shale --db ./my-workspace.db
 ```
 
+Quit every open Shale window before you update. An update can change the database format, and an older version that is still running may then fail to save messages.
+
 ### Run Tests & Checks
 
 ```bash

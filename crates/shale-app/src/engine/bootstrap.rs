@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, PresetId,
-    ProviderId, ProviderKind,
+    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
+    PresetId, ProviderId, ProviderKind,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -402,7 +402,7 @@ pub(super) fn spawn_bootstrap(
     // 5. Emit persisted cost analytics in a tracked background task.
     {
         let cost_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx;
+        let mut ready_rx = convs_ready_rx.clone();
         tasks.push(tokio::spawn(async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
@@ -411,7 +411,19 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // 6. Convert search index rows written before schema version 9. Quick Ask windows are
+    // short-lived and leave this to the next regular launch.
+    if !state.config.quick_ask_mode {
+        let reindex_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx;
+        tasks.push(tokio::spawn(async move {
+            if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
+                reindex_unspaced_text(&reindex_state).await;
+            }
+        }));
+    }
+
+    // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
     // Probes run immediately in parallel, while catalog updates and event emission wait until
     // both `ConversationsLoaded` and built-in `ModelsUpdated` have been emitted so discovery
     // never precedes `ConversationsLoaded` or gets clobbered by the built-in model snapshot.
@@ -466,6 +478,57 @@ pub(super) fn spawn_bootstrap(
     }
 
     tasks
+}
+
+/// Runs [`shale_store::Store::reindex_unspaced_text_batch`] until nothing is left, and
+/// tells the user that search is incomplete meanwhile if there was anything to convert.
+async fn reindex_unspaced_text(state: &Arc<EngineState>) {
+    /// Gap between batches in which other writers can take the write lock.
+    const PAUSE_BETWEEN_BATCHES: Duration = Duration::from_millis(20);
+
+    let mut updated = 0;
+    while !state.shutdown.is_cancelled() {
+        let store = Arc::clone(&state.store);
+        let error =
+            match tokio::task::spawn_blocking(move || store.reindex_unspaced_text_batch()).await {
+                Ok(Ok(batch)) if batch.finished => {
+                    if updated > 0 {
+                        tracing::info!(updated, "search index update finished");
+                        state.notify(
+                            NotificationLevel::Success,
+                            "Search Index Updated",
+                            "Search now covers all your messages again.",
+                        );
+                    }
+                    return;
+                }
+                Ok(Ok(batch)) => {
+                    if updated == 0 && batch.updated > 0 {
+                        tracing::info!("updating the search index for unspaced scripts");
+                        state.notify(
+                            NotificationLevel::Info,
+                            "Updating Search Index",
+                            "Until this one-time update finishes, searches for Chinese, \
+                             Japanese, Korean, Thai and similar text may miss older messages.",
+                        );
+                    }
+                    updated += batch.updated;
+                    tokio::time::sleep(PAUSE_BETWEEN_BATCHES).await;
+                    continue;
+                }
+                Ok(Err(err)) => err.to_string(),
+                Err(err) => err.to_string(),
+            };
+        // Progress is saved per batch, so the next launch carries on from here.
+        tracing::warn!(error, "search index update stopped");
+        state.notify(
+            NotificationLevel::Warning,
+            "Search Index Update Paused",
+            "Searches for Chinese, Japanese, Korean, Thai and similar text may miss older \
+             messages. Shale will continue the update the next time it starts.",
+        );
+        return;
+    }
 }
 
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
