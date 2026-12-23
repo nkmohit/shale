@@ -2,8 +2,6 @@
 //!
 //! The Shale mark and name live in the title bar. This panel's first row is the new-chat action.
 
-use std::sync::Arc;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,11 +12,11 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ListOffset,
     ParentElement as _, SharedString, Styled as _, Window, div, list, prelude::*, px, relative,
 };
-use shale_core::AppCommand;
+use shale_core::{AppCommand, FolderId};
 
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
+use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
@@ -26,18 +24,16 @@ use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
-        let cache_rebuilds = self.state.sidebar_cache_rebuilds();
-        let search_changed =
-            self.sidebar_list_sync_key.search_query != self.state.sidebar_search_query;
-        if !search_changed
-            && self.sidebar_list_sync_key.cache_rebuilds == cache_rebuilds
-            && self.sidebar_list_sync_key.row_count == row_count
-            && self.sidebar_list_sync_key.compact_density == self.state.compact_density
-            && self.sidebar_list_sync_key.active_thread_menu_id == self.state.active_thread_menu_id
-            && self.sidebar_list_sync_key.renaming_conversation_id
-                == self.state.renaming_conversation_id
-            && self.sidebar_list_sync_key.renaming_folder_id == self.state.renaming_folder_id
-        {
+        let next_key = SidebarListSyncKey {
+            cache_rebuilds: self.state.sidebar_cache_rebuilds(),
+            row_count,
+            search_query: self.state.sidebar_search_query.clone(),
+            compact_density: self.state.compact_density,
+            active_thread_menu_id: self.state.active_thread_menu_id,
+            renaming_conversation_id: self.state.renaming_conversation_id,
+            renaming_folder_id: self.state.renaming_folder_id,
+        };
+        if next_key == self.sidebar_list_sync_key {
             return;
         }
 
@@ -47,6 +43,7 @@ impl ShaleRootView {
             px(30.)
         };
         let old_count = self.sidebar_list_state.item_count();
+        let search_changed = next_key.search_query != self.sidebar_list_sync_key.search_query;
 
         if search_changed || old_count == 0 || row_count == 0 {
             self.sidebar_list_state
@@ -69,19 +66,7 @@ impl ShaleRootView {
                 });
             }
         }
-        self.sidebar_list_sync_key = SidebarListSyncKey {
-            cache_rebuilds,
-            row_count,
-            search_query: if search_changed {
-                self.state.sidebar_search_query.clone()
-            } else {
-                std::mem::take(&mut self.sidebar_list_sync_key.search_query)
-            },
-            compact_density: self.state.compact_density,
-            active_thread_menu_id: self.state.active_thread_menu_id,
-            renaming_conversation_id: self.state.renaming_conversation_id,
-            renaming_folder_id: self.state.renaming_folder_id,
-        };
+        self.sidebar_list_sync_key = next_key;
     }
 
     pub(crate) fn render_sidebar(
@@ -177,6 +162,11 @@ impl ShaleRootView {
 
         let rows = self.state.sidebar_display_rows();
         self.sync_sidebar_list_state(rows.len());
+
+        let empty_state = self
+            .state
+            .sidebar_empty_state()
+            .map(|reason| self.render_sidebar_empty_state(reason, p, cx));
 
         let view = cx.entity();
         let list_el = list(self.sidebar_list_state.clone(), move |ix, window, cx| {
@@ -296,6 +286,9 @@ impl ShaleRootView {
                             .aria_label("Filter conversations"),
                     ),
             )
+            // Sits above the list instead of replacing it: folder rows and the new-folder
+            // input can still be present when no conversation is.
+            .children(empty_state)
             .child(
                 // Virtualized scrollable conversation list
                 div()
@@ -413,6 +406,72 @@ impl ShaleRootView {
             )
             .into_any_element()
     }
+
+    fn render_sidebar_empty_state(
+        &self,
+        reason: SidebarEmptyState,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, title, hint) = match reason {
+            SidebarEmptyState::NoConversations => (
+                "sidebar-empty-state",
+                "No conversations yet".to_owned(),
+                "Start one with New Chat. Your conversations will be listed here.",
+            ),
+            SidebarEmptyState::NoMatches => (
+                "sidebar-no-matches",
+                format!(
+                    "No conversations match \u{201c}{}\u{201d}",
+                    self.state.sidebar_search_query.trim()
+                ),
+                "This field filters titles. To search message text, choose \u{201c}Search conversations\u{201d} in the Command Palette.",
+            ),
+        };
+
+        v_flex()
+            .id(id)
+            .test_support()
+            .aria_label(format!("{title}. {hint}"))
+            // Laid out at the resting width and clipped by the sidebar, so the text does not
+            // rewrap on every frame while the sidebar animates open.
+            .w(px(SIDEBAR_EXPANDED_WIDTH))
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(16.))
+            .gap(px(6.))
+            .items_center()
+            .text_center()
+            .child(
+                // A pasted query can be arbitrarily long, so cap how far it can push the list.
+                div()
+                    .w_full()
+                    .text_size(px(13.))
+                    .text_color(p.muted_foreground)
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(p.tertiary)
+                    .child(hint),
+            )
+            .when(reason == SidebarEmptyState::NoMatches, |this| {
+                this.child(
+                    Button::new("sidebar-clear-search")
+                        .outline()
+                        .xsmall()
+                        .label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_sidebar_search(window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 fn render_sidebar_row(
@@ -427,6 +486,7 @@ fn render_sidebar_row(
     };
 
     let p = ShalePalette::from_app(cx);
+    let mono = cx.theme().mono_font_family.clone();
     let root = view.read(cx);
     let compact = root.state.compact_density;
     let row_h = if compact { px(24.) } else { px(30.) };
@@ -437,7 +497,7 @@ fn render_sidebar_row(
 
     match row {
         SidebarDisplayRow::CreateFolderInput => {
-            let new_folder_input = &root.new_folder_input;
+            let new_folder_input = root.new_folder_input.clone();
             let view_confirm = view.clone();
             let view_cancel = view.clone();
             h_flex()
@@ -456,7 +516,7 @@ fn render_sidebar_row(
                 .items_center()
                 .child(
                     div().flex_1().min_w_0().child(
-                        Input::new(new_folder_input)
+                        Input::new(&new_folder_input)
                             .id("sidebar-new-folder-input")
                             .appearance(false)
                             .small()
@@ -547,10 +607,12 @@ fn render_sidebar_row(
             let folder_id = *folder_id;
             let count = *item_count;
             let collapsed = *collapsed;
+            let folder_name = name.clone();
+            let folder_name_for_rename = name.clone();
             let is_renaming_folder = root.state.renaming_folder_id == Some(folder_id);
+            let rename_input = root.rename_input.clone();
 
             if is_renaming_folder {
-                let rename_input = &root.rename_input;
                 let view_confirm = view.clone();
                 return h_flex()
                     .mx(px(6.))
@@ -564,7 +626,7 @@ fn render_sidebar_row(
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(rename_input)
+                            Input::new(&rename_input)
                                 .id("sidebar-folder-rename-input")
                                 .appearance(false)
                                 .small()
@@ -586,14 +648,12 @@ fn render_sidebar_row(
                     .into_any_element();
             }
 
-            let folder_name = SharedString::from(Arc::clone(name));
             let folder_group: SharedString = format!("sidebar-folder-grp-{f_idx}").into();
             let folder_focus = keyed_focus_handle(("focus-sidebar-folder", f_idx), window, cx);
             let rename_focus =
                 keyed_focus_handle(("focus-sidebar-folder-rename", f_idx), window, cx);
             let delete_focus =
                 keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
-            let mono = cx.theme().mono_font_family.clone();
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
@@ -681,18 +741,12 @@ fn render_sidebar_row(
                                 })
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
+                                    let folder_name_for_rename = folder_name_for_rename.clone();
                                     view_rename.update(cx, |this, cx| {
-                                        let current_name = this
-                                            .state
-                                            .folders
-                                            .iter()
-                                            .find(|f| f.id == folder_id)
-                                            .map(|f| f.name.clone())
-                                            .unwrap_or_default();
                                         this.state.renaming_conversation_id = None;
                                         this.state.renaming_folder_id = Some(folder_id);
                                         this.rename_input.update(cx, |s, cx| {
-                                            s.set_value(current_name, window, cx);
+                                            s.set_value(folder_name_for_rename, window, cx);
                                             s.focus(window, cx);
                                         });
                                         cx.notify();
@@ -798,10 +852,22 @@ fn render_sidebar_row(
             let is_renaming = root.state.renaming_conversation_id == Some(conv_id);
             let is_pinned = conv.pinned;
             let current_folder = conv.folder_id;
-            let title: SharedString = conv.title.as_str().into();
+            let title = conv.title.clone();
+            let title_for_rename = conv.title.clone();
+            let rel = relative_time.clone();
+            let row_group: SharedString = format!("sidebar-row-grp-{row_idx}").into();
+            let rename_input = root.rename_input.clone();
+            let folders_snapshot: Vec<(FolderId, String)> = if is_menu_open && !is_renaming {
+                root.state
+                    .folders
+                    .iter()
+                    .map(|f| (f.id, f.name.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             let row_main = if is_renaming {
-                let rename_input = &root.rename_input;
                 let view_confirm = view.clone();
                 let view_cancel = view.clone();
                 h_flex()
@@ -816,7 +882,7 @@ fn render_sidebar_row(
                     .border_color(p.primary)
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(rename_input)
+                            Input::new(&rename_input)
                                 .id("sidebar-rename-input")
                                 .appearance(false)
                                 .small()
@@ -850,7 +916,6 @@ fn render_sidebar_row(
                     )
                     .into_any_element()
             } else {
-                let row_group: SharedString = format!("sidebar-row-grp-{row_idx}").into();
                 let row_focus = keyed_focus_handle(("focus-sidebar-thread", row_idx), window, cx);
                 let menu_focus =
                     keyed_focus_handle(("focus-sidebar-thread-menu", row_idx), window, cx);
@@ -994,7 +1059,6 @@ fn render_sidebar_row(
                                     .flex_shrink_0()
                                     .into_any_element()
                             } else {
-                                let mono = cx.theme().mono_font_family.clone();
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
@@ -1003,7 +1067,7 @@ fn render_sidebar_row(
                                     .text_color(p.tertiary)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .child(SharedString::from(Arc::clone(relative_time)))
+                                    .child(rel)
                                     .into_any_element()
                             }),
                     )
@@ -1076,18 +1140,12 @@ fn render_sidebar_row(
                             .xsmall()
                             .label("Rename")
                             .on_click(move |_, window, cx| {
+                                let title_for_rename = title_for_rename.clone();
                                 view_rename.update(cx, |this, cx| {
-                                    let current_title = this
-                                        .state
-                                        .conversations
-                                        .iter()
-                                        .find(|c| c.id == conv_id)
-                                        .map(|c| c.title.clone())
-                                        .unwrap_or_default();
                                     this.state.renaming_folder_id = None;
                                     this.state.renaming_conversation_id = Some(conv_id);
                                     this.rename_input.update(cx, |s, cx| {
-                                        s.set_value(current_title, window, cx);
+                                        s.set_value(title_for_rename, window, cx);
                                         s.focus(window, cx);
                                     });
                                     cx.notify();
@@ -1141,7 +1199,7 @@ fn render_sidebar_row(
                         .xsmall()
                         .icon(IconName::Delete)
                         .label("Delete")
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_delete.update(cx, |this, cx| {
                                 this.state.conversations.retain(|c| c.id != conv_id);
                                 this.state.bump_sidebar_generation();
@@ -1153,6 +1211,7 @@ fn render_sidebar_row(
                                 {
                                     this.state.active_tree = None;
                                     this.state.invalidate_active_path_cache();
+                                    this.cancel_edit_and_branch(window, cx);
                                     this.scroller.update(cx, |s, cx| s.reset(0, cx));
                                 }
                                 this.state.active_thread_menu_id = None;
@@ -1166,11 +1225,10 @@ fn render_sidebar_row(
 
                 action_tray = action_tray.child(primary_row);
 
-                let folders = &view.read(cx).state.folders;
-                if !folders.is_empty() || current_folder.is_some() {
+                if !folders_snapshot.is_empty() || current_folder.is_some() {
                     let mut folder_row = h_flex().gap(px(4.)).flex_wrap().items_center();
-                    for (f_idx, folder) in folders.iter().enumerate() {
-                        let fid = folder.id;
+                    for (f_idx, (fid, fname)) in folders_snapshot.iter().enumerate() {
+                        let fid = *fid;
                         let is_current = current_folder == Some(fid);
                         let view_move = view.clone();
                         folder_row = folder_row.child(
@@ -1180,7 +1238,7 @@ fn render_sidebar_row(
                             .outline()
                             .xsmall()
                             .icon(IconName::Folder)
-                            .label(SharedString::from(folder.name.as_str()))
+                            .label(fname.clone())
                             .on_click(move |_, _, cx| {
                                 view_move.update(cx, |this, cx| {
                                     let target = if is_current { None } else { Some(fid) };

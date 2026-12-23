@@ -1,5 +1,7 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
+use std::collections::HashMap;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -374,28 +376,36 @@ impl ShaleRootView {
         }
 
         if !is_empty_query || matched.len() < limit {
-            let provider_names_by_model = self.state.provider_names_by_model();
-            let mut search_terms: Vec<&str> = Vec::with_capacity(6);
+            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
+                HashMap::new();
+            for cfg in &self.state.providers {
+                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
+                    for m in list {
+                        let names = provider_names_by_model
+                            .entry((m.provider_kind, m.id.as_str()))
+                            .or_default();
+                        if !names.contains(&cfg.display_name.as_str()) {
+                            names.push(cfg.display_name.as_str());
+                        }
+                    }
+                }
+            }
 
             for model in &self.state.models {
                 if is_empty_query && matched.len() >= limit {
                     break;
                 }
                 let kind_name = model.provider_kind.display_name();
-                let mapped_names = provider_names_by_model.get(model.provider_kind, &model.id);
-                let primary_provider = mapped_names.first().map(AsRef::as_ref).unwrap_or(kind_name);
-                search_terms.clear();
+                let mapped_names = provider_names_by_model
+                    .get(&(model.provider_kind, model.id.as_str()))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
+                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
                 search_terms.push(model.id.as_str());
                 search_terms.push(model.display_name.as_str());
-                let mut has_kind_name = false;
-                for name in mapped_names {
-                    let s = name.as_ref();
-                    if s == kind_name {
-                        has_kind_name = true;
-                    }
-                    search_terms.push(s);
-                }
-                if !has_kind_name {
+                search_terms.extend_from_slice(mapped_names);
+                if !mapped_names.contains(&kind_name) {
                     search_terms.push(kind_name);
                 }
 
@@ -453,7 +463,7 @@ impl ShaleRootView {
             }
         }
 
-        // All 6 built-in themes + any user-imported Zed themes
+        // All built-in themes + any user-imported Zed themes
         if !is_empty_query || matched.len() < limit {
             for theme in builtin_all_themes() {
                 if is_empty_query && matched.len() >= limit {
@@ -536,6 +546,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.command_palette_open {
+            return;
+        }
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
             self.state.command_palette_query = self.palette_input.read(cx).value().to_string();
@@ -567,6 +580,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.global_search_open {
+            return;
+        }
         let hits = self.state.filtered_search_hits();
         if hits.is_empty() {
             return;
@@ -640,7 +656,7 @@ impl ShaleRootView {
                     .py(px(12.))
                     .gap(px(6.))
                     .rounded(px(8.))
-                    .bg(p.warning.opacity(0.12))
+                    .bg(p.warning_tint(0.12))
                     .border_1()
                     .border_color(p.warning.opacity(0.45))
                     .items_center()
@@ -657,7 +673,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.warning)
+                                    .text_color(p.warning_on_tint)
                                     .child("No matching command to run."),
                             ),
                     )
@@ -983,12 +999,12 @@ impl ShaleRootView {
             for (idx, opt) in filtered.iter().enumerate() {
                 let group_key = (opt.provider_id, opt.provider, opt.provider_label.clone());
                 if last_group.as_ref() != Some(&group_key) {
-                    let badge_color = if opt.is_configured {
-                        p.success
+                    let (badge_color, badge_text) = if opt.is_configured {
+                        (p.success, p.success)
                     } else if opt.provider.is_local() {
-                        p.tertiary
+                        (p.tertiary, p.tertiary)
                     } else {
-                        p.warning
+                        (p.warning, p.warning_on_tint)
                     };
                     list = list.child(
                         h_flex()
@@ -1027,7 +1043,7 @@ impl ShaleRootView {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
-                                    .text_color(badge_color)
+                                    .text_color(badge_text)
                                     .whitespace_nowrap()
                                     .child(opt.status_label),
                             ),
@@ -1395,9 +1411,14 @@ impl ShaleRootView {
             .child("Has Code");
 
         let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
-        if hits.is_empty() {
+        let incomplete_notice = self.state.search_incomplete_notice();
+        if hits.is_empty() && incomplete_notice.is_some() {
+            // The notice stands in for "No matching messages found.", which may be untrue.
+        } else if hits.is_empty() {
             results = results.child(
                 div()
+                    .id("search-no-matches")
+                    .test_support()
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -1607,6 +1628,17 @@ impl ShaleRootView {
                             ))
                             .child(code_pill),
                     )
+                    .children(incomplete_notice.map(|notice| {
+                        div()
+                            .id("search-incomplete-notice")
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(notice)
+                    }))
                     .child(
                         div().max_h(px(400.)).w_full().overflow_hidden().child(
                             v_flex()
