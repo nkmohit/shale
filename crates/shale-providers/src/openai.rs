@@ -980,7 +980,10 @@ impl SseDecoder for OpenAiSseDecoder {
                 if let Some(refusal) = delta.refusal
                     && !refusal.is_empty()
                 {
-                    self.finish_inline_think(out);
+                    // Refusals travel outside `content`, so they must not end or
+                    // flush inline `<think>` splitting: the block (or a tag split
+                    // across chunks) may resume in the next `content` delta, and
+                    // flushing here would show that reasoning as the answer.
                     out.push_back(StreamPart::Text(refusal));
                 }
                 if let Some(calls) = delta.tool_calls {
@@ -1348,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_preserves_mixed_content_and_refusal_order_including_inline_think_flush() {
+    fn decoder_preserves_mixed_content_and_refusal_order_with_split_tag_prefix() {
         let parts = decode_events(
             true,
             &[
@@ -1372,6 +1375,75 @@ mod tests {
             Some(StreamPart::Usage(u)) if u.input_tokens == 11 && u.output_tokens == 9
         ));
         assert_eq!(parts.last(), Some(&StreamPart::Finish(FinishReason::Stop)));
+    }
+
+    #[test]
+    fn decoder_keeps_inline_reasoning_private_around_a_refusal() {
+        let reasoning = |s: &str| StreamPart::Reasoning(s.to_owned());
+        let text = |s: &str| StreamPart::Text(s.to_owned());
+        let content = |s: &str| serde_json::json!({ "content": s });
+        let refusal = || serde_json::json!({ "refusal": "No" });
+
+        let cases = [
+            (
+                "inside an open think block",
+                vec![
+                    content("<think>private "),
+                    refusal(),
+                    content("more private</think>Answer"),
+                ],
+                vec![
+                    reasoning("private "),
+                    text("No"),
+                    reasoning("more private"),
+                    text("Answer"),
+                ],
+            ),
+            (
+                "between the halves of a closing tag",
+                vec![
+                    content("<think>private</thi"),
+                    refusal(),
+                    content("nk>Answer"),
+                ],
+                vec![reasoning("private"), text("No"), text("Answer")],
+            ),
+            (
+                "between the halves of an opening tag",
+                vec![
+                    content("<thi"),
+                    refusal(),
+                    content("nk>private</think>Answer"),
+                ],
+                vec![text("No"), reasoning("private"), text("Answer")],
+            ),
+            (
+                "before the think block",
+                vec![refusal(), content("<think>private</think>Answer")],
+                vec![text("No"), reasoning("private"), text("Answer")],
+            ),
+            (
+                "after a partial tag that never completes",
+                vec![content("<thi"), refusal()],
+                vec![text("No"), text("<thi")],
+            ),
+        ];
+
+        for (name, deltas, mut expected) in cases {
+            let mut payloads: Vec<String> = deltas
+                .iter()
+                .map(|delta| {
+                    serde_json::json!({ "choices": [{ "index": 0, "delta": delta }] }).to_string()
+                })
+                .collect();
+            payloads
+                .push(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_owned());
+            payloads.push("[DONE]".to_owned());
+            let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+
+            expected.push(StreamPart::Finish(FinishReason::Stop));
+            assert_eq!(decode_events(true, &payloads), expected, "refusal {name}");
+        }
     }
 
     #[test]
