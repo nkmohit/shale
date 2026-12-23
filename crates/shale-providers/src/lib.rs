@@ -20,6 +20,7 @@ pub mod local_detect;
 pub mod openai;
 pub mod presets;
 mod proxy_dns;
+mod release_signature;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -71,6 +72,7 @@ pub use presets::{
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
 };
+pub use release_signature::release_trusted_comment;
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
