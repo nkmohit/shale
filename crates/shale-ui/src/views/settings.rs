@@ -935,7 +935,9 @@ impl ShaleRootView {
             for (idx, ((cfg, status), name)) in
                 self.state.mcp_servers.iter().zip(server_names).enumerate()
             {
+                let list_failure = self.state.mcp_list_failure(&cfg.id);
                 let dot_color = match status {
+                    McpServerStatus::Connected { .. } if list_failure.is_some() => p.warning,
                     McpServerStatus::Connected { .. } => p.success,
                     McpServerStatus::Connecting => p.warning,
                     McpServerStatus::Error(_) => p.danger,
@@ -965,6 +967,9 @@ impl ShaleRootView {
                     }
                 };
                 let tool_count = match status {
+                    McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
+                        format!("{tool_count} tools · list error")
+                    }
                     McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
                     McpServerStatus::Connecting => "connecting".into(),
                     McpServerStatus::Error(_) => "error".into(),
@@ -1142,6 +1147,19 @@ impl ShaleRootView {
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
                             .child(reason.clone()),
+                    );
+                }
+                if let Some(reason) = list_failure {
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("settings-mcp-list-error-{idx}")))
+                            .test_support()
+                            .aria_label(reason.clone())
+                            .px(px(31.))
+                            .pb(px(10.))
+                            .text_size(px(11.5))
+                            .text_color(p.warning)
+                            .child(reason),
                     );
                 }
             }

@@ -39,6 +39,7 @@ mod cost_and_inspector;
 mod delete_confirm;
 mod helpers;
 mod layout_and_chrome;
+mod mcp_context;
 mod menus;
 mod over_budget;
 mod overlays;

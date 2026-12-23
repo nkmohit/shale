@@ -11,11 +11,13 @@ pub mod diff;
 pub mod error;
 pub mod events;
 pub mod filename;
+pub mod hidden_text;
 pub mod ids;
 pub mod jsonc;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
+pub mod mcp_context;
 pub mod mention;
 pub mod mermaid;
 pub mod preset;
@@ -66,9 +68,10 @@ pub use events::{
     SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
+pub use hidden_text::{is_invisible_char, strip_invisible_chars};
 pub use ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId, WindowId,
+    ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
+    ProviderId, ToolCallId, WindowId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
@@ -85,9 +88,14 @@ pub use mcp::{
     MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
+pub use mcp_context::{
+    McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, UriTemplateVariable, expand_uri_template,
+    uri_template_variables,
+};
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,

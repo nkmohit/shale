@@ -32,6 +32,7 @@ mod chunking;
 mod citations;
 mod embeddings;
 mod evidence;
+mod external;
 mod indexing;
 mod ingestion;
 mod preview;
@@ -48,6 +49,7 @@ pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
 };
+pub use external::{ExternalText, format_external_prompt, format_external_resource};
 pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
 
@@ -558,6 +560,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     s.char_indices()
         .nth(max_chars)
         .map_or(s, |(byte_idx, _)| &s[..byte_idx])
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let prefix = truncate_chars(s, max_chars - 1);
+    let mut out = String::with_capacity(prefix.len() + 3);
+    out.push_str(prefix);
+    out.push('…');
+    out
 }
 
 /// Last source line reached by `kept`, a leading part of the text of

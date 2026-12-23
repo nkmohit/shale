@@ -30,6 +30,9 @@ use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
     handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
 };
+use super::mcp_context::{
+    handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
+};
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
     handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
@@ -680,6 +683,49 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
                 handle_delete_mcp_server(&s, server_id).await;
+            });
+        }
+        AppCommand::GetMcpPrompt {
+            request_id,
+            server_id,
+            name,
+            arguments,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_get_mcp_prompt(&s, request_id, server_id, name, arguments).await;
+            });
+        }
+        AppCommand::ReadMcpResource {
+            request_id,
+            server_id,
+            uri,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_read_mcp_resource(&s, request_id, server_id, uri).await;
+            });
+        }
+        AppCommand::CompleteMcpArgument {
+            request_id,
+            server_id,
+            reference,
+            argument_name,
+            value,
+            context,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_complete_mcp_argument(
+                    &s,
+                    request_id,
+                    server_id,
+                    reference,
+                    argument_name,
+                    value,
+                    context,
+                )
+                .await;
             });
         }
         AppCommand::ImportZedTheme { json } => {
