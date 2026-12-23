@@ -29,7 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -66,6 +66,9 @@ use crate::theme::{
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
+
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -140,7 +143,10 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
+    /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
+    arena_last_focused: RefCell<Option<WeakFocusHandle>>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
@@ -282,6 +288,7 @@ impl ShaleRootView {
         let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
             .map(|_| ScrollHandle::new())
             .collect();
+        let arena_track_scroll_handle = ScrollHandle::new();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
@@ -949,7 +956,9 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
+            arena_track_scroll_handle,
             arena_last_offsets,
+            arena_last_focused: RefCell::default(),
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
             sidebar_search_input,
@@ -4878,6 +4887,31 @@ impl ShaleRootView {
     #[must_use]
     pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
         self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the tracked horizontal [`ScrollHandle`] for the Arena column track.
+    #[must_use]
+    pub fn arena_track_scroll_handle(&self) -> &ScrollHandle {
+        &self.arena_track_scroll_handle
+    }
+
+    /// Scrolls the horizontal Arena column track so `column_index` sits cleanly inside the viewport.
+    pub fn scroll_arena_column_into_view(
+        &self,
+        column_index: usize,
+        col_width: f32,
+        available_width: f32,
+        col_count: usize,
+    ) {
+        let target_x = crate::views::arena::arena_column_scroll_target_x(
+            column_index,
+            col_width,
+            available_width,
+            col_count,
+            f32::from(self.arena_track_scroll_handle.max_offset().x),
+        );
+        self.arena_track_scroll_handle
+            .set_offset(point(px(-target_x), px(0.)));
     }
 
     /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
