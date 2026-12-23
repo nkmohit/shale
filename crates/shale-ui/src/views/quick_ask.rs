@@ -1,6 +1,7 @@
 //! Spotlight-style Quick Ask floating card (both in-window overlay and standalone window).
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -537,6 +538,7 @@ impl ShaleRootView {
                             .into_any_element()
                     }),
             )
+            .focus_trap("shale-quick-ask-card", &self.quick_ask_focus)
     }
 
     pub(crate) fn render_quick_ask_overlay(
@@ -560,6 +562,8 @@ impl ShaleRootView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dismiss_quick_ask(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                 }),
             )
             .child(self.render_quick_ask_card(window, cx))

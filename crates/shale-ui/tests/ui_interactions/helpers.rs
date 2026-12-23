@@ -72,3 +72,15 @@ pub(super) fn approval_args_label(window: &mut gpui_kit::Window) -> String {
         .expect("approval arguments are exposed to the accessibility tree")
         .to_string()
 }
+
+/// Presses Tab until the element `id` has keyboard focus, failing if it is not in the tab order.
+pub(super) fn tab_to(id: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    const MAX_TAB_PRESSES: usize = 200;
+    for _ in 0..MAX_TAB_PRESSES {
+        window.press("tab", cx);
+        if window.try_find(id).and_then(|node| node.focused()) == Some(true) {
+            return;
+        }
+    }
+    panic!("`{id}` was not reached after {MAX_TAB_PRESSES} Tab presses");
+}

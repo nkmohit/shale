@@ -10,11 +10,11 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 
 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
 | --- | --- | --- | --- | --- |
-| Open Command Palette | `⌘K` | `Ctrl+K` | `OpenCommandPalette` | Fuzzy search actions, conversations, models, presets, and themes |
+| Open Command Palette | `⌘K` | `Ctrl+K` | `OpenCommandPalette` | Fuzzy search actions, every Settings section, conversations, models, presets, and themes |
 | Toggle Quick Ask | `⌘⇧Space` | `Ctrl+Shift+Space` | `ToggleQuickAsk` | Opens floating Quick Ask overlay (or launch standalone with `shale --quick-ask`) |
 | New conversation | `⌘N` | `Ctrl+N` | `NewChat` | Creates a fresh chat thread and focuses the composer |
 | Toggle 4-Model Arena | `⌘⇧A` | `Ctrl+Shift+A` | `ToggleArenaMode` | Switches between Chat and side-by-side Arena mode (up to 4 concurrent models) |
-| Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace (Providers, MCP, Appearance, Presets, Keybindings, Usage & Cost, Data) |
+| Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace on the last section used. Move between sections with `Tab` and `↑` / `↓`, or open one directly from the Command Palette (for example “Settings: Appearance”) |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the left conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the right Inspector (parameters, usage, MCP, branch map) |
 | Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel |
@@ -70,7 +70,10 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
-| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
+| Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it |
+| Activate focused control | `↵` / `Space` | `Enter` / `Space` | Buttons, chips, cards, and Global Search filters |
+| Change section or segment | `↑` `↓` `←` `→` | `Up` `Down` `Left` `Right` | Focused Settings navigation item or Inspector reasoning-effort segment |
+| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, model picker, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch. Closing an overlay returns focus to the control that opened it |
 
 **Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds.
 

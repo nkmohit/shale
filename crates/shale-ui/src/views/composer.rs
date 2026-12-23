@@ -1146,6 +1146,7 @@ impl ShaleRootView {
         {
             let preview_body =
                 cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
+            let close_focus = keyed_focus_handle("focus-composer-att-preview-close", window, cx);
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
@@ -1173,11 +1174,23 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-att-preview-close")
+                                    .test_support()
+                                    .aria_label("Close attachment preview")
+                                    .track_focus(&close_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
                                     .cursor_pointer()
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
                                     .text_color(p.muted_foreground)
                                     .hover(|s| s.text_color(p.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .shale_focus_ring(p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.state.preview_attachment_id = None;
+                                        // The button disappears with the preview.
+                                        this.composer_input
+                                            .update(cx, |input, cx| input.focus(window, cx));
                                         cx.notify();
                                     }))
                                     .child(Icon::new(IconName::Close).xsmall()),

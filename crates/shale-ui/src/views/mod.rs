@@ -69,15 +69,39 @@ pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
+///
+/// The tab stop is set on the handle itself. GPUI builds the Tab order from the tracked handle, and
+/// ignores an element's own `.tab_index(..)` / `.tab_stop(..)` once `.track_focus(..)` is used.
 pub(crate) fn keyed_focus_handle(
     id: impl Into<gpui_kit::ElementId>,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> FocusHandle {
     window
-        .use_keyed_state(id.into(), cx, |_, cx| cx.focus_handle())
+        .use_keyed_state(id.into(), cx, |_, cx| {
+            cx.focus_handle().tab_index(0).tab_stop(true)
+        })
         .read(cx)
         .clone()
+}
+
+/// Maps an arrow key to a step through a one-dimensional group of controls: `-1` for Up/Left, `1`
+/// for Down/Right. Returns `None` for any other key and when a modifier is held.
+pub(crate) fn arrow_key_step(event: &KeyDownEvent) -> Option<isize> {
+    let keystroke = &event.keystroke;
+    if keystroke.modifiers.modified() {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "up" | "left" => Some(-1),
+        "down" | "right" => Some(1),
+        _ => None,
+    }
+}
+
+/// Index reached from `current` by `step`, wrapping at both ends of a group of `len` controls.
+pub(crate) fn wrapping_step(current: usize, step: isize, len: usize) -> usize {
+    (current as isize + step).rem_euclid(len.max(1) as isize) as usize
 }
 
 /// Selected transport mode in the `Settings → MCP Servers` add/edit form.
@@ -132,6 +156,15 @@ pub struct ShaleRootView {
     on_new_window: Option<NewWindowCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
+    /// Focus scope of the open dialog overlay (Command Palette, model picker, Global Search, or
+    /// Keyboard Cheat-Sheet). At most one of them is open at a time, so they share one handle.
+    pub(crate) dialog_overlay_focus: FocusHandle,
+    /// Focus scope of the Quick Ask card. Separate from `dialog_overlay_focus` because a dialog
+    /// overlay can be stacked on top of Quick Ask.
+    pub(crate) quick_ask_focus: FocusHandle,
+    /// Control that had focus before the open dialog overlay took it, with the workspace mode it
+    /// belongs to. See [`Self::capture_dialog_overlay_origin`].
+    dialog_overlay_origin: Option<(AppMode, FocusHandle)>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -925,6 +958,21 @@ impl ShaleRootView {
             cx.notify();
         }));
 
+        // When the focused control leaves the element tree, GPUI dispatches keys to the window root,
+        // above this view, so neither shortcuts nor Esc would work. Fall back to a live handle.
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            let fallback = if this.is_dialog_overlay_open() {
+                this.dialog_overlay_focus.clone()
+            } else if this.state.quick_ask_open {
+                this.quick_ask_focus.clone()
+            } else {
+                this.focus_handle.clone()
+            };
+            fallback.focus(window, cx);
+            // GPUI does not redraw for focus moved by a focus-lost listener.
+            window.defer(cx, |window, _| window.refresh());
+        }));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
@@ -934,6 +982,9 @@ impl ShaleRootView {
             on_new_window: None,
             focus_handle,
             quick_ask_previous_focus: None,
+            dialog_overlay_focus: cx.focus_handle(),
+            quick_ask_focus: cx.focus_handle(),
+            dialog_overlay_origin: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1413,6 +1464,7 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.dialog_overlay_origin = None;
         if mode != AppMode::Chat {
             self.active_prompt_vars = None;
             if self.state.in_chat_find_open {
@@ -1433,13 +1485,16 @@ impl ShaleRootView {
     pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.quick_ask_open {
             let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
-            let palette_fh = self.palette_input.read(cx).focus_handle(cx);
-            let search_fh = self.global_search_input.read(cx).focus_handle(cx);
-            let picker_fh = self.model_picker_input.read(cx).focus_handle(cx);
-            self.quick_ask_previous_focus = window.focused(cx).filter(|fh| {
-                fh != &qa_fh && fh != &palette_fh && fh != &search_fh && fh != &picker_fh
-            });
+            // Opened from a dialog overlay, Quick Ask takes over the control that overlay would
+            // have returned to, because the overlay itself is closed below.
+            self.capture_dialog_overlay_origin(window, cx);
+            self.quick_ask_previous_focus = self
+                .dialog_overlay_origin
+                .take()
+                .map(|(_, handle)| handle)
+                .filter(|handle| handle != &qa_fh);
         }
+        self.dialog_overlay_origin = None;
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.recording_global_shortcut = false;
@@ -1468,6 +1523,14 @@ impl ShaleRootView {
             self.cancel_quick_ask(cx);
             self.state.quick_ask.model_picker_open = false;
             self.state.quick_ask_open = false;
+            // A dialog overlay opened over Quick Ask would return to a control inside the card that
+            // is closing here. Hand it the control Quick Ask itself would have returned to.
+            if self.dialog_overlay_origin.is_some() {
+                self.dialog_overlay_origin = self
+                    .quick_ask_previous_focus
+                    .take()
+                    .map(|handle| (self.state.mode, handle));
+            }
         }
         self.quick_ask_previous_focus = None;
     }
@@ -3059,17 +3122,34 @@ impl ShaleRootView {
 
     /// Toggles the 2-column Keyboard Cheat-Sheet modal (`Cmd/Ctrl-/`).
     pub fn toggle_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.keyboard_cheatsheet_open {
+            self.close_keyboard_cheatsheet(window, cx);
+        } else {
+            self.open_keyboard_cheatsheet(window, cx);
+        }
+    }
+
+    /// Opens the Keyboard Cheat-Sheet and moves focus into it.
+    pub(crate) fn open_keyboard_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_dialog_overlay_origin(window, cx);
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
-        let opening = !self.state.keyboard_cheatsheet_open;
-        if opening {
-            self.close_quick_ask_state(cx);
-        }
-        self.state.keyboard_cheatsheet_open = opening;
-        if !self.state.keyboard_cheatsheet_open {
-            self.focus_handle.focus(window, cx);
-        }
+        self.close_quick_ask_state(cx);
+        self.state.keyboard_cheatsheet_open = true;
+        // The sheet has no focusable control, so focus its card: that activates the Tab trap.
+        self.dialog_overlay_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Keyboard Cheat-Sheet and returns focus to the control that opened it.
+    pub(crate) fn close_keyboard_cheatsheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.keyboard_cheatsheet_open = false;
+        self.restore_dialog_overlay_origin(window, cx);
         cx.notify();
     }
 
@@ -3214,11 +3294,46 @@ impl ShaleRootView {
 
     /// Returns `true` when any modal overlay is currently open above the main workspace.
     pub(crate) fn has_modal_overlay_open(&self) -> bool {
+        self.state.quick_ask_open || self.is_dialog_overlay_open()
+    }
+
+    /// Returns `true` when the Command Palette, model picker, Global Search, or Keyboard
+    /// Cheat-Sheet is open. Quick Ask keeps its own focus bookkeeping.
+    pub(crate) fn is_dialog_overlay_open(&self) -> bool {
         self.state.command_palette_open
             || self.state.global_search_open
-            || self.state.quick_ask_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
+    }
+
+    /// Remembers the focused control so closing the overlay about to open can return to it.
+    ///
+    /// Call this before closing any overlay that is being replaced. When one overlay replaces
+    /// another (for example the palette opening Global Search), the first origin is kept: the
+    /// replaced overlay's input is about to disappear.
+    fn capture_dialog_overlay_origin(&mut self, window: &Window, cx: &gpui_kit::App) {
+        if self.is_dialog_overlay_open() || self.dialog_overlay_focus.contains_focused(window, cx) {
+            return;
+        }
+        self.dialog_overlay_origin = window.focused(cx).map(|handle| (self.state.mode, handle));
+    }
+
+    /// Returns focus to the control that opened the dialog overlay.
+    ///
+    /// Falls back to Quick Ask when it is still open underneath, otherwise to the root view, when
+    /// there was no such control or the workspace mode it belonged to is no longer shown.
+    pub(crate) fn restore_dialog_overlay_origin(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.dialog_overlay_origin.take() {
+            Some((mode, origin)) if mode == self.state.mode => origin.focus(window, cx),
+            _ if self.state.quick_ask_open => self
+                .quick_ask_input
+                .update(cx, |input, cx| input.focus(window, cx)),
+            _ => self.focus_handle.focus(window, cx),
+        }
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -3951,6 +4066,7 @@ impl ShaleRootView {
 
     /// Opens the Command Palette overlay with a cleared query and focuses its search input.
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_dialog_overlay_origin(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
@@ -3968,6 +4084,9 @@ impl ShaleRootView {
     }
 
     /// Closes the Command Palette overlay and clears its query, selection, and feedback state.
+    ///
+    /// Leaves focus alone: callers follow with [`Self::restore_dialog_overlay_origin`] unless
+    /// another view takes focus.
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
         self.state.command_palette_query.clear();
@@ -3990,6 +4109,7 @@ impl ShaleRootView {
         if matches!(target, ModelPickerTarget::ArenaSlot(_)) && self.state.is_arena_streaming() {
             return;
         }
+        self.capture_dialog_overlay_origin(window, cx);
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
@@ -4007,6 +4127,8 @@ impl ShaleRootView {
     }
 
     /// Closes the model picker overlay and clears its query and selection state.
+    ///
+    /// Leaves focus alone, like [`Self::close_command_palette`].
     pub(crate) fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.model_picker_target = None;
         self.state.model_picker_query.clear();
@@ -4061,7 +4183,7 @@ impl ShaleRootView {
             }
         }
         self.close_model_picker(window, cx);
-        self.focus_handle.focus(window, cx);
+        self.restore_dialog_overlay_origin(window, cx);
         cx.notify();
     }
 
@@ -4084,6 +4206,7 @@ impl ShaleRootView {
 
     /// Opens the Global Search overlay and focuses its search input.
     pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_dialog_overlay_origin(window, cx);
         self.close_command_palette(window, cx);
         self.close_quick_ask_state(cx);
         self.close_model_picker(window, cx);
@@ -4095,6 +4218,17 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns `true` when keyboard focus is on a Global Search control other than its input.
+    fn is_global_search_filter_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.dialog_overlay_focus.contains_focused(window, cx)
+            && !self.dialog_overlay_focus.is_focused(window)
+            && !self
+                .global_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
     /// Opens the floating In-Chat Find bar (`Cmd/Ctrl-F`) and focuses its search input.
     pub fn open_in_chat_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_palette(window, cx);
@@ -4102,6 +4236,7 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.dialog_overlay_origin = None;
         let was_open = self.state.in_chat_find_open;
         let old_rows = if was_open {
             self.state.in_chat_find_matched_rows.clone()
@@ -4547,10 +4682,8 @@ impl ShaleRootView {
 
         if self.state.keyboard_cheatsheet_open {
             if key == "escape" {
-                self.state.keyboard_cheatsheet_open = false;
-                self.focus_handle.focus(window, cx);
+                self.close_keyboard_cheatsheet(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             return;
         }
@@ -4571,7 +4704,7 @@ impl ShaleRootView {
                 }
                 "escape" => {
                     self.close_model_picker(window, cx);
-                    self.focus_handle.focus(window, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -4598,7 +4731,7 @@ impl ShaleRootView {
                 }
                 "escape" => {
                     self.close_command_palette(window, cx);
-                    self.focus_handle.focus(window, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -4623,7 +4756,8 @@ impl ShaleRootView {
                     self.move_global_search_selection(-1, cx);
                     cx.stop_propagation();
                 }
-                "enter" => {
+                // Enter on a focused filter pill activates that pill, not the selected hit.
+                "enter" if !self.is_global_search_filter_focused(window, cx) => {
                     if !self.state.filtered_search_hits().is_empty() {
                         self.open_selected_global_search_hit(window, cx);
                         cx.stop_propagation();
@@ -4631,7 +4765,7 @@ impl ShaleRootView {
                 }
                 "escape" => {
                     self.state.global_search_open = false;
-                    self.focus_handle.focus(window, cx);
+                    self.restore_dialog_overlay_origin(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -5546,7 +5680,7 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);
-                    this.focus_handle.focus(window, cx);
+                    this.restore_dialog_overlay_origin(window, cx);
                     cx.notify();
                 } else {
                     this.open_command_palette(window, cx);
@@ -5791,6 +5925,7 @@ impl Render for ShaleRootView {
                     return;
                 }
                 let had_modal_overlay = this.has_modal_overlay_open();
+                let had_dialog_overlay = this.is_dialog_overlay_open();
                 let dismissed_transient = this.state.command_palette_open
                     || this.state.model_picker_target.is_some()
                     || this.state.quick_ask_open
@@ -5846,7 +5981,11 @@ impl Render for ShaleRootView {
                         this.close_artifact_pane(cx);
                     }
                 }
-                this.focus_handle.focus(window, cx);
+                if had_dialog_overlay {
+                    this.restore_dialog_overlay_origin(window, cx);
+                } else {
+                    this.focus_handle.focus(window, cx);
+                }
                 cx.notify();
             }))
             .on_mouse_move(

@@ -31,13 +31,14 @@ use crate::state::{
     short_model_label,
 };
 use crate::theme::{
-    ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
+    provider_dot, tabular_mono_features,
 };
-use crate::views::ShaleRootView;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
 };
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 fn apply_arena_column_stagger<E>(
     el: E,
@@ -452,6 +453,8 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let cost_str = col.cost_usd.map(format_usd).unwrap_or_else(|| "—".into());
 
+                let model_chip_focus =
+                    keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
                 let col_el = v_flex()
                     .id(("arena-col", idx))
                     .flex_1()
@@ -481,11 +484,17 @@ impl ShaleRootView {
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
                                     .test_support()
                                     .aria_label(format!("Choose model for column {}", idx + 1))
+                                    .track_focus(&model_chip_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .shale_focus_ring(p)
                                     .when(!is_arena_streaming, |el| {
                                         el.cursor_pointer().hover(|s| s.bg(p.sidebar_hover))
                                     })
                                     .h(px(26.))
-                                    .px(px(6.))
+                                    .px(px(5.))
                                     .rounded(px(5.))
                                     .gap(px(6.))
                                     .items_center()
@@ -1087,6 +1096,8 @@ impl ShaleRootView {
                         |c| c.display_name.clone(),
                     );
 
+                let model_chip_focus =
+                    keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
                 let empty_col = v_flex()
                     .id(("arena-empty-col", idx))
                     .flex_1()
@@ -1113,9 +1124,15 @@ impl ShaleRootView {
                                         "Choose model for slot {}: {model_label}",
                                         idx + 1
                                     ))
+                                    .track_focus(&model_chip_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .shale_focus_ring(p)
                                     .cursor_pointer()
                                     .h(px(26.))
-                                    .px(px(6.))
+                                    .px(px(5.))
                                     .rounded(px(5.))
                                     .hover(|s| s.bg(p.sidebar_hover))
                                     .gap(px(6.))

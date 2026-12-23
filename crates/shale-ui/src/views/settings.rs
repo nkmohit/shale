@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -30,9 +30,35 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, ShaleRootView, arrow_key_step, keyed_focus_handle,
+    wrapping_step,
+};
+
+/// Icon shown for a Settings section in the navigation and the Command Palette.
+pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {
+    match tab {
+        SettingsTab::General => IconName::Settings2,
+        SettingsTab::Providers => IconName::Globe,
+        SettingsTab::Mcp => IconName::SquareTerminal,
+        SettingsTab::Appearance => IconName::Palette,
+        SettingsTab::Presets => IconName::Bot,
+        SettingsTab::Prompts => IconName::File,
+        SettingsTab::Keybindings => IconName::Menu,
+        SettingsTab::UsageCost => IconName::LayoutDashboard,
+        SettingsTab::Data => IconName::Inbox,
+    }
+}
 
 impl ShaleRootView {
+    fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.state.settings_tab != tab {
+            self.state.recording_global_shortcut = false;
+        }
+        self.state.settings_tab = tab;
+        cx.notify();
+    }
+
     pub(crate) fn render_settings(
         &self,
         window: &mut Window,
@@ -64,29 +90,35 @@ impl ShaleRootView {
                     .child("SETTINGS"),
             );
 
-        for &tab in SettingsTab::ALL {
+        let nav_focus: Vec<FocusHandle> = SettingsTab::ALL
+            .iter()
+            .map(|tab| {
+                keyed_focus_handle(
+                    SharedString::from(format!("focus-settings-nav-{}", tab.label())),
+                    window,
+                    cx,
+                )
+            })
+            .collect();
+        for (tab_idx, &tab) in SettingsTab::ALL.iter().enumerate() {
             let selected = tab == active_tab;
-            let icon = match tab {
-                SettingsTab::General => IconName::Settings2,
-                SettingsTab::Providers => IconName::Globe,
-                SettingsTab::Mcp => IconName::SquareTerminal,
-                SettingsTab::Appearance => IconName::Palette,
-                SettingsTab::Presets => IconName::Bot,
-                SettingsTab::Prompts => IconName::File,
-                SettingsTab::Keybindings => IconName::Menu,
-                SettingsTab::UsageCost => IconName::LayoutDashboard,
-                SettingsTab::Data => IconName::Inbox,
-            };
+            let sibling_focus = nav_focus.clone();
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("settings-nav-{}", tab.label())))
                     .test_support()
                     .aria_label(tab.label())
+                    .track_focus(&nav_focus[tab_idx])
+                    .tab_index(0)
+                    .tab_stop(true)
                     .relative()
                     .cursor_pointer()
                     .h(px(30.))
-                    .px(px(10.))
+                    .px(px(9.))
                     .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .shale_focus_ring(p)
                     .when(selected, |this| {
                         this.bg(p.elevated)
                             .text_color(p.foreground)
@@ -100,11 +132,16 @@ impl ShaleRootView {
                     .items_center()
                     .gap(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.state.settings_tab != tab {
-                            this.state.recording_global_shortcut = false;
-                        }
-                        this.state.settings_tab = tab;
-                        cx.notify();
+                        this.select_settings_tab(tab, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let Some(step) = arrow_key_step(event) else {
+                            return;
+                        };
+                        let next = wrapping_step(tab_idx, step, SettingsTab::ALL.len());
+                        this.select_settings_tab(SettingsTab::ALL[next], cx);
+                        sibling_focus[next].focus(window, cx);
+                        cx.stop_propagation();
                     }))
                     .when(selected, |this| {
                         this.child(
@@ -118,11 +155,15 @@ impl ShaleRootView {
                                 .bg(p.primary),
                         )
                     })
-                    .child(Icon::new(icon).xsmall().text_color(if selected {
-                        p.primary
-                    } else {
-                        p.muted_foreground
-                    }))
+                    .child(
+                        Icon::new(settings_tab_icon(tab))
+                            .xsmall()
+                            .text_color(if selected {
+                                p.primary
+                            } else {
+                                p.muted_foreground
+                            }),
+                    )
                     .child(
                         div()
                             .text_size(px(13.))
@@ -371,11 +412,19 @@ impl ShaleRootView {
                         c.base_url == preset.base_url || c.keychain_account == expected_acct
                     });
                 let preset_copy = *preset;
+                let card_focus = keyed_focus_handle(
+                    SharedString::from(format!("focus-provider-preset-{}", preset.id)),
+                    window,
+                    cx,
+                );
                 row = row.child(
                     v_flex()
                         .id(SharedString::from(format!("provider-preset-{}", preset.id)))
                         .test_support()
                         .aria_label(format!("Quick-add {}", preset.name))
+                        .track_focus(&card_focus)
+                        .tab_index(0)
+                        .tab_stop(true)
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(140.))
@@ -391,6 +440,7 @@ impl ShaleRootView {
                         .border_1()
                         .border_color(if is_installed { p.primary } else { p.border })
                         .hover(|s| s.bg(p.sidebar_hover).border_color(p.input_border))
+                        .shale_focus_ring(p)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.apply_provider_preset(preset_copy, window, cx);
                         }))

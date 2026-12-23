@@ -850,3 +850,214 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn command_palette_lists_every_settings_section(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let palette = view.read(cx).palette_input().clone();
+        for tab in SettingsTab::ALL {
+            window.press(&mod_shortcut("k"), cx);
+            palette.update(cx, |input, cx| {
+                input.set_value(format!("Settings: {}", tab.label()), window, cx);
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            assert!(!view.read(cx).state().command_palette_open);
+            assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+            assert_eq!(view.read(cx).state().settings_tab, *tab);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tab_stays_inside_every_open_overlay(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        type Open =
+            fn(&mut ShaleRootView, &mut gpui_kit::Window, &mut gpui_kit::Context<ShaleRootView>);
+        let overlays: [(&str, Open); 5] = [
+            ("command palette", |v, window, cx| {
+                v.open_command_palette(window, cx)
+            }),
+            ("model picker", |v, window, cx| {
+                v.open_model_picker(shale_ui::state::ModelPickerTarget::ActiveChat, window, cx)
+            }),
+            ("global search", |v, window, cx| {
+                v.open_global_search(window, cx)
+            }),
+            ("cheat-sheet", |v, window, cx| {
+                v.toggle_keyboard_cheatsheet(window, cx)
+            }),
+            ("quick ask", |v, window, cx| v.open_quick_ask(window, cx)),
+        ];
+        for (name, open) in overlays {
+            view.update(cx, |v, cx| open(v, window, cx));
+            window.render_frame(cx);
+            let trap = gpui_kit::base::active_focus_trap(window, cx)
+                .unwrap_or_else(|| panic!("{name} must trap focus"));
+            for key in ["tab", "shift-tab"] {
+                for _ in 0..12 {
+                    window.press(key, cx);
+                    assert!(
+                        trap.contains_focused(window, cx),
+                        "{key} moved focus out of the {name}"
+                    );
+                }
+            }
+            window.press("escape", cx);
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn closing_an_overlay_returns_focus_to_the_control_that_opened_it(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pill_focused = |window: &mut gpui_kit::Window| {
+            window.find("composer-model-picker").focused() == Some(true)
+        };
+
+        // Model picker: Esc, backdrop press, and selection.
+        tab_to("composer-model-picker", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().model_picker_target.is_some());
+        window.press("escape", cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "Esc must return to the model pill");
+
+        window.press("enter", cx);
+        window.click_at("model-picker-backdrop", point(px(5.), px(5.)), cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "backdrop must return to the pill");
+
+        window.press("enter", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "selection must return to the pill");
+
+        // Command palette: Esc and toggling with its own shortcut.
+        for close in ["escape".to_owned(), mod_shortcut("k")] {
+            window.press(&mod_shortcut("k"), cx);
+            assert!(view.read(cx).state().command_palette_open);
+            window.press(&close, cx);
+            assert!(!view.read(cx).state().command_palette_open);
+            assert!(pill_focused(window));
+        }
+
+        // Cheat-sheet.
+        window.press(&mod_shortcut("/"), cx);
+        assert!(view.read(cx).state().keyboard_cheatsheet_open);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+        assert!(pill_focused(window));
+
+        // Global search opened from the palette still returns to the pill, not the closed palette.
+        window.press(&mod_shortcut("k"), cx);
+        let palette = view.read(cx).palette_input().clone();
+        palette.update(cx, |input, cx| {
+            input.set_value("Search conversations", window, cx);
+        });
+        window.press("enter", cx);
+        assert!(view.read(cx).state().global_search_open);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().global_search_open);
+        assert!(pill_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn overlay_over_quick_ask_returns_focus_through_quick_ask(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let quick_ask = view.read(cx).quick_ask_input().clone();
+        tab_to("composer-model-picker", window, cx);
+        view.update(cx, |v, cx| v.open_quick_ask(window, cx));
+
+        // The palette stacks on Quick Ask, so closing it goes back to the Quick Ask input.
+        window.press(&mod_shortcut("k"), cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert!(quick_ask.read(cx).focus_handle(cx).is_focused(window));
+
+        // The cheat-sheet replaces Quick Ask, so closing it goes back to what opened Quick Ask.
+        window.press(&mod_shortcut("/"), cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        window.press("escape", cx);
+        assert_eq!(window.find("composer-model-picker").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_search_filters_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        let input_focus = window.focused(cx).expect("search input is focused");
+        assert!(!view.read(cx).state().filtered_search_hits().is_empty());
+
+        tab_to("search-filter-assistant", window, cx);
+        window.press("enter", cx);
+        let state = view.read(cx).state();
+        assert!(
+            state.global_search_open,
+            "Enter on a filter must not open the selected hit"
+        );
+        assert_eq!(state.global_search_role_filter, Some(Role::Assistant));
+
+        tab_to("search-filter-has-code", window, cx);
+        window.press("space", cx);
+        assert!(view.read(cx).state().global_search_has_code_only);
+
+        tab_to("search-filter-all", window, cx);
+        window.press("enter", cx);
+        let state = view.read(cx).state();
+        assert_eq!(state.global_search_role_filter, None);
+        assert!(!state.global_search_has_code_only);
+
+        // A pointer press on a filter leaves focus in the search input.
+        input_focus.focus(window, cx);
+        window.click("search-filter-user", cx);
+        assert_eq!(
+            view.read(cx).state().global_search_role_filter,
+            Some(Role::User)
+        );
+        assert!(input_focus.is_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn focus_falls_back_to_the_workspace_when_its_control_disappears(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to("sidebar-cost-meter", window, cx);
+        window.press(&mod_shortcut("b"), cx);
+        assert!(view.read(cx).state().sidebar_collapsed);
+
+        // Shortcuts only work while focus is inside the workspace view.
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+}

@@ -22,9 +22,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _, StyledText, Window,
-    div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
+    StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES,
@@ -33,10 +33,10 @@ use shale_core::{
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
-use crate::theme::{ShalePalette, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette, tabular_mono_features};
 use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
 /// frame pacing well under 8.3 ms even for very large pasted files.
@@ -343,10 +343,13 @@ impl ShaleRootView {
             .min_h_0()
             .overflow_hidden();
 
+        let selector_focus = keyed_focus_handle("focus-artifact-pane-selector", window, cx);
+
         // 1. Header bar
         inner = inner.child(self.render_artifact_header(
             active_pair.as_ref(),
             branch_artifacts.len(),
+            &selector_focus,
             p,
             mono.clone(),
             cx,
@@ -357,8 +360,10 @@ impl ShaleRootView {
             inner = inner.child(self.render_artifact_dropdown(
                 &branch_artifacts,
                 active_pair.as_ref().map(|(h, _)| h.id.as_str()),
+                &selector_focus,
                 p,
                 mono.clone(),
+                window,
                 cx,
             ));
         }
@@ -471,6 +476,7 @@ impl ShaleRootView {
         &self,
         active: Option<&(ArtifactHistory, ArtifactRevision)>,
         branch_count: usize,
+        selector_focus: &FocusHandle,
         p: ShalePalette,
         mono: SharedString,
         cx: &mut Context<Self>,
@@ -508,6 +514,10 @@ impl ShaleRootView {
             div()
                 .id("artifact-pane-selector")
                 .test_support()
+                .aria_label(format!("Choose artifact, current: {title}"))
+                .track_focus(selector_focus)
+                .tab_index(0)
+                .tab_stop(true)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -522,6 +532,7 @@ impl ShaleRootView {
                 .max_w(px(210.))
                 .overflow_hidden()
                 .hover(|s| s.border_color(p.primary.opacity(0.6)))
+                .shale_focus_ring(p)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.artifact_pane.dropdown_open =
                         !this.state.artifact_pane.dropdown_open;
@@ -622,12 +633,15 @@ impl ShaleRootView {
         header
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_artifact_dropdown(
         &self,
         branch_artifacts: &[ArtifactHistory],
         active_id: Option<&str>,
+        selector_focus: &FocusHandle,
         p: ShalePalette,
         mono: SharedString,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut list = v_flex()
@@ -655,6 +669,8 @@ impl ShaleRootView {
             for (idx, history) in branch_artifacts.iter().enumerate() {
                 let is_selected = active_id == Some(history.id.as_str());
                 let target_id = history.id.clone();
+                let row_focus = keyed_focus_handle(("focus-artifact-dropdown", idx), window, cx);
+                let selector_focus = selector_focus.clone();
                 let versions = history.version_count();
                 let lang = history
                     .language
@@ -666,10 +682,17 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("artifact-dropdown-item-{idx}")))
                         .test_support()
+                        .aria_label(history.title.clone())
+                        .track_focus(&row_focus)
+                        .tab_index(0)
+                        .tab_stop(true)
                         .w_full()
-                        .px(px(8.))
-                        .py(px(5.))
+                        .px(px(7.))
+                        .py(px(4.))
                         .rounded(px(5.))
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .shale_focus_ring(p)
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
@@ -682,6 +705,8 @@ impl ShaleRootView {
                         .hover(|s| s.bg(p.sidebar_hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_artifact_by_id(target_id.clone(), None, None, window, cx);
+                            // Choosing a row closes the dropdown, so return to its selector.
+                            selector_focus.focus(window, cx);
                         }))
                         .child(
                             div()
