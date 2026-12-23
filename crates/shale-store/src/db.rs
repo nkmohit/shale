@@ -596,6 +596,17 @@ const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
 const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+/// Setting flag recording that the seeded "Local Private" text was corrected once.
+const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
+/// Name under which the built-in local preset ships.
+const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
+/// Setting that holds the saved `AppPreferences`, including the active system prompt.
+const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+/// "Local Private" text seeded by earlier versions. It promised offline use, which
+/// is wrong while web search is on.
+const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
+    "100% offline assistant running against a local Ollama model.";
+const OLD_LOCAL_PRIVATE_PROMPT: &str = "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable.";
 
 /// Handle to the local Shale database.
 ///
@@ -841,8 +852,58 @@ impl Store {
                 crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
             })?;
         }
+        if self.get_setting(LOCAL_PRIVATE_TEXT_FLAG)?.is_none() {
+            self.with_tx(correct_local_private_text)?;
+        }
         Ok(())
     }
+}
+
+/// Replaces the old "Local Private" text in databases seeded by earlier versions.
+/// Text that the user changed is kept.
+fn correct_local_private_text(tx: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    let current = shale_core::builtin_presets()
+        .into_iter()
+        .find(|preset| preset.name == LOCAL_PRIVATE_PRESET_NAME);
+    if let Some(current) = current {
+        // `CASE` keeps a damaged row from failing the whole update, and with it
+        // the opening of the database.
+        for (field, old, new) in [
+            (
+                "$.description",
+                OLD_LOCAL_PRIVATE_DESCRIPTION,
+                &current.description,
+            ),
+            (
+                "$.system_prompt",
+                OLD_LOCAL_PRIVATE_PROMPT,
+                &current.system_prompt,
+            ),
+        ] {
+            tx.execute(
+                "UPDATE presets SET data_json = json_set(data_json, ?1, ?2)
+                 WHERE id = ?3
+                   AND CASE WHEN json_valid(data_json)
+                       THEN json_extract(data_json, ?1) = ?4 ELSE 0 END",
+                rusqlite::params![field, new, current.id.to_string(), old],
+            )?;
+        }
+        // Choosing a preset copies its prompt into the preferences, and that copy
+        // is what the next message sends.
+        tx.execute(
+            "UPDATE app_settings SET value = json_set(value, ?1, ?2)
+             WHERE key = ?3
+               AND CASE WHEN json_valid(value)
+                   THEN json_extract(value, ?1) = ?4 ELSE 0 END",
+            rusqlite::params![
+                "$.model_params.system_prompt",
+                current.system_prompt,
+                PREFERENCES_SETTING_KEY,
+                OLD_LOCAL_PRIVATE_PROMPT
+            ],
+        )?;
+    }
+    crate::repo::set_setting_tx(tx, LOCAL_PRIVATE_TEXT_FLAG, "1")
 }
 
 #[cfg(test)]
@@ -851,7 +912,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
+    use shale_core::{
+        AppPreferences, Conversation, Message, MessageStatus, ProviderKind, TokenUsage,
+    };
     use tempfile::tempdir;
 
     use super::{Store, is_name_taken, write_private_temp_sibling};
@@ -1138,6 +1201,97 @@ mod tests {
         // Delete removes it cleanly.
         assert!(store.delete_prompt_template("/standup").unwrap());
         assert!(store.get_prompt_template("/standup").is_err());
+    }
+
+    #[test]
+    fn local_private_offline_claim_is_corrected_once_and_user_text_is_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Local Private")
+            .unwrap();
+
+        let store = open();
+        let mut old = builtin.clone();
+        old.description = super::OLD_LOCAL_PRIVATE_DESCRIPTION.into();
+        old.system_prompt = "My own prompt".into();
+        store.upsert_preset(&old).unwrap();
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    [super::LOCAL_PRIVATE_TEXT_FLAG],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let corrected = open().get_preset(builtin.id).unwrap();
+        assert_eq!(corrected.description, builtin.description);
+        assert_eq!(corrected.system_prompt, "My own prompt");
+    }
+
+    #[test]
+    fn local_private_prompt_in_saved_preferences_is_corrected_once_unless_changed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let save_prompt = |store: &Store, prompt: &str| {
+            let mut preferences = AppPreferences::default();
+            preferences.model_params.system_prompt = Some(prompt.to_owned());
+            store
+                .set_setting_json(super::PREFERENCES_SETTING_KEY, &preferences)
+                .unwrap();
+            preferences
+        };
+        let saved = |store: &Store| {
+            store
+                .get_setting_json::<AppPreferences>(super::PREFERENCES_SETTING_KEY)
+                .unwrap()
+                .unwrap()
+        };
+        let old = super::OLD_LOCAL_PRIVATE_PROMPT;
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == super::LOCAL_PRIVATE_PRESET_NAME)
+            .unwrap();
+
+        // Only the exact old text is replaced, and every other preference stays.
+        let edited = format!("{old} Answer in French.");
+        for (before, after) in [
+            (old, builtin.system_prompt.as_str()),
+            (edited.as_str(), edited.as_str()),
+        ] {
+            let store = open();
+            let mut expected = save_prompt(&store, before);
+            store
+                .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+                .unwrap();
+            drop(store);
+            expected.model_params.system_prompt = Some(after.to_owned());
+            assert_eq!(saved(&open()), expected);
+        }
+
+        // After the one correction, old text that the user puts back is kept.
+        save_prompt(&open(), old);
+        assert_eq!(
+            saved(&open()).model_params.system_prompt.as_deref(),
+            Some(old)
+        );
+
+        // Preferences that cannot be read must not stop the database from opening.
+        let store = open();
+        store
+            .set_setting(super::PREFERENCES_SETTING_KEY, "{broken")
+            .unwrap();
+        store
+            .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+            .unwrap();
+        drop(store);
+        open();
     }
 
     #[test]

@@ -176,7 +176,7 @@ ollama serve
 
 - **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
 - **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
-- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
+- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
 

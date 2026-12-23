@@ -551,3 +551,32 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
+    let mut state = pending_approval_named(
+        shale_core::BUILTIN_WEB_SERVER_ID,
+        shale_core::WEB_SEARCH_TOOL,
+        json!({"query": "headlines"}),
+    );
+    let tree = state.active_tree.take().expect("tree");
+    let mut messages: Vec<_> = tree.all_messages().cloned().collect();
+    messages[0].tool_calls[0].destination = Some("Brave".into());
+    state.active_tree =
+        Some(ConversationTree::from_messages(tree.conversation().clone(), messages).expect("tree"));
+    let (handle, _, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("mcp-destination", 0usize)).label(),
+            Some("Sends this query to Brave.")
+        );
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("mcp-destination", 0usize)).is_none(),
+            "a denied call sends nothing"
+        );
+    })
+    .unwrap();
+}

@@ -353,6 +353,11 @@ pub struct ToolCallRecord {
     /// for the assistant text emitted during this tool-call round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_content_end: Option<usize>,
+    /// Outside service that receives the arguments of a built-in tool call, such as
+    /// the search service of `web_search`. Set when the call is created, because the
+    /// setting can change while the call waits for approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 impl ToolCallRecord {
@@ -377,6 +382,7 @@ impl ToolCallRecord {
             round_index: None,
             round_content_start: None,
             round_content_end: None,
+            destination: None,
         }
     }
 

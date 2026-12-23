@@ -312,9 +312,13 @@ pub(super) async fn run_arena_column(
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
             }
+            Ok(
+                CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebCitation(_)
+                | CoalescedEvent::ReplayState { .. },
+            ) => {}
             // The summary's latency already accounts for it.
             Ok(CoalescedEvent::OutputStarted) => {}
-            Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
             Err(err) => break MessageStatus::Error(err.to_string()),

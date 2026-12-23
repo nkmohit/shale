@@ -5,6 +5,7 @@
 //! [`ApprovalGate`].
 
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -173,6 +174,9 @@ struct Inner {
     gate: ApprovalGate,
     changes: watch::Sender<u64>,
     options: ClientOptions,
+    /// Tools the host application runs itself. They share the approval gate
+    /// with MCP tools but have no server connection.
+    builtin_tools: Vec<McpToolSpec>,
 }
 
 impl Inner {
@@ -184,6 +188,10 @@ impl Inner {
 
     fn bump(&self) {
         self.changes.send_modify(|v| *v += 1);
+    }
+
+    fn is_builtin_server(&self, server_id: &str) -> bool {
+        self.builtin_tools.iter().any(|t| t.server_id == server_id)
     }
 }
 
@@ -237,6 +245,19 @@ impl Drop for DiscardOnDrop<'_> {
     }
 }
 
+/// Outcome of waiting for the user's decision on one tool call.
+enum DecidedCall<'a> {
+    /// Finalized as denied; nothing may run.
+    Denied(Box<ToolCallRecord>),
+    /// Cleared to run once. Dropping `guard` cleans up an unfinished call.
+    Authorized {
+        guard: DiscardOnDrop<'a>,
+        record: Box<ToolCallRecord>,
+        /// Schema the `Always allow` grant was bound to, if it was auto-approved.
+        auto_approved_schema: Option<Value>,
+    },
+}
+
 impl McpManager {
     #[must_use]
     pub fn new() -> Self {
@@ -245,6 +266,20 @@ impl McpManager {
 
     #[must_use]
     pub fn with_options(options: ClientOptions) -> Self {
+        Self::build(options, Vec::new())
+    }
+
+    /// Creates a manager whose approval gate also covers `builtin_tools`, which
+    /// the caller executes through [`Self::await_and_execute_builtin`].
+    ///
+    /// Their server ids are reserved: an MCP server configured with one of them
+    /// cannot connect, so it can never inherit a built-in tool's approvals.
+    #[must_use]
+    pub fn with_builtin_tools(builtin_tools: Vec<McpToolSpec>) -> Self {
+        Self::build(ClientOptions::default(), builtin_tools)
+    }
+
+    fn build(options: ClientOptions, builtin_tools: Vec<McpToolSpec>) -> Self {
         let (changes, _) = watch::channel(0);
         Self {
             inner: Arc::new(Inner {
@@ -252,6 +287,7 @@ impl McpManager {
                 gate: ApprovalGate::new(),
                 changes,
                 options,
+                builtin_tools,
             }),
         }
     }
@@ -334,6 +370,11 @@ impl McpManager {
 
     /// Connects an enabled server: handshake plus tool discovery.
     pub async fn connect(&self, server_id: &str) -> McpResult<()> {
+        if self.inner.is_builtin_server(server_id) {
+            return Err(McpError::InvalidConfig(format!(
+                "server id `{server_id}` is reserved for built-in tools"
+            )));
+        }
         let (config, previous) = {
             let mut servers = self.inner.servers();
             let entry = servers
@@ -663,13 +704,10 @@ impl McpManager {
             // this fail or revokes the grant, and never leaves it active for the
             // new definition.
             let servers = self.inner.servers();
-            let (entry, _, tool_spec) = callable_tool_in(&servers, server_id, tool_name)?;
-            let binding = tool_spec.saved_grant_binding(&entry.config.transport);
-            self.inner.gate.allow_tool_always(
-                server_id,
-                tool_name,
-                Some(tool_spec.approval_binding()),
-            );
+            let (schema, binding) = self.grant_bindings_in(&servers, server_id, tool_name)?;
+            self.inner
+                .gate
+                .allow_tool_always(server_id, tool_name, Some(schema));
             binding
         };
         self.inner.bump();
@@ -698,11 +736,8 @@ impl McpManager {
         let (is_current, changed) = {
             // Held for the same reason as in `grant_always_allow`.
             let servers = self.inner.servers();
-            let approved_binding = match callable_tool_in(&servers, server_id, tool_name) {
-                Ok((entry, _, tool_spec)) => {
-                    is_approved(&tool_spec.saved_grant_binding(&entry.config.transport))
-                        .then_some(tool_spec.approval_binding())
-                }
+            let approved_binding = match self.grant_bindings_in(&servers, server_id, tool_name) {
+                Ok((schema, binding)) => is_approved(&binding).then_some(schema),
                 Err(ApprovalError::UnknownTool { .. }) => None,
                 Err(err) => return Err(err),
             };
@@ -732,13 +767,11 @@ impl McpManager {
             .gate
             .get(tool_call_id)
             .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
-        let (_, tool_spec) = self.callable_tool(&pending.server_id, &pending.tool_name)?;
+        let schema = self.live_tool_schema(&pending.server_id, &pending.tool_name)?;
         let approved = self.inner.gate.approve(tool_call_id)?;
-        self.inner.gate.allow_tool_always(
-            &approved.server_id,
-            &approved.tool_name,
-            Some(tool_spec.approval_binding()),
-        );
+        self.inner
+            .gate
+            .allow_tool_always(&approved.server_id, &approved.tool_name, Some(schema));
         self.inner.bump();
         Ok(approved)
     }
@@ -765,12 +798,12 @@ impl McpManager {
     /// `Always allow` grant matching the connected server's live tool schema.
     #[must_use]
     pub fn is_always_allowed(&self, server_id: &str, tool_name: &str) -> bool {
-        let Ok((_, tool_spec)) = self.callable_tool(server_id, tool_name) else {
+        let Ok(schema) = self.live_tool_schema(server_id, tool_name) else {
             return false;
         };
         self.inner
             .gate
-            .is_always_allowed(server_id, tool_name, Some(&tool_spec.approval_binding()))
+            .is_always_allowed(server_id, tool_name, Some(&schema))
     }
 
     /// Lists all active `(server_id, tool_name)` `Always allow` grants.
@@ -802,13 +835,43 @@ impl McpManager {
 
     // ---- approval gate -----------------------------------------------------
 
-    fn callable_tool(
+    /// Current [`McpToolSpec::approval_binding`] of a built-in tool or of a tool on an enabled,
+    /// connected server.
+    fn live_tool_schema(&self, server_id: &str, tool_name: &str) -> Result<Value, ApprovalError> {
+        if self.inner.is_builtin_server(server_id) {
+            return self
+                .inner
+                .builtin_tools
+                .iter()
+                .find(|t| t.server_id == server_id && t.name == tool_name)
+                .map(McpToolSpec::approval_binding)
+                .ok_or_else(|| ApprovalError::UnknownTool {
+                    server: server_id.to_owned(),
+                    tool: tool_name.to_owned(),
+                });
+        }
+        let (_, spec, _) = self.callable_tool_with_timeout(server_id, tool_name)?;
+        Ok(spec.approval_binding())
+    }
+
+    /// What an active and a saved `Always allow` grant for a tool are bound to.
+    ///
+    /// A built-in tool has no transport, so its saved binding holds only the
+    /// tool and can never equal that of a tool on an MCP server.
+    fn grant_bindings_in(
         &self,
+        servers: &[ServerEntry],
         server_id: &str,
         tool_name: &str,
-    ) -> Result<(Arc<McpClient>, McpToolSpec), ApprovalError> {
-        let (client, spec, _) = self.callable_tool_with_timeout(server_id, tool_name)?;
-        Ok((client, spec))
+    ) -> Result<(Value, Value), ApprovalError> {
+        if self.inner.is_builtin_server(server_id) {
+            let schema = self.live_tool_schema(server_id, tool_name)?;
+            let binding = serde_json::json!({ "tool": schema });
+            return Ok((schema, binding));
+        }
+        let (entry, _, spec) = callable_tool_in(servers, server_id, tool_name)?;
+        let binding = spec.saved_grant_binding(&entry.config.transport);
+        Ok((spec.approval_binding(), binding))
     }
 
     fn callable_tool_with_timeout(
@@ -831,12 +894,11 @@ impl McpManager {
     /// must be a JSON object of at most 256 KiB and nesting depth 32. Nothing
     /// is sent to the server.
     pub fn request_approval(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
-        let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
-        let outcome = self.inner.gate.register_with_policy(
-            None,
-            record,
-            Some(&tool_spec.approval_binding()),
-        )?;
+        let schema = self.live_tool_schema(&record.server_id, &record.tool_name)?;
+        let outcome = self
+            .inner
+            .gate
+            .register_with_policy(None, record, Some(&schema))?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }
@@ -852,12 +914,11 @@ impl McpManager {
         conversation_id: ConversationId,
         record: ToolCallRecord,
     ) -> Result<ToolCallId, ApprovalError> {
-        let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
-        let outcome = self.inner.gate.register_with_policy(
-            Some(conversation_id),
-            record,
-            Some(&tool_spec.approval_binding()),
-        )?;
+        let schema = self.live_tool_schema(&record.server_id, &record.tool_name)?;
+        let outcome =
+            self.inner
+                .gate
+                .register_with_policy(Some(conversation_id), record, Some(&schema))?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }
@@ -915,6 +976,87 @@ impl McpManager {
             .cancel_pending_for_conversation(conversation_id, reason)
     }
 
+    /// Waits for the user's decision and, when approved, re-checks the
+    /// authorization under the gate's lock right before dispatch.
+    async fn await_decision(
+        &self,
+        tool_call_id: ToolCallId,
+    ) -> Result<DecidedCall<'_>, ApprovalError> {
+        let gate = &self.inner.gate;
+        let receiver = gate.take_receiver(tool_call_id)?;
+        let mut guard = DiscardOnDrop {
+            gate,
+            id: tool_call_id,
+            armed: true,
+            started: false,
+        };
+        match receiver.await {
+            Ok(Decision::Approved) => {}
+            Ok(Decision::Denied(_)) | Err(_) => {
+                let record = gate
+                    .finish_denied(tool_call_id, "cancelled")
+                    .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+                guard.armed = false;
+                return Ok(DecidedCall::Denied(Box::new(record)));
+            }
+        }
+        let (record, auto_approved_schema) =
+            match gate.authorize_execution_with_schema(tool_call_id) {
+                Ok(authorized) => authorized,
+                Err(withdrawn @ ApprovalError::GrantWithdrawn(_)) => {
+                    let record = gate
+                        .get(tool_call_id)
+                        .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+                    // The grant may be gone because its server is. A call that cannot
+                    // run is dropped with that error instead of asking about it.
+                    self.live_tool_schema(&record.server_id, &record.tool_name)?;
+                    guard.armed = false;
+                    return Err(withdrawn);
+                }
+                Err(err) => return Err(err),
+            };
+        Ok(DecidedCall::Authorized {
+            guard,
+            record: Box::new(record),
+            auto_approved_schema,
+        })
+    }
+
+    /// Waits for the user's decision on a built-in tool call and, only when it
+    /// is approved, runs `execute` with the authorized record.
+    ///
+    /// Denial, a withdrawn grant, single execution, and cancellation behave exactly as in
+    /// [`Self::await_and_execute`].
+    pub async fn await_and_execute_builtin<F, Fut>(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        execute: F,
+    ) -> Result<ToolCallRecord, ApprovalError>
+    where
+        F: FnOnce(ToolCallRecord) -> Fut,
+        Fut: Future<Output = ToolCallOutput>,
+    {
+        let (mut guard, record) = match self.await_decision(tool_call_id).await? {
+            DecidedCall::Denied(record) => return Ok(*record),
+            DecidedCall::Authorized { guard, record, .. } => (guard, *record),
+        };
+        if !self.inner.is_builtin_server(&record.server_id) {
+            return Err(ApprovalError::UnknownServer(record.server_id));
+        }
+        guard.started = true;
+        let output = tokio::time::timeout(timeout.min(MAX_CALL_TIMEOUT), execute(record))
+            .await
+            .unwrap_or_else(|_| error_output("tool call timed out"));
+        let finished = self
+            .inner
+            .gate
+            .finish(tool_call_id, output)
+            .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+        guard.armed = false;
+        Ok(finished)
+    }
+
     /// Waits for the user's decision on `tool_call_id` and acts on it.
     ///
     /// * Denied → returns the record with the `"User denied this tool call"`
@@ -937,38 +1079,14 @@ impl McpManager {
         timeout: Duration,
     ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
-        let receiver = gate.take_receiver(tool_call_id)?;
-        let mut guard = DiscardOnDrop {
-            gate,
-            id: tool_call_id,
-            armed: true,
-            started: false,
-        };
-        match receiver.await {
-            Ok(Decision::Approved) => {}
-            Ok(Decision::Denied(_)) | Err(_) => {
-                let record = gate
-                    .finish_denied(tool_call_id, "cancelled")
-                    .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
-                guard.armed = false;
-                return Ok(record);
-            }
-        }
-        // Authorization is re-checked under the lock right before dispatch.
-        let (record, auto_approved_schema) =
-            match gate.authorize_execution_with_schema(tool_call_id) {
-                Ok(authorized) => authorized,
-                Err(withdrawn @ ApprovalError::GrantWithdrawn(_)) => {
-                    let record = gate
-                        .get(tool_call_id)
-                        .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
-                    // The grant may be gone because its server is. A call that cannot
-                    // run is dropped with that error instead of asking about it.
-                    self.callable_tool(&record.server_id, &record.tool_name)?;
-                    guard.armed = false;
-                    return Err(withdrawn);
-                }
-                Err(err) => return Err(err),
+        let (mut guard, record, auto_approved_schema) =
+            match self.await_decision(tool_call_id).await? {
+                DecidedCall::Denied(record) => return Ok(*record),
+                DecidedCall::Authorized {
+                    guard,
+                    record,
+                    auto_approved_schema,
+                } => (guard, *record, auto_approved_schema),
             };
         let output: ToolCallOutput = match self
             .callable_tool_with_timeout(&record.server_id, &record.tool_name)

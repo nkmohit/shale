@@ -379,6 +379,14 @@ impl EngineState {
             .unwrap_or_default()
     }
 
+    /// Updates only the cached web search settings.
+    pub(super) fn apply_web_search_preference(&self, prefs: &AppPreferences) {
+        if let Ok(mut guard) = self.preferences.lock() {
+            guard.web_search = prefs.web_search.clone();
+            guard.web_search.sanitize();
+        }
+    }
+
     /// How long a chat request may wait for response headers, from preferences.
     pub(super) fn response_header_timeout(&self) -> Duration {
         Duration::from_secs(u64::from(
