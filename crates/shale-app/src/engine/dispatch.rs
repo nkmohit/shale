@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
 
 use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
@@ -33,7 +33,8 @@ use super::providers::{
     handle_save_api_key, handle_save_provider_config,
 };
 use super::quick_ask::{
-    dispatch_cancel_quick_ask, dispatch_run_quick_ask, handle_promote_quick_ask,
+    PromoteQuickAskRequest, dispatch_cancel_quick_ask, dispatch_run_quick_ask,
+    handle_promote_quick_ask,
 };
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
@@ -194,6 +195,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             dispatch_cancel_quick_ask(state, request_id);
         }
         AppCommand::PromoteQuickAsk {
+            conversation_id,
             prompt,
             response,
             provider,
@@ -205,14 +207,31 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
             dispatch_cancel_quick_ask(state, None);
             state.next_selection_seq();
+            let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
-                    .await;
+            state.enqueue_conversation_task(conv_id, async move {
+                handle_promote_quick_ask(
+                    &s,
+                    PromoteQuickAskRequest {
+                        conversation_id: conv_id,
+                        prompt,
+                        response,
+                        provider,
+                        model_id,
+                        usage,
+                        latency,
+                    },
+                )
+                .await;
             });
         }
-        AppCommand::SearchConversations { query, limit } => {
-            state.enqueue_search(query, limit);
+        AppCommand::SearchConversations {
+            window_id,
+            request_seq,
+            query,
+            limit,
+        } => {
+            state.enqueue_search(window_id, request_seq, query, limit);
         }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();

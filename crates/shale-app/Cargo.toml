@@ -56,7 +56,11 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Media_Speech", "Win32_System_Com"], optional = true }
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [dev-dependencies]
 axum.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
 shale-bench = { path = "../shale-bench" }
 tempfile.workspace = true

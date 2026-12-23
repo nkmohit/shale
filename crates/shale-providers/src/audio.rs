@@ -196,6 +196,8 @@ impl OpenAiAudioClient {
             },
             &ctx,
             cancel,
+            // The request timeout above already covers waiting for headers.
+            None,
         )
         .await?;
         let body = read_unless_cancelled(response, MAX_JSON_BODY_BYTES, &ctx, cancel).await?;
@@ -237,6 +239,8 @@ impl OpenAiAudioClient {
             },
             &ctx,
             cancel,
+            // The request timeout above already covers waiting for headers.
+            None,
         )
         .await?;
         read_unless_cancelled(response, response_limit, &ctx, cancel).await

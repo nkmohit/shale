@@ -20,6 +20,7 @@ mod models;
 mod providers;
 mod quick_ask;
 mod scheduler;
+mod secret_upgrade;
 mod settings;
 mod streaming;
 mod titles;
@@ -36,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
@@ -237,6 +238,8 @@ pub struct EngineHandle {
     shutdown_token: CancellationToken,
     engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
+    state: Weak<EngineState>,
+    runtime_handle: RuntimeHandle,
 }
 
 impl EngineHandle {
@@ -394,6 +397,10 @@ struct EngineState {
     /// always lock `streams` before `tree_cache`.
     streams: Mutex<StreamRegistry>,
     tree_cache: Mutex<TreeCache>,
+    /// Runs once, right after the next tree is read from SQLite and before the caller can
+    /// cache it, so tests can place a stream's finish exactly inside that window.
+    #[cfg(test)]
+    after_tree_load_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lanes: Arc<KeyedLaneMap>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
@@ -484,6 +491,8 @@ impl ShaleEngine {
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
             tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            #[cfg(test)]
+            after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
@@ -546,6 +555,8 @@ impl ShaleEngine {
             shutdown_token: shutdown,
             engine_loop_handle: Some(engine_loop_handle),
             runtime: None,
+            state: Arc::downgrade(&state),
+            runtime_handle: rt.clone(),
         };
         (handle, event_rx)
     }

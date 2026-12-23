@@ -213,6 +213,7 @@ fn publish_waits_for_version_tests_perf_gate_and_builds() {
             "verify-tag-version",
             "test",
             "perf-gate",
+            "render-screenshots",
             "build-macos",
             "build-linux",
             "build-windows",
@@ -240,12 +241,12 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
 
     let perf = job_block(RELEASE_WORKFLOW, "perf-gate");
     assert!(perf.contains("shale-bench"));
-    assert!(perf.contains("ci --fail-on-budget"));
     assert!(perf.contains("30000000"));
 
     for job in [
         "test",
         "perf-gate",
+        "render-screenshots",
         "build-macos",
         "build-linux",
         "build-windows",
@@ -256,6 +257,92 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
             "{job} must wait for the tag version check, needs={deps:?}"
         );
     }
+}
+
+/// Regression for issue #417. ci.yml does not run on tags, so release.yml has to
+/// enforce the same tests, runtime budgets and render check before publishing.
+#[test]
+fn release_gates_are_as_strict_as_ci() {
+    let ci_workflow = read_repo_normalized(".github/workflows/ci.yml");
+    let release_workflow = read_repo_normalized(".github/workflows/release.yml");
+
+    let test_job = job_block(&release_workflow, "test");
+    assert!(
+        test_job.contains("os: [ubuntu-latest, macos-latest, windows-latest]"),
+        "a release must be tested on every platform it ships"
+    );
+    assert!(test_job.contains("runs-on: ${{ matrix.os }}"));
+    assert!(
+        test_job.contains("shell: bash"),
+        "pwsh on Windows would hide a failure of the first test command"
+    );
+
+    // Compare every cargo command, not selected ones, so that a gate added to only
+    // one of the two workflows is noticed as well as a changed one.
+    for (release_job, ci_job) in [
+        ("perf-gate", "perf-and-size-gates"),
+        ("render-screenshots", "render-screenshots"),
+    ] {
+        let released = cargo_commands(&job_block(&release_workflow, release_job));
+        let checked = cargo_commands(&job_block(&ci_workflow, ci_job));
+        assert!(!checked.is_empty(), "no cargo command in ci.yml {ci_job}");
+        assert_eq!(
+            released, checked,
+            "release.yml {release_job} drifted from ci.yml {ci_job}"
+        );
+    }
+
+    let perf_commands = cargo_commands(&job_block(&release_workflow, "perf-gate"));
+    let bench = perf_commands
+        .iter()
+        .find(|command| command.contains("shale-bench --locked -- ci "))
+        .expect("perf-gate must run the shale-bench ci suite");
+    assert!(
+        perf_commands
+            .iter()
+            .any(|command| command.contains("shale-bench --locked -- soak ")),
+        "perf-gate must run the soak smoke"
+    );
+    assert!(
+        cargo_commands(&job_block(&release_workflow, "render-screenshots"))
+            .iter()
+            .any(|command| command.contains("--test render_screenshots")),
+        "a release must run the headless render check"
+    );
+    for flag in [
+        "--binary target/release/shale",
+        "--require-binary",
+        "--app-gates",
+        "--require-app-gates",
+        "--fail-on-budget",
+    ] {
+        assert!(bench.contains(flag), "perf-gate is missing {flag}: {bench}");
+    }
+}
+
+/// A second command that shares a prefix with an existing one, such as another
+/// `soak` mode, must not be hidden by the first match.
+#[test]
+fn cargo_commands_lists_every_command_in_a_job() {
+    let block = r#"  perf-gate:
+    steps:
+      # cargo run in a comment is not a command
+      - name: Run cargo soak
+        run: cargo run -p shale-bench -- soak --cycles 50
+      - run: cargo run -p shale-bench -- soak --engine
+      - run: |
+          set -euo pipefail
+          xvfb-run -a cargo run -p shale-bench -- ci \
+            --app-gates \
+            --fail-on-budget"#;
+    assert_eq!(
+        cargo_commands(block),
+        [
+            "cargo run -p shale-bench -- soak --cycles 50",
+            "cargo run -p shale-bench -- soak --engine",
+            "xvfb-run -a cargo run -p shale-bench -- ci --app-gates --fail-on-budget",
+        ]
+    );
 }
 
 #[test]

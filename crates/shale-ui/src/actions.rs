@@ -52,6 +52,15 @@ gpui_kit::actions!(
         NewWindow,
         CyclePaneNext,
         CyclePanePrev,
+        About,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Quit,
+        Minimize,
+        ZoomWindow,
+        BringAllToFront,
+        OpenDocumentation,
     ]
 );
 
@@ -114,6 +123,12 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("f6", CyclePaneNext, ctx),
         KeyBinding::new("shift-f6", CyclePanePrev, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
+        // Standard macOS app and window shortcuts, shown in the menu bar. The
+        // context keeps them recordable while capturing a global shortcut.
+        KeyBinding::new("cmd-h", Hide, ctx),
+        KeyBinding::new("cmd-alt-h", HideOthers, ctx),
+        KeyBinding::new("cmd-q", Quit, ctx),
+        KeyBinding::new("cmd-m", Minimize, ctx),
     ]);
 
     #[cfg(not(target_os = "macos"))]

@@ -110,3 +110,7 @@ define_id!(
     /// Unique identifier for one dictation or read-aloud session.
     VoiceSessionId
 );
+define_id!(
+    /// Unique identifier for an open UI window / client scope.
+    WindowId
+);
