@@ -30,7 +30,10 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
+    keyed_focus_handle,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -3359,11 +3362,11 @@ impl ShaleRootView {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .bg(p.warning.opacity(0.12))
+                        .bg(p.warning_tint(0.12))
                         .border_1()
                         .border_color(p.warning.opacity(0.4))
                         .text_size(px(11.5))
-                        .text_color(p.warning)
+                        .text_color(p.warning_on_tint)
                         .child(format!(
                             "Hotkey slot {slot} is already assigned to \"{other_name}\"."
                         )),
@@ -3371,7 +3374,23 @@ impl ShaleRootView {
             })
             .child(provider_row)
             .child(param_fields)
-            .child(effort_row)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(effort_row)
+                    .child(
+                        div()
+                            .id("settings-preset-reasoning-hint")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child(REASONING_LEVEL_HINT),
+                    ),
+            )
             .when_some(mcp_binding_row, |this, row| this.child(row))
             .child(
                 settings_labeled_field(
@@ -3955,10 +3974,12 @@ impl ShaleRootView {
 
         let (status_label, status_bg, status_fg) = match status.state {
             GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success),
-            GlobalHotkeyState::Degraded => ("Degraded", p.warning.opacity(0.14), p.warning),
-            GlobalHotkeyState::PermissionDenied => {
-                ("Permission Required", p.warning.opacity(0.14), p.warning)
-            }
+            GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
+            GlobalHotkeyState::PermissionDenied => (
+                "Permission Required",
+                p.warning_tint(0.14),
+                p.warning_on_tint,
+            ),
             GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger),
             GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
         };
@@ -5195,6 +5216,14 @@ impl ShaleRootView {
                                     .small()
                                     .aria_label("Semantic embeddings model name"),
                             ),
+                        )
+                        .child(
+                            Button::new("settings-knowledge-embed-test-btn")
+                                .small()
+                                .label("Test embeddings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_knowledge_embedding_settings(cx);
+                                })),
                         )
                         .child(
                             Button::new("settings-knowledge-embed-save-btn")

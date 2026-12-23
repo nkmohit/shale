@@ -100,7 +100,7 @@ fn unremoved_message(report: &LateProbeReport) -> Option<String> {
 const KEYCHAIN_DELETE_HINT: &str = if cfg!(target_os = "macos") {
     "To delete them, open Keychain Access, search for \"shale\", and delete the entries with these account names."
 } else if cfg!(target_os = "windows") {
-    "To delete them, open Credential Manager, choose Windows Credentials, and remove the entries with these names followed by \".shale\"."
+    "To delete them, open Credential Manager, choose Windows Credentials, and remove the entries with these names followed by \".shale\". A long secret has more entries, whose names continue with \"#shale-split-\" after the account name: remove those too."
 } else {
     "To delete them, open your keyring app (such as Passwords and Keys or KWalletManager), search for \"shale\", and delete the entries with these user names."
 };
