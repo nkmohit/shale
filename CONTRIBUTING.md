@@ -26,7 +26,7 @@ sudo apt-get install -y \
   clang mold pkg-config \
   libfontconfig-dev libwayland-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-  libssl-dev libzstd-dev libasound2-dev libsqlite3-dev \
+  libssl-dev libzstd-dev libasound2-dev \
   libvulkan1 mesa-vulkan-drivers
 ```
 
@@ -87,6 +87,9 @@ cargo build --release -p shale-app
 
 # Run deterministic performance & memory gates
 cargo run --release -p shale-bench -- ci --fail-on-budget
+
+# Run the ignored 100k-message FTS5 latency test (requires --release on an idle host)
+cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture
 ```
 
 ### Parser Fuzzing (`fuzz/`)
