@@ -11,7 +11,7 @@ use std::error::Error as StdError;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -335,7 +335,7 @@ pub(crate) fn is_blocked_host(url: &Url) -> bool {
     }
 }
 
-fn classify_host(url: &Url) -> HostClass {
+pub(crate) fn classify_host(url: &Url) -> HostClass {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
@@ -761,6 +761,9 @@ pub struct HttpClientPool {
     entries: std::sync::Mutex<
         std::collections::HashMap<ClientPoolKey, (HardenedClient, HardenedClient)>,
     >,
+    /// Which URL form answered, for each [`FallbackUrl`] whose client is rebuilt
+    /// for every use and so cannot remember it itself.
+    url_forms: std::sync::Mutex<std::collections::HashMap<(String, String), Arc<AtomicU8>>>,
 }
 
 impl HttpClientPool {
@@ -817,6 +820,22 @@ impl HttpClientPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.entry(key).or_insert(built);
         Ok((entry.0.clone(), entry.1.clone()))
+    }
+
+    /// Makes `url` share what earlier clients from this pool learned about the
+    /// same pair of URLs.
+    pub(crate) fn share_url_form(&self, url: &mut FallbackUrl) {
+        let Some(as_typed) = url.as_typed.clone() else {
+            return;
+        };
+        let mut forms = self
+            .url_forms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = forms
+            .entry((url.preferred.clone(), as_typed))
+            .or_insert_with(|| Arc::clone(&url.answered));
+        url.answered = Arc::clone(shared);
     }
 }
 
@@ -1473,6 +1492,13 @@ where
 {
     let cancel = CancellationToken::new();
     let resp = send_request(make, ctx, &cancel, &mut 0, None).await?;
+    parse_json_body(resp, ctx).await
+}
+
+async fn parse_json_body(
+    resp: reqwest::Response,
+    ctx: &ReqCtx<'_>,
+) -> Result<serde_json::Value, ProviderError> {
     let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
     serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
@@ -1481,6 +1507,149 @@ where
             redact(&e.to_string(), ctx.secret)
         ))
     })
+}
+
+/// No form of a [`FallbackUrl`] is known to work yet.
+const FORM_UNKNOWN: u8 = 0;
+/// The preferred form answered.
+const FORM_PREFERRED: u8 = 1;
+/// Only the form the user typed answered.
+const FORM_AS_TYPED: u8 = 2;
+
+/// A URL that Shale completed (for example with `/v1`), plus the form the user
+/// typed for servers that do not use the completed one.
+///
+/// Requests go to the preferred form first. Only if that answers 404 is the
+/// typed form tried, once. The form that worked is remembered, so later requests
+/// go straight to it. A 404 carries no part of an answer, and both forms must
+/// come from the same validated base URL, so the second request cannot repeat
+/// output or send the key to another host.
+#[derive(Debug, Clone)]
+pub(crate) struct FallbackUrl {
+    preferred: String,
+    as_typed: Option<String>,
+    answered: Arc<AtomicU8>,
+}
+
+impl FallbackUrl {
+    pub(crate) fn new(preferred: String, as_typed: &str) -> Self {
+        let as_typed = as_typed.trim_end_matches('/');
+        Self {
+            as_typed: (as_typed != preferred).then(|| as_typed.to_owned()),
+            preferred,
+            answered: Arc::new(AtomicU8::new(FORM_UNKNOWN)),
+        }
+    }
+
+    /// The same two forms with their own memory. A gateway can serve one
+    /// endpoint with a version and another without, so chat and the model list
+    /// must not decide for each other.
+    pub(crate) fn for_other_endpoint(&self) -> Self {
+        Self {
+            preferred: self.preferred.clone(),
+            as_typed: self.as_typed.clone(),
+            answered: Arc::new(AtomicU8::new(FORM_UNKNOWN)),
+        }
+    }
+
+    /// The form that requests currently go to first.
+    pub(crate) fn current(&self) -> &str {
+        match &self.as_typed {
+            Some(typed) if self.answered.load(Ordering::Relaxed) == FORM_AS_TYPED => typed,
+            _ => &self.preferred,
+        }
+    }
+
+    /// Like [`send_request`]; `make` builds the request for the given form.
+    pub(crate) async fn send_request<F>(
+        &self,
+        make: F,
+        ctx: &ReqCtx<'_>,
+        cancel: &CancellationToken,
+        attempts: &mut u32,
+        header_timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, ProviderError>
+    where
+        F: Fn(&str) -> HardenedRequest,
+    {
+        let Some(as_typed) = &self.as_typed else {
+            return send_request(
+                || make(&self.preferred),
+                ctx,
+                cancel,
+                attempts,
+                header_timeout,
+            )
+            .await;
+        };
+        let known_form = self.answered.load(Ordering::Relaxed);
+        let first = if known_form == FORM_AS_TYPED {
+            as_typed
+        } else {
+            &self.preferred
+        };
+        let not_found =
+            match send_request(|| make(first), ctx, cancel, attempts, header_timeout).await {
+                Ok(resp) => {
+                    if known_form == FORM_UNKNOWN {
+                        self.answered.store(FORM_PREFERRED, Ordering::Relaxed);
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if !is_route_missing(&err, &[404]) => return Err(err),
+                Err(err) => err,
+            };
+        if known_form != FORM_UNKNOWN {
+            // Usually an unknown model. The server may also have been replaced,
+            // so let the next request find the right form again.
+            self.answered.store(FORM_UNKNOWN, Ordering::Relaxed);
+            return Err(not_found);
+        }
+
+        tracing::debug!(
+            provider = ctx.label,
+            "completed base URL answered 404; trying the base URL as typed"
+        );
+        match send_request(|| make(as_typed), ctx, cancel, attempts, header_timeout).await {
+            // A web app that serves its page for every path is not the API.
+            Ok(resp) if is_html(&resp) => Err(not_found),
+            Ok(resp) => {
+                self.answered.store(FORM_AS_TYPED, Ordering::Relaxed);
+                Ok(resp)
+            }
+            // Neither form exists, so report the one that was expected to.
+            Err(err) if is_route_missing(&err, &[404, 405]) => Err(not_found),
+            // The typed form exists and explains what is wrong. Callers also
+            // need its 400 errors to drop parameters that the server rejects.
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Like [`get_json`]; `make` builds the request for the given form.
+    pub(crate) async fn get_json<F>(
+        &self,
+        make: F,
+        ctx: &ReqCtx<'_>,
+    ) -> Result<serde_json::Value, ProviderError>
+    where
+        F: Fn(&str) -> HardenedRequest,
+    {
+        let resp = self
+            .send_request(make, ctx, &CancellationToken::new(), &mut 0, None)
+            .await?;
+        parse_json_body(resp, ctx).await
+    }
+}
+
+fn is_route_missing(err: &ProviderError, statuses: &[u16]) -> bool {
+    matches!(err, ProviderError::Http { status, .. } if statuses.contains(status))
+}
+
+fn is_html(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("text/html"))
 }
 
 /// Boxed stream of raw body bytes with errors already scrubbed.
@@ -1886,9 +2055,74 @@ pub(crate) fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// Whether a URL path segment names an API version (`v1`, `v1beta`, `v0`, ...).
+pub(crate) fn is_api_version_segment(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+}
+
+/// Appends `version` to a validated `base` whose path does not already end in
+/// an API version segment, so `https://host` and `https://host/anthropic` work
+/// like `https://host/v1` and `https://host/anthropic/v1`.
+///
+/// Only the last segment counts: gateways may carry their own version earlier
+/// in the path (`https://gateway.example/v1/<account>/anthropic`).
+pub(crate) fn with_api_version(base: &str, version: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let is_versioned = Url::parse(base).is_ok_and(|url| {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(is_api_version_segment)
+    });
+    if is_versioned {
+        base.to_owned()
+    } else {
+        join_url(base, version)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_version_is_appended_only_when_the_last_segment_lacks_one() {
+        for (base, expected) in [
+            ("https://api.anthropic.com", "https://api.anthropic.com/v1"),
+            ("https://api.anthropic.com/", "https://api.anthropic.com/v1"),
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://gw.example.com/anthropic",
+                "https://gw.example.com/anthropic/v1",
+            ),
+            (
+                "https://gw.example.com/v1/account/anthropic",
+                "https://gw.example.com/v1/account/anthropic/v1",
+            ),
+            // A host or path that merely resembles a version is not one.
+            ("https://v1", "https://v1/v1"),
+            (
+                "https://gw.example.com/vertex",
+                "https://gw.example.com/vertex/v1",
+            ),
+            (
+                "https://gw.example.com/v1beta",
+                "https://gw.example.com/v1beta",
+            ),
+        ] {
+            assert_eq!(with_api_version(base, "v1"), expected, "base {base}");
+        }
+    }
 
     #[test]
     fn base_url_validation() {

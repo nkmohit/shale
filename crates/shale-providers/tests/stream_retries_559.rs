@@ -278,6 +278,39 @@ async fn in_band_transient_error_before_output_is_retried() {
     .assert_reply("hello", 2);
 }
 
+/// A base URL without a version falls back to the URL as typed after a 404. The
+/// retry has to go to the form that answered.
+#[tokio::test]
+async fn stream_retry_uses_the_base_url_form_that_answered() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let app = axum::Router::new().route(
+        "/messages",
+        axum::routing::post(move || {
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                let body = if first {
+                    ANTHROPIC_OVERLOADED
+                } else {
+                    ANTHROPIC_OK
+                };
+                ([("content-type", SSE)], body)
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let provider = build_provider(
+        &config(ProviderKind::Anthropic, &base),
+        Some(SecretKey::new("sk-test-559")),
+    )
+    .expect("build");
+    run_with(provider.as_ref(), &hits, CancellationToken::new())
+        .await
+        .assert_reply("hello", 2);
+}
+
 #[tokio::test]
 async fn failure_after_any_output_is_never_retried() {
     let openai = [
