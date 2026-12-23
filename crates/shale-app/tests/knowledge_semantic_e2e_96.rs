@@ -874,6 +874,7 @@ async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving(
     // no vectors, and still indexes lexically.
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 knowledge_embeddings: config(native_api),
                 ..AppPreferences::default()

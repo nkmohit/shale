@@ -150,30 +150,14 @@ pub(crate) fn payload_hash(payload: &Value) -> StoreResult<String> {
     Ok(sha256_hex(&serde_json::to_vec(payload)?))
 }
 
-/// Returns `scheme://host[:port]` of a web address, or `None` for anything else.
-fn web_origin(source: &str) -> Option<String> {
-    let (scheme, rest) = source.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let authority = rest.split(['/', '\\', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?;
-    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
-}
-
 /// Removes everything that says where an attachment came from.
 ///
 /// A local path means nothing on another device and reveals the user's
 /// directory layout. The name of an attached web page repeats the path of its
 /// address, which can be a secret link. Only `path` tells such a name from an
-/// ordinary one, so the receiver could not filter it any more.
+/// ordinary one, so it has to be filtered before `path` is removed.
 fn strip_source(attachment: &mut Attachment) {
-    if attachment.path.as_deref().and_then(web_origin).is_some()
-        && let Some((host, _)) = attachment.name.split_once('/')
-    {
-        attachment.name = format!("{host}/\u{2026}");
-    }
+    attachment.redact_source();
     attachment.path = None;
 }
 
@@ -461,7 +445,7 @@ fn keep_web_origins(existing: &[Attachment], incoming: &mut [Attachment]) {
         attachment.path = existing
             .iter()
             .find(|a| a.id == attachment.id)
-            .and_then(|a| web_origin(a.path.as_deref()?));
+            .and_then(Attachment::redacted_path);
     }
 }
 
