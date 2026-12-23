@@ -1277,7 +1277,8 @@ where
             match header_timeout {
                 Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
                     ProviderError::Network(format!(
-                        "{}: no response headers within {}s",
+                        "{}: no response headers within {}s. If the server needs longer, raise \
+                         \"Wait for a model server to respond\" in Settings → General.",
                         ctx.label,
                         limit.as_secs()
                     ))

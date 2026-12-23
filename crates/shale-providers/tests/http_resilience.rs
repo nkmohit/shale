@@ -681,6 +681,10 @@ async fn server_that_never_sends_headers_fails_at_the_header_deadline() {
             message.contains("no response headers within 1s"),
             "{kind:?}: {message}"
         );
+        assert!(
+            message.contains("\"Wait for a model server to respond\" in Settings → General"),
+            "{kind:?}: the error must say where to raise the limit: {message}"
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "{kind:?}: retried");
     }
 }

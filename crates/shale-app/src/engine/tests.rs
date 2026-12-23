@@ -594,6 +594,11 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
             error.contains("no response headers within 1s"),
             "unexpected error: {error}"
         );
+        assert!(
+            error.contains("Wait for a model server to respond")
+                && error.contains("Settings → General"),
+            "the error must say where to raise the limit: {error}"
+        );
     }
     server.abort();
 }
