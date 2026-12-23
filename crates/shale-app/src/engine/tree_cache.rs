@@ -149,11 +149,6 @@ impl TreeCache {
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
     pub(super) fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -161,6 +156,18 @@ impl TreeCache {
     #[cfg(test)]
     pub(super) fn contains(&self, id: ConversationId) -> bool {
         self.entries.contains_key(&id)
+    }
+
+    pub(super) fn tree_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn version_count(&self) -> usize {
+        self.versions.len()
+    }
+
+    pub(super) fn branch_choice_count(&self) -> usize {
+        self.branch_choices.len()
     }
 
     fn bump_seq(&mut self) -> u64 {

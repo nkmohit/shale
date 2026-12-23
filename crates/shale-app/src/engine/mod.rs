@@ -12,6 +12,7 @@ mod bootstrap;
 mod compaction;
 mod conversations;
 mod costs;
+mod diagnostics;
 mod dispatch;
 mod image_metadata;
 mod import_export;
@@ -35,6 +36,7 @@ mod panic_tests;
 #[cfg(test)]
 mod tests;
 
+pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use settings::persisted_quick_ask_shortcut;
 
@@ -90,10 +92,10 @@ pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum number of recently finished stream snapshots retained for load-tree overlay.
-const MAX_TERMINAL_SNAPSHOTS: usize = 64;
+pub const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
-const MAX_CACHED_TREES: usize = 8;
+pub const MAX_CACHED_TREES: usize = 8;
 
 /// Maximum estimated heap byte budget across cached conversation trees.
 ///
@@ -270,10 +272,11 @@ pub struct EngineHandle {
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
-    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
-    runtime: Option<Runtime>,
+    /// Weak so that holding a handle never keeps a stopped engine's state alive.
     state: Weak<EngineState>,
     runtime_handle: RuntimeHandle,
+    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
+    runtime: Option<Runtime>,
 }
 
 impl EngineHandle {
@@ -593,10 +596,10 @@ impl ShaleEngine {
             active_arena_count,
             active_background_task_count,
             shutdown_token: shutdown,
-            engine_loop_handle: Some(engine_loop_handle),
-            runtime: None,
             state: Arc::downgrade(&state),
             runtime_handle: rt.clone(),
+            engine_loop_handle: Some(engine_loop_handle),
+            runtime: None,
         };
         (handle, event_rx)
     }

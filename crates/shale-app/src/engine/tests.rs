@@ -519,6 +519,67 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     );
 }
 
+#[test]
+fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
+    let (state, _event_rx) = test_engine_state();
+    assert_eq!(
+        state.registry_snapshot(0),
+        EngineRegistrySnapshot::default(),
+        "a fresh engine must hold no registry entries"
+    );
+
+    // Finish one stream in more conversations than either registry may retain.
+    for index in 0..MAX_TERMINAL_SNAPSHOTS + 8 {
+        let conversation = Conversation::new(format!("Snapshot {index}"));
+        let conversation_id = conversation.id;
+        state.cache_tree(ConversationTree::new(conversation));
+        let message = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "done",
+            MessageStatus::Complete,
+        );
+        let suppress_events = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            message.id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress_events),
+            Arc::new(AsyncMutex::new(())),
+        );
+        let streaming = state.registry_snapshot(0);
+        assert_eq!(streaming.active_streams, 1);
+        assert!(!streaming.is_quiescent());
+
+        assert!(state.finalize_stream_and_emit(
+            conversation_id,
+            message.id,
+            &suppress_events,
+            &message,
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: message.id,
+                status: MessageStatus::Complete,
+                usage: None,
+                latency: None,
+            },
+        ));
+    }
+
+    let settled = state.registry_snapshot(0);
+    assert!(settled.is_quiescent());
+    assert_eq!(settled.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
+    assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
+    // Not capped by the engine: every conversation written to keeps one entry.
+    assert_eq!(settled.tree_versions, MAX_TERMINAL_SNAPSHOTS + 8);
+    // None of these conversations has a branch.
+    assert_eq!(settled.branch_choices, 0);
+}
+
 #[tokio::test]
 async fn default_external_config_import_resolves_the_path_from_the_environment() {
     let (state, mut event_rx) = test_engine_state();
@@ -653,7 +714,7 @@ fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
             cache.total_bytes()
         );
     }
-    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.tree_count(), 2);
     assert!(!cache.contains(ids[0]));
     assert!(!cache.contains(ids[1]));
     assert!(cache.contains(ids[2]));
@@ -664,13 +725,13 @@ fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
     assert!(cache.get_cloned(ids[2]).is_some());
     let (huge_id, _, huge_tree) = make_sized_tree("Huge Chat", 350 * 1024);
     cache.insert(huge_tree);
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.tree_count(), 1);
     assert!(cache.contains(huge_id));
 
     // Switching away to a small conversation immediately evicts the oversized inactive tree.
     let (small_id, small_mid, small_tree) = make_sized_tree("Small Chat", 4 * 1024);
     cache.insert(small_tree);
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.tree_count(), 1);
     assert!(cache.contains(small_id));
     assert!(!cache.contains(huge_id));
     assert!(cache.total_bytes() <= budget);
@@ -678,9 +739,9 @@ fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
     // Streaming appends that grow an active tree past the budget evict older cold entries.
     let (cold_id, _, cold_tree) = make_sized_tree("Cold Chat", 180 * 1024);
     cache.insert(cold_tree);
-    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.tree_count(), 2);
     cache.append_message_content(small_id, small_mid, &"y".repeat(120 * 1024), None);
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.tree_count(), 1);
     assert!(cache.contains(small_id));
     assert!(!cache.contains(cold_id));
     assert!(cache.total_bytes() <= budget);
