@@ -29,7 +29,7 @@ use crate::http::{
     HardenedClient, HostClass, join_url, read_body_capped, shared_loopback_discovery_client,
     validate_base_url,
 };
-use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
+use crate::local_detect::{load_model_capabilities, parse_lm_studio_models, parse_ollama_tags};
 
 /// Upper bound on any local discovery probe timeout so callers cannot hang.
 pub const MAX_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -559,7 +559,7 @@ fn perplexity_preset() -> ProviderPreset {
                 200_000,
                 8_192,
                 false,
-                false,
+                true,
                 false,
                 Some(ModelPricing::new(3.00, 15.00)),
             ),
@@ -579,7 +579,7 @@ fn perplexity_preset() -> ProviderPreset {
                 128_000,
                 8_192,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(2.00, 8.00)),
             ),
@@ -658,7 +658,7 @@ fn fireworks_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(3.00, 8.00)),
             ),
@@ -759,7 +759,7 @@ fn sambanova_preset() -> ProviderPreset {
                 32_768,
                 8_192,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(5.00, 7.00)),
             ),
@@ -868,7 +868,7 @@ fn github_models_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 default_model_pricing("deepseek-r1").or(Some(ModelPricing::new(0.55, 2.19))),
             ),
@@ -918,7 +918,7 @@ fn huggingface_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(0.55, 2.19)),
             ),
@@ -957,7 +957,7 @@ fn nvidia_nim_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(0.55, 2.19)),
             ),
@@ -996,7 +996,7 @@ fn hyperbolic_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(2.00, 2.00)),
             ),
@@ -1045,7 +1045,7 @@ fn nebius_preset() -> ProviderPreset {
                 128_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(0.80, 2.40)),
             ),
@@ -1105,7 +1105,7 @@ fn siliconflow_preset() -> ProviderPreset {
                 64_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(0.55, 2.19)),
             ),
@@ -1145,7 +1145,7 @@ fn novita_preset() -> ProviderPreset {
                 64_000,
                 16_384,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::new(0.80, 2.40)),
             ),
@@ -1402,7 +1402,7 @@ fn ollama_preset() -> ProviderPreset {
                 64_000,
                 8_192,
                 false,
-                false,
+                true,
                 true,
                 Some(ModelPricing::free()),
             ),
@@ -1647,7 +1647,7 @@ fn koboldcpp_preset() -> ProviderPreset {
             32_768,
             4_096,
             false,
-            false,
+            true,
             false,
             Some(ModelPricing::free()),
         )],
@@ -2019,7 +2019,8 @@ async fn probe_runtime(
     base_url: String,
     timeout: Duration,
 ) -> Option<DiscoveredLocalRuntime> {
-    match target.probe_kind {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut found = match target.probe_kind {
         LocalProbeKind::OllamaTags => probe_ollama_runtime(client, target, base_url, timeout).await,
         LocalProbeKind::OpenAiModels => {
             probe_openai_runtime(client, target, base_url, timeout).await
@@ -2027,7 +2028,18 @@ async fn probe_runtime(
         LocalProbeKind::KoboldCpp => {
             probe_koboldcpp_runtime(client, target, base_url, timeout).await
         }
-    }
+    }?;
+    // Uses only what is left of `timeout`, so a slow server cannot delay the scan.
+    load_model_capabilities(
+        client,
+        found.kind,
+        &found.base_url,
+        &reqwest::header::HeaderMap::new(),
+        &mut found.models,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+    Some(found)
 }
 
 async fn probe_ollama_runtime(

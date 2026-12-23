@@ -2839,6 +2839,9 @@ impl ShaleRootView {
                 if let Some(temp) = preset.default_params.temperature {
                     parts.push(format!("T={temp:.2}"));
                 }
+                if !preset.default_params.tools_enabled {
+                    parts.push("Tools off".to_owned());
+                }
                 if !preset.enabled_mcp_servers.is_empty() {
                     parts.push(format!("{} MCP", preset.enabled_mcp_servers.len()));
                 }
@@ -3146,6 +3149,34 @@ impl ShaleRootView {
             );
         }
 
+        // Whether the preset offers MCP tools to the model
+        let mut tools_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(4.))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .mr(px(4.))
+                    .child("Tools:"),
+            );
+        for (label, enabled) in [("On", true), ("Off", false)] {
+            tools_row = tools_row.child(
+                Button::new(SharedString::from(format!("settings-preset-tools-{label}")))
+                    .outline()
+                    .xsmall()
+                    .selected(self.preset_editor_tools_enabled == enabled)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preset_editor_tools_enabled = enabled;
+                        cx.notify();
+                    })),
+            );
+        }
+
         // Bound MCP servers toggle pills
         let mcp_binding_row = (!self.state.mcp_servers.is_empty()).then(|| {
             let mut row = h_flex()
@@ -3439,6 +3470,7 @@ impl ShaleRootView {
                             .child(REASONING_LEVEL_HINT),
                     ),
             )
+            .child(tools_row)
             .when_some(mcp_binding_row, |this, row| this.child(row))
             .child(
                 settings_labeled_field(

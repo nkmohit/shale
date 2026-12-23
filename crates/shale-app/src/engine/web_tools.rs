@@ -120,6 +120,17 @@ pub(super) struct WebTurn {
     numbers_in_use: usize,
 }
 
+/// Tells the user that the switch for tools also leaves out web search.
+pub(super) fn notify_web_search_left_out(state: &EngineState) {
+    if state.current_preferences().web_search.enabled {
+        state.notify(
+            NotificationLevel::Warning,
+            "Web Search Unavailable",
+            "\"Send tools to the model\" is off, so this message is sent without web search.",
+        );
+    }
+}
+
 impl WebTurn {
     /// Decides which web tools this turn offers. Returns `None` when the web
     /// search toggle is off or the model does not accept tools.

@@ -162,6 +162,8 @@ At startup, Shale launches two detached, concurrent probes off the UI thread (`t
 1. **Ollama**: `GET http://127.0.0.1:11434/api/tags`
 2. **LM Studio**: `GET http://127.0.0.1:1234/v1/models`
 
+For a runtime that answers, Shale then reads what each model supports (see [Model capabilities](#model-capabilities-of-local-runtimes)), which takes at most 2 more seconds.
+
 Probes use the literal `127.0.0.1` address rather than `localhost` to avoid IPv6 `::1` resolution delays. If a runtime is not running, the probe fails silently and marks the provider offline without delaying startup. No other runtime is probed at startup.
 
 ### Local Runtime Discovery (8 Runtimes, On Demand)
@@ -183,6 +185,20 @@ To find the other local runtimes, click **Discover local models** in **Settings 
 - Each detected runtime is listed with its models and an **Install** button that adds its [local preset](#local-presets).
 - llama.cpp, LocalAI, and MLX LM share port `8080`. Shale reports one runtime for that port and identifies it from the `Server` response header, or from the models' `owned_by` field when that header is missing. If that does not identify the server, it is listed as llama.cpp.
 - Runtimes on other ports are not found. Add them as a [custom endpoint](#custom-openai-compatible-endpoints).
+
+### Model Capabilities of Local Runtimes
+
+Whenever Shale lists the models of Ollama or LM Studio, it also asks which of them support tools, vision and reasoning:
+
+| Runtime | Source | Reports |
+| --- | --- | --- |
+| **Ollama** | `capabilities` in `POST /api/show`, once per model | Tools, vision, reasoning |
+| **LM Studio** | `type` and `capabilities` in `GET /api/v0/models` | Vision, and native tool support |
+
+If the server does not report a capability or does not answer in time, Shale guesses vision and reasoning from the model name and assumes that tools work. LM Studio [offers tools to every model](https://lmstudio.ai/docs/developer/openai-compat/tools), so a model without its `tool_use` mark still gets them.
+
+- **Models without tool support**: MCP tools are left out of the request, and a chip in the composer says so, as does a note under the switch in the Inspector. If the server still refuses tools, Shale repeats the request once without them and stops offering them to that model. Shale forgets this when you refresh the provider's models, change its base URL, click **Discover local models** (for a server found on this machine) or restart. After updating a model that gained tool support, refresh its provider's models. See [Turning tools off](MCP.md#turning-tools-off) for the manual switch.
+- **Reasoning models in background requests**: For titles and **Compact Branch**, Shale asks reasoning models not to think, because thinking counts toward the output limit. It sends `reasoning_effort: "none"` to local runtimes and OpenAI-style APIs, and `"low"` to `gpt-oss`, which always reasons. If the server rejects `"none"`, Shale tries `"low"` and then leaves the parameter out. The output limit is raised as well (for titles from 24 to 512 tokens). If **Compact Branch** still gets no summary from the model, it uses a basic outline and a notification gives the reason.
 
 ### Ollama (`:11434`)
 
@@ -232,7 +248,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - Non-loopback endpoints require `https://` to prevent plaintext credential transmission.
 - A gateway on a private network must use a private IP address, a `.local` or `.lan` name, or a hostname without a dot. Any other name, such as `llm.corp.example.com`, is treated as public, and the request is rejected if it resolves to a private address (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`, or IPv6 `fc00::/7`).
 - The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
-- If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
+- If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. The tool list is also dropped, once, when the message is a known refusal, such as `does not support tools`. In a title or **Compact Branch** request, where Shale chooses `reasoning_effort` itself, it also steps that level down when the message names none of these. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
 - Without `stream_options`, a server may not report token usage.
 - If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 

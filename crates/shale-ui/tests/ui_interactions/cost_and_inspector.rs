@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::*;
+use shale_core::{ProviderId, ToolRefusal};
 
 #[gpui_kit::test]
 fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppContext) {
@@ -231,6 +232,103 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
         cmds.iter()
             .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
     );
+}
+
+#[gpui_kit::test]
+fn composer_explains_why_mcp_tools_are_not_sent(cx: &mut TestAppContext) {
+    const CHIP: &str = "composer-tools-not-sent-chip";
+    const INSPECTOR_NOTICE: &str = "inspector-tools-not-sent";
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let active_model = state.active_model_id.clone();
+    let tool_count = state.connected_mcp_tool_count();
+    let provider_id = ProviderId::new();
+    let lacks_tools = format!(
+        "This model can't use tools; {tool_count} MCP tools are not sent. \
+         If you updated the model, refresh the provider's models in Settings."
+    );
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        // The toggle keeps the servers connected and only affects the request.
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(format!(
+                "Tools are off; {tool_count} MCP tools are not sent"
+            ))
+        );
+        assert_eq!(view.read(cx).state().connected_mcp_tool_count(), tool_count);
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        view.update(cx, |view, cx| {
+            for model in &mut view.state_mut().models {
+                if model.id == active_model {
+                    model.supports_tools = false;
+                }
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(lacks_tools.clone())
+        );
+
+        // After a refusal the model may be in no loaded list, for example after a restart.
+        view.update(cx, |view, cx| {
+            let state = view.state_mut();
+            state.active_provider = ProviderKind::Ollama;
+            state.active_provider_id = Some(provider_id);
+            state.active_model_id = "unlisted-model".into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+        for (refused_by, shown) in [(ProviderId::new(), false), (provider_id, true)] {
+            view.update(cx, |view, cx| {
+                let _ = view
+                    .state_mut()
+                    .apply_core_event(CoreEvent::ToolRefusalsUpdated {
+                        refusals: vec![ToolRefusal {
+                            provider_id: refused_by,
+                            provider: ProviderKind::Ollama,
+                            model_id: "unlisted-model".into(),
+                        }],
+                    });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.try_find(CHIP).is_some(), shown);
+            assert_eq!(window.try_find(INSPECTOR_NOTICE).is_some(), shown);
+        }
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(lacks_tools)
+        );
+    })
+    .unwrap();
+
+    let saved: Vec<bool> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::SavePreferences { preferences } => {
+                Some(preferences.model_params.tools_enabled)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [false, true]);
 }
 
 #[gpui_kit::test]

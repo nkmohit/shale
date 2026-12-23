@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -173,6 +175,13 @@ pub struct ChatRequest {
     /// Ask the provider to run its own server-side web search. Only set this
     /// when [`LlmProvider::supports_native_web_search`] returns `true`.
     pub native_web_search: bool,
+    /// Asks the provider to turn thinking off, or down to its lowest level when it cannot be
+    /// turned off. Meant for short utility calls, where thinking would use up the output limit.
+    /// Only honoured when `params.reasoning_effort` is unset.
+    pub minimize_reasoning: bool,
+    /// Set by the provider when the server refused `tools` and the request was sent without
+    /// them. Shared between clones, so the caller can read it after [`LlmProvider::stream_chat`].
+    tools_rejected: Arc<AtomicBool>,
     /// How much of this prompt later requests can repeat.
     pub prompt_reuse: PromptReuse,
     /// Longest wait for response headers on each HTTP attempt. Separate from
@@ -193,11 +202,31 @@ impl ChatRequest {
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
             native_web_search: false,
+            minimize_reasoning: false,
+            tools_rejected: Arc::default(),
             prompt_reuse: PromptReuse::default(),
             response_header_timeout: Duration::from_secs(u64::from(
                 DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             )),
         }
+    }
+
+    /// Sets [`ChatRequest::minimize_reasoning`].
+    #[must_use]
+    pub const fn with_minimized_reasoning(mut self, minimize: bool) -> Self {
+        self.minimize_reasoning = minimize;
+        self
+    }
+
+    /// Records that the server refused the offered tools for this model.
+    pub(crate) fn mark_tools_rejected(&self) {
+        self.tools_rejected.store(true, Ordering::Release);
+    }
+
+    /// Whether the server refused the offered tools because the model cannot use them.
+    #[must_use]
+    pub fn tools_were_rejected(&self) -> bool {
+        self.tools_rejected.load(Ordering::Acquire)
     }
 
     /// Attaches MCP tools and rebuilds the wire-name map.

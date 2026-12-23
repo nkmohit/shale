@@ -34,6 +34,7 @@ mod titles;
 mod tree_cache;
 mod turn_meter;
 mod turns;
+mod utility_completion;
 mod web_tools;
 
 #[cfg(test)]
@@ -54,7 +55,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore, WindowId,
+    NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -459,6 +460,9 @@ struct EngineState {
     active_quick_asks: Mutex<HashMap<WindowId, QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    /// Models whose server refused tools, whatever the catalogs say. Forgotten when the models
+    /// are listed again or the server changes.
+    tool_refusals: Mutex<HashSet<ToolRefusal>>,
     provider_cache: Mutex<ProviderClientCache>,
     /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
     key_saves: Arc<KeySaves>,
@@ -556,6 +560,7 @@ impl ShaleEngine {
             active_quick_asks: Mutex::new(HashMap::new()),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
+            tool_refusals: Mutex::new(HashSet::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             key_saves: Arc::default(),
             session_only_keys_shown: AtomicBool::new(false),

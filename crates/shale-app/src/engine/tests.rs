@@ -249,6 +249,7 @@ fn test_engine_state_with_store(
         active_quick_asks: Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
+        tool_refusals: Mutex::new(HashSet::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         key_saves: Arc::default(),
         session_only_keys_shown: AtomicBool::new(false),

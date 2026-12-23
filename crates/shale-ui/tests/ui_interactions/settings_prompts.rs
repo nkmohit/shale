@@ -116,6 +116,7 @@ fn issue_47_settings_presets_crud_hotkey_collision_and_activation(cx: &mut TestA
         prompt_in.update(cx, |s, cx| {
             s.set_value("Audit code for OWASP Top 10 vulnerabilities.", window, cx)
         });
+        window.click("settings-preset-tools-Off", cx);
         window.render_frame(cx);
         window.click("settings-save-preset-btn", cx);
         window.render_frame(cx);
@@ -130,6 +131,7 @@ fn issue_47_settings_presets_crud_hotkey_collision_and_activation(cx: &mut TestA
             .cloned()
             .expect("Security Auditor preset should appear in list");
         assert_eq!(saved.hotkey_slot, Some(8));
+        assert!(!saved.default_params.tools_enabled);
 
         // Duplicate preset 0 and verify it emits SavePreset.
         window.click("settings-duplicate-preset-0", cx);
