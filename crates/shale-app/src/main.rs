@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod hotkey_router;
+mod notice_router;
 #[cfg(unix)]
 mod termination_signals;
 mod window_bridge;
@@ -134,11 +135,12 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         hotkey_requests: Some(hotkey_requests),
         ..EngineConfig::default()
     };
-    let (engine_handle, primary_event_rx) =
+    let (mut engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
     // Reload credentials if the keychain probe answers after its timeout.
     engine_handle.follow_secret_store(&deferred_secrets);
 
+    let notice_rx = engine_handle.take_notices();
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
@@ -232,6 +234,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_command,
                     on_new_window,
                     event_rx: primary_event_rx,
+                    notice_rx,
                     hotkey_rx,
                     hotkey_router,
                     deferred_hotkey_inline,

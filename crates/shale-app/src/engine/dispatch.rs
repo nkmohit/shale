@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ConversationId, NoticeScope, NotificationLevel};
 
 use crate::hotkey::HotkeyCommand;
 
@@ -33,6 +33,7 @@ use super::mcp::{
     handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
+use super::notices::with_notice_scope;
 use super::providers::{
     handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
     handle_save_api_key, handle_save_provider_config,
@@ -74,7 +75,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             use_knowledge,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     SendMessageParams {
@@ -105,7 +106,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_edit_and_branch(
                     &s,
                     EditAndBranchParams {
@@ -134,7 +135,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_regenerate(
                     &s,
                     RegenerateParams {
@@ -159,11 +160,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::StopArena { session_id } => {
             dispatch_stop_arena(state, session_id);
         }
-        AppCommand::RunArena { prompt, targets } => {
+        AppCommand::RunArena {
+            window_id,
+            prompt,
+            targets,
+        } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_run_arena(&s, window_id, prompt, targets).await;
+                }),
+            );
         }
         AppCommand::PickArenaWinner {
             session_id,
@@ -174,17 +182,26 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_pick_arena_winner(&s, session_id, column_index).await;
             });
         }
-        AppCommand::ListArenaSessions { limit } => {
+        AppCommand::ListArenaSessions { window_id, limit } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_list_arena_sessions(&s, limit).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_list_arena_sessions(&s, window_id, limit).await;
+                }),
+            );
         }
-        AppCommand::OpenArenaSession { session_id } => {
+        AppCommand::OpenArenaSession {
+            window_id,
+            session_id,
+        } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Arena, async move {
-                handle_open_arena_session(&s, session_id).await;
-            });
+            state.enqueue_lane(
+                LaneKey::Arena,
+                with_notice_scope(NoticeScope::Window(window_id), async move {
+                    handle_open_arena_session(&s, window_id, session_id).await;
+                }),
+            );
         }
         AppCommand::DeleteArenaSession { session_id } => {
             let s = Arc::clone(state);
@@ -674,7 +691,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_compact_branch(
                     &s,
                     conversation_id,
@@ -694,7 +711,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+            state.enqueue_reply_task(conversation_id, async move {
                 handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
             });
         }

@@ -36,13 +36,14 @@ async fn run_arena_4_models_parallel_and_pick_winner() {
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Compare lock-free queues vs channels in Rust.".into(),
             targets,
         })
         .unwrap();
 
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => {
+        CoreEvent::ArenaStarted { session, .. } => {
             assert_eq!(session.columns.len(), 4);
             Some(session.id)
         }
@@ -230,13 +231,14 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Long Arena run to be cancelled.".into(),
             targets: targets.clone(),
         })
         .unwrap();
 
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;
@@ -334,15 +336,17 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     let fast_mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 8))
         .await
         .expect("spawn fast mock");
+    let window_id = shale_core::WindowId::new();
     // Run a slow Arena 1, then immediately supersede with Arena 2.
     handle
         .send(AppCommand::RunArena {
+            window_id,
             prompt: "Superseded Arena 1".into(),
             targets: targets.clone(),
         })
         .unwrap();
     let sess1 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;
@@ -357,12 +361,13 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
 
     handle
         .send(AppCommand::RunArena {
+            window_id,
             prompt: "Superseding Arena 2".into(),
             targets,
         })
         .unwrap();
     let sess2 = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } if session.id != sess1 => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } if session.id != sess1 => Some(session.id),
         _ => None,
     })
     .await;
@@ -429,6 +434,7 @@ async fn start_gated_arena(
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "One fast and one slow model".into(),
             targets: ["gpt-4o", second_model]
                 .map(|m| ArenaTarget::new(ProviderKind::OpenAi, m, ModelParams::default()))
@@ -440,7 +446,7 @@ async fn start_gated_arena(
     let mut slow_text = String::new();
     recv_until(rx, Duration::from_secs(5), |ev| {
         match ev {
-            CoreEvent::ArenaStarted { session } => session_id = Some(session.id),
+            CoreEvent::ArenaStarted { session, .. } => session_id = Some(session.id),
             CoreEvent::ArenaColumnFinished {
                 column_index,
                 status,
@@ -797,6 +803,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
         .unwrap();
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Stop this arena only".into(),
             targets: targets.clone(),
         })
@@ -815,7 +822,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
                 } if conversation_id == conv_id => {
                     chat_msg_id = Some(message_id);
                 }
-                CoreEvent::ArenaStarted { session } => {
+                CoreEvent::ArenaStarted { session, .. } => {
                     arena_session_id = Some(session.id);
                 }
                 CoreEvent::ArenaDelta { session_id, .. }
@@ -884,6 +891,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
         .unwrap();
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Keep streaming while chat stops".into(),
             targets,
         })
@@ -902,7 +910,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
                 } if conversation_id == conv_id && message_id != mid => {
                     chat2_msg_id = Some(message_id);
                 }
-                CoreEvent::ArenaStarted { session } if session.id != sid => {
+                CoreEvent::ArenaStarted { session, .. } if session.id != sid => {
                     arena2_session_id = Some(session.id);
                 }
                 CoreEvent::ArenaDelta { session_id, .. }
@@ -991,11 +999,16 @@ async fn arena_history_lists_reopens_and_deletes_persisted_sessions() {
     wait_bootstrap(&mut rx).await;
 
     let listed = |ev| match ev {
-        CoreEvent::ArenaSessionsListed { sessions, has_more } => Some((sessions, has_more)),
+        CoreEvent::ArenaSessionsListed {
+            sessions, has_more, ..
+        } => Some((sessions, has_more)),
         _ => None,
     };
     handle
-        .send(AppCommand::ListArenaSessions { limit: 1 })
+        .send(AppCommand::ListArenaSessions {
+            window_id: shale_core::WindowId::new(),
+            limit: 1,
+        })
         .unwrap();
     let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), listed).await;
     assert_eq!(sessions.len(), 1);
@@ -1006,11 +1019,12 @@ async fn arena_history_lists_reopens_and_deletes_persisted_sessions() {
 
     handle
         .send(AppCommand::OpenArenaSession {
+            window_id: shale_core::WindowId::new(),
             session_id: older.id,
         })
         .unwrap();
     let reopened = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaSessionLoaded { session } => Some(session),
+        CoreEvent::ArenaSessionLoaded { session, .. } => Some(session),
         _ => None,
     })
     .await;
@@ -1034,7 +1048,10 @@ async fn arena_history_lists_reopens_and_deletes_persisted_sessions() {
     })
     .await;
     handle
-        .send(AppCommand::ListArenaSessions { limit: 10 })
+        .send(AppCommand::ListArenaSessions {
+            window_id: shale_core::WindowId::new(),
+            limit: 10,
+        })
         .unwrap();
     let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), listed).await;
     assert_eq!(sessions.len(), 1);
@@ -1080,10 +1097,15 @@ async fn unreadable_arena_session_is_skipped_with_a_notice() {
         [(2, vec![newer], true), (10, vec![newer, older], false)]
     {
         handle
-            .send(AppCommand::ListArenaSessions { limit })
+            .send(AppCommand::ListArenaSessions {
+                window_id: shale_core::WindowId::new(),
+                limit,
+            })
             .unwrap();
         let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-            CoreEvent::ArenaSessionsListed { sessions, has_more } => Some((sessions, has_more)),
+            CoreEvent::ArenaSessionsListed {
+                sessions, has_more, ..
+            } => Some((sessions, has_more)),
             _ => None,
         })
         .await;
@@ -1100,6 +1122,115 @@ async fn unreadable_arena_session_is_skipped_with_a_notice() {
     }
 
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn arena_runs_of_two_windows_stream_side_by_side() {
+    // Slow enough that the first run is still live when the second one starts and stops.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(60.0, 5, 60))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let windows = [shale_core::WindowId::new(), shale_core::WindowId::new()];
+    let mut runs = Vec::new();
+    for window_id in windows {
+        let target = ArenaTarget::new(
+            ProviderKind::OpenAiCompatible,
+            MOCK_ARENA_MODELS[0].0,
+            ModelParams::default(),
+        );
+        handle
+            .send(AppCommand::RunArena {
+                window_id,
+                prompt: "Which queue?".into(),
+                targets: vec![target.clone(), target],
+            })
+            .unwrap();
+        let (owner, session_id) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ArenaStarted { window_id, session } => Some((window_id, session.id)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(owner, window_id);
+        runs.push(session_id);
+    }
+    assert_eq!(handle.active_arena_count(), 2);
+
+    handle
+        .send(AppCommand::StopArena {
+            session_id: runs[1],
+        })
+        .unwrap();
+    let mut finished = Vec::new();
+    let mut ended = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ended.len() < 2 {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaColumnFinished {
+                    session_id, status, ..
+                } => finished.push((session_id, status)),
+                CoreEvent::ArenaRunEnded { session_id } => ended.push(session_id),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both runs end");
+    assert_eq!(ended, [runs[1], runs[0]]);
+    assert_eq!(
+        finished,
+        [
+            (runs[1], MessageStatus::Cancelled),
+            (runs[1], MessageStatus::Cancelled),
+            (runs[0], MessageStatus::Complete),
+            (runs[0], MessageStatus::Complete),
+        ]
+    );
+
+    // Replies about past runs name the window that asked.
+    handle
+        .send(AppCommand::ListArenaSessions {
+            window_id: windows[1],
+            limit: 10,
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::OpenArenaSession {
+            window_id: windows[0],
+            session_id: runs[1],
+        })
+        .unwrap();
+    let mut answered = Vec::new();
+    while answered.len() < 2 {
+        answered.push(
+            recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+                CoreEvent::ArenaSessionsListed { window_id, .. }
+                | CoreEvent::ArenaSessionLoaded { window_id, .. } => Some(window_id),
+                _ => None,
+            })
+            .await,
+        );
+    }
+    assert_eq!(answered, [windows[1], windows[0]]);
+
+    handle.shutdown();
+    mock.shutdown().await;
 }
 
 #[tokio::test]
@@ -1131,19 +1262,23 @@ async fn running_arena_session_cannot_be_deleted_or_reopened() {
     );
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Slow question".into(),
             targets: vec![target.clone(), target],
         })
         .unwrap();
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;
 
     for cmd in [
         AppCommand::DeleteArenaSession { session_id },
-        AppCommand::OpenArenaSession { session_id },
+        AppCommand::OpenArenaSession {
+            window_id: shale_core::WindowId::new(),
+            session_id,
+        },
     ] {
         handle.send(cmd).unwrap();
         recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

@@ -764,6 +764,7 @@ async fn failed_generation_persists_error_status_across_reload() {
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Arena column with no API key".into(),
             targets: vec![ArenaTarget {
                 provider_id: None,
@@ -774,7 +775,7 @@ async fn failed_generation_persists_error_status_across_reload() {
         })
         .unwrap();
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         CoreEvent::Notification { title, message, .. } if title == "Storage Error" => {
             panic!("initial arena session was not persisted: {message}");
         }

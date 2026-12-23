@@ -561,13 +561,14 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
     ];
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: prompt.clone(),
             targets,
         })
         .unwrap();
 
     let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;

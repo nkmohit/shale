@@ -548,7 +548,11 @@ pub enum AppCommand {
     /// Cancels an active Arena session without affecting chat streams or other sessions.
     StopArena { session_id: ArenaSessionId },
     /// Runs up to 4 models side-by-side on the same prompt.
+    ///
+    /// The run belongs to `window_id`: it replaces that window's earlier run, and no
+    /// other window's.
     RunArena {
+        window_id: WindowId,
         prompt: String,
         targets: Vec<ArenaTarget>,
     },
@@ -558,9 +562,12 @@ pub enum AppCommand {
         column_index: usize,
     },
     /// Lists up to `limit` persisted arena sessions, newest first.
-    ListArenaSessions { limit: usize },
+    ListArenaSessions { window_id: WindowId, limit: usize },
     /// Loads a persisted arena session so it can be viewed again.
-    OpenArenaSession { session_id: ArenaSessionId },
+    OpenArenaSession {
+        window_id: WindowId,
+        session_id: ArenaSessionId,
+    },
     /// Permanently deletes a persisted arena session.
     DeleteArenaSession { session_id: ArenaSessionId },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
@@ -843,8 +850,11 @@ pub enum CoreEvent {
         message_id: MessageId,
         error: String,
     },
-    /// A new multi-model arena session has started.
-    ArenaStarted { session: Box<ArenaSession> },
+    /// A new multi-model arena session has started in `window_id`.
+    ArenaStarted {
+        window_id: WindowId,
+        session: Box<ArenaSession>,
+    },
     /// Incremental streamed delta for one column in an arena session.
     ArenaDelta {
         session_id: ArenaSessionId,
@@ -866,16 +876,23 @@ pub enum CoreEvent {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Every column of an arena session has ended and its result is stored, so the session
+    /// can now be reopened or deleted from any window.
+    ArenaRunEnded { session_id: ArenaSessionId },
     /// Persisted arena sessions, newest first, in reply to [`AppCommand::ListArenaSessions`].
     ArenaSessionsListed {
+        window_id: WindowId,
         sessions: Vec<ArenaSessionSummary>,
         /// Whether older sessions exist beyond the requested limit.
         has_more: bool,
     },
     /// [`AppCommand::ListArenaSessions`] failed, so no list will follow.
-    ArenaSessionsListFailed,
+    ArenaSessionsListFailed { window_id: WindowId },
     /// A persisted arena session was loaded in reply to [`AppCommand::OpenArenaSession`].
-    ArenaSessionLoaded { session: Box<ArenaSession> },
+    ArenaSessionLoaded {
+        window_id: WindowId,
+        session: Box<ArenaSession>,
+    },
     /// A persisted arena session no longer exists.
     ArenaSessionDeleted { session_id: ArenaSessionId },
     /// Incremental streamed text delta for an in-place Quick Ask request.
@@ -1044,9 +1061,74 @@ pub enum CoreEvent {
         reason: String,
     },
     /// User-facing status toast notification.
+    ///
+    /// With several windows open, the app decides which of them shows it: see [`Notice`].
     Notification {
         level: NotificationLevel,
         title: String,
         message: String,
     },
+}
+
+/// What a [`Notice`] is about, which decides the windows that show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeScope {
+    /// No window in particular. Exactly one window shows it.
+    App,
+    /// Something that this window asked for.
+    Window(WindowId),
+    /// A conversation. Every window that has it open shows the notice.
+    Conversation(ConversationId),
+}
+
+/// A toast that the engine asks for, with what it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub scope: NoticeScope,
+    pub level: NotificationLevel,
+    pub title: String,
+    pub message: String,
+}
+
+impl CoreEvent {
+    /// Returns the toast that this event asks for, if any.
+    #[must_use]
+    pub fn notice(&self) -> Option<Notice> {
+        match self {
+            Self::Notification {
+                level,
+                title,
+                message,
+            } => Some(Notice {
+                scope: NoticeScope::App,
+                level: *level,
+                title: title.clone(),
+                message: message.clone(),
+            }),
+            Self::StreamError {
+                conversation_id,
+                error,
+                ..
+            } => Some(Notice {
+                scope: NoticeScope::Conversation(*conversation_id),
+                level: NotificationLevel::Error,
+                title: "Stream error".into(),
+                message: error.clone(),
+            }),
+            Self::KnowledgeFolderIndexed {
+                files_indexed,
+                chunks_indexed,
+                elapsed_ms,
+                ..
+            } => Some(Notice {
+                scope: NoticeScope::App,
+                level: NotificationLevel::Success,
+                title: "Knowledge folder indexed".into(),
+                message: format!(
+                    "{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms"
+                ),
+            }),
+            _ => None,
+        }
+    }
 }

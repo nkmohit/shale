@@ -5,8 +5,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
-    MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ResponseLatency,
-    TokenUsage, estimate_cost_for_model,
+    MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NoticeScope, NotificationLevel,
+    ResponseLatency, TokenUsage, WindowId, estimate_cost_for_model,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -14,10 +14,13 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::notices::with_notice_scope;
 use super::turns::resolve_partial_usage;
 use super::*;
 
 pub(super) struct ArenaRun {
+    /// Window that started the run and that alone may replace it.
+    window_id: WindowId,
     session: ArenaSession,
     pub(super) cancel: CancellationToken,
     remaining_columns: usize,
@@ -48,6 +51,7 @@ pub(super) fn dispatch_stop_arena(state: &Arc<EngineState>, session_id: ArenaSes
 
 pub(super) async fn handle_run_arena(
     state: &Arc<EngineState>,
+    window_id: WindowId,
     prompt: String,
     targets: Vec<ArenaTarget>,
 ) {
@@ -90,15 +94,16 @@ pub(super) async fn handle_run_arena(
         }
     }
 
-    // Atomically cancel any previously streaming Arena run, register the new session,
+    // Atomically cancel this window's previous Arena run, register the new session,
     // and emit ArenaStarted before superseded columns can finish and emit ArenaColumnFinished.
     if let Ok(mut guard) = state.active_arenas.lock() {
-        for run in guard.values() {
+        for run in guard.values().filter(|run| run.window_id == window_id) {
             run.cancel.cancel();
         }
         guard.insert(
             session_id,
             ArenaRun {
+                window_id,
                 session: session.clone(),
                 cancel: cancel.clone(),
                 remaining_columns: targets.len(),
@@ -107,6 +112,7 @@ pub(super) async fn handle_run_arena(
         );
         state.sync_active_arena_count(guard.len());
         state.emit(CoreEvent::ArenaStarted {
+            window_id,
             session: Box::new(session),
         });
     }
@@ -117,9 +123,10 @@ pub(super) async fn handle_run_arena(
         let col_cancel = cancel.child_token();
         let prompt_clone = prompt.clone();
 
-        tokio::spawn(async move {
-            run_arena_column(s, session_id, col_idx, prompt_clone, target, col_cancel).await;
-        });
+        tokio::spawn(with_notice_scope(
+            NoticeScope::Window(window_id),
+            run_arena_column(s, session_id, col_idx, prompt_clone, target, col_cancel),
+        ));
     }
 }
 
@@ -482,6 +489,9 @@ async fn finish_arena_column(
         cost_usd,
         status,
     });
+    if is_last_column {
+        state.emit(CoreEvent::ArenaRunEnded { session_id });
+    }
 
     if saved_ok {
         if let (Some(col_usage), Some((provider_kind, model_id, created_at))) =
@@ -580,6 +590,10 @@ impl EngineState {
                 arenas.remove(&session_id);
             }
             self.sync_active_arena_count(arenas.len());
+            drop(arenas);
+            if remove {
+                self.emit(CoreEvent::ArenaRunEnded { session_id });
+            }
         }
     }
 }
@@ -606,6 +620,7 @@ mod tests {
         state.active_arenas.lock().unwrap().insert(
             session_id,
             ArenaRun {
+                window_id: WindowId::new(),
                 session,
                 cancel: CancellationToken::new(),
                 remaining_columns: 1,

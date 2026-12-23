@@ -28,7 +28,10 @@ impl ShaleRootView {
             history.limit = ARENA_HISTORY_PAGE_SIZE;
             history.load_failed = false;
             let limit = history.limit;
-            self.emit_command(AppCommand::ListArenaSessions { limit });
+            self.emit_command(AppCommand::ListArenaSessions {
+                window_id: self.state.window_id,
+                limit,
+            });
         }
         cx.notify();
     }
@@ -37,7 +40,10 @@ impl ShaleRootView {
         let history = &mut self.state.arena_history;
         history.limit = history.limit.saturating_add(ARENA_HISTORY_PAGE_SIZE);
         let limit = history.limit;
-        self.emit_command(AppCommand::ListArenaSessions { limit });
+        self.emit_command(AppCommand::ListArenaSessions {
+            window_id: self.state.window_id,
+            limit,
+        });
         cx.notify();
     }
 
@@ -47,7 +53,10 @@ impl ShaleRootView {
             return;
         }
         self.state.arena_history.pending_reopen = Some(session_id);
-        self.emit_command(AppCommand::OpenArenaSession { session_id });
+        self.emit_command(AppCommand::OpenArenaSession {
+            window_id: self.state.window_id,
+            session_id,
+        });
         cx.notify();
     }
 

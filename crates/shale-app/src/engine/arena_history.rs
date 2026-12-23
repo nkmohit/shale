@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use shale_core::{ArenaSessionId, ArenaSessionSummary, CoreEvent, NotificationLevel};
+use shale_core::{ArenaSessionId, ArenaSessionSummary, CoreEvent, NotificationLevel, WindowId};
 
 use super::*;
 
@@ -14,7 +14,11 @@ impl EngineState {
     }
 }
 
-pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: usize) {
+pub(super) async fn handle_list_arena_sessions(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    limit: usize,
+) {
     let store = Arc::clone(&state.store);
     // One extra row tells the UI whether there is an older page to offer.
     let fetch = limit.saturating_add(1);
@@ -35,7 +39,11 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
                     }
                 }
             }
-            state.emit(CoreEvent::ArenaSessionsListed { sessions, has_more });
+            state.emit(CoreEvent::ArenaSessionsListed {
+                window_id,
+                sessions,
+                has_more,
+            });
             if unreadable > 0 {
                 let runs = if unreadable == 1 {
                     "1 past Arena run".to_owned()
@@ -54,7 +62,7 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
         Err(err) => err.to_string(),
     };
     tracing::error!(%error, "listing arena sessions failed");
-    state.emit(CoreEvent::ArenaSessionsListFailed);
+    state.emit(CoreEvent::ArenaSessionsListFailed { window_id });
     state.notify(
         NotificationLevel::Error,
         "Arena History",
@@ -64,6 +72,7 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
 
 pub(super) async fn handle_open_arena_session(
     state: &Arc<EngineState>,
+    window_id: WindowId,
     session_id: ArenaSessionId,
 ) {
     // The stored copy of a live run lags its stream, so a snapshot of it would miss deltas.
@@ -80,6 +89,7 @@ pub(super) async fn handle_open_arena_session(
         Ok(Ok(mut session)) => {
             session.cancel_interrupted_columns();
             state.emit(CoreEvent::ArenaSessionLoaded {
+                window_id,
                 session: Box::new(session),
             });
         }

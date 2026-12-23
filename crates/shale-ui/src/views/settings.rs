@@ -2950,8 +2950,9 @@ impl ShaleRootView {
                                     move |this, _, _, cx| {
                                         this.state.presets.retain(|pr| pr.id != pid);
                                         if this.state.active_preset_id == Some(pid) {
-                                            this.state.active_preset_id =
-                                                this.state.presets.first().map(|pr| pr.id);
+                                            // Not another preset: its prompt and
+                                            // parameters are not applied here.
+                                            this.state.active_preset_id = None;
                                         }
                                         if this.editing_preset_id == Some(pid) {
                                             this.editing_preset_id = None;

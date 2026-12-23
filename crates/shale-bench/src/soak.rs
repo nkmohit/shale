@@ -1004,6 +1004,7 @@ async fn run_arena_soak_session(
     let mut session = ArenaSession::new("Soak 4-column Arena stability probe", columns)?;
     let session_id = session.id;
     ui_state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: ui_state.window_id,
         session: Box::new(session.clone()),
     });
 

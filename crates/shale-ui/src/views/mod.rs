@@ -1069,13 +1069,14 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, CoreEvent::ArenaStarted { .. }) {
+        if matches!(event, CoreEvent::ArenaStarted { window_id, .. } if window_id == self.state.window_id)
+        {
             self.bump_arena_entrance_generation();
         }
-        // Loaded sessions reach every window, but only the one that asked for it reopens it.
         let requested_arena_prompt = match &event {
-            CoreEvent::ArenaSessionLoaded { session }
-                if self.state.arena_history.pending_reopen == Some(session.id) =>
+            CoreEvent::ArenaSessionLoaded { window_id, session }
+                if *window_id == self.state.window_id
+                    && self.state.arena_history.pending_reopen == Some(session.id) =>
             {
                 Some(session.prompt.clone())
             }
@@ -1359,10 +1360,9 @@ impl ShaleRootView {
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
-    pub(crate) fn persist_preferences(&self) {
-        self.emit_command(AppCommand::SavePreferences {
-            preferences: self.state.to_preferences(),
-        });
+    pub(crate) fn persist_preferences(&mut self) {
+        let preferences = self.state.preferences_to_save();
+        self.emit_command(AppCommand::SavePreferences { preferences });
     }
 
     /// Validates a new global Quick Ask shortcut and requests it with
@@ -5480,7 +5480,11 @@ impl ShaleRootView {
         self.state.arena_slots = targets.clone();
         self.state.arena_history.open = false;
 
-        self.emit_command(AppCommand::RunArena { prompt, targets });
+        self.emit_command(AppCommand::RunArena {
+            window_id: self.state.window_id,
+            prompt,
+            targets,
+        });
         cx.notify();
     }
 

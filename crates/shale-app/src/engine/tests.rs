@@ -181,6 +181,16 @@ fn select_provider_config_default_kind_is_deterministic() {
 }
 
 pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let (state, event_rx, _) = test_engine_state_with_notices();
+    (state, event_rx)
+}
+
+pub(super) fn test_engine_state_with_notices() -> (
+    Arc<EngineState>,
+    mpsc::UnboundedReceiver<CoreEvent>,
+    mpsc::UnboundedReceiver<shale_core::Notice>,
+) {
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel();
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -191,6 +201,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         mcp: Arc::new(McpManager::new()),
         event_tx,
         event_broadcast_tx,
+        notice_tx,
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
@@ -1166,6 +1177,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
     .await;
     super::arena::handle_run_arena(
         &state,
+        shale_core::WindowId::new(),
         "ping".into(),
         vec![shale_core::ArenaTarget {
             provider_id: Some(cfg.id),

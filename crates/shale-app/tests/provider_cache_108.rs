@@ -409,13 +409,14 @@ async fn reuses_cached_provider_across_concurrent_arena_columns() -> Result<(), 
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Compare models".to_owned(),
             targets,
         })
         .expect("send RunArena");
 
     let session_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ArenaStarted { session } => Some(session.id),
+        CoreEvent::ArenaStarted { session, .. } => Some(session.id),
         _ => None,
     })
     .await;
