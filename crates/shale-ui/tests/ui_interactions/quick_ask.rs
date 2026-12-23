@@ -1558,6 +1558,11 @@ fn stream_partial_standalone_answer(
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    // Let the Enter events settle, so that the request below is the one that stays active.
+    cx.run_until_parked();
+    cx.update_window(win, |_, window, cx| {
         let quick_ask = &view.read(cx).state().quick_ask;
         let request_id = quick_ask.active_request_id.expect("active request");
         view.update(cx, |v, cx| {
