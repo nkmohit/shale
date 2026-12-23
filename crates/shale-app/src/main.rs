@@ -143,6 +143,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             register_keybindings(cx);
+            // Only macOS has a system menu bar; it reads the keymap set above.
+            #[cfg(target_os = "macos")]
+            shale_ui::register_app_menus(cx);
             apply_shale_dark(cx);
 
             // Trigger clean engine shutdown and app exit immediately when the
