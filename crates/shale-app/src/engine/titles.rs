@@ -211,14 +211,17 @@ pub(super) fn maybe_spawn_background_auto_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
-    first_user_content: String,
-    first_assistant_content: String,
-    assistant_message_id: MessageId,
+    first_user: &Message,
+    first_assistant: &Message,
 ) {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
         return;
     }
+
+    let first_user_content = first_user.content.clone();
+    let first_assistant_content = first_assistant.content.clone();
+    let assistant_message_id = first_assistant.id;
 
     // Prompts that are already trivially concise (<= 3 words and <= 32 chars) do not
     // need an extra background LLM round-trip on top of the cleaned heuristic title.

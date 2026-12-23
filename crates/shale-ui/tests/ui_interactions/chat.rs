@@ -302,6 +302,333 @@ fn native_mermaid_sequence_and_state_diagrams_render_cleanly(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn issue_355_wide_mermaid_shows_complete_first_node_at_900x600_scrolls_to_end_and_survives_resize(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::demo_math_mermaid_state();
+    state.sidebar_collapsed = false;
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    // 1. Initial paint at 900x600 with sidebar open: first node ("User Prompt") must be
+    //    completely visible (never left-cropped), scroll affordance must be shown, and
+    //    the last node ("Cited Context") overflows to the right.
+    let scroll_center = cx
+        .update_window(win, |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+
+            assert!(
+                window.try_find("shale-sidebar").is_some(),
+                "sidebar should be open in 900x600 repro"
+            );
+            assert!(
+                window.try_find("mermaid-scroll-hint-r1-b5").is_some(),
+                "overflowing Mermaid diagram at 900x600 should display a horizontal scroll hint"
+            );
+
+            let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+            let first = window.find("mermaid-node-r1-b5-0");
+            let last = window.find("mermaid-node-r1-b5-5");
+            assert_eq!(first.label(), Some("User Prompt"));
+            assert_eq!(last.label(), Some("Cited Context"));
+
+            let first_b = first.bounds();
+            let last_b = last.bounds();
+            assert!(
+                first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+                "start node must be 100% visible on initial paint at 900x600 (first={first_b:?}, viewport={viewport:?})"
+            );
+            assert!(
+                last_b.right() > viewport.right(),
+                "wide LR flowchart should overflow to the right at 900x600 before scrolling (last={last_b:?}, viewport={viewport:?})"
+            );
+            viewport.center()
+        })
+        .unwrap();
+
+    // 2. Scroll horizontally to the right -> last node ("Cited Context") becomes 100% visible.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: scroll_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must be 100% reachable by horizontal scrolling (last={last_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+
+    // 3. Scroll horizontally back to the left -> first node ("User Prompt") is 100% visible again.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: scroll_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+        assert!(
+            first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+            "scrolling back left must restore the complete start node (first={first_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+
+    // 4. Resize to 1440x900 -> full diagram fits cleanly with both endpoints visible and no hint.
+    cx.simulate_window_resize(win, size(px(1440.), px(900.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+            "start node must fit at 1440x900 (first={first_b:?}, viewport={viewport:?})"
+        );
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must fit at 1440x900 (last={last_b:?}, viewport={viewport:?})"
+        );
+        let left_margin: f32 = (first_b.left() - viewport.left()).into();
+        let right_margin: f32 = (viewport.right() - last_b.right()).into();
+        assert!(
+            (left_margin - right_margin).abs() <= 2.5,
+            "diagram that fits at 1440x900 should remain centered (left_margin={left_margin}, right_margin={right_margin})"
+        );
+        assert!(
+            window.try_find("mermaid-scroll-hint-r1-b5").is_none(),
+            "scroll hint should hide when the full diagram fits at 1440x900"
+        );
+    })
+    .unwrap();
+
+    // 5. Resize back down to 900x600 -> start node remains uncropped and scrolling still reaches end node.
+    cx.simulate_window_resize(win, size(px(900.), px(600.)));
+    let narrow_center_after = cx
+        .update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+            let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+            assert!(
+                first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+                "start node must stay uncropped after resizing back to 900x600 (first={first_b:?}, viewport={viewport:?})"
+            );
+            assert!(window.try_find("mermaid-scroll-hint-r1-b5").is_some());
+            viewport.center()
+        })
+        .unwrap();
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: narrow_center_after,
+            delta: gpui::ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must remain reachable by scrolling after resizing back to 900x600 (last={last_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_355_medium_mermaid_scales_to_fit_and_extra_wide_diagram_scrolls_cleanly(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.sidebar_collapsed = false;
+    let conv = Conversation::new("Mermaid Viewport Scaling");
+    let conv_id = conv.id;
+    let user = Message::user(conv_id, None, "Render medium and very wide flowcharts.");
+    let reply = concat!(
+        "Medium flowchart that scales to fit at 900x600:\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    In([Input Query]) --> Parse[Parser Step] --> Plan[Query Plan] --> Out([Result Set])\n",
+        "```\n\n",
+        "Very wide pipeline that stays readable and scrolls horizontally:\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    S1([Ingest]) --> S2[Tokenize] --> S3[Embed] --> S4[Index] --> S5[Search] --> S6[Rerank] --> S7[Verify] --> S8([Answer])\n",
+        "```"
+    );
+    let asst = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        reply,
+        MessageStatus::Complete,
+    );
+    let tree = ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree");
+    state.active_tree = Some(tree);
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    let wide_center = cx
+        .update_window(win, |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+
+            // Medium flowchart (block 1): fits cleanly inside 900x600 without scrolling.
+            let med_vp = window.find("mermaid-scroll-r1-b1").bounds();
+            let med_first = window.find("mermaid-node-r1-b1-0").bounds();
+            let med_last = window.find("mermaid-node-r1-b1-3").bounds();
+            assert!(
+                med_first.left() >= med_vp.left() && med_first.right() <= med_vp.right(),
+                "medium diagram start node should fit without cropping (first={med_first:?}, vp={med_vp:?})"
+            );
+            assert!(
+                med_last.left() >= med_vp.left() && med_last.right() <= med_vp.right(),
+                "medium diagram end node should fit at readable scale without scrolling (last={med_last:?}, vp={med_vp:?})"
+            );
+            assert!(
+                window.try_find("mermaid-scroll-hint-r1-b1").is_none(),
+                "medium diagram that fits cleanly should not display a scroll hint"
+            );
+
+            // Extra-wide 8-stage pipeline (block 3): starts left-aligned with S1 completely visible.
+            let wide_vp = window.find("mermaid-scroll-r1-b3").bounds();
+            let wide_first = window.find("mermaid-node-r1-b3-0");
+            let wide_last = window.find("mermaid-node-r1-b3-7");
+            assert_eq!(wide_first.label(), Some("Ingest"));
+            assert_eq!(wide_last.label(), Some("Answer"));
+            let wf = wide_first.bounds();
+            let wl = wide_last.bounds();
+            assert!(
+                wf.left() >= wide_vp.left() && wf.right() <= wide_vp.right(),
+                "extra-wide diagram must show complete start node on first paint (first={wf:?}, vp={wide_vp:?})"
+            );
+            assert!(
+                wl.right() > wide_vp.right(),
+                "extra-wide diagram should overflow to the right before scrolling (last={wl:?}, vp={wide_vp:?})"
+            );
+            assert!(window.try_find("mermaid-scroll-hint-r1-b3").is_some());
+            wide_vp.center()
+        })
+        .unwrap();
+
+    // Scroll all the way right -> final node ("Answer") becomes completely visible.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: wide_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-1500.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let wide_vp = window.find("mermaid-scroll-r1-b3").bounds();
+        let wl = window.find("mermaid-node-r1-b3-7").bounds();
+        assert!(
+            wl.left() >= wide_vp.left() && wl.right() <= wide_vp.right(),
+            "extra-wide diagram end node must be completely reachable via horizontal scroll (last={wl:?}, vp={wide_vp:?})"
+        );
+    })
+    .unwrap();
+}
+
+/// A `$$` block that never closes holds the rest of the reply as plain text, so its card must
+/// wrap that text to the card width instead of cutting it off at the right edge.
+#[gpui_kit::test]
+fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.sidebar_collapsed = false;
+    let conv = Conversation::new("Unclosed Math");
+    let conv_id = conv.id;
+    let long_line = "alpha beta gamma delta ".repeat(25);
+    let mut messages: Vec<Message> = Vec::new();
+    for body in ["x + y", long_line.trim()] {
+        let user = Message::user(conv_id, messages.last().map(|m| m.id), "Explain.");
+        let reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("Derivation:\n\n$$\n{body}"),
+            MessageStatus::Complete,
+        );
+        messages.extend([user, reply]);
+    }
+    state.active_tree = Some(ConversationTree::from_messages(conv, messages).expect("valid tree"));
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let one_line: f32 = window.find("math-card-r1-b1").bounds().size.height.into();
+        let wrapped: f32 = window.find("math-card-r3-b1").bounds().size.height.into();
+        assert!(
+            wrapped > one_line + 60.0,
+            "a long unclosed math line must wrap onto several lines (one_line={one_line}, wrapped={wrapped})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
