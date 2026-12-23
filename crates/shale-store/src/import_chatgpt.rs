@@ -13,7 +13,9 @@
 //! # Conversion
 //! ChatGPT stores each conversation as a `mapping` graph of nodes, many of which
 //! are not user-visible (hidden system prompts, tool invocations, tool output,
-//! reasoning summaries). Those nodes are dropped, and every surviving node is
+//! reasoning summaries). Those nodes are dropped, except that Canvas documents
+//! are kept as titled code blocks and generated images as placeholders, both on
+//! the assistant side. Every surviving node is
 //! re-parented onto its nearest surviving ancestor so that **every branch point
 //! (edited prompts, regenerated answers) is preserved**. Sibling timestamps are
 //! forced strictly increasing in the original `children` order so the branch
@@ -41,6 +43,9 @@ use shale_core::{
 use uuid::Uuid;
 
 use crate::db::Store;
+use crate::embedded_document::{
+    clean_document_name, fenced, language_for_document_type, render_document, render_partial_edit,
+};
 use crate::error::{StoreError, StoreResult};
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
@@ -596,6 +601,8 @@ struct RawNode {
 struct RawAuthor {
     #[serde(default, deserialize_with = "lenient")]
     role: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -673,8 +680,8 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
         return Ok(Outcome::SkippedExisting);
     }
 
-    let mut tree = match convert(raw, conv_id, false) {
-        Ok(t) => t,
+    let (mut tree, warnings) = match convert(raw, conv_id, false) {
+        Ok(converted) => converted,
         Err(reason) => return Ok(Outcome::Invalid(reason)),
     };
 
@@ -700,7 +707,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
         }
         if collides {
             tree = match convert(raw, conv_id, true) {
-                Ok(t) => t,
+                Ok((t, _)) => t,
                 Err(reason) => return Ok(Some(Err(reason))),
             };
         }
@@ -716,7 +723,14 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
 
     match written {
         Ok(None) => Ok(Outcome::SkippedExisting),
-        Ok(Some(Ok(n))) => Ok(Outcome::Imported(n)),
+        Ok(Some(Ok(n))) => {
+            // This entry point's report has no warning list; the affected
+            // messages carry a visible placeholder either way.
+            for warning in warnings {
+                tracing::info!(%warning, "ChatGPT import omitted content");
+            }
+            Ok(Outcome::Imported(n))
+        }
         Ok(Some(Err(reason))) => Ok(Outcome::Invalid(reason)),
         Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, msg)))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -793,8 +807,8 @@ pub(crate) fn import_chatgpt_in_tx(
             (orig_conv_id, false)
         };
 
-        let mut tree = match convert(&raw, conv_id, force_derived_ids) {
-            Ok(t) => t,
+        let (mut tree, content_warnings) = match convert(&raw, conv_id, force_derived_ids) {
+            Ok(converted) => converted,
             Err(reason) => {
                 report.skipped += 1;
                 push_warning(
@@ -833,7 +847,7 @@ pub(crate) fn import_chatgpt_in_tx(
             }
             if collides {
                 tree = match convert(&raw, conv_id, true) {
-                    Ok(t) => t,
+                    Ok((t, _)) => t,
                     Err(reason) => {
                         report.skipped += 1;
                         push_warning(
@@ -854,6 +868,9 @@ pub(crate) fn import_chatgpt_in_tx(
         }
         report.imported_conversations += 1;
         report.imported_messages += messages.len() as u64;
+        for warning in content_warnings {
+            push_warning(&mut report.warnings, warning);
+        }
         Ok(())
     };
 
@@ -878,6 +895,16 @@ struct Kept {
     model: Option<String>,
     time_micros: Option<i64>,
     attachments: Vec<RawAttachment>,
+    /// Content that could not be imported in full, reported as a warning.
+    omission: Option<Omission>,
+}
+
+/// Why a kept message is missing part of what ChatGPT showed.
+#[derive(Clone, Copy)]
+enum Omission {
+    GeneratedImages(usize),
+    PartialCanvasEdit,
+    UnreadableCanvas,
 }
 
 struct RawAttachment {
@@ -1123,7 +1150,190 @@ fn format_attachment_placeholder(attachments: &[RawAttachment]) -> String {
     }
 }
 
-fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
+const CANVAS_CREATE: &str = "canmore.create_textdoc";
+const CANVAS_UPDATE: &str = "canmore.update_textdoc";
+
+/// Tools that attach page scans or screenshots of sources they read. Their
+/// image parts are tool output rather than images generated for the user.
+const SOURCE_READING_TOOLS: [&str; 5] = [
+    "browser",
+    "file_search",
+    "myfiles_browser",
+    "web",
+    "web.run",
+];
+
+/// Display name and fence language of a Canvas document.
+#[derive(Clone)]
+struct CanvasIdentity {
+    name: String,
+    language: String,
+}
+
+/// Returns the raw payload of a Canvas tool call, which is stored either as a
+/// `code` node (`text`) or as a `text` node (`parts`).
+fn canvas_payload_text(content: &Value) -> String {
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .map(|parts| parts.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn canvas_identity(payload: &Value, inherited: Option<&CanvasIdentity>) -> CanvasIdentity {
+    CanvasIdentity {
+        name: match (payload.get("name").and_then(Value::as_str), inherited) {
+            (Some(name), _) => clean_document_name(name),
+            (None, Some(known)) => known.name.clone(),
+            (None, None) => clean_document_name(""),
+        },
+        language: match (payload.get("type").and_then(Value::as_str), inherited) {
+            (Some(document_type), _) => language_for_document_type(document_type),
+            (None, Some(known)) => known.language.clone(),
+            (None, None) => "text".to_owned(),
+        },
+    }
+}
+
+/// Finds the document that the update node `key` edits. Update calls do not name
+/// it, so this is the nearest `create_textdoc` call above the node. `memo` keeps
+/// long chains of updates linear in the number of nodes.
+fn edited_canvas<'a>(
+    mapping: &'a HashMap<String, RawNode>,
+    key: &'a str,
+    memo: &mut HashMap<&'a str, Option<CanvasIdentity>>,
+) -> Option<CanvasIdentity> {
+    let mut passed: Vec<&str> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut cursor = Some(key);
+    let mut found = None;
+    while let Some(current) = cursor {
+        if let Some(known) = memo.get(current) {
+            found = known.clone();
+            break;
+        }
+        // A repeated node means that the parent links are cyclic.
+        if !visited.insert(current) {
+            break;
+        }
+        passed.push(current);
+        let Some(node) = mapping.get(current) else {
+            break;
+        };
+        if let Some(message) = node.message.as_ref()
+            && message.recipient.as_deref() == Some(CANVAS_CREATE)
+        {
+            found = message
+                .content
+                .as_ref()
+                .and_then(|c| serde_json::from_str::<Value>(&canvas_payload_text(c)).ok())
+                .map(|payload| canvas_identity(&payload, None));
+            break;
+        }
+        cursor = node.parent.as_deref();
+    }
+    for node_key in passed {
+        memo.insert(node_key, found.clone());
+    }
+    found
+}
+
+/// Renders a Canvas tool call as message text. Returns `None` for an empty call.
+fn canvas_text(
+    content: &Value,
+    inherited: Option<&CanvasIdentity>,
+) -> Option<(String, Option<Omission>)> {
+    let raw = canvas_payload_text(content);
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let Some(payload) = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .filter(Value::is_object)
+    else {
+        // An interrupted generation leaves truncated JSON: keep the text as is.
+        let CanvasIdentity { name, .. } = canvas_identity(&Value::Null, inherited);
+        return Some((
+            format!("*[canvas: {name}]*\n\n{}", fenced("text", &raw)),
+            Some(Omission::UnreadableCanvas),
+        ));
+    };
+    let CanvasIdentity { name, language } = canvas_identity(&payload, inherited);
+
+    let updates: Vec<(&str, &str)> = payload
+        .get("updates")
+        .and_then(Value::as_array)
+        .map(|updates| {
+            updates
+                .iter()
+                .filter_map(|u| {
+                    Some((
+                        u.get("pattern").and_then(Value::as_str).unwrap_or(""),
+                        u.get("replacement").and_then(Value::as_str)?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // ChatGPT rewrites a whole document with a single match-everything update.
+    let full_body = match (
+        payload.get("content").and_then(Value::as_str),
+        updates.as_slice(),
+    ) {
+        (Some(body), _) => Some(body),
+        (None, [(".*", replacement)]) => Some(*replacement),
+        _ => None,
+    };
+
+    if let Some(body) = full_body.filter(|b| !b.trim().is_empty()) {
+        return Some((render_document("Canvas", &name, &language, body), None));
+    }
+    if full_body.is_none() && !updates.is_empty() {
+        // Other patterns are Python regular expressions over a document state
+        // that the export does not contain, so only the new text is kept.
+        let replacements: Vec<&str> = updates.iter().map(|(_, text)| *text).collect();
+        return Some((
+            render_partial_edit("Canvas", &name, &language, &replacements),
+            Some(Omission::PartialCanvasEdit),
+        ));
+    }
+    Some((
+        format!("*[canvas: {name}]*"),
+        Some(Omission::UnreadableCanvas),
+    ))
+}
+
+/// Counts the images that a tool node generated for the user.
+fn generated_image_count(author: &RawAuthor, content: &Value) -> usize {
+    let reads_sources = author
+        .name
+        .as_deref()
+        .is_some_and(|name| SOURCE_READING_TOOLS.contains(&name));
+    if author.role.as_deref() != Some("tool") || reads_sources {
+        return 0;
+    }
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|part| {
+                    part.get("content_type").and_then(Value::as_str) == Some("image_asset_pointer")
+                })
+                .count()
+        })
+}
+
+/// `edited_canvas` identifies the document changed by a Canvas update node.
+fn classify(
+    msg: &RawMessage,
+    default_model: Option<&str>,
+    edited_canvas: Option<&CanvasIdentity>,
+) -> Class {
     let Some(content) = msg.content.as_ref() else {
         return Class::Drop;
     };
@@ -1153,6 +1363,42 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         .unwrap_or(false);
     if hidden {
         return Class::Drop;
+    }
+
+    // Canvas calls and generated images are tool traffic, but the user saw their
+    // result as part of the answer. This runs before the recipient and channel
+    // checks below, which drop tool traffic.
+    let assistant_model = || {
+        meta.and_then(|m| m.get("model_slug"))
+            .and_then(Value::as_str)
+            .or(default_model)
+            .map(str::to_owned)
+    };
+    let is_canvas_call = role_str == "assistant"
+        && matches!(
+            msg.recipient.as_deref(),
+            Some(CANVAS_CREATE | CANVAS_UPDATE)
+        );
+    let image_count = generated_image_count(&msg.author, content);
+    let embedded = if is_canvas_call {
+        canvas_text(content, edited_canvas)
+    } else if image_count > 0 {
+        Some((
+            vec!["*[generated image omitted]*"; image_count].join("\n"),
+            Some(Omission::GeneratedImages(image_count)),
+        ))
+    } else {
+        None
+    };
+    if let Some((text, omission)) = embedded {
+        return Class::Keep(Kept {
+            role: Role::Assistant,
+            text: strip_markers(&text),
+            model: assistant_model(),
+            time_micros: msg.create_time.and_then(secs_to_micros),
+            attachments: Vec::new(),
+            omission,
+        });
     }
 
     let role = match role_str {
@@ -1195,10 +1441,7 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
     };
 
     let model = if role == Role::Assistant {
-        meta.and_then(|m| m.get("model_slug"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| default_model.map(str::to_owned))
+        assistant_model()
     } else {
         None
     };
@@ -1209,7 +1452,35 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         model,
         time_micros: msg.create_time.and_then(secs_to_micros),
         attachments,
+        omission: None,
     })
+}
+
+/// Summarizes the omissions of one conversation, at most one line per kind.
+fn omission_warnings<'a>(title: &str, kept: impl Iterator<Item = &'a Kept>) -> Vec<String> {
+    let (mut images, mut partial_edits, mut unreadable) = (0usize, 0usize, 0usize);
+    for omission in kept.filter_map(|k| k.omission) {
+        match omission {
+            Omission::GeneratedImages(count) => images += count,
+            Omission::PartialCanvasEdit => partial_edits += 1,
+            Omission::UnreadableCanvas => unreadable += 1,
+        }
+    }
+    [
+        (images, "generated image(s) omitted"),
+        (
+            partial_edits,
+            "partial canvas edit(s) imported as changed text only",
+        ),
+        (
+            unreadable,
+            "canvas document(s) without readable document content",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("ChatGPT conversation {title:?}: {count} {what}"))
+    .collect()
 }
 
 /// Iteratively strips ChatGPT private-use markers from all string leaves in
@@ -1320,7 +1591,8 @@ fn truncate_title(text: &str) -> String {
     }
 }
 
-/// Converts one raw conversation into a validated [`ConversationTree`].
+/// Converts one raw conversation into a validated [`ConversationTree`] plus
+/// warnings about content that could not be imported in full.
 ///
 /// With `derived_ids` every node id is hashed (instead of reusing UUID node
 /// ids) to avoid collisions with messages of other conversations.
@@ -1328,7 +1600,7 @@ fn convert(
     raw: &RawConversation,
     conv_id: ConversationId,
     derived_ids: bool,
-) -> Result<ConversationTree, String> {
+) -> Result<(ConversationTree, Vec<String>), String> {
     let mapping = &raw.mapping;
     if mapping.is_empty() {
         return Err("empty mapping".into());
@@ -1344,11 +1616,15 @@ fn convert(
     // 1. Classify every node.
     let mut kept: HashMap<&str, Kept> = HashMap::new();
     let mut thoughts: HashMap<&str, String> = HashMap::new();
+    let mut canvas_memo: HashMap<&str, Option<CanvasIdentity>> = HashMap::new();
     for (key, node) in mapping {
         let Some(msg) = node.message.as_ref() else {
             continue;
         };
-        match classify(msg, default_model) {
+        let edited = (msg.recipient.as_deref() == Some(CANVAS_UPDATE))
+            .then(|| edited_canvas(mapping, key, &mut canvas_memo))
+            .flatten();
+        match classify(msg, default_model, edited.as_ref()) {
             Class::Keep(k) => {
                 kept.insert(key.as_str(), k);
             }
@@ -1557,6 +1833,7 @@ fn convert(
         }
     });
 
+    let warnings = omission_warnings(&title, kept.values());
     let conversation = Conversation {
         id: conv_id,
         title,
@@ -1568,7 +1845,9 @@ fn convert(
         active_leaf: active_leaf.map(&message_id),
     };
 
-    ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())
+    ConversationTree::from_messages(conversation, messages)
+        .map(|tree| (tree, warnings))
+        .map_err(|e| e.to_string())
 }
 
 /// Maps an optional kept-parent key to its [`MessageId`].

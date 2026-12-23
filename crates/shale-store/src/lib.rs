@@ -11,6 +11,7 @@
 //! must run them on a blocking worker.
 
 pub mod db;
+mod embedded_document;
 pub mod error;
 pub mod export;
 pub mod import_chatgpt;

@@ -5,12 +5,16 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 use shale_core::{Attachment, AttachmentId, AttachmentKind, ProviderKind, Role};
 
+use crate::embedded_document::{
+    clean_document_name, clean_language, language_for_document_type, render_document,
+    render_partial_edit,
+};
 use crate::error::{StoreError, StoreResult};
 
 use super::common::{
     ParsedBody, ParsedConversation, ParsedGraphNode, ParsedMessage, derive_uuid,
-    extract_content_and_reasoning, extract_model_name, extract_str, infer_provider, parse_role,
-    parse_timestamp,
+    extract_content_and_reasoning, extract_content_blocks, extract_model_name, extract_str,
+    infer_provider, parse_role, parse_timestamp,
 };
 use super::types::ImportReport;
 
@@ -73,6 +77,7 @@ pub(super) fn parse_claude(
         let mut parsed_linear: Vec<ParsedMessage> = Vec::new();
         let mut parsed_nodes: Vec<ParsedGraphNode> = Vec::new();
         let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut artifacts = ArtifactRenderer::default();
 
         for (idx, rm) in raw_msgs.iter().enumerate() {
             let Some(mobj) = rm.as_object() else {
@@ -92,17 +97,28 @@ pub(super) fn parse_claude(
             };
 
             let (content_from_blocks, reasoning) =
-                extract_content_and_reasoning(mobj.get("content"));
+                extract_content_blocks(mobj.get("content"), "\n\n", |block| {
+                    artifacts.render(block)
+                });
             let fallback_text = mobj
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let content = if !content_from_blocks.trim().is_empty() {
-                content_from_blocks
+            // The message-level text is used only when the blocks hold no prose of
+            // their own, so an artifact on its own must not hide it.
+            let has_prose = !extract_content_and_reasoning(mobj.get("content"))
+                .0
+                .trim()
+                .is_empty();
+            let mut sections = if has_prose {
+                vec![content_from_blocks]
             } else {
-                fallback_text
+                vec![fallback_text, content_from_blocks]
             };
+            sections.extend(attached_text_sections(mobj));
+            sections.retain(|section| !section.trim().is_empty());
+            let content = sections.join("\n\n");
 
             let msg_source_id = extract_str(mobj, &["uuid", "id"]);
             let model_id = if role == Role::Assistant {
@@ -148,6 +164,8 @@ pub(super) fn parse_claude(
             }
         }
 
+        artifacts.push_warnings(title.as_deref(), report);
+
         if has_tree_links {
             for node in &mut parsed_nodes {
                 if let Some(kids) = children_map.remove(&node.source_id) {
@@ -179,6 +197,101 @@ pub(super) fn parse_claude(
     Ok(out)
 }
 
+/// Renders the `artifacts` tool calls of one conversation.
+#[derive(Default)]
+struct ArtifactRenderer {
+    /// Name and fence language by artifact id, for calls that omit them.
+    identities: HashMap<String, (String, String)>,
+    partial_edits: usize,
+    without_content: usize,
+}
+
+impl ArtifactRenderer {
+    fn render(&mut self, block: &serde_json::Map<String, Value>) -> Option<String> {
+        let is_artifact = block.get("type").and_then(Value::as_str) == Some("tool_use")
+            && block.get("name").and_then(Value::as_str) == Some("artifacts");
+        if !is_artifact {
+            return None;
+        }
+        let input = block.get("input").and_then(Value::as_object)?;
+
+        let id = extract_str(input, &["id"]);
+        let known = id.as_ref().and_then(|id| self.identities.get(id)).cloned();
+        let (known_name, known_language) = known.unzip();
+        let name = extract_str(input, &["title"])
+            .map(|title| clean_document_name(&title))
+            .or(known_name)
+            .unwrap_or_else(|| clean_document_name(id.as_deref().unwrap_or("")));
+        let language = extract_str(input, &["language"])
+            .map(|language| clean_language(&language))
+            .or_else(|| extract_str(input, &["type"]).map(|t| language_for_document_type(&t)))
+            .or(known_language)
+            .unwrap_or_else(|| "text".to_owned());
+        if let Some(id) = id {
+            self.identities.insert(id, (name.clone(), language.clone()));
+        }
+
+        // Read untrimmed: leading indentation is part of the document.
+        let text = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(body) = text("content") {
+            return Some(render_document("Artifact", &name, &language, body));
+        }
+        if input.contains_key("old_str") || input.contains_key("new_str") {
+            self.partial_edits += 1;
+            let replacement = text("new_str").unwrap_or("");
+            return Some(render_partial_edit(
+                "Artifact",
+                &name,
+                &language,
+                &[replacement],
+            ));
+        }
+        self.without_content += 1;
+        Some(format!("*[artifact: {name}]*"))
+    }
+
+    /// Reports what could not be imported in full, at most one line per kind.
+    fn push_warnings(&self, title: Option<&str>, report: &mut ImportReport) {
+        let title = title.unwrap_or("Untitled");
+        for (count, what) in [
+            (
+                self.partial_edits,
+                "partial artifact edit(s) imported as changed text only",
+            ),
+            (self.without_content, "artifact(s) without document content"),
+        ] {
+            if count > 0 {
+                report.push_warning(format!("Claude conversation {title:?}: {count} {what}"));
+            }
+        }
+    }
+}
+
+/// Renders the text that Claude extracted from long pastes and uploaded files.
+fn attached_text_sections(mobj: &serde_json::Map<String, Value>) -> Vec<String> {
+    mobj.get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter_map(|attachment| {
+            let body = attachment
+                .get("extracted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())?;
+            let name = extract_str(attachment, &["file_name", "name"])
+                .unwrap_or_else(|| "attachment".to_owned());
+            let name = clean_document_name(&name);
+            Some(render_document("Attached", &name, "text", body))
+        })
+        .collect()
+}
+
 fn parse_claude_attachments(
     mobj: &serde_json::Map<String, Value>,
     msg_id: Option<&str>,
@@ -192,8 +305,7 @@ fn parse_claude_attachments(
             if let Some(ao) = a.as_object() {
                 let name = extract_str(ao, &["file_name", "name"])
                     .unwrap_or_else(|| "attachment".to_owned());
-                let mime_type = extract_str(ao, &["file_type", "mime_type"])
-                    .unwrap_or_else(|| "application/octet-stream".to_owned());
+                let mime_type = resolve_mime_type(ao, &name);
                 let size_bytes = ao
                     .get("file_size")
                     .or_else(|| ao.get("size"))
@@ -225,8 +337,7 @@ fn parse_claude_attachments(
             if let Some(fo) = f.as_object()
                 && let Some(name) = extract_str(fo, &["file_name", "name"])
             {
-                let mime_type = extract_str(fo, &["file_type", "mime_type"])
-                    .unwrap_or_else(|| guess_mime_from_name(&name).to_owned());
+                let mime_type = resolve_mime_type(fo, &name);
                 attachments.push(Attachment {
                     id: AttachmentId::from_uuid(derive_uuid(
                         "claude-file",
@@ -251,19 +362,55 @@ fn parse_claude_attachments(
     attachments
 }
 
-fn guess_mime_from_name(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".pdf") {
-        "application/pdf"
-    } else {
-        "application/octet-stream"
+/// Claude stores either a full MIME type or a short extension such as `txt` in
+/// `file_type`. Anything that is not a MIME type is mapped through the known
+/// extensions, then through the extension of the file name.
+fn resolve_mime_type(file: &serde_json::Map<String, Value>, name: &str) -> String {
+    let declared = extract_str(file, &["file_type", "mime_type"]);
+    if let Some(mime_type) = declared.as_ref().filter(|t| t.contains('/')) {
+        return mime_type.clone();
     }
+    declared
+        .as_deref()
+        .and_then(|short_type| mime_from_extension(short_type.trim_start_matches('.')))
+        .or_else(|| {
+            name.rsplit_once('.')
+                .and_then(|(_, extension)| mime_from_extension(extension))
+        })
+        .unwrap_or("application/octet-stream")
+        .to_owned()
+}
+
+fn mime_from_extension(extension: &str) -> Option<&'static str> {
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "text" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "rtf" => "application/rtf",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        // Source code has no widely registered types; plain text is accurate.
+        "py" | "rs" | "go" | "c" | "h" | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php"
+        | "ts" | "tsx" | "jsx" | "sh" | "sql" | "toml" | "ini" => "text/plain",
+        _ => return None,
+    })
 }

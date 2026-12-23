@@ -34,6 +34,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**, or click **Import chats** on the empty start screen).
    - Under **Universal Chat Import (8 Formats)**, enter the path to `conversations.json` (or the extracted folder) and click **Import** (`AppCommand::ImportAuto`).
    - Shale streams one conversation at a time (`serde` `Visitor::visit_seq`), commits each conversation in its own SQLite transaction, re-parents surviving messages across hidden system/tool nodes, preserves reasoning summaries (`thoughts` / `analysis` channels), strips ChatGPT private-use citation markers (`U+E200..U+E2FF`), and optimizes the SQLite FTS5 index automatically.
+   - **Canvas and images**: Canvas documents are imported as titled code blocks on the assistant side, so their text is searchable. Partial Canvas edits keep only the changed text. Generated images are not part of `conversations.json`: Shale leaves an `*[generated image omitted]*` placeholder and adds an import warning.
    - **Idempotent re-imports**: Conversation UUIDs are deterministic—re-running an import skips conversations that already exist locally without overwriting them.
 4. **Connect OpenAI**: Open **Settings → Providers → OpenAI** and save your OpenAI API key (stored exclusively in your OS Keychain), or export `OPENAI_API_KEY` in your shell.
 
@@ -45,6 +46,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
 2. **Import Past Threads**:
    - Export your Claude data archive from **claude.ai → Settings → Privacy → Export Data** and unzip `conversations.json`.
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**), paste the path to your Claude `conversations.json` (or Markdown export) into **Universal Chat Import (8 Formats)**, and click **Import** (`AppCommand::ImportAuto`).
+   - Artifacts are imported as titled code blocks, and text that Claude extracted from pastes and uploaded files is appended to your message as an "Attached: name" section, so both are searchable. Artifact updates that only replace part of a document keep the changed text and add an import warning.
 3. **Move Claude Projects to Shale**:
    - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
    - **Project Knowledge Files** → Open **Settings → Data → Local Knowledge Base (RAG)**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
