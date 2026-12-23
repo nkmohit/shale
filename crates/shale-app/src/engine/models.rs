@@ -405,12 +405,16 @@ impl EngineState {
             let mut configured_keys = Vec::new();
             let mut configured_provider_ids = Vec::new();
             let mut vision = HashMap::new();
+            let mut session_only_provider_ids = Vec::new();
             for cfg in &providers {
                 let saved = load_saved_vision(&store, cfg);
                 if !saved.is_empty() {
                     vision.insert(cfg.id, saved);
                 }
                 let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
+                if secrets.is_session_only(&cfg.keychain_account) {
+                    session_only_provider_ids.push(cfg.id);
+                }
                 let has_env = resolve_env_api_key(cfg).is_some();
                 if has_keychain || has_env {
                     configured_provider_ids.push(cfg.id);
@@ -423,12 +427,21 @@ impl EngineState {
                 providers,
                 configured_keys,
                 configured_provider_ids,
+                session_only_provider_ids,
                 vision,
             ))
         })
         .await
         {
-            Ok(Ok((providers, configured_keys, configured_provider_ids, vision))) => {
+            Ok(Ok((
+                providers,
+                configured_keys,
+                configured_provider_ids,
+                session_only_provider_ids,
+                vision,
+            ))) => {
+                self.session_only_keys_shown
+                    .store(!session_only_provider_ids.is_empty(), Ordering::SeqCst);
                 {
                     let mut cache = self
                         .provider_cache
@@ -444,6 +457,7 @@ impl EngineState {
                     providers,
                     configured_keys,
                     configured_provider_ids,
+                    session_only_provider_ids,
                 });
             }
             Ok(Err(err)) => {
@@ -457,6 +471,27 @@ impl EngineState {
                 tracing::error!(error = %err, "blocking task panicked while loading providers");
             }
         }
+    }
+
+    /// Updates the storage labels of provider keys after a change to other secrets,
+    /// which can also save keys that were held in memory for this session only.
+    pub(super) fn refresh_session_only_keys(self: &Arc<Self>) {
+        let providers = self.session_only_keys_shown.load(Ordering::SeqCst);
+        let web_search = self
+            .session_only_web_search_keys_shown
+            .load(Ordering::SeqCst);
+        if !providers && !web_search {
+            return;
+        }
+        let state = Arc::clone(self);
+        self.enqueue_lane(LaneKey::Providers, async move {
+            if providers {
+                state.emit_providers_updated().await;
+            }
+            if web_search {
+                state.emit_web_search_keys().await;
+            }
+        });
     }
 }
 

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, KnowledgeCitation, McpToolSpec, Message,
     MessageId, NotificationLevel, SecretKey, ToolCallOutput, ToolCallRecord, WEB_FETCH_TOOL,
-    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult, late_keychain_note,
+    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult,
 };
 use shale_providers::{
     DEFAULT_WEB_SEARCH_RESULTS, FetchedUrlContext, LlmProvider, MAX_WEB_SEARCH_RESULTS,
@@ -20,6 +20,7 @@ use shale_providers::{
 };
 
 use super::EngineState;
+use super::secret_upgrade::SessionOnly;
 
 /// Longest page excerpt shown in the `Sources` drawer.
 const CITATION_EXCERPT_CHARS: usize = 300;
@@ -430,25 +431,25 @@ pub(super) async fn handle_set_web_search_key(
         Some(key) => {
             secrets.set(account, &key)?;
             // Decided once, here: the backend can change before a window shows the notice.
-            Ok(secrets.is_session_only(account))
+            Ok(secrets
+                .is_session_only(account)
+                .then(|| SessionOnly::cause(secrets.as_ref()).notice()))
         }
-        None => secrets.delete(account).map(|_| false),
+        None => secrets.delete(account).map(|_| None),
     })
     .await;
+    // A keyring created for this key also saves provider keys declined earlier.
+    state.refresh_session_only_keys();
     match result {
-        Ok(Ok(true)) => {
+        Ok(Ok(Some(notice))) => {
             state.emit_web_search_keys().await;
             state.notify(
                 NotificationLevel::Warning,
                 "API Key Saved (Session Only)",
-                format!(
-                    "OS keychain is unavailable: the {} web search key is held in volatile memory only and will be lost on restart. {}",
-                    backend.label(),
-                    late_keychain_note!()
-                ),
+                format!("{} web search key: {notice}", backend.label()),
             );
         }
-        Ok(Ok(false)) => {
+        Ok(Ok(None)) => {
             state.emit_web_search_keys().await;
             state.notify(
                 NotificationLevel::Success,
@@ -478,11 +479,12 @@ pub(super) async fn handle_set_web_search_key(
 }
 
 impl EngineState {
-    /// Emits which search backends have a stored key, never the keys themselves.
+    /// Emits which search backends have a stored key and which of these keys are held in
+    /// memory only, never the keys themselves.
     pub(super) async fn emit_web_search_keys(&self) {
         let secrets = Arc::clone(&self.secrets);
-        let configured = tokio::task::spawn_blocking(move || {
-            WebSearchBackend::ALL
+        let listed = tokio::task::spawn_blocking(move || {
+            let configured: Vec<WebSearchBackend> = WebSearchBackend::ALL
                 .iter()
                 .copied()
                 .filter(|backend| {
@@ -491,11 +493,28 @@ impl EngineState {
                         .and_then(|account| secrets.get(account).ok().flatten())
                         .is_some_and(|key| !key.is_empty())
                 })
-                .collect()
+                .collect();
+            let session_only: Vec<WebSearchBackend> = configured
+                .iter()
+                .copied()
+                .filter(|backend| {
+                    backend
+                        .keychain_account()
+                        .is_some_and(|account| secrets.is_session_only(account))
+                })
+                .collect();
+            (configured, session_only)
         })
         .await;
-        match configured {
-            Ok(configured) => self.emit(CoreEvent::WebSearchKeysUpdated { configured }),
+        match listed {
+            Ok((configured, session_only)) => {
+                self.session_only_web_search_keys_shown
+                    .store(!session_only.is_empty(), Ordering::SeqCst);
+                self.emit(CoreEvent::WebSearchKeysUpdated {
+                    configured,
+                    session_only,
+                });
+            }
             Err(err) => tracing::error!(error = %err, "web search key task panicked"),
         }
     }

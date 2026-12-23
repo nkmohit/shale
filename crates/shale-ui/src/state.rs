@@ -2142,6 +2142,8 @@ pub struct ShaleUiState {
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// Providers whose key is held in memory only.
+    pub session_only_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
@@ -2168,6 +2170,8 @@ pub struct ShaleUiState {
     pub web_search: shale_core::WebSearchConfig,
     /// Search backends with a stored API key.
     pub web_search_keys: Vec<shale_core::WebSearchBackend>,
+    /// The backends of `web_search_keys` whose key is held in memory only.
+    pub session_only_web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     /// Dropped folders waiting for the user to confirm them, oldest first.
     pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
@@ -2336,6 +2340,7 @@ impl Default for ShaleUiState {
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
@@ -2358,6 +2363,7 @@ impl Default for ShaleUiState {
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             web_search: shale_core::WebSearchConfig::default(),
             web_search_keys: Vec::new(),
+            session_only_web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             pending_folder_proposals: Vec::new(),
             message_citations: HashMap::new(),
@@ -4234,10 +4240,12 @@ impl ShaleUiState {
                 providers,
                 configured_keys,
                 configured_provider_ids,
+                session_only_provider_ids,
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.session_only_provider_ids = session_only_provider_ids;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -4302,8 +4310,12 @@ impl ShaleUiState {
                 effect.sync_web_search = true;
                 effect.sync_model_params = true;
             }
-            CoreEvent::WebSearchKeysUpdated { configured } => {
+            CoreEvent::WebSearchKeysUpdated {
+                configured,
+                session_only,
+            } => {
                 self.web_search_keys = configured;
+                self.session_only_web_search_keys = session_only;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -6710,6 +6722,13 @@ impl ShaleUiState {
         self.provider_model_count(cfg)
     }
 
+    /// Returns `true` if a key saved for `cfg` is lost on exit, because the whole
+    /// secret store is volatile or because this key could not be written to it.
+    #[must_use]
+    pub fn is_provider_key_session_only(&self, cfg: &ProviderConfig) -> bool {
+        self.secret_store_volatile || self.session_only_provider_ids.contains(&cfg.id)
+    }
+
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
@@ -6721,7 +6740,7 @@ impl ShaleUiState {
                 "Local · Not detected".to_owned()
             }
         } else if self.is_provider_configured(cfg) {
-            let storage_label = if self.secret_store_volatile {
+            let storage_label = if self.is_provider_key_session_only(cfg) {
                 "Session only"
             } else {
                 "Keychain"
@@ -6756,6 +6775,12 @@ impl ShaleUiState {
                 "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
                 late_keychain_note!()
             )
+        } else if self
+            .providers
+            .iter()
+            .any(|cfg| self.is_provider_key_session_only(cfg))
+        {
+            "API keys are never stored in the database. Keys marked \"Session only\" are held in memory and lost on restart."
         } else {
             "API keys live exclusively in your OS keychain and are never stored in the database."
         }
@@ -6763,9 +6788,9 @@ impl ShaleUiState {
 
     /// Compact storage badge shown beside the API key label on each cloud provider card.
     #[must_use]
-    pub fn provider_key_storage_label(&self) -> &'static str {
-        if self.secret_store_volatile {
-            "Session only (volatile memory)"
+    pub fn provider_key_storage_label(&self, cfg: &ProviderConfig) -> &'static str {
+        if self.is_provider_key_session_only(cfg) {
+            "Session only"
         } else {
             "Stored in OS Keychain"
         }
@@ -8846,7 +8871,11 @@ mod tests {
         // Keychain-backed default wording
         assert!(state.empty_state_description().contains("OS keychain"));
         assert!(state.providers_settings_subtitle().contains("OS keychain"));
-        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        let provider = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        assert_eq!(
+            state.provider_key_storage_label(&provider),
+            "Stored in OS Keychain"
+        );
         assert_eq!(
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"
@@ -8897,10 +8926,7 @@ mod tests {
                 .providers_settings_subtitle()
                 .contains("this session only")
         );
-        assert_eq!(
-            state.provider_key_storage_label(),
-            "Session only (volatile memory)"
-        );
+        assert_eq!(state.provider_key_storage_label(&provider), "Session only");
         assert_eq!(
             state.provider_api_key_placeholder(),
             "Enter API key (session only — cleared on restart)"
@@ -8970,6 +8996,39 @@ mod tests {
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"
         );
+    }
+
+    #[test]
+    fn key_kept_in_memory_beside_a_working_keychain_is_labelled_session_only() {
+        let mut state = ShaleUiState::default();
+        let providers: Vec<ProviderConfig> = ["Declined", "Saved"]
+            .into_iter()
+            .map(|name| ProviderConfig {
+                display_name: name.into(),
+                ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+            })
+            .collect();
+        let ids: Vec<ProviderId> = providers.iter().map(|cfg| cfg.id).collect();
+        for (session_only, expected) in [
+            (
+                vec![ids[0]],
+                ["Session only · 0 models", "Keychain · 0 models"],
+            ),
+            (Vec::new(), ["Keychain · 0 models", "Keychain · 0 models"]),
+        ] {
+            let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+                providers: providers.clone(),
+                configured_keys: vec![ProviderKind::OpenAiCompatible],
+                configured_provider_ids: ids.clone(),
+                session_only_provider_ids: session_only,
+            });
+            assert!(!state.secret_store_volatile);
+            let badges: Vec<String> = providers
+                .iter()
+                .map(|cfg| state.provider_status_badge(cfg))
+                .collect();
+            assert_eq!(badges, expected);
+        }
     }
 
     #[test]
@@ -9286,6 +9345,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::OpenAi],
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
         });
         assert!(!state.is_quick_ask_provider_missing_key());
         assert_eq!(state.quick_ask.error, None);
@@ -9715,6 +9775,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -9804,6 +9865,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -9858,6 +9920,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
             configured_provider_ids: vec![anthropic_id, google_id],
+            session_only_provider_ids: Vec::new(),
         });
 
         assert_eq!(state.arena_slots.len(), 2);
@@ -9921,6 +9984,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -9987,6 +10051,7 @@ mod tests {
             providers: updated_providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let options_matched = state.model_picker_options();
         let matched_opt = options_matched

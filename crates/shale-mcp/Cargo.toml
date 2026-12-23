@@ -23,7 +23,6 @@ async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
 shale-net.workspace = true

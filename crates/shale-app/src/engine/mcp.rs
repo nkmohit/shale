@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::Value;
-use shale_core::late_keychain_note;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig, Message,
@@ -16,6 +15,7 @@ use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::secret_upgrade::SessionOnly;
 use super::web_tools::WebTurn;
 use super::*;
 
@@ -30,7 +30,9 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
 pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
-    match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+    let result = tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await;
+    state.refresh_session_only_keys();
+    match result {
         Ok(Ok(_)) => {
             state.begin_always_allow_revocation(&server_id);
             state.mcp.remove_server(&server_id).await;
@@ -887,28 +889,28 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     let server_id = config.id.clone();
     let name = config.name.clone();
     let cfg_for_store = config;
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
         // Read after the write, so that a switch to the keychain meanwhile counts.
-        let session_only = store.mcp_server_has_session_only_secret(&cfg_for_store);
+        let session_only = store
+            .mcp_server_has_session_only_secret(&cfg_for_store)
+            .then(|| SessionOnly::cause(store.secrets().as_ref()).notice());
         Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id), session_only))
     })
-    .await
-    {
+    .await;
+    state.refresh_session_only_keys();
+    match result {
         Ok(Ok((Ok(rehydrated), session_only))) => {
             let should_connect = rehydrated.enabled;
             state.begin_always_allow_revocation(&server_id);
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
-            if session_only {
+            if let Some(notice) = session_only {
                 state.notify(
                     NotificationLevel::Warning,
                     "MCP Server Saved (Session Only)",
-                    format!(
-                        "Saved MCP server \"{name}\". OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart. {}",
-                        late_keychain_note!()
-                    ),
+                    format!("Saved MCP server \"{name}\". {notice}"),
                 );
             } else {
                 state.notify(
