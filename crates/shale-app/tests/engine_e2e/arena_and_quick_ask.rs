@@ -243,11 +243,18 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     })
     .await;
 
-    // Wait for at least one ArenaDelta so we know streams are actively running.
+    // Wait for text in every column, so that each one has output to account for when stopped.
+    let mut columns_with_text = std::collections::HashSet::new();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::ArenaDelta {
-            session_id: sid, ..
-        } if sid == session_id => Some(()),
+            session_id: sid,
+            column_index,
+            text_delta,
+            ..
+        } if sid == session_id && !text_delta.trim().is_empty() => {
+            columns_with_text.insert(column_index);
+            (columns_with_text.len() == 4).then_some(())
+        }
         _ => None,
     })
     .await;
@@ -285,23 +292,39 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     // 3. Issue StopArena for the active session_id -> must cancel all 4 columns promptly.
     handle.send(AppCommand::StopArena { session_id }).unwrap();
 
+    // Stopped columns were billed for their partial output, so each one must report an
+    // estimate and the cost summary must grow by all of them (#540).
     let mut cancelled_cols = 0usize;
+    let mut stopped_output_tokens = 0u64;
+    let mut latest_summary: Option<shale_core::CostSummary> = None;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while cancelled_cols < 4 {
-            if let CoreEvent::ArenaColumnFinished {
-                session_id: sid,
-                status,
-                ..
-            } = rx.recv().await.expect("channel closed")
-                && sid == session_id
-            {
-                assert_eq!(status, MessageStatus::Cancelled);
-                cancelled_cols += 1;
+        while cancelled_cols < 4 || latest_summary.as_ref().is_none_or(|s| s.total_requests < 4) {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaColumnFinished {
+                    session_id: sid,
+                    column_index,
+                    status,
+                    usage,
+                    ..
+                } if sid == session_id => {
+                    assert_eq!(status, MessageStatus::Cancelled);
+                    let usage = usage
+                        .unwrap_or_else(|| panic!("stopped column {column_index} has no usage"));
+                    assert!(usage.output_tokens > 0);
+                    stopped_output_tokens += usage.output_tokens;
+                    cancelled_cols += 1;
+                }
+                CoreEvent::CostSummaryUpdated { summary, .. } => latest_summary = Some(summary),
+                _ => {}
             }
         }
     })
     .await
-    .expect("all 4 Arena columns should cancel promptly");
+    .expect("all 4 Arena columns should cancel promptly and be counted");
+    assert_eq!(
+        latest_summary.unwrap().total_usage.output_tokens,
+        stopped_output_tokens
+    );
 
     assert_eq!(
         handle.active_arena_count(),
@@ -378,6 +401,163 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     handle.shutdown();
     mock.shutdown().await;
     fast_mock.shutdown().await;
+}
+
+/// Starts an Arena on the gated mock server and returns once column 0 has
+/// finished and column 1 has streamed its partial text.
+async fn start_gated_arena(
+    handle: &shale_app::EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    base_url: String,
+    second_model: &str,
+) -> shale_core::ArenaSessionId {
+    wait_bootstrap(rx).await;
+    configure_openai_compat_provider(handle, rx, base_url, ProviderKind::OpenAi).await;
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            account: ProviderKind::OpenAi.default_keychain_account().to_owned(),
+            api_key: SecretKey::new("sk-test-gated-arena"),
+        })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::OpenAi) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "One fast and one slow model".into(),
+            targets: ["gpt-4o", second_model]
+                .map(|m| ArenaTarget::new(ProviderKind::OpenAi, m, ModelParams::default()))
+                .to_vec(),
+        })
+        .unwrap();
+    let mut session_id = None;
+    let mut fast_finished = false;
+    let mut slow_text = String::new();
+    recv_until(rx, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::ArenaStarted { session } => session_id = Some(session.id),
+            CoreEvent::ArenaColumnFinished {
+                column_index,
+                status,
+                ..
+            } => {
+                assert_eq!((column_index, status), (0, MessageStatus::Complete));
+                fast_finished = true;
+            }
+            CoreEvent::ArenaDelta {
+                column_index: 1,
+                text_delta,
+                ..
+            } => slow_text.push_str(&text_delta),
+            _ => {}
+        }
+        (fast_finished && slow_text == GATED_PARTIAL_TEXT).then_some(())
+    })
+    .await;
+    session_id.expect("ArenaStarted precedes column events")
+}
+
+#[tokio::test]
+async fn picking_a_winner_as_the_last_column_finishes_keeps_every_column_terminal() {
+    let (base_url, gate, server) = spawn_gated_mock_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    let session_id = start_gated_arena(&handle, &mut rx, base_url, "gpt-4.1").await;
+
+    handle
+        .send(AppCommand::PickArenaWinner {
+            session_id,
+            column_index: 0,
+        })
+        .unwrap();
+    gate.send(true).unwrap();
+
+    let mut picked = false;
+    let mut finished = false;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::ArenaWinnerPicked { .. } => picked = true,
+            CoreEvent::ArenaColumnFinished { status, .. } => {
+                assert_eq!(status, MessageStatus::Complete);
+                finished = true;
+            }
+            _ => {}
+        }
+        (picked && finished).then_some(())
+    })
+    .await;
+
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert_eq!(saved.winner, Some(0));
+    for column in &saved.columns {
+        assert_eq!(column.status, MessageStatus::Complete);
+        assert_eq!(column.content, format!("{GATED_PARTIAL_TEXT} Done."));
+        assert!(column.usage.is_some() && column.cost_usd.is_some());
+    }
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn arena_column_that_fails_mid_stream_is_counted_in_the_cost_summary() {
+    let (base_url, gate, server) = spawn_gated_mock_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    // Any model other than the two the server completes loses its connection.
+    let session_id = start_gated_arena(&handle, &mut rx, base_url, "gpt-4o-mini").await;
+    gate.send(true).unwrap();
+
+    let (usage, cost_usd, latency) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaColumnFinished {
+            column_index: 1,
+            status,
+            usage,
+            cost_usd,
+            latency,
+            ..
+        } => {
+            assert!(matches!(status, MessageStatus::Error(_)), "{status:?}");
+            Some((usage, cost_usd, latency))
+        }
+        _ => None,
+    })
+    .await;
+    assert!(usage.expect("estimated usage").output_tokens > 0);
+    assert!(cost_usd.expect("estimated cost") > 0.0);
+    assert!(latency.is_some());
+
+    let summary = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary, .. } if summary.total_requests == 2 => {
+            Some(summary)
+        }
+        _ => None,
+    })
+    .await;
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert!((summary.total_cost_usd - saved.total_cost_usd()).abs() < 1e-12);
+
+    handle.shutdown();
+    server.abort();
 }
 
 #[tokio::test]
