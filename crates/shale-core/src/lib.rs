@@ -13,6 +13,7 @@ pub mod events;
 pub mod filename;
 pub mod hidden_text;
 pub mod ids;
+pub mod image;
 pub mod jsonc;
 pub mod markdown;
 pub mod math;
@@ -74,6 +75,7 @@ pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
     ProviderId, ToolCallId, WindowId,
 };
+pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
     split_rich_blocks, split_rich_frozen_and_tail,

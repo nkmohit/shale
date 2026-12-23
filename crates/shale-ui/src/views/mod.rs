@@ -4110,7 +4110,10 @@ impl ShaleRootView {
         self.state.push_notification(
             NotificationLevel::Warning,
             "Image Too Large",
-            "Pasted image exceeds the 20 MiB vision limit.",
+            format!(
+                "Pasted image exceeds the {} MiB limit.",
+                MAX_IMAGE_PASTE_BYTES / (1024 * 1024)
+            ),
         );
     }
 
