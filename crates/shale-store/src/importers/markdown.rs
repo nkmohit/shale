@@ -431,5 +431,6 @@ pub(super) fn parse_markdown(
         created_at,
         updated_at,
         body: ParsedBody::Linear(messages),
+        warnings: Vec::new(),
     }])
 }

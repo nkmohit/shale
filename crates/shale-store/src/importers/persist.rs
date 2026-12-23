@@ -15,6 +15,7 @@ pub(super) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
     mut tree: ConversationTree,
+    warnings: Vec<String>,
     skip_existing: bool,
     report: &mut ImportReport,
 ) -> StoreResult<()> {
@@ -76,6 +77,9 @@ pub(super) fn persist_tree_tx(
         insert_message_tx(tx, msg)?;
     }
 
+    for warning in warnings {
+        report.push_warning(warning);
+    }
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
     Ok(())

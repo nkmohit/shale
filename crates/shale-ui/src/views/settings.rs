@@ -32,6 +32,9 @@ use crate::theme::{
 };
 use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
 
+/// Import warnings listed on the import card before the rest is summed up as a count.
+const MAX_IMPORT_WARNINGS_SHOWN: usize = 5;
+
 impl ShaleRootView {
     pub(crate) fn render_settings(
         &self,
@@ -5238,6 +5241,7 @@ impl ShaleRootView {
                     ),
             )
             .when_some(last_import, |this, summary| {
+                let warnings = summary.warnings;
                 this.child(
                     div()
                         .id("settings-import-summary")
@@ -5262,6 +5266,32 @@ impl ShaleRootView {
                             summary.format
                         )),
                 )
+                .when(!warnings.is_empty(), |this| {
+                    let hidden = warnings.len().saturating_sub(MAX_IMPORT_WARNINGS_SHOWN);
+                    let mut lines: Vec<String> = warnings
+                        .into_iter()
+                        .take(MAX_IMPORT_WARNINGS_SHOWN)
+                        .collect();
+                    if hidden > 0 {
+                        lines.push(format!("and {hidden} more"));
+                    }
+                    this.child(
+                        v_flex()
+                            .id("settings-import-warnings")
+                            .test_support()
+                            .aria_label(format!("Import warnings: {}", lines.join("; ")))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .bg(p.warning.opacity(0.12))
+                            .border_1()
+                            .border_color(p.warning.opacity(0.4))
+                            .text_size(px(11.5))
+                            .text_color(p.foreground)
+                            .children(lines.into_iter().map(|line| div().child(line))),
+                    )
+                })
             });
 
         // 3. External IDE & App Config Import

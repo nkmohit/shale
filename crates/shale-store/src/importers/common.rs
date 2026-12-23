@@ -72,6 +72,9 @@ pub(super) struct ParsedConversation {
     pub(super) created_at: Option<DateTime<Utc>>,
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) body: ParsedBody,
+    /// Content that could not be kept in full. Reported only when the conversation
+    /// is really imported, so a skipped re-import does not repeat old warnings.
+    pub(super) warnings: Vec<String>,
 }
 
 pub(super) enum ParsedBody {

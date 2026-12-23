@@ -259,19 +259,24 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// Estimates the prompt token footprint of a single [`Attachment`].
 ///
 /// Mirrors what Shale providers actually transmit in a request:
+/// - Attachments with neither `data_base64` nor a `path`, such as those of imported chats,
+///   are only a record of a file. Nothing can be sent for them, so they contribute `0` tokens.
 /// - [`AttachmentKind::Image`] uses a vision-tile estimate ([`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`])
 ///   rather than raw file bytes.
 /// - [`AttachmentKind::File`] and [`AttachmentKind::TextSnippet`] with inline `data_base64`
 ///   decode up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] and count tokens from the extracted
 ///   UTF-8 text; binary payloads (containing NUL bytes or invalid UTF-8, such as PDFs or
 ///   archives) are never sent verbatim by providers and contribute `0` tokens.
-/// - Metadata-only attachments (`data_base64 == None`) use a per-MIME heuristic: textual
+/// - Attachments known only by `path` (`data_base64 == None`) use a per-MIME heuristic: textual
 ///   files are estimated from `size_bytes` capped at [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`],
 ///   image MIME types use [`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`], and non-text binary files
 ///   (such as `application/pdf`, `application/zip`, audio, video, or `application/octet-stream`)
 ///   contribute `0` tokens instead of raw `size_bytes / 4`.
 #[must_use]
 pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
+    if attachment.data_base64.is_none() && attachment.path.is_none() {
+        return 0;
+    }
     match attachment.kind {
         AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
         AttachmentKind::File | AttachmentKind::TextSnippet => {

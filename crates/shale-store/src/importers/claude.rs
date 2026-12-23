@@ -78,6 +78,7 @@ pub(super) fn parse_claude(
         let mut parsed_nodes: Vec<ParsedGraphNode> = Vec::new();
         let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
         let mut artifacts = ArtifactRenderer::default();
+        let mut attachment_names = AttachmentNames::default();
 
         for (idx, rm) in raw_msgs.iter().enumerate() {
             let Some(mobj) = rm.as_object() else {
@@ -116,7 +117,7 @@ pub(super) fn parse_claude(
             } else {
                 vec![fallback_text, content_from_blocks]
             };
-            sections.extend(attached_text_sections(mobj));
+            sections.extend(attached_text_sections(mobj, &mut attachment_names));
             sections.retain(|section| !section.trim().is_empty());
             let content = sections.join("\n\n");
 
@@ -164,7 +165,7 @@ pub(super) fn parse_claude(
             }
         }
 
-        artifacts.push_warnings(title.as_deref(), report);
+        let warnings = artifacts.warnings(title.as_deref());
 
         if has_tree_links {
             for node in &mut parsed_nodes {
@@ -182,6 +183,7 @@ pub(super) fn parse_claude(
                     nodes: parsed_nodes,
                     active_leaf_source_id: active_leaf,
                 },
+                warnings,
             });
         } else {
             out.push(ParsedConversation {
@@ -190,6 +192,7 @@ pub(super) fn parse_claude(
                 created_at,
                 updated_at,
                 body: ParsedBody::Linear(parsed_linear),
+                warnings,
             });
         }
     }
@@ -255,25 +258,62 @@ impl ArtifactRenderer {
         Some(format!("*[artifact: {name}]*"))
     }
 
-    /// Reports what could not be imported in full, at most one line per kind.
-    fn push_warnings(&self, title: Option<&str>, report: &mut ImportReport) {
+    /// Describes what could not be imported in full, at most one line per kind.
+    fn warnings(&self, title: Option<&str>) -> Vec<String> {
         let title = title.unwrap_or("Untitled");
-        for (count, what) in [
+        [
             (
                 self.partial_edits,
                 "partial artifact edit(s) imported as changed text only",
             ),
             (self.without_content, "artifact(s) without document content"),
-        ] {
-            if count > 0 {
-                report.push_warning(format!("Claude conversation {title:?}: {count} {what}"));
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("Claude conversation {title:?}: {count} {what}"))
+        .collect()
+    }
+}
+
+/// Gives every attached text of one conversation its own name.
+///
+/// The artifact pane treats blocks with the same title as revisions of one document,
+/// but unrelated pastes are often all called `paste.txt`. Leaving the title off would
+/// not separate them: long untitled blocks are grouped by language instead.
+#[derive(Default)]
+struct AttachmentNames {
+    /// Lowercase names in use, each with the number to try for its next repeat.
+    /// The pane compares titles without regard to ASCII case.
+    next_number: HashMap<String, usize>,
+}
+
+impl AttachmentNames {
+    fn unique(&mut self, name: String) -> String {
+        let key = name.to_ascii_lowercase();
+        let Some(&first_free) = self.next_number.get(&key) else {
+            self.next_number.insert(key, 2);
+            return name;
+        };
+        // Resuming at the stored number keeps many repeats of one name linear.
+        let mut number = first_free;
+        loop {
+            let candidate = format!("{name} ({number})");
+            number += 1;
+            let candidate_key = candidate.to_ascii_lowercase();
+            if !self.next_number.contains_key(&candidate_key) {
+                self.next_number.insert(candidate_key, 2);
+                self.next_number.insert(key, number);
+                return candidate;
             }
         }
     }
 }
 
 /// Renders the text that Claude extracted from long pastes and uploaded files.
-fn attached_text_sections(mobj: &serde_json::Map<String, Value>) -> Vec<String> {
+fn attached_text_sections(
+    mobj: &serde_json::Map<String, Value>,
+    names: &mut AttachmentNames,
+) -> Vec<String> {
     mobj.get("attachments")
         .and_then(Value::as_array)
         .into_iter()
@@ -286,7 +326,7 @@ fn attached_text_sections(mobj: &serde_json::Map<String, Value>) -> Vec<String> 
                 .filter(|s| !s.trim().is_empty())?;
             let name = extract_str(attachment, &["file_name", "name"])
                 .unwrap_or_else(|| "attachment".to_owned());
-            let name = clean_document_name(&name);
+            let name = names.unique(clean_document_name(&name));
             Some(render_document("Attached", &name, "text", body))
         })
         .collect()

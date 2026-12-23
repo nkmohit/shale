@@ -543,6 +543,30 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-import-summary").is_some());
+        assert!(window.try_find("settings-import-warnings").is_none());
+
+        // Warnings of a run are listed under its summary, and long lists are cut.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ImportCompleted {
+                    summary: shale_core::ImportSummary {
+                        format: "Claude".into(),
+                        conversations_imported: 1,
+                        messages_imported: 2,
+                        skipped: 0,
+                        warnings: (1..=7).map(|n| format!("warning {n}")).collect(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let warnings = window.find("settings-import-warnings");
+        assert_eq!(
+            warnings.label().unwrap_or_default(),
+            "Import warnings: warning 1; warning 2; warning 3; warning 4; warning 5; and 2 more"
+        );
 
         // 3. External IDE / App Config Import
         let ext_input = view.read(cx).external_config_path_input().clone();

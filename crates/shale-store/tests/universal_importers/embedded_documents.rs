@@ -279,4 +279,57 @@ fn claude_artifacts_and_extracted_attachments_survive_import() {
     for token in ["pastedtoken", "artifacttoken", "edittoken"] {
         assert_searchable(&store, token);
     }
+
+    // Nothing was imported the second time, so there is nothing to warn about.
+    let again = store
+        .import_auto(payload.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!((again.conversations_imported, again.skipped), (0, 1));
+    assert_eq!(again.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn claude_pastes_with_the_same_name_stay_separate_documents() {
+    let store = mem_store();
+    let paste = |id: &str, name: &str, body: &str| {
+        json!({
+            "uuid": id,
+            "sender": "human",
+            "text": "Look at this",
+            "attachments": [{ "file_name": name, "file_type": "txt", "file_size": 100_000,
+                "extracted_content": body }]
+        })
+    };
+    let payload = json!([{
+        "uuid": "d3333333-3333-4333-8333-333333333333",
+        "name": "Two pastes",
+        "chat_messages": [
+            paste("p1", "paste.txt", "first body"),
+            paste("p2", "Paste.txt", "unrelated body"),
+            paste("p3", "paste.txt (2)", "third body"),
+            paste("p4", "paste.txt", "fourth body"),
+        ]
+    }])
+    .to_string();
+    let (path, _) = import_single(&store, &payload);
+
+    let messages: Vec<&Message> = path.iter().collect();
+    let artifacts = extract_branch_artifacts(&messages);
+    let mut titles: Vec<&str> = artifacts.iter().map(|a| a.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        [
+            "Paste.txt (2)",
+            "paste.txt",
+            "paste.txt (2) (2)",
+            "paste.txt (3)"
+        ]
+    );
+    assert!(artifacts.iter().all(|a| a.revisions.len() == 1));
+
+    // The text is part of the message, so its attachment record must not count again.
+    for message in &path {
+        assert!(shale_core::estimate_message_tokens(message) < 100);
+    }
 }

@@ -332,10 +332,12 @@ fn import_bytes(
         ImportSourceFormat::ChatGpt => Vec::new(),
     };
 
-    let mut trees: Vec<ConversationTree> = Vec::with_capacity(parsed_conversations.len());
+    let mut trees: Vec<(ConversationTree, Vec<String>)> =
+        Vec::with_capacity(parsed_conversations.len());
     let mut cumulative_messages: usize = 0;
 
-    for parsed in parsed_conversations {
+    for mut parsed in parsed_conversations {
+        let warnings = std::mem::take(&mut parsed.warnings);
         let tree = match materialize_conversation(format, parsed, &mut report) {
             Some(tree) => tree,
             None => {
@@ -349,7 +351,7 @@ fn import_bytes(
                 "import exceeds maximum allowed message count of {max_messages}"
             )));
         }
-        trees.push(tree);
+        trees.push((tree, warnings));
     }
 
     const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
@@ -359,9 +361,9 @@ fn import_bytes(
     while iter.peek().is_some() {
         let mut batch = Vec::new();
         let mut batch_messages = 0usize;
-        for tree in iter.by_ref() {
+        for (tree, warnings) in iter.by_ref() {
             batch_messages = batch_messages.saturating_add(tree.len());
-            batch.push(tree);
+            batch.push((tree, warnings));
             if batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
                 || batch_messages >= IMPORT_TX_BATCH_MESSAGES
             {
@@ -369,8 +371,15 @@ fn import_bytes(
             }
         }
         store.with_tx(|tx| {
-            for tree in batch {
-                persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
+            for (tree, warnings) in batch {
+                persist_tree_tx(
+                    tx,
+                    format,
+                    tree,
+                    warnings,
+                    options.skip_existing,
+                    &mut report,
+                )?;
             }
             Ok(())
         })?;
