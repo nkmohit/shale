@@ -142,22 +142,8 @@ impl HotkeyDaemon {
     /// [`HotkeyEvent::PortalUnavailable`], and returns
     /// [`DaemonStartOutcome::Degraded`].
     pub fn start(&mut self) -> DaemonStartOutcome {
-        match &self.state {
-            DaemonState::Running { backend } => {
-                return DaemonStartOutcome::Active { backend: *backend };
-            }
-            DaemonState::Degraded {
-                backend,
-                reason,
-                fallback_instructions,
-            } => {
-                return DaemonStartOutcome::Degraded {
-                    backend: *backend,
-                    reason: reason.clone(),
-                    fallback_instructions: fallback_instructions.clone(),
-                };
-            }
-            DaemonState::Idle | DaemonState::Stopped => {}
+        if let Some(outcome) = self.current_outcome() {
+            return outcome;
         }
 
         let backend_kind = self.backend.kind();
@@ -194,6 +180,40 @@ impl HotkeyDaemon {
                     generic_fallback_instructions(self.backend.platform(), backend_kind);
                 self.enter_degraded(backend_kind, reason, fallback_instructions)
             }
+        }
+    }
+
+    /// Probes the backend of a degraded daemon again, for example because the
+    /// desktop portal started after Shale did. Does nothing in any other state.
+    pub(super) fn reprobe_if_degraded(&mut self) {
+        if !self.is_degraded() {
+            return;
+        }
+        // A start that failed halfway can leave a backend session half open,
+        // which would make the next start fail for that reason alone.
+        if let Err(err) = self.backend.stop() {
+            tracing::debug!(error = %err, "failed to reset hotkey backend before probing again");
+        }
+        self.state = DaemonState::Idle;
+        self.start();
+    }
+
+    /// Start outcome matching the current state, or `None` when not started.
+    pub(super) fn current_outcome(&self) -> Option<DaemonStartOutcome> {
+        match &self.state {
+            DaemonState::Running { backend } => {
+                Some(DaemonStartOutcome::Active { backend: *backend })
+            }
+            DaemonState::Degraded {
+                backend,
+                reason,
+                fallback_instructions,
+            } => Some(DaemonStartOutcome::Degraded {
+                backend: *backend,
+                reason: reason.clone(),
+                fallback_instructions: fallback_instructions.clone(),
+            }),
+            DaemonState::Idle | DaemonState::Stopped => None,
         }
     }
 

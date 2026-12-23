@@ -120,3 +120,87 @@ async fn hotkey_commands_without_a_daemon_report_inactive() {
     assert!(status.diagnostic.is_some());
     handle.shutdown_and_wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_rebind_is_not_saved_and_the_working_shortcut_survives_restart() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (hotkey_requests, mut request_rx) = HotkeyRequestSender::channel();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            hotkey_requests: Some(hotkey_requests),
+            ..base_test_config()
+        },
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                keep_in_tray: true,
+                ..AppPreferences::default()
+            },
+        })
+        .unwrap();
+
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    controller.inject_external_conflict(parse_shortcut("Ctrl+Alt+J").unwrap(), "other-app");
+    let (daemon, _ui_hotkey_rx) = DeferredHotkeyDaemon::spawn_with_factory_and_shortcut(
+        move || Box::new(backend),
+        &persisted_quick_ask_shortcut(&store),
+    );
+    let server = Arc::clone(&daemon);
+    let serving = tokio::task::spawn_blocking(move || {
+        while let Some(request) = request_rx.blocking_recv() {
+            server.handle_request(request);
+        }
+    });
+
+    // An accepted rebind is saved before its status arrives, next to the other preferences.
+    let rebind = |shortcut: &str| {
+        handle
+            .send(AppCommand::RebindGlobalShortcut {
+                shortcut: shortcut.into(),
+            })
+            .unwrap();
+    };
+    rebind("Ctrl+Alt+K");
+    let loaded = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences }
+            if preferences.global_quick_ask_shortcut == "Ctrl+Alt+K" =>
+        {
+            Some(preferences)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(loaded.keep_in_tray);
+    assert_eq!(
+        next_hotkey_status(&mut rx).await.state,
+        GlobalHotkeyState::Active
+    );
+    assert_eq!(persisted_quick_ask_shortcut(&store), "Ctrl+Alt+K");
+
+    // Held by another application, then reserved by the system.
+    for rejected in ["Ctrl+Alt+J", "Ctrl+Alt+F5"] {
+        rebind(rejected);
+        assert_eq!(
+            next_hotkey_status(&mut rx).await.state,
+            GlobalHotkeyState::Error
+        );
+        assert_eq!(persisted_quick_ask_shortcut(&store), "Ctrl+Alt+K");
+    }
+
+    handle.shutdown_and_wait().await;
+    serving.await.unwrap();
+    assert_eq!(daemon.shutdown_and_wait(Duration::from_secs(2)), Ok(true));
+
+    // After a restart the last working shortcut is bound.
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (restarted, _rx) =
+        DeferredHotkeyDaemon::pending_with_shortcut(&persisted_quick_ask_shortcut(&store));
+    restarted.start_inline_with_factory(move || Box::new(backend));
+    assert!(controller.simulate_shortcut_press(parse_shortcut("Ctrl+Alt+K").unwrap(), None));
+}

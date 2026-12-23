@@ -586,3 +586,63 @@ fn wayland_rebind_opens_a_new_session_because_each_session_binds_once() {
         vec!["/session/1".to_owned(), "/session/2".to_owned()]
     );
 }
+
+#[test]
+fn wayland_refresh_recovers_after_session_creation_failed_at_startup() {
+    /// Fails the first `CreateSession`, like a portal that is still starting.
+    struct LateTransport {
+        create_calls: usize,
+    }
+
+    impl PortalTransport for LateTransport {
+        fn probe(&self, _env: &SessionEnv) -> BackendAvailability {
+            BackendAvailability::Available
+        }
+
+        fn create_session(
+            &mut self,
+            _request: &PortalRequest,
+        ) -> Result<(u32, Option<String>), String> {
+            self.create_calls += 1;
+            if self.create_calls == 1 {
+                return Err("portal is still starting".to_owned());
+            }
+            Ok((0, Some("/session/late".to_owned())))
+        }
+
+        fn bind_shortcuts(
+            &mut self,
+            request: &PortalRequest,
+        ) -> Result<(u32, Vec<BoundPortalShortcut>), String> {
+            let PortalRequest::BindShortcuts { shortcuts, .. } = request else {
+                return Err("unexpected request".to_owned());
+            };
+            let granted = shortcuts
+                .iter()
+                .map(|spec| BoundPortalShortcut {
+                    id: spec.id.clone(),
+                    description: spec.description.clone(),
+                    trigger_description: spec.preferred_trigger.clone(),
+                    effective_shortcut: parse_xdg_trigger(&spec.preferred_trigger).ok(),
+                })
+                .collect();
+            Ok((0, granted))
+        }
+
+        fn close_session(&mut self, _request: &PortalRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let backend = WaylandPortalBackend::with_transport(
+        SessionEnv::default(),
+        Box::new(LateTransport { create_calls: 0 }),
+    );
+    let (mut daemon, _rx) = HotkeyDaemon::new(Box::new(backend));
+    daemon.start_with_quick_ask();
+    assert!(daemon.is_degraded());
+
+    let status = daemon.refresh_quick_ask_status("Ctrl+Alt+K");
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+    assert_eq!(status.shortcut, "Ctrl+Alt+K");
+}

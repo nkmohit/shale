@@ -20,11 +20,12 @@ pub use engine::{
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,
     DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,
-    HotkeyCommand, HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyRequest,
-    HotkeyRequestSender, KeyCode, LinuxSessionKind, MockHotkeyBackend, MockHotkeyController,
-    Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, RegistrationFailureReason,
-    SessionEnv, ShortcutBinding, ShortcutParseError, WaylandPortalBackend, XdgPortalSession,
-    hotkey_event_to_core_event, parse_shortcut, parse_xdg_trigger,
+    HotkeyCommand, HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyReply,
+    HotkeyRequest, HotkeyRequestSender, KeyCode, LinuxSessionKind, MockHotkeyBackend,
+    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut,
+    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
+    parse_xdg_trigger,
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;

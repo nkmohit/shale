@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use super::status::generic_fallback_instructions;
 use super::{
     BackendKind, DaemonStartOutcome, GlobalShortcut, HotkeyBackend, HotkeyCommand, HotkeyDaemon,
-    HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyRequest, Platform, QUICK_ASK_SHORTCUT_ID,
-    RegistrationFailureReason, parse_shortcut, select_default_backend,
+    HotkeyError, HotkeyEvent, HotkeyEventSink, HotkeyReply, HotkeyRequest, Platform,
+    QUICK_ASK_SHORTCUT_ID, RegistrationFailureReason, parse_shortcut, select_default_backend,
 };
 
 enum DeferredHotkeyState {
@@ -42,7 +42,8 @@ struct DeferredHotkeyInner {
     changed: Condvar,
     init_thread: Mutex<Option<thread::JoinHandle<()>>>,
     /// Quick Ask accelerator the user configured: the saved preference at
-    /// startup, then whatever the latest rebind asked for.
+    /// startup, then the latest rebind that was accepted. A rejected shortcut
+    /// is never stored here, so a refresh cannot bind it later.
     configured_shortcut: Mutex<String>,
 }
 
@@ -61,6 +62,15 @@ impl DeferredHotkeyInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn set_configured_shortcut(&self, shortcut: &str) {
+        shortcut.clone_into(
+            &mut self
+                .configured_shortcut
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     /// Parses the configured shortcut, falling back to the default so a corrupt
@@ -177,7 +187,19 @@ where
 
     let backend = factory();
     let mut daemon = HotkeyDaemon::with_sink(backend, sink);
-    let outcome = daemon.start_with_quick_ask_shortcut(inner.startup_shortcut());
+    let shortcut = inner.startup_shortcut();
+    let mut outcome = daemon.start_with_quick_ask_shortcut(shortcut);
+    // Earlier versions saved shortcuts that the daemon then refused, such as
+    // OS-reserved ones. Those can never bind, so use the default instead.
+    if let Err(err) = shortcut.validate_for_global_registration(daemon.platform()) {
+        tracing::warn!(
+            shortcut = %shortcut,
+            error = %err,
+            "saved global Quick Ask shortcut cannot be registered; using the default"
+        );
+        inner.set_configured_shortcut(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT);
+        outcome = daemon.start_with_quick_ask();
+    }
 
     let should_shutdown_immediately = {
         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,35 +413,67 @@ impl DeferredHotkeyDaemon {
     }
 
     /// Serves one engine [`HotkeyRequest`] on the calling thread and replies
-    /// with the resulting status.
+    /// with the resulting status, and whether a requested rebind was accepted.
     ///
     /// On macOS this must run on the main thread (Carbon HIToolbox). Elsewhere
     /// it must run off the UI thread, because it waits for in-flight startup and
     /// a Wayland portal may block on a user prompt.
     pub fn handle_request(&self, request: HotkeyRequest) {
-        let status = match request.command {
-            HotkeyCommand::RebindQuickAsk { shortcut } => {
-                self.inner
-                    .configured_shortcut
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone_from(&shortcut);
-                self.with_live_daemon(|daemon| daemon.apply_quick_ask_shortcut(&shortcut))
-            }
+        let reply = match request.command {
+            HotkeyCommand::RebindQuickAsk { shortcut } => self.rebind_quick_ask(&shortcut),
             HotkeyCommand::RefreshStatus => {
                 let configured = self.inner.configured_shortcut();
-                self.with_live_daemon(|daemon| daemon.refresh_quick_ask_status(&configured))
+                HotkeyReply {
+                    status: self.with_live_daemon(&configured, |daemon| {
+                        daemon.refresh_quick_ask_status(&configured)
+                    }),
+                    accepted_rebind: false,
+                }
             }
         };
         // The engine stops waiting when it shuts down; nobody is left to inform.
-        let _ = request.reply.send(status);
+        let _ = request.reply.send(reply);
+    }
+
+    /// Rebinds Quick Ask and remembers `shortcut` only if it was accepted.
+    ///
+    /// A running daemon accepts a shortcut by binding it. Without a working
+    /// backend nothing can be bound, so any valid shortcut is accepted and tried
+    /// once the backend works.
+    fn rebind_quick_ask(&self, shortcut: &str) -> HotkeyReply {
+        let mut live_verdict = None;
+        let status = self.with_live_daemon(shortcut, |daemon| {
+            let status = daemon.apply_quick_ask_shortcut(shortcut);
+            live_verdict = Some(if daemon.is_degraded() {
+                status.state != GlobalHotkeyState::Error
+            } else {
+                status.state == GlobalHotkeyState::Active
+            });
+            status
+        });
+        let accepted_rebind = live_verdict.unwrap_or_else(|| {
+            parse_shortcut(shortcut).is_ok_and(|parsed| {
+                parsed
+                    .validate_for_global_registration(Platform::current())
+                    .is_ok()
+            })
+        });
+        if accepted_rebind {
+            self.inner.set_configured_shortcut(shortcut);
+        }
+        HotkeyReply {
+            status,
+            accepted_rebind,
+        }
     }
 
     /// Runs `update` on the live daemon, waiting for any in-flight startup or
     /// update first. If shutdown is requested meanwhile, the daemon is torn down
-    /// on this thread as soon as `update` returns.
+    /// on this thread as soon as `update` returns. Without a live daemon, the
+    /// returned status names `shortcut`.
     fn with_live_daemon(
         &self,
+        shortcut: &str,
         update: impl FnOnce(&mut HotkeyDaemon) -> GlobalHotkeyStatus,
     ) -> GlobalHotkeyStatus {
         let inner = &*self.inner;
@@ -443,7 +497,7 @@ impl DeferredHotkeyDaemon {
                     pending @ DeferredHotkeyState::Pending { .. } => {
                         *guard = pending;
                         return unavailable_status(
-                            &inner.configured_shortcut(),
+                            shortcut,
                             None,
                             "Global hotkey daemon has not started yet.",
                         );
@@ -456,7 +510,7 @@ impl DeferredHotkeyDaemon {
                         };
                         *guard = stopped;
                         return unavailable_status(
-                            &inner.configured_shortcut(),
+                            shortcut,
                             outcome,
                             "Global hotkey daemon is not running.",
                         );
@@ -467,6 +521,8 @@ impl DeferredHotkeyDaemon {
 
         let mut panic_guard = SettleStoppedGuard { inner, armed: true };
         let status = update(&mut daemon);
+        // Probing a degraded daemon again can change how it started.
+        let outcome = daemon.current_outcome().unwrap_or(outcome);
         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
         panic_guard.armed = false;
         if matches!(*guard, DeferredHotkeyState::Updating { .. }) {
