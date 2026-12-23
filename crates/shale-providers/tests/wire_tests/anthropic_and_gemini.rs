@@ -975,6 +975,63 @@ async fn anthropic_cache_breakpoints_make_follow_up_requests_read_the_cache() {
 }
 
 #[tokio::test]
+async fn anthropic_marks_only_prefixes_that_a_later_request_can_read() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let bodies_srv = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                bodies.lock().await.push(body);
+                anthropic_text_sse("ok", (10, 0, 0))
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-cache-test")),
+    )
+    .expect("build anthropic");
+
+    let own_prompt = "Be concise.";
+    let turn = |stable_system_bytes, cache_messages| PromptReuse::Turn {
+        stable_system_bytes,
+        cache_messages,
+    };
+    for reuse in [
+        turn(own_prompt.len(), false),
+        turn(own_prompt.len(), true),
+        turn(0, false),
+        PromptReuse::OneOff,
+    ] {
+        let req = ChatRequest::new(
+            "claude-opus-5-6",
+            vec![sample_user_msg("hello")],
+            ModelParams {
+                system_prompt: Some(format!("{own_prompt}\n\nretrieved passages")),
+                ..ModelParams::default()
+            },
+        )
+        .with_tools(cache_test_tools())
+        .with_prompt_reuse(reuse);
+        final_usage(provider.as_ref(), req).await;
+    }
+
+    let bodies = bodies.lock().await;
+    assert_eq!(cache_breakpoints(&bodies[0]), ["/system/0", "/tools/1"]);
+    assert_eq!(bodies[0]["system"][0]["text"], own_prompt);
+    assert_eq!(bodies[0]["system"][1]["text"], "\n\nretrieved passages");
+    assert_eq!(
+        cache_breakpoints(&bodies[1]),
+        ["/messages/0/content/0", "/system/0", "/tools/1"]
+    );
+    assert_eq!(cache_breakpoints(&bodies[2]), ["/tools/1"]);
+    assert!(cache_breakpoints(&bodies[3]).is_empty());
+}
+
+#[tokio::test]
 async fn anthropic_retries_without_cache_control_when_server_rejects_it() {
     let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
     let bodies_srv = Arc::clone(&bodies);

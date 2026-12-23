@@ -255,6 +255,122 @@ async fn multi_instance_provider_routing_presets_and_delete() {
     task_b.abort();
 }
 
+/// Retrieved passages change with every question, so an Anthropic request must not pay
+/// for caching anything that follows them.
+#[tokio::test]
+async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
+    let kb_dir = tempdir().unwrap();
+    std::fs::write(
+        kb_dir.path().join("notes.md"),
+        "The ZirconiumWarpEngine processes 42-byte ring frames.\n",
+    )
+    .unwrap();
+
+    // Only the captured request matters, not how the client reads this mock's reply.
+    let (mock_url, captured, mock_task) = spawn_capturing_openai_mock("unused", "unused").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = mock_url;
+    cfg.enabled = true;
+    let provider_id = cfg.id;
+    let account = cfg.keychain_account.clone();
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .unwrap();
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::Anthropic,
+            account,
+            api_key: SecretKey::new("sk-ant-test"),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: kb_dir.path().to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::KnowledgeFolderIndexed { .. }).then_some(())
+    })
+    .await;
+
+    for use_knowledge in [true, false] {
+        let conv_id = ConversationId::new();
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id: None,
+                content: "How large are ZirconiumWarpEngine ring frames?".into(),
+                attachments: vec![],
+                provider_id: Some(provider_id),
+                provider: ProviderKind::Anthropic,
+                model_id: "claude-opus-5-6".into(),
+                params: ModelParams {
+                    system_prompt: Some("You are concise.".into()),
+                    ..ModelParams::default()
+                },
+                use_knowledge,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamFinished {
+                conversation_id, ..
+            }
+            | CoreEvent::StreamError {
+                conversation_id, ..
+            } if conversation_id == conv_id => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    // Auto-title requests on the same mock carry no system prompt.
+    let chats: Vec<serde_json::Value> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
+        .filter(|body| body["system"].is_array())
+        .collect();
+    assert_eq!(chats.len(), 2);
+
+    let with_passages = &chats[0];
+    assert_eq!(with_passages["system"][0]["text"], "You are concise.");
+    assert!(with_passages["system"][0]["cache_control"].is_object());
+    let passages = &with_passages["system"][1];
+    assert!(
+        passages["text"]
+            .as_str()
+            .unwrap()
+            .contains("<retrieved_document")
+    );
+    assert!(passages["cache_control"].is_null());
+    assert!(
+        !with_passages["messages"]
+            .to_string()
+            .contains("cache_control")
+    );
+
+    // Without passages the next turn repeats the whole prompt, so it is cached. Its
+    // system block matches the one above and can be read from the cache.
+    assert_eq!(chats[1]["system"].as_array().unwrap().len(), 1);
+    assert_eq!(chats[1]["system"][0], with_passages["system"][0]);
+    assert!(chats[1]["messages"].to_string().contains("cache_control"));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
 #[tokio::test]
 async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles() {
     let kb_dir = tempdir().unwrap();

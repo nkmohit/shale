@@ -7,7 +7,7 @@ use shale_core::{
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
 };
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
 use shale_store::Store;
 use tokio_util::sync::CancellationToken;
@@ -188,7 +188,8 @@ pub(super) async fn run_quick_ask_stream(
 
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params);
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
+        .with_prompt_reuse(PromptReuse::OneOff);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {

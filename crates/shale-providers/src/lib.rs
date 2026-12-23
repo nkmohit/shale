@@ -74,7 +74,7 @@ pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
