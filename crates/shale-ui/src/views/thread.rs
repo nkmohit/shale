@@ -40,7 +40,9 @@ use crate::theme::{
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
-use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+use crate::views::{
+    MIN_POINTER_TARGET, ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview,
+};
 
 /// Element id range reserved per message row for its citations.
 const CITATION_IDS_PER_ROW: usize = shale_core::KnowledgeCitation::MAX_INDEX + 1;
@@ -256,6 +258,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-prev")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::ChevronUp)
                     .disabled(total == 0)
                     .accessibility_label("Previous match")
@@ -269,6 +273,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-next")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::ChevronDown)
                     .disabled(total == 0)
                     .accessibility_label("Next match")
@@ -282,6 +288,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-close")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::Close)
                     .accessibility_label("Close find bar")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -334,6 +342,14 @@ fn render_message_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
+
+    // The user-message header buttons are tab stops, so their hover-revealed group must also be
+    // painted while either has focus. Otherwise keyboard focus lands on controls nobody can see.
+    // The handles are created here because `view` stays borrowed from `cx` below.
+    let user_copy_focus = keyed_focus_handle(("focus-user-msg-copy", ix), window, cx);
+    let user_edit_focus = keyed_focus_handle(("focus-user-msg-edit", ix), window, cx);
+    let user_action_focused =
+        user_copy_focus.is_focused(window) || user_edit_focus.is_focused(window);
 
     // Create the focus handles first: they need `&mut App`, and the row borrows its message
     // from the view until it is built. Nothing below this point may need `&mut App`.
@@ -621,12 +637,14 @@ fn render_message_row(
             telemetry = telemetry.child(
                 h_flex()
                     .id(SharedString::from(format!("user-header-actions-{ix}")))
+                    .test_support()
                     .gap(px(2.))
                     .items_center()
-                    .opacity(0.0)
+                    .opacity(if user_action_focused { 1.0 } else { 0.0 })
                     .group_hover(row_group.clone(), |s| s.opacity(1.0))
                     .child(
                         Button::new(("msg-copy", ix))
+                            .track_focus(&user_copy_focus)
                             .ghost()
                             .xsmall()
                             .icon(if copied {
@@ -657,6 +675,7 @@ fn render_message_row(
                     )
                     .child(
                         Button::new(("msg-edit-branch", ix))
+                            .track_focus(&user_edit_focus)
                             .ghost()
                             .xsmall()
                             .icon(IconName::Undo2)

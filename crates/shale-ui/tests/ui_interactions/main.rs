@@ -48,6 +48,7 @@ mod mcp_context;
 mod menus;
 mod over_budget;
 mod overlays;
+mod pointer_targets;
 mod quick_ask;
 mod quick_ask_models;
 mod settings;

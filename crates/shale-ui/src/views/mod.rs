@@ -100,6 +100,12 @@ pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 /// and the performance chip is enabled; `false` otherwise or when dropped).
 pub type RssVisibilityCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Smallest width and height of a pointer target (WCAG 2.2, 2.5.8 Target Size).
+///
+/// `Button::xsmall()` icon buttons are only 17.5px wide at the app's 14px rem size, so icon-only
+/// actions set this as their minimum width and height. The icon itself keeps its size.
+pub(crate) const MIN_POINTER_TARGET: gpui_kit::Pixels = px(24.);
+
 /// Help shown next to the Reasoning level in the Inspector and the preset editor.
 pub(crate) const REASONING_LEVEL_HINT: &str = "How much a model that can reason should think before it answers. With Off, Shale does not ask for reasoning, but some models reason anyway.";
 
@@ -323,6 +329,9 @@ pub struct ShaleRootView {
     /// Draft text and token estimates shared by the composer and the Inspector. Updated at the
     /// start of every render in Chat mode.
     composer_turn: composer_turn::ComposerTurn,
+    /// Focus handle of the attachment chip that opened the current preview, so closing the preview
+    /// from the keyboard can return focus to it.
+    attachment_preview_opener: Option<FocusHandle>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -834,6 +843,7 @@ impl ShaleRootView {
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
             composer_turn: composer_turn::ComposerTurn::default(),
+            attachment_preview_opener: None,
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_idle_frames: 0,
@@ -7661,7 +7671,7 @@ impl Render for ShaleRootView {
                 this.state.mention_menu_open = false;
                 this.state.mention_trigger = None;
                 this.state.mention_selected = 0;
-                this.state.preview_attachment_id = None;
+                let preview_opener = this.close_attachment_preview();
                 this.state.context_budget_popover_open = false;
                 this.state.clear_over_budget_confirms();
                 this.state.pending_text_only_images_confirm = false;
@@ -7695,7 +7705,10 @@ impl Render for ShaleRootView {
                         this.close_artifact_pane(cx);
                     }
                 }
-                this.focus_handle.focus(window, cx);
+                preview_opener
+                    .as_ref()
+                    .unwrap_or(&this.focus_handle)
+                    .focus(window, cx);
                 cx.notify();
             }))
             // The menu bar dispatches these without going through the key context, so they are left
