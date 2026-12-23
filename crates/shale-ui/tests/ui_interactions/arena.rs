@@ -633,3 +633,271 @@ fn arena_zero_clone_render_reuses_column_buffers_and_reads_live_state_on_click(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_continue_in_chat_and_column_continue_display_promoted_thread_in_initiating_window(
+    cx: &mut TestAppContext,
+) {
+    // Window 1 starts on a blank chat (`multi_window_scoped = true`, `accept_initial_conversation = false`)
+    // in Arena mode with a completed 4-column session.
+    let mut win1_state = demo_showcase_state();
+    win1_state.multi_window_scoped = true;
+    win1_state.accept_initial_conversation = false;
+    win1_state.active_tree = None;
+    win1_state.conversations.clear();
+    win1_state.mode = AppMode::Arena;
+
+    // Window 2 displays its own existing conversation and must retain it across promotions.
+    let mut win2_state = demo_showcase_state();
+    win2_state.multi_window_scoped = true;
+    win2_state.accept_initial_conversation = false;
+    let win2_conv_id = win2_state
+        .active_conversation_id()
+        .expect("window 2 has active conversation");
+
+    let (handle1, view1, commands1) = mount_window(cx, win1_state);
+    let (handle2, view2, _commands2) = mount_window(cx, win2_state);
+
+    // 1. Pick winner (column 2) and click top-bar "Continue in chat".
+    let (winner_conv_id, winner_prompt, winner_response) = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("arena-pick-winner-2", cx);
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("arena-continue-winner", cx);
+            window.render_frame(cx);
+
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let (id, prompt, response) = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } => Some((*id, prompt.clone(), response.clone())),
+                    _ => None,
+                })
+                .expect(
+                    "Continue in chat must emit PromoteQuickAsk with pre-allocated conversation_id",
+                );
+            assert_eq!(view1.read(cx).state().pending_conversation_id, Some(id));
+            (id, prompt, response)
+        })
+        .unwrap();
+
+    let mut winner_conv = Conversation::new(winner_prompt.clone());
+    winner_conv.id = winner_conv_id;
+    let mut winner_tree = ConversationTree::new(winner_conv);
+    let wu = winner_tree
+        .insert_message(Message::user(winner_conv_id, None, winner_prompt))
+        .unwrap();
+    winner_tree
+        .insert_message(Message::assistant(
+            winner_conv_id,
+            Some(wu),
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            winner_response.clone(),
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let winner_summary = shale_core::ConversationSummary {
+        id: winner_conv_id,
+        title: winner_tree.conversation().title.clone(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: winner_tree.conversation().created_at,
+        updated_at: winner_tree.conversation().updated_at,
+        message_count: 2,
+        preview: Some(winner_response.clone()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(winner_tree.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: winner_summary.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(st.active_conversation_id(), Some(winner_conv_id));
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            winner_response
+        );
+        assert!(st.conversations.iter().any(|c| c.id == winner_conv_id));
+        assert!(window.try_find("sidebar-thread-0").is_some());
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(winner_tree),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: winner_summary,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation after Arena Continue in chat"
+        );
+        assert!(
+            view2
+                .read(cx)
+                .state()
+                .conversations
+                .iter()
+                .any(|c| c.id == winner_conv_id)
+        );
+    })
+    .unwrap();
+
+    // 2. Return Window 1 to Arena (while old `winner_conv_id` is active) and click per-column "Continue →".
+    let (col_conv_id, col_prompt, col_response) = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            view1.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("arena-continue-chat-0", cx);
+            window.render_frame(cx);
+
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let (id, prompt, response) = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } => Some((*id, prompt.clone(), response.clone())),
+                    _ => None,
+                })
+                .expect("Per-column Continue must emit PromoteQuickAsk with pre-allocated conversation_id");
+            assert_eq!(view1.read(cx).state().pending_conversation_id, Some(id));
+            (id, prompt, response)
+        })
+        .unwrap();
+    assert_ne!(col_conv_id, winner_conv_id);
+
+    let mut col_conv = Conversation::new(col_prompt.clone());
+    col_conv.id = col_conv_id;
+    let mut col_tree = ConversationTree::new(col_conv);
+    let cu = col_tree
+        .insert_message(Message::user(col_conv_id, None, col_prompt))
+        .unwrap();
+    col_tree
+        .insert_message(Message::assistant(
+            col_conv_id,
+            Some(cu),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            col_response.clone(),
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let col_summary = shale_core::ConversationSummary {
+        id: col_conv_id,
+        title: col_tree.conversation().title.clone(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: col_tree.conversation().created_at,
+        updated_at: col_tree.conversation().updated_at,
+        message_count: 2,
+        preview: Some(col_response.clone()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(col_tree.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: col_summary.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(col_conv_id),
+            "per-column Continue must switch Window 1 from the old thread to the newly promoted thread"
+        );
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            col_response
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(col_tree),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: col_summary,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own selection"
+        );
+    })
+    .unwrap();
+}
