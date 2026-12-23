@@ -1692,6 +1692,10 @@ pub(crate) trait SseDecoder: Send + 'static {
     /// is still buffering or does not display, because a stream that fails
     /// after this point is never sent again.
     fn saw_output(&self) -> bool;
+
+    /// Called once when the stream fails before the decoder finished, so that
+    /// content it was still holding back is delivered ahead of the error.
+    fn on_abort(&mut self, _out: &mut VecDeque<StreamPart>) {}
 }
 
 fn html_page_error(label: &str) -> ProviderError {
@@ -1884,6 +1888,13 @@ impl<D: SseDecoder> DriveState<D> {
         }
     }
 
+    /// Ends the stream with `err` after releasing content held by the decoder.
+    fn abort(&mut self, err: ProviderError) {
+        self.decoder.on_abort(&mut self.queue);
+        self.pending_err = Some(err);
+        self.done = true;
+    }
+
     fn handle_events(&mut self) {
         let events = std::mem::take(&mut self.events);
         for ev in events {
@@ -1894,8 +1905,7 @@ impl<D: SseDecoder> DriveState<D> {
                     return;
                 }
                 Err(e) => {
-                    self.pending_err = Some(e);
-                    self.done = true;
+                    self.abort(e);
                     return;
                 }
             }
@@ -1914,8 +1924,7 @@ impl<D: SseDecoder> DriveState<D> {
             }
             Ok(None) => {}
             Err(e) => {
-                self.pending_err = Some(e);
-                self.done = true;
+                self.abort(e);
                 return;
             }
         }
@@ -2003,12 +2012,12 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     // The server accepted the request and may still be
                     // generating, so sending it again could bill it twice.
                     st.replayable = false;
-                    st.pending_err = Some(ProviderError::Network(format!(
+                    let err = ProviderError::Network(format!(
                         "{}: no data received for {}s",
                         st.request.label,
                         st.idle.as_secs()
-                    )));
-                    st.done = true;
+                    ));
+                    st.abort(err);
                 }
                 Step::Chunk(Some(Ok(bytes))) => {
                     if !st.saw_event {
@@ -2026,10 +2035,7 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                             st.events = events;
                             st.handle_events();
                         }
-                        Err(e) => {
-                            st.pending_err = Some(e);
-                            st.done = true;
-                        }
+                        Err(e) => st.abort(e),
                     }
                 }
                 Step::Chunk(Some(Err(e))) => {
@@ -2037,8 +2043,7 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     if !matches!(st.parser.finish(), Ok(None)) {
                         st.replayable = false;
                     }
-                    st.pending_err = Some(e);
-                    st.done = true;
+                    st.abort(e);
                 }
                 Step::Chunk(None) => st.handle_eof(),
             }

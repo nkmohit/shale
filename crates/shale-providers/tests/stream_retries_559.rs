@@ -384,6 +384,29 @@ async fn failure_after_any_output_is_never_retried() {
     }
 }
 
+/// Some models omit the opening think tag, so the start of their reply is held
+/// back. It is delivered on failure, and must rule out a retry.
+#[tokio::test]
+async fn failure_while_text_is_held_back_delivers_it_and_is_not_retried() {
+    let held = r#"{"choices":[{"delta":{"content":"partial thought"}}]}"#;
+    for failure in [
+        sse(&format!("data: {held}\n\n{OPENAI_502}")),
+        Reply::Cut(format!("data: {held}\n\n")),
+    ] {
+        let (base, hits) = serve(vec![failure, sse(OPENAI_OK)]).await;
+        let provider = build_provider(
+            &config(ProviderKind::OpenAiCompatible, &base),
+            Some(SecretKey::new("sk-test-559")),
+        )
+        .expect("build");
+        let mut request = request();
+        request.model = "deepseek-r1:8b".into();
+        let out = run_request(provider.as_ref(), request, &hits, CancellationToken::new()).await;
+        assert!(out.error(1).is_transient(), "{out:?}");
+        assert_eq!(out.text, "partial thought", "{out:?}");
+    }
+}
+
 #[tokio::test]
 async fn retry_limit_is_shared_by_status_connection_and_stream_failures() {
     let overloaded = run(ProviderKind::Anthropic, vec![sse(ANTHROPIC_OVERLOADED)]).await;
