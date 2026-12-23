@@ -632,8 +632,16 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },

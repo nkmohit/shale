@@ -10,7 +10,7 @@ use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
-    write_private_file_atomic,
+    write_private_file_atomic, write_private_file_unique,
 };
 
 use super::scheduler::BackgroundTaskCancel;
@@ -21,6 +21,7 @@ pub(super) async fn handle_export_conversation(
     conversation_id: ConversationId,
     format: ExportFormat,
     destination_path: String,
+    overwrite_existing: bool,
     cancel: BackgroundTaskCancel,
 ) {
     if cancel.is_cancelled() {
@@ -60,8 +61,15 @@ pub(super) async fn handle_export_conversation(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        write_private_file_atomic(&resolved, payload.as_bytes())?;
-        Ok::<_, shale_store::StoreError>(Some(resolved))
+        // Save dialogs return absolute paths. Any other path is a default or a bare name
+        // that nobody confirmed, so it never replaces a file even if the flag is set.
+        let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
+            write_private_file_atomic(&resolved, payload.as_bytes())?;
+            resolved.clone()
+        } else {
+            write_private_file_unique(&resolved, payload.as_bytes())?
+        };
+        Ok::<_, shale_store::StoreError>(Some((resolved, written)))
     })
     .await;
 
@@ -71,11 +79,15 @@ pub(super) async fn handle_export_conversation(
         return;
     }
     match res {
-        Ok(Ok(Some(resolved))) => {
+        Ok(Ok(Some((requested, written)))) => {
             state.notify(
                 NotificationLevel::Success,
                 "Export Complete",
-                format!("Exported conversation to {}", resolved.display()),
+                format!(
+                    "Exported conversation to {}{}",
+                    written.display(),
+                    kept_existing_note(&requested, &written)
+                ),
             );
         }
         Ok(Ok(None)) => {}
@@ -83,6 +95,16 @@ pub(super) async fn handle_export_conversation(
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "export task panicked"),
+    }
+}
+
+/// Explains a numbered file name in a success message. Empty if the requested name was free.
+fn kept_existing_note(requested: &Path, written: &Path) -> String {
+    match requested.file_name() {
+        Some(name) if requested != written => {
+            format!(" (kept the existing file {})", Path::new(name).display())
+        }
+        _ => String::new(),
     }
 }
 
@@ -101,26 +123,7 @@ pub(super) fn sanitize_export_filename(title: &str, format: ExportFormat) -> Str
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 60 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() {
-        "conversation"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title).unwrap_or_else(|| "conversation".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -464,23 +467,29 @@ pub(super) fn dispatch_export_artifact(
     let safe_name =
         shale_core::sanitize_artifact_filename(&filename, None, shale_core::ArtifactKind::Code);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&safe_name, &mut hasher);
+    // Include the content: a repeated click is a duplicate, but another artifact with the
+    // same name is not, and it gets its own numbered file.
+    std::hash::Hash::hash(&(&safe_name, &content), &mut hasher);
     let task_key =
         super::scheduler::BackgroundTaskKey::ExportArtifact(std::hash::Hasher::finish(&hasher));
     if !state.try_spawn_background_task(task_key, move |_cancel| async move {
         let res = tokio::task::spawn_blocking(move || {
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
-            write_private_file_atomic(&target, content.as_bytes())?;
-            Ok::<_, shale_store::StoreError>(target)
+            let written = write_private_file_unique(&target, content.as_bytes())?;
+            Ok::<_, shale_store::StoreError>((target, written))
         })
         .await;
         match res {
-            Ok(Ok(path)) => {
+            Ok(Ok((requested, written))) => {
                 s.notify(
                     NotificationLevel::Success,
                     "Artifact Saved",
-                    format!("Saved artifact to {}", path.display()),
+                    format!(
+                        "Saved artifact to {}{}",
+                        written.display(),
+                        kept_existing_note(&requested, &written)
+                    ),
                 );
             }
             Ok(Err(err)) => {

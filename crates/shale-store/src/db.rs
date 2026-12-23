@@ -264,8 +264,110 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 ///
 /// Guarantees that concurrent readers or crashes never observe a truncated file
 /// and that the file is never world-readable at any point during creation.
+///
+/// Replaces an existing regular file. Use [`write_private_file_unique`] unless the user
+/// confirmed that.
 pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
     let path = path.as_ref();
+    let tmp = write_private_temp_sibling(path, contents)?;
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    tmp.persist(path)
+}
+
+/// Highest number that [`write_private_file_unique`] tries before it gives up.
+const MAX_NUMBERED_NAME: u32 = 9_999;
+
+/// Longest file name, in bytes, that common file systems accept.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Like [`write_private_file_atomic`], but never replaces an existing file.
+///
+/// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
+/// that was written. A symbolic link or non-regular file at `path` itself is an error.
+pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
+    let path = path.as_ref();
+    let tmp = write_private_temp_sibling(path, contents)?;
+
+    let mut reserve = std::fs::OpenOptions::new();
+    reserve.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        reserve.mode(0o600);
+    }
+    for number in 1..=MAX_NUMBERED_NAME {
+        let candidate = if number == 1 {
+            path.to_path_buf()
+        } else {
+            numbered_path(path, number)
+        };
+        // Creating the name exclusively is what makes this safe: the OS lets only one
+        // writer create it, so parallel exports cannot pick the same name. The rename
+        // then replaces only our own empty placeholder. A no-replace rename or a hard
+        // link would need one step less, but std has no API for the first and FAT
+        // volumes do not support the second.
+        match reserve.open(&candidate) {
+            Ok(placeholder) => {
+                drop(placeholder);
+                let mut placeholder = TempFileGuard {
+                    path: candidate.clone(),
+                    armed: true,
+                };
+                tmp.persist(&candidate)?;
+                placeholder.armed = false;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name left for {}", path.display()),
+    )))
+}
+
+/// Returns `path` with ` (number)` before its extension, shortening the stem if the name
+/// would otherwise be too long for the file system.
+fn numbered_path(path: &Path, number: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut suffix = format!(" ({number})");
+    if let Some(extension) = path.extension() {
+        suffix.push('.');
+        suffix.push_str(&extension.to_string_lossy());
+    }
+    let stem_limit = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let stem = &stem[..stem.floor_char_boundary(stem_limit)];
+    path.with_file_name(format!("{stem}{suffix}"))
+}
+
+/// Deletes the file at `path` on drop while armed.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    /// Moves the file to `destination`, replacing a regular file there.
+    fn persist(mut self, destination: &Path) -> StoreResult<()> {
+        std::fs::rename(&self.path, destination)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Checks the export destination `path`, creates its folder if needed, and writes
+/// `contents` to a new private temporary file next to it.
+fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -314,21 +416,9 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         Err(e) => return Err(StoreError::Io(e)),
     }
 
-    struct TempGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
     let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
     let tmp_path = parent.join(tmp_name);
-    let mut guard = TempGuard {
+    let guard = TempFileGuard {
         path: tmp_path.clone(),
         armed: true,
     };
@@ -348,13 +438,7 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     }
     file.write_all(contents)?;
     file.sync_all()?;
-    drop(file);
-
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    std::fs::rename(&tmp_path, path)?;
-    guard.armed = false;
-    Ok(())
+    Ok(guard)
 }
 
 /// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.

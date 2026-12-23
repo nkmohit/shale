@@ -10,6 +10,7 @@ pub mod context_budget;
 pub mod diff;
 pub mod error;
 pub mod events;
+pub mod filename;
 pub mod ids;
 pub mod markdown;
 pub mod math;
@@ -57,6 +58,7 @@ pub use events::{
     KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
     SendMode, UpdateCheckStatus,
 };
+pub use filename::export_filename_stem;
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId,

@@ -437,6 +437,7 @@ async fn import_chatgpt_and_export_markdown_json_end_to_end() {
             conversation_id: first_id,
             format: ExportFormat::Markdown,
             destination_path: md_path.to_string_lossy().into_owned(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -458,6 +459,7 @@ async fn import_chatgpt_and_export_markdown_json_end_to_end() {
             conversation_id: first_id,
             format: ExportFormat::Json,
             destination_path: json_path.to_string_lossy().into_owned(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

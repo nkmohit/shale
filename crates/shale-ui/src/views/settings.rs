@@ -5145,6 +5145,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5168,6 +5171,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();

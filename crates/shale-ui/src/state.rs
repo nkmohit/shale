@@ -5212,26 +5212,9 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 56 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() || trimmed == "conversation" {
-        "shale-thread"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title)
+        .filter(|stem| stem != "conversation")
+        .unwrap_or_else(|| "shale-thread".to_owned());
     format!("{stem}.{ext}")
 }
 
