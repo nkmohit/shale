@@ -22,8 +22,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle,
+    Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
     StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
@@ -922,7 +922,12 @@ impl ShaleRootView {
                             .icon(IconName::ExternalLink)
                             .label("Save…")
                             .tooltip("Save artifact to disk")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would save a second,
+                                // numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 this.save_active_artifact(cx);
                             })),
                     ),
