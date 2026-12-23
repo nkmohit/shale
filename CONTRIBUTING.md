@@ -26,7 +26,7 @@ sudo apt-get install -y \
   clang mold pkg-config \
   libfontconfig-dev libwayland-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-  libssl-dev libzstd-dev libasound2-dev libsqlite3-dev \
+  libssl-dev libzstd-dev libasound2-dev \
   libvulkan1 mesa-vulkan-drivers
 ```
 
@@ -37,6 +37,7 @@ For running headless UI rendering or benchmark tests on a machine without a phys
 - Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` toolchain, Windows 10/11 SDK).
 - Install the Rust `x86_64-pc-windows-msvc` target (default via `rustup`).
 - Optional: install WiX Toolset (`dotnet tool install --global wix`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
+- `crates/shale-app/build.rs` embeds `packaging/windows/shale.ico` and the version information into `shale.exe` with the Windows SDK resource compiler. After changing the mark in `packaging/scripts/generate_icons.py`, regenerate the icon with `python packaging/scripts/generate_icons.py --ico packaging/windows/shale.ico`.
 
 ## Vendored GPUI & `gpui-kit` Note
 
