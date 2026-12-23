@@ -1,6 +1,7 @@
 //! Virtualized flat chat thread using `MessageScroller`, streaming Markdown, sparkline, citations, and MCP cards.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ScrollableMask;
@@ -22,16 +23,14 @@ use gpui_kit::{
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
-    ToolCallRecord,
+    ToolCallId,
 };
 
 use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{
-    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
-};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -237,10 +236,33 @@ impl ShaleRootView {
     }
 }
 
+/// What a tool call card shows. Leaves out the arguments, the output and the provider state of
+/// the [`shale_core::ToolCallRecord`], which can be hundreds of kilobytes, so that drawing a row
+/// never copies them.
+struct ToolCardData {
+    id: ToolCallId,
+    server_id: String,
+    tool_name: String,
+    scoped_key: String,
+    approval: ToolApprovalState,
+    args_preview: approval_args::ApprovalArgsPreview,
+    output: Option<ToolCardOutput>,
+    is_primary_pending: bool,
+    always_allow: bool,
+}
+
+/// The part of a finished tool call that its card shows.
+struct ToolCardOutput {
+    is_error: bool,
+    duration_ms: Option<u64>,
+    /// Bounded preview of the output, present while the output is expanded.
+    expanded_preview: Option<tool_output_preview::ToolOutputPreview>,
+}
+
 struct ReasoningRowData {
     tok_hint: String,
     open: bool,
-    text: String,
+    text: SharedString,
     find_matches: Vec<(usize, Range<usize>)>,
     active_find_ix: usize,
 }
@@ -271,7 +293,7 @@ fn render_message_row(
         actions_row,
         reasoning_info,
         citations_info,
-        tool_calls_info,
+        tool_cards_data,
     ) = {
         let root = view.read(cx);
         let Some(tree) = root.state.active_tree.as_ref() else {
@@ -647,17 +669,15 @@ fn render_message_row(
             )
         };
         let msg_artifacts = if is_assistant {
-            shale_core::extract_message_artifacts(msg)
+            root.state.message_artifacts_shared(msg)
         } else {
-            Vec::new()
+            Arc::from([])
         };
         let artifact_pills_el = (!msg_artifacts.is_empty()).then(|| {
             let mut pills = h_flex().w_full().flex_wrap().gap(px(6.)).pt(px(4.));
-            for (pill_idx, art) in msg_artifacts.into_iter().enumerate() {
+            for (pill_idx, art) in msg_artifacts.iter().enumerate() {
                 let ws = view.downgrade();
-                let art_title = art.title.clone();
-                let art_lang = art.language.clone();
-                let art_content = art.content.clone();
+                let artifacts = Arc::clone(&msg_artifacts);
                 let art_lines = art.line_count;
                 let pill_id: SharedString =
                     format!("artifact-pill-{}-{pill_idx}", msg_id.as_uuid()).into();
@@ -677,9 +697,10 @@ fn render_message_row(
                         .cursor_pointer()
                         .hover(|s| s.border_color(p.primary.opacity(0.65)).bg(p.elevated))
                         .on_click(move |_, window, cx| {
-                            let info = art_lang.clone().map(|l| {
-                                if art_title.contains('.') {
-                                    format!("{l}:{art_title}")
+                            let art = &artifacts[pill_idx];
+                            let info = art.language.clone().map(|l| {
+                                if art.title.contains('.') {
+                                    format!("{l}:{}", art.title)
                                 } else {
                                     l
                                 }
@@ -688,7 +709,7 @@ fn render_message_row(
                                 this.open_artifact_from_code_block(
                                     msg_id,
                                     info.clone(),
-                                    art_content.clone(),
+                                    art.content.clone(),
                                     window,
                                     cx,
                                 );
@@ -700,7 +721,7 @@ fn render_message_row(
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
-                                .child(art.title),
+                                .child(art.title.clone()),
                         )
                         .child(
                             div()
@@ -1026,11 +1047,11 @@ fn render_message_row(
         }
 
         let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-            let words = word_count(&msg.content);
+            let counts = root.state.message_text_counts(msg_id, &msg.content);
+            let words = counts.words;
             let toks = msg
                 .usage
-                .map(|u| u.output_tokens as usize)
-                .unwrap_or_else(|| estimate_tokens(&msg.content));
+                .map_or(counts.tokens, |u| u.output_tokens as usize);
             div()
                 .px(px(6.))
                 .py(px(2.))
@@ -1092,9 +1113,11 @@ fn render_message_row(
                 tok_hint,
                 open,
                 text: if open {
-                    reasoning.clone()
+                    root.state
+                        .message_reasoning_shared(msg_id, reasoning)
+                        .into()
                 } else {
-                    String::new()
+                    SharedString::default()
                 },
                 find_matches,
                 active_find_ix,
@@ -1108,7 +1131,7 @@ fn render_message_row(
             .filter(|c| !c.is_empty())
             .map(|c| (c.clone(), root.state.expanded_sources.contains(&msg_id)));
 
-        let tool_calls_info = if msg.tool_calls.is_empty() {
+        let tool_cards_data = if msg.tool_calls.is_empty() {
             Vec::new()
         } else {
             msg.tool_calls
@@ -1116,11 +1139,34 @@ fn render_message_row(
                 .map(|tc| {
                     let is_primary_pending = first_pending_call_id == Some(tc.id);
                     let output_open = root.state.expanded_tool_outputs.contains(&tc.id);
-                    let allowed = root
-                        .state
-                        .always_allow_tools
-                        .contains(&tc.scoped_tool_key());
-                    (tc.clone(), is_primary_pending, output_open, allowed)
+                    let scoped_key = tc.scoped_tool_key();
+                    let allowed = root.state.always_allow_tools.contains(&scoped_key);
+                    ToolCardData {
+                        id: tc.id,
+                        server_id: tc.server_id.clone(),
+                        tool_name: tc.tool_name.clone(),
+                        scoped_key,
+                        approval: tc.approval.clone(),
+                        args_preview: approval_args::cached_preview(
+                            &root.approval_preview_cache,
+                            tc.id,
+                            &tc.arguments,
+                            root.state.expanded_tool_args.contains(&tc.id),
+                        ),
+                        output: tc.output.as_ref().map(|output| ToolCardOutput {
+                            is_error: output.is_error,
+                            duration_ms: tc.duration_ms(),
+                            expanded_preview: output_open.then(|| {
+                                tool_output_preview::cached_preview(
+                                    &root.tool_output_preview_cache,
+                                    tc.id,
+                                    &output.content,
+                                )
+                            }),
+                        }),
+                        is_primary_pending,
+                        always_allow: allowed,
+                    }
                 })
                 .collect()
         };
@@ -1138,7 +1184,7 @@ fn render_message_row(
             actions_row,
             reasoning_info,
             citations_info,
-            tool_calls_info,
+            tool_cards_data,
         )
     };
 
@@ -1446,23 +1492,11 @@ fn render_message_row(
     });
 
     // Inline MCP Tool Approval Cards
-    let has_tool_calls = !tool_calls_info.is_empty();
+    let has_tool_calls = !tool_cards_data.is_empty();
     let mut tool_cards = v_flex().w_full().gap(px(10.));
-    for (tc_idx, (tc, is_primary_pending, output_open, allowed)) in
-        tool_calls_info.iter().enumerate()
-    {
+    for (tc_idx, card) in tool_cards_data.into_iter().enumerate() {
         tool_cards = tool_cards.child(render_tool_call_card(
-            view,
-            conv_id,
-            msg_id,
-            ix,
-            tc_idx,
-            tc,
-            *is_primary_pending,
-            *output_open,
-            *allowed,
-            window,
-            cx,
+            view, conv_id, msg_id, ix, tc_idx, card, window, cx,
         ));
     }
 
@@ -1546,19 +1580,26 @@ fn render_tool_call_card(
     msg_id: MessageId,
     row_ix: usize,
     tc_idx: usize,
-    tc: &ToolCallRecord,
-    is_primary_pending: bool,
-    output_open: bool,
-    always_allow: bool,
+    card: ToolCardData,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
-    let tc_id = tc.id;
-    let is_pending = tc.approval == ToolApprovalState::Pending;
+    let ToolCardData {
+        id: tc_id,
+        server_id,
+        tool_name,
+        scoped_key: scoped_key_allow,
+        approval,
+        args_preview,
+        output,
+        is_primary_pending,
+        always_allow,
+    } = card;
+    let is_pending = approval == ToolApprovalState::Pending;
 
-    let state_tag = match &tc.approval {
+    let state_tag = match &approval {
         ToolApprovalState::Pending => Tag::custom(
             p.warning_tint(0.14),
             p.warning_on_tint,
@@ -1630,16 +1671,6 @@ fn render_tool_call_card(
     let view_output = view.clone();
     let view_args = view.clone();
     let view_copy = view.clone();
-    let args_preview = {
-        let root = view.read(cx);
-        let args_expanded = root.state.expanded_tool_args.contains(&tc.id);
-        approval_args::cached_preview(
-            &root.approval_preview_cache,
-            tc.id,
-            &tc.arguments,
-            args_expanded,
-        )
-    };
     let args_truncated = args_preview.truncated();
     let size_label = args_preview.size_label();
     let truncation_label = args_preview.truncation_label();
@@ -1659,11 +1690,8 @@ fn render_tool_call_card(
     args_aria.push_str(&args_preview.visible_text);
     let args_lines = args_preview.lines;
     let show_copy = !args_preview.nesting_truncated;
-    let server_label = approval_args::visible_label(&tc.server_id);
-    let tool_label = approval_args::visible_label(&tc.tool_name);
-    let server_id_allow = tc.server_id.clone();
-    let tool_name_allow = tc.tool_name.clone();
-    let scoped_key_allow = tc.scoped_tool_key();
+    let server_label = approval_args::visible_label(&server_id);
+    let tool_label = approval_args::visible_label(&tool_name);
 
     v_flex()
         .id(("mcp-card", row_ix * 16 + tc_idx))
@@ -1860,13 +1888,13 @@ fn render_tool_call_card(
                             .checked(always_allow)
                             .label(format!(
                                 "Always allow {}/{}",
-                                approval_args::visible_label(&tc.server_id),
-                                approval_args::visible_label(&tc.tool_name),
+                                approval_args::visible_label(&server_id),
+                                approval_args::visible_label(&tool_name),
                             ))
                             .on_change(move |checked, _, cx| {
                                 let key = scoped_key_allow.clone();
-                                let srv = server_id_allow.clone();
-                                let tool = tool_name_allow.clone();
+                                let srv = server_id.clone();
+                                let tool = tool_name.clone();
                                 view_allow.update(cx, |this, cx| {
                                     if *checked {
                                         this.state.always_allow_tools.insert(key);
@@ -1927,24 +1955,16 @@ fn render_tool_call_card(
                     ),
             )
         })
-        .when_some(tc.output.as_ref(), |this, output| {
-            let duration_label = tc
-                .duration_ms()
+        .when_some(output, |this, output| {
+            let duration_label = output
+                .duration_ms
                 .map(|ms| format!("Output · {ms}ms"))
                 .unwrap_or_else(|| "Output".into());
             let is_err = output.is_error;
             let out_toggle_focus =
                 keyed_focus_handle(("focus-mcp-out-toggle", row_ix * 16 + tc_idx), window, cx);
-            let expanded_preview = if output_open {
-                let root = view.read(cx);
-                Some(tool_output_preview::cached_preview(
-                    &root.tool_output_preview_cache,
-                    tc_id,
-                    &output.content,
-                ))
-            } else {
-                None
-            };
+            let expanded_preview = output.expanded_preview;
+            let output_open = expanded_preview.is_some();
             let view_copy_output = view.clone();
             this.child(
                 v_flex()

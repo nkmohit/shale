@@ -4,10 +4,13 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+mod composer_turn;
 mod empty_state;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
+#[cfg(test)]
+mod redraw_tests;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
@@ -69,6 +72,10 @@ pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
 /// Help shown next to the Reasoning level in the Inspector and the preset editor.
 pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
+
+/// Frames without a redraw after which the perf chip's frame sampler stops. Long enough to
+/// bridge the gaps between the updates of a streaming reply on a 120 Hz display.
+const FRAME_SAMPLER_SETTLE_FRAMES: u32 = 12;
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -211,10 +218,20 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Draft text and token estimates shared by the composer and the Inspector. Updated at the
+    /// start of every render in Chat mode.
+    composer_turn: composer_turn::ComposerTurn,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
     frame_sampler_scheduled: bool,
+    /// Frames sampled since the view was last drawn for a reason other than the chip.
+    frame_sampler_idle_frames: u32,
+    /// Whether the next render was requested by the sampler to update the chip itself.
+    frame_sampler_redraw: bool,
+    /// Number of times this view was rendered.
+    #[cfg(test)]
+    render_count: usize,
     /// Monotonic generation token that invalidates stale in-flight `on_next_frame` callbacks.
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
@@ -1018,8 +1035,13 @@ impl ShaleRootView {
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            composer_turn: composer_turn::ComposerTurn::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
+            frame_sampler_idle_frames: 0,
+            frame_sampler_redraw: false,
+            #[cfg(test)]
+            render_count: 0,
             frame_sampler_generation: 0,
             toast_timer_task: None,
             _subscriptions: subscriptions,
@@ -1227,10 +1249,15 @@ impl ShaleRootView {
     /// Starts or stops the `window.on_next_frame` frame-interval sampler based on
     /// whether the performance chip is enabled. When disabled, no frame callbacks
     /// are scheduled and stale samples are cleared.
+    ///
+    /// A pending `on_next_frame` callback makes the window produce a frame, so the sampler
+    /// stops after [`FRAME_SAMPLER_SETTLE_FRAMES`] frames without a redraw. The next render
+    /// starts it again (see [`Self::note_render_for_frame_sampler`]).
     pub(crate) fn sync_frame_sampler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.show_perf_chip {
             self.frame_sampler_generation = self.frame_sampler_generation.wrapping_add(1);
             self.frame_sampler_scheduled = false;
+            self.frame_sampler_redraw = false;
             self.frame_timing.reset();
             self.state.perf.fps = None;
             self.state.perf.frame_time_ms = None;
@@ -1241,9 +1268,22 @@ impl ShaleRootView {
             return;
         }
         self.frame_sampler_scheduled = true;
+        self.frame_sampler_idle_frames = 0;
         self.frame_sampler_generation = self.frame_sampler_generation.wrapping_add(1);
         let generation = self.frame_sampler_generation;
         self.schedule_next_frame_sample(generation, window, cx);
+    }
+
+    /// Keeps the frame sampler running, or resumes it, because the view is being drawn.
+    ///
+    /// Renders that only update the chip do not count. Otherwise a readout that keeps changing
+    /// would keep the sampler, and with it the window, awake forever.
+    fn note_render_for_frame_sampler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.frame_sampler_redraw) || !self.state.show_perf_chip {
+            return;
+        }
+        self.frame_sampler_idle_frames = 0;
+        self.sync_frame_sampler(window, cx);
     }
 
     fn schedule_next_frame_sample(
@@ -1272,6 +1312,12 @@ impl ShaleRootView {
             return;
         }
         self.record_frame_timestamp(now, cx);
+        self.frame_sampler_idle_frames = self.frame_sampler_idle_frames.saturating_add(1);
+        if self.frame_sampler_idle_frames >= FRAME_SAMPLER_SETTLE_FRAMES {
+            self.frame_sampler_scheduled = false;
+            self.frame_timing.pause();
+            return;
+        }
         self.schedule_next_frame_sample(generation, window, cx);
     }
 
@@ -1293,6 +1339,7 @@ impl ShaleRootView {
             self.state.perf.frame_time_ms = avg_ms;
             self.state.perf.p95_frame_ms = p95_ms;
             if changed {
+                self.frame_sampler_redraw = true;
                 cx.notify();
             }
         }
@@ -4510,10 +4557,16 @@ impl ShaleRootView {
             }
         }
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
-        if self.state.mode == AppMode::Chat && !self.state.quick_ask_open {
-            let draft = self.composer_input.read(cx).value();
-            let slash_matches = self.state.filtered_slash_menu_items(&draft);
-            if slash_matches.is_empty() && self.state.slash_menu_open {
+        if self.state.mode == AppMode::Chat {
+            self.composer_turn
+                .sync(self.composer_input.read(cx).text(), &self.state);
+            if self.state.slash_menu_open
+                && !self.state.quick_ask_open
+                && self
+                    .state
+                    .filtered_slash_menu_items(&self.composer_turn.draft)
+                    .is_empty()
+            {
                 self.state.slash_menu_open = false;
                 self.state.slash_menu_selected = 0;
             }
@@ -5630,6 +5683,11 @@ impl Focusable for ShaleRootView {
 
 impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        self.note_render_for_frame_sampler(window, cx);
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
 

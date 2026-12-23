@@ -251,10 +251,10 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let text_value = self.composer_input.read(cx).value();
+        let text_value = self.composer_turn.draft.clone();
         let has_text = !text_value.trim().is_empty();
-        let tok_est = self.state.composer_token_estimate(&text_value);
-        let next_budget = self.state.next_turn_context_budget(text_value.as_ref());
+        let tok_est = self.composer_turn.token_estimate;
+        let next_budget = self.composer_turn.budget;
         let next_turn_cost = self
             .state
             .estimated_next_turn_cost_usd(next_budget.used_tokens);
@@ -1006,7 +1006,7 @@ impl ShaleRootView {
             }
             for (idx, att) in attachments.iter().enumerate() {
                 let att_id = att.id;
-                let att_tokens = estimate_attachment_tokens(att);
+                let att_tokens = self.state.attachment_tokens(att);
                 let size_str = format_bytes(att.size_bytes);
                 let tok_str = format!("~{} tok", format_number(att_tokens as u64));
                 let name = att.name.clone();

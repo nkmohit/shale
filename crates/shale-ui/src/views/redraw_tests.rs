@@ -1,0 +1,296 @@
+//! Counts how often the root view is drawn and how often text is worked through, so that
+//! repeated frames of an unchanged window stay free of repeated work.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, IntoElement,
+    ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowHandle, div, hsla, px,
+    size,
+};
+use shale_core::{
+    Attachment, AttachmentId, AttachmentKind, Conversation, ConversationId, ConversationTree,
+    CoreEvent, Message, MessageId, MessageStatus, ProviderKind,
+};
+
+use super::{FRAME_SAMPLER_SETTLE_FRAMES, ShaleRootView};
+use crate::motion::render_streaming_caret;
+use crate::state::ShaleUiState;
+
+const FRAMES_PER_SECOND: u32 = 120;
+
+fn mount(
+    cx: &mut TestAppContext,
+    state: ShaleUiState,
+) -> (WindowHandle<Root>, Entity<ShaleRootView>) {
+    cx.update(gpui_kit::init);
+    let mut root = None;
+    let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        root = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (handle, root.expect("root view mounted"))
+}
+
+/// Lets one second pass on a simulated 120 Hz display. A test window draws whenever a view in
+/// it was notified, as a real window does on its next frame.
+fn pass_one_second<V: 'static>(cx: &mut TestAppContext, handle: WindowHandle<V>) {
+    for _frame in 0..FRAMES_PER_SECOND {
+        cx.executor()
+            .advance_clock(Duration::from_secs(1) / FRAMES_PER_SECOND);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .unwrap();
+    }
+}
+
+fn reply_tree(
+    content: &str,
+    reasoning: Option<&str>,
+    status: MessageStatus,
+) -> (ConversationTree, ConversationId, MessageId) {
+    let conversation = Conversation::new("Redraws");
+    let conversation_id = conversation.id;
+    let prompt = Message::user(conversation_id, None, "Write some code.");
+    let mut reply = Message::assistant(
+        conversation_id,
+        Some(prompt.id),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        content,
+        status,
+    );
+    reply.reasoning = reasoning.map(str::to_owned);
+    let reply_id = reply.id;
+    let tree = ConversationTree::from_messages(conversation, vec![prompt, reply]).expect("tree");
+    (tree, conversation_id, reply_id)
+}
+
+/// Counts its own renders, standing in for the root view around one element.
+struct CountingView {
+    renders: usize,
+    child: fn() -> AnyElement,
+}
+
+impl Render for CountingView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        div().size_full().child((self.child)())
+    }
+}
+
+fn renders_in_one_second(cx: &mut TestAppContext, child: fn() -> AnyElement) -> usize {
+    let handle = cx.open_window(size(px(200.), px(100.)), |_, _| CountingView {
+        renders: 0,
+        child,
+    });
+    let before = handle.update(cx, |view, _, _| view.renders).unwrap();
+    pass_one_second(cx, handle);
+    handle.update(cx, |view, _, _| view.renders).unwrap() - before
+}
+
+#[gpui_kit::test]
+fn streaming_caret_never_redraws_the_view_around_it(cx: &mut TestAppContext) {
+    // Shows that the simulated display does drive animations that need a redraw.
+    let element_animation = renders_in_one_second(cx, || {
+        div()
+            .with_animation(
+                "pulse",
+                Animation::new(Duration::from_secs(1)).repeat(),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element()
+    });
+    assert!(element_animation >= 100, "{element_animation} renders");
+
+    for caret in [
+        (|| render_streaming_caret("caret", hsla(0., 1., 0.5, 1.), false)) as fn() -> AnyElement,
+        || render_streaming_caret("caret", hsla(0., 1., 0.5, 1.), true),
+    ] {
+        assert_eq!(renders_in_one_second(cx, caret), 0);
+    }
+}
+
+#[gpui_kit::test]
+fn waiting_for_the_first_token_does_not_redraw_the_root_view(cx: &mut TestAppContext) {
+    let (tree, _, reply_id) = reply_tree("", None, MessageStatus::Pending);
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+    let (handle, view) = mount(cx, state);
+    // Entrance transitions end within the first second.
+    pass_one_second(cx, handle);
+
+    cx.update_window(handle.into(), |_, window, _| {
+        let caret = format!("stream-caret-msg-{}", reply_id.as_uuid());
+        assert!(window.try_find(caret).is_some(), "caret must be on screen");
+    })
+    .unwrap();
+    let before = cx.read_entity(&view, |view, _| view.render_count);
+    pass_one_second(cx, handle);
+    let renders = cx.read_entity(&view, |view, _| view.render_count) - before;
+    assert!(renders <= 4, "{renders} root renders in one second");
+}
+
+#[gpui_kit::test]
+fn repeated_frames_do_not_recount_the_draft_or_its_attachments(cx: &mut TestAppContext) {
+    let text = "2026-01-01 a log line of ordinary length\n".repeat(12_000);
+    let mut state = ShaleUiState::default();
+    state.composer_attachments = vec![Attachment {
+        id: AttachmentId::new(),
+        name: "large.log".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: text.len() as u64,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(text.as_bytes())),
+    }];
+    let (handle, view) = mount(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input.clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Explain this log", window, cx);
+        });
+        window.render_frame(cx);
+        let scans = view.read(cx).composer_turn.draft_scans();
+        let renders = view.read(cx).render_count;
+        for _frame in 0..20 {
+            view.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+        }
+        assert!(view.read(cx).render_count >= renders + 20);
+        assert_eq!(view.read(cx).state.attachment_token_computations(), 1);
+        assert_eq!(view.read(cx).composer_turn.draft_scans(), scans);
+
+        // An edit of the same length is seen, and does not touch the attachment.
+        composer.update(cx, |input, cx| {
+            input.set_value("E,p,a,n,t,i, log", window, cx);
+        });
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert_eq!(root.composer_turn.draft_scans(), scans + 1);
+        assert_eq!(root.state.attachment_token_computations(), 1);
+        assert_eq!(
+            root.composer_turn.budget,
+            root.state.next_turn_context_budget("E,p,a,n,t,i, log")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn repeated_frames_do_not_rescan_visible_replies(cx: &mut TestAppContext) {
+    let code = |name: &str| {
+        let body = format!("    let {name} = 1;\n").repeat(12);
+        format!("Here it is:\n\n```rust\nfn main() {{\n{body}}}\n```\n")
+    };
+    let (tree, conversation_id, reply_id) =
+        reply_tree(&code("aaa"), Some("Thinking"), MessageStatus::Streaming);
+    let mut replaced = tree.clone();
+    replaced.get_mut(reply_id).expect("reply").content = code("bbb");
+    let mut state = ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state.expanded_reasoning.insert(reply_id);
+    let (handle, view) = mount(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let work_after_frames = |window: &mut Window, cx: &mut gpui_kit::App| {
+            for _frame in 0..10 {
+                view.update(cx, |_, cx| cx.notify());
+                window.render_frame(cx);
+            }
+            view.read(cx).state.message_text_work()
+        };
+        let artifact_text = |cx: &gpui_kit::App| {
+            let state = &view.read(cx).state;
+            let reply = state.active_tree.as_ref().and_then(|t| t.get(reply_id));
+            let artifacts = state.message_artifacts_shared(reply.expect("reply"));
+            artifacts.first().expect("one artifact").content.clone()
+        };
+
+        let [bodies, counts, artifacts, reasonings] = work_after_frames(window, cx);
+        assert_eq!([counts, artifacts, reasonings], [1, 1, 1]);
+        assert!(artifact_text(cx).contains("aaa"));
+
+        // New answer text is scanned once, and the reasoning is left alone.
+        let delta = |text: &str, reasoning: Option<&str>| CoreEvent::StreamDelta {
+            conversation_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: reasoning.map(str::to_owned),
+        };
+        view.update(cx, |view, cx| {
+            view.apply_core_event(delta("More text.", None), window, cx);
+        });
+        let expected = [bodies + 1, 2, 2, 1];
+        assert_eq!(work_after_frames(window, cx), expected);
+
+        // New reasoning is copied once, and the answer is left alone.
+        view.update(cx, |view, cx| {
+            view.apply_core_event(delta("", Some(" harder")), window, cx);
+        });
+        let expected = [bodies + 1, 2, 2, 2];
+        assert_eq!(work_after_frames(window, cx), expected);
+
+        // The same message with other text of the original length must not show old artifacts.
+        view.update(cx, |view, cx| {
+            let tree = Box::new(replaced);
+            view.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+        });
+        work_after_frames(window, cx);
+        let shown = artifact_text(cx);
+        assert!(shown.contains("bbb") && !shown.contains("aaa"), "{shown}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn perf_chip_lets_an_idle_window_sleep(cx: &mut TestAppContext) {
+    let mut state = ShaleUiState::default();
+    state.show_perf_chip = true;
+    let (handle, view) = mount(cx, state);
+    // Twice the settle window leaves room for a frame that something else asked for.
+    let frame_limit = 2 * FRAME_SAMPLER_SETTLE_FRAMES;
+    let frames_until_idle = |cx: &mut TestAppContext| {
+        (0..=frame_limit)
+            .find(|_| {
+                // The sampler publishes on its first samples, so let its own redraw happen too.
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })
+                .unwrap()
+                    == 0
+            })
+            .expect("the window must run out of requested frames")
+    };
+    pass_one_second(cx, handle);
+    assert_eq!(
+        frames_until_idle(cx),
+        0,
+        "idle window still asks for frames"
+    );
+
+    // A redraw resumes sampling, which then settles again.
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(frames_until_idle(cx) >= FRAME_SAMPLER_SETTLE_FRAMES);
+    assert_eq!(frames_until_idle(cx), 0);
+
+    // A redraw that only updates the chip does not.
+    view.update(cx, |view, cx| {
+        view.frame_timing.reset();
+        let start = std::time::Instant::now();
+        view.record_frame_timestamp(start, cx);
+        view.record_frame_timestamp(start + Duration::from_millis(20), cx);
+        assert!(view.frame_sampler_redraw, "the chip must have been updated");
+    });
+    cx.run_until_parked();
+    assert_eq!(frames_until_idle(cx), 0);
+}

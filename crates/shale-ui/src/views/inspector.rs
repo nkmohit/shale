@@ -386,8 +386,7 @@ impl ShaleRootView {
             });
 
         // 2. Context Budget & Session Usage
-        let draft_text = self.composer_input.read(cx).value();
-        let next_budget = self.state.next_turn_context_budget(draft_text.as_ref());
+        let next_budget = self.composer_turn.budget;
         let next_ctx_pct = next_budget.utilization_pct;
         let next_bar_ratio = (next_ctx_pct / 100.0).clamp(0.0, 1.0) as f32;
         let next_bar_color = match next_budget.status {

@@ -12,9 +12,9 @@ use std::time::Duration;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Spring, Stagger, StaggerOrigin};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, ElementId, Hsla, InteractiveElement as _,
-    IntoElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, bounce, div,
-    ease_in_out, px,
+    AnyElement, Easing, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TimedTransformation, Transformation, div, px, svg,
 };
 
 /// Panel spring response time in milliseconds (sidebar and inspector open/close).
@@ -28,6 +28,13 @@ pub const ARENA_COLUMN_ENTRANCE_MS: u64 = 160;
 
 /// Half-cycle blink period in milliseconds for the streaming caret.
 pub const STREAM_CARET_BLINK_MS: u64 = 530;
+
+/// Highest rate at which the window presents frames only to move the caret's pulse along.
+const STREAM_CARET_MAX_FPS: f32 = 30.0;
+
+/// The caret's shape as an SVG, because GPUI can animate only SVGs without rendering a view.
+/// Matches the reduced-motion caret: 2 by 14 pixels with 1 pixel corners.
+const STREAM_CARET_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="14" viewBox="0 0 2 14"><rect width="2" height="14" rx="1" fill="#000"/></svg>"##;
 
 /// Expanded left sidebar width in logical pixels.
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 240.0;
@@ -110,36 +117,43 @@ pub fn streaming_caret_opacity(delta: f32, reduced_motion: bool) -> f32 {
 
 /// Renders the blinking streaming caret shown at the end of actively streaming assistant output.
 ///
-/// Respects `reduced_motion` by rendering a static caret at full opacity without scheduling
-/// repeating animation frames.
+/// The pulse is a [`TimedTransformation`], which GPUI applies to the finished scene right before
+/// it presents a frame. `with_animation` would instead notify the view that contains the caret,
+/// and drawing any view draws all of its ancestors, so the caret would draw the whole window
+/// again on every frame for as long as a reply runs. A separate view for the caret would not
+/// help, because its ancestors include the root view.
+///
+/// Respects `reduced_motion` by rendering a static caret at full opacity.
 #[must_use]
 pub fn render_streaming_caret(
     id: impl Into<SharedString>,
     color: Hsla,
     reduced_motion: bool,
 ) -> AnyElement {
-    let id_str: SharedString = id.into();
     let caret = div()
-        .id(ElementId::Name(id_str.clone()))
+        .id(ElementId::Name(id.into()))
         .test_support()
         .aria_label("Streaming caret")
         .w(px(2.))
-        .h(px(14.))
-        .rounded(px(1.))
-        .bg(color);
+        .h(px(14.));
 
     if reduced_motion {
-        return caret.into_any_element();
+        return caret.rounded(px(1.)).bg(color).into_any_element();
     }
 
-    let anim_id: SharedString = format!("{id_str}-blink").into();
+    let pulse = TimedTransformation::new(Duration::from_millis(STREAM_CARET_BLINK_MS * 2))
+        .from(Transformation::alpha(streaming_caret_opacity(0.0, false)))
+        .to(Transformation::alpha(streaming_caret_opacity(1.0, false)))
+        .alternate()
+        .with_easing(Easing::EaseInOut)
+        .with_max_fps(STREAM_CARET_MAX_FPS);
     caret
-        .with_animation(
-            ElementId::Name(anim_id),
-            Animation::new(Duration::from_millis(STREAM_CARET_BLINK_MS * 2))
-                .repeat()
-                .with_easing(bounce(ease_in_out)),
-            |el, delta| el.opacity(streaming_caret_opacity(delta, false)),
+        .child(
+            svg()
+                .data(STREAM_CARET_SVG)
+                .size_full()
+                .text_color(color)
+                .with_timed_transformation(pulse),
         )
         .into_any_element()
 }

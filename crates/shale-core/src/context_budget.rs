@@ -254,6 +254,41 @@ pub fn calculate_context_budget_from_history_tokens_with_thresholds(
     limit_tokens: usize,
     thresholds: BudgetThresholds,
 ) -> ContextWindowBudget {
+    let has_draft = !draft_text.is_empty() || !draft_attachments.is_empty();
+    let draft = has_draft.then(|| DraftTokenCounts {
+        text_tokens: estimate_tokens(draft_text),
+        attachment_tokens: draft_attachments.iter().fold(0, |total, attachment| {
+            total.saturating_add(estimate_attachment_tokens(attachment))
+        }),
+    });
+    calculate_context_budget_from_token_counts(
+        system_prompt,
+        history_tokens,
+        draft,
+        limit_tokens,
+        thresholds,
+    )
+}
+
+/// Token counts of an unsent message, for callers that keep them between frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DraftTokenCounts {
+    /// Tokens of the draft text, without message framing overhead.
+    pub text_tokens: usize,
+    /// Tokens of all staged attachments.
+    pub attachment_tokens: usize,
+}
+
+/// Same as [`calculate_context_budget_from_history_tokens_with_thresholds`] for a draft that is
+/// already counted. Pass `None` when there is neither draft text nor an attachment.
+#[must_use]
+pub fn calculate_context_budget_from_token_counts(
+    system_prompt: Option<&str>,
+    history_tokens: usize,
+    draft: Option<DraftTokenCounts>,
+    limit_tokens: usize,
+    thresholds: BudgetThresholds,
+) -> ContextWindowBudget {
     let system_tokens = system_prompt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -261,17 +296,12 @@ pub fn calculate_context_budget_from_history_tokens_with_thresholds(
             MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(prompt))
         });
 
-    let mut attachment_tokens = 0usize;
-    for attachment in draft_attachments {
-        attachment_tokens =
-            attachment_tokens.saturating_add(estimate_attachment_tokens(attachment));
-    }
-
-    let draft_tokens = if draft_text.is_empty() && draft_attachments.is_empty() {
-        0
-    } else {
-        MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(draft_text))
-    };
+    let (attachment_tokens, draft_tokens) = draft.map_or((0, 0), |draft| {
+        (
+            draft.attachment_tokens,
+            MESSAGE_OVERHEAD_TOKENS.saturating_add(draft.text_tokens),
+        )
+    });
 
     ContextWindowBudget::from_breakdown(
         ContextBudgetBreakdown {
