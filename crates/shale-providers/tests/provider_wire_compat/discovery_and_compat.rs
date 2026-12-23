@@ -304,7 +304,7 @@ async fn anthropic_and_gemini_list_models_stop_on_repeating_cursors_without_dupl
 
     let app = Router::new()
         .route(
-            "/anthropic/models",
+            "/anthropic/v1/models",
             get(move || {
                 let hits = Arc::clone(&ant_hits_srv);
                 async move {
@@ -320,7 +320,7 @@ async fn anthropic_and_gemini_list_models_stop_on_repeating_cursors_without_dupl
             }),
         )
         .route(
-            "/gemini/models",
+            "/gemini/v1beta/models",
             get(move || {
                 let hits = Arc::clone(&gem_hits_srv);
                 async move {

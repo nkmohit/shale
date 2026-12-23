@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
-    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
+    estimate_cost_for_model,
 };
 use shale_core::web_search::WebSearchResult;
 
@@ -268,7 +269,12 @@ impl CoalesceState {
 
 /// Wraps a [`PartStream`] in a frame-coalescing batcher that computes exact
 /// [`ResponseLatency`] and `cost_usd`.
-pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedStream {
+pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> CoalescedStream {
+    // Fix the rates when the request starts, so a price change during a long stream does
+    // not apply to a request made before it.
+    if config.pricing.is_none() && !config.provider_kind.is_local() {
+        config.pricing = default_model_pricing(&config.model_id);
+    }
     let state = CoalesceState {
         inner,
         config,
