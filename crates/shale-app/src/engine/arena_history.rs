@@ -1,0 +1,151 @@
+//! Browsing, reopening, and deleting persisted Arena sessions.
+
+use std::sync::Arc;
+
+use shale_core::{
+    ArenaSessionId, ArenaSessionSummary, CoreEvent, MIN_GENERATION_WINDOW_MS, NotificationLevel,
+};
+
+use super::*;
+
+impl EngineState {
+    fn is_arena_session_active(&self, session_id: ArenaSessionId) -> bool {
+        self.active_arenas
+            .lock()
+            .is_ok_and(|arenas| arenas.contains_key(&session_id))
+    }
+}
+
+pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: usize) {
+    let store = Arc::clone(&state.store);
+    // One extra row tells the UI whether there is an older page to offer.
+    let fetch = limit.saturating_add(1);
+    let error = match tokio::task::spawn_blocking(move || store.list_arena_sessions(fetch)).await {
+        Ok(Ok(rows)) => {
+            let has_more = rows.len() > limit;
+            let mut sessions = Vec::with_capacity(rows.len().min(limit));
+            let mut unreadable = 0_usize;
+            for row in rows.into_iter().take(limit) {
+                match row {
+                    Ok(s) => sessions.push(ArenaSessionSummary::new(
+                        &s,
+                        state.is_arena_session_active(s.id),
+                    )),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping unreadable arena session");
+                        unreadable += 1;
+                    }
+                }
+            }
+            state.emit(CoreEvent::ArenaSessionsListed { sessions, has_more });
+            if unreadable > 0 {
+                let runs = if unreadable == 1 {
+                    "1 past Arena run".to_owned()
+                } else {
+                    format!("{unreadable} past Arena runs")
+                };
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Arena History",
+                    format!("{runs} could not be read and will not be listed."),
+                );
+            }
+            return;
+        }
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => err.to_string(),
+    };
+    tracing::error!(%error, "listing arena sessions failed");
+    state.emit(CoreEvent::ArenaSessionsListFailed);
+    state.notify(
+        NotificationLevel::Error,
+        "Arena History",
+        format!("Could not list past Arena runs: {error}"),
+    );
+}
+
+pub(super) async fn handle_open_arena_session(
+    state: &Arc<EngineState>,
+    session_id: ArenaSessionId,
+) {
+    // The stored copy of a live run lags its stream, so a snapshot of it would miss deltas.
+    if state.is_arena_session_active(session_id) {
+        state.notify(
+            NotificationLevel::Warning,
+            "Arena Run In Progress",
+            "Wait for this Arena run to finish before reopening it.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let loaded = tokio::task::spawn_blocking(move || {
+        let mut session = store.load_arena_session(session_id)?;
+        // The chat or the message it continued may have been deleted since. The run is then a
+        // standalone one, or picking a winner and running it again would fail.
+        let mut context_message_count = None;
+        if let Some(context) = session.context {
+            if store.conversation_exists(context.conversation_id)? {
+                let tree = store.load_tree(context.conversation_id)?;
+                let count = tree.active_path(context.leaf_id).len();
+                context_message_count = (count > 0).then_some(count);
+            }
+            if context_message_count.is_none() {
+                session.context = None;
+            }
+        }
+        Ok::<_, shale_store::StoreError>((session, context_message_count))
+    })
+    .await;
+    match loaded {
+        Ok(Ok((mut session, context_message_count))) => {
+            session.cancel_interrupted_columns();
+            // Runs from before the shortest measured window have rates that mean nothing.
+            for latency in session
+                .columns
+                .iter_mut()
+                .filter_map(|c| c.latency.as_mut())
+            {
+                if latency.total_ms.saturating_sub(latency.ttft_ms) < MIN_GENERATION_WINDOW_MS {
+                    latency.tokens_per_sec = 0.0;
+                }
+            }
+            state.emit(CoreEvent::ArenaSessionLoaded {
+                session: Box::new(session),
+                context_message_count,
+            });
+        }
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Arena History",
+            format!("Could not reopen this Arena run: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "load_arena_session panicked"),
+    }
+}
+
+pub(super) async fn handle_delete_arena_session(
+    state: &Arc<EngineState>,
+    session_id: ArenaSessionId,
+) {
+    // Finishing columns upsert their session, which would bring a deleted live run back.
+    if state.is_arena_session_active(session_id) {
+        state.notify(
+            NotificationLevel::Warning,
+            "Arena Run In Progress",
+            "Stop this Arena run before deleting it.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_arena_session(session_id)).await {
+        // Also emitted when the row was already gone, so stale history rows disappear.
+        // The usage ledger keeps the spend, so the totals do not change.
+        Ok(Ok(_)) => state.emit(CoreEvent::ArenaSessionDeleted { session_id }),
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Delete Failed",
+            format!("Could not delete this Arena run: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "delete_arena_session panicked"),
+    }
+}

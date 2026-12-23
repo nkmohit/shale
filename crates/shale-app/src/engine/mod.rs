@@ -6,6 +6,7 @@
 //! exclusively via [`AppCommand`] and [`CoreEvent`] channels.
 
 mod arena;
+mod arena_history;
 mod assistant_stream;
 mod attachments;
 mod bootstrap;

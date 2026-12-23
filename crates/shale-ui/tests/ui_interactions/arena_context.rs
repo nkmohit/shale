@@ -145,7 +145,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
         assert_eq!(state.active_message_count(), 4);
         assert_eq!(state.active_row_index(winner_id), Some(3));
 
-        // Without the context bar, a run is standalone again and drops the chat's parameters.
+        // Without the context bar, a run is standalone again. It still uses the chat's parameters.
         window.click("mode-arena", cx);
         window.render_frame(cx);
         window.click("arena-context-clear", cx);
@@ -159,7 +159,9 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
             matches!(
                 sent.as_slice(),
                 [AppCommand::RunArena { targets, .. }]
-                    if targets.iter().all(|t| t.params == ModelParams::default())
+                    if targets
+                        .iter()
+                        .all(|t| t.params.system_prompt.as_deref() == Some("Be brief."))
             ),
             "{sent:?}"
         );
