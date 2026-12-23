@@ -14,41 +14,41 @@ use tempfile::TempDir;
 use super::*;
 use crate::MemorySecretStore;
 
-const PASSPHRASE: &str = "correct horse battery";
+pub(super) const PASSPHRASE: &str = "correct horse battery";
 
-struct Rig {
-    root: TempDir,
+pub(super) struct Rig {
+    pub(super) root: TempDir,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("shared")).unwrap();
         Self { root }
     }
 
-    fn shared(&self) -> PathBuf {
+    pub(super) fn shared(&self) -> PathBuf {
         self.root.path().join("shared")
     }
 
-    fn plain_device(&self, name: &str) -> Store {
+    pub(super) fn plain_device(&self, name: &str) -> Store {
         let path = self.root.path().join(name).join("shale.db");
         Store::open(path, Arc::new(MemorySecretStore::new())).unwrap()
     }
 
-    fn device(&self, name: &str) -> Store {
+    pub(super) fn device(&self, name: &str) -> Store {
         let store = self.plain_device(name);
         self.enable(&store);
         store
     }
 
-    fn enable(&self, store: &Store) {
+    pub(super) fn enable(&self, store: &Store) {
         store
             .enable_sync(&self.shared(), &SecretKey::new(PASSPHRASE))
             .unwrap();
     }
 
-    fn segment_files(&self, store: &Store) -> Vec<PathBuf> {
+    pub(super) fn segment_files(&self, store: &Store) -> Vec<PathBuf> {
         let dir = self
             .shared()
             .join("shale-sync/devices")
@@ -61,7 +61,7 @@ impl Rig {
     }
 
     /// Decrypts everything on the target.
-    fn decrypted_log(&self, store: &Store) -> String {
+    pub(super) fn decrypted_log(&self, store: &Store) -> String {
         let target = FolderTarget::open(&self.shared()).unwrap();
         let bytes = target.read_manifest().unwrap().unwrap();
         let key = store.secrets().get(SYNC_KEY_ACCOUNT).unwrap().unwrap();
@@ -81,18 +81,18 @@ impl Rig {
     }
 }
 
-fn profile(store: &Store) -> SyncProfile {
+pub(super) fn profile(store: &Store) -> SyncProfile {
     store.with_read_conn(load_profile).unwrap().unwrap()
 }
 
-fn sync(store: &Store) -> SyncReport {
+pub(super) fn sync(store: &Store) -> SyncReport {
     let report = store.run_sync(&|| false).unwrap();
     assert_eq!(report.issues, Vec::<String>::new());
     report
 }
 
 /// Syncs until a full round changes nothing, and asserts that this is quick.
-fn settle(stores: &[&Store]) {
+pub(super) fn settle(stores: &[&Store]) {
     for _ in 0..6 {
         let mut quiet = true;
         for store in stores {
@@ -108,7 +108,7 @@ fn settle(stores: &[&Store]) {
 }
 
 /// Everything that is meant to be equal on all devices.
-fn snapshot(store: &Store) -> BTreeMap<String, String> {
+pub(super) fn snapshot(store: &Store) -> BTreeMap<String, String> {
     store
         .with_read_conn(|conn| {
             let mut out = BTreeMap::new();
@@ -139,7 +139,7 @@ fn snapshot(store: &Store) -> BTreeMap<String, String> {
         .unwrap()
 }
 
-fn assert_converged(stores: &[&Store]) {
+pub(super) fn assert_converged(stores: &[&Store]) {
     settle(stores);
     let first = snapshot(stores[0]);
     for store in &stores[1..] {
@@ -154,13 +154,13 @@ fn assert_converged(stores: &[&Store]) {
 /// Inserts a message and returns it as stored. The clock has nanoseconds on
 /// Linux but not on macOS, and the database keeps microseconds, so a sub-micro
 /// part is always added here to get the same behaviour on every platform.
-fn insert(store: &Store, mut message: Message) -> Message {
+pub(super) fn insert(store: &Store, mut message: Message) -> Message {
     message.created_at += chrono::Duration::nanoseconds(57);
     store.insert_message(&message).unwrap();
     store.get_message(message.id).unwrap()
 }
 
-fn chat(store: &Store, title: &str) -> (Conversation, Message) {
+pub(super) fn chat(store: &Store, title: &str) -> (Conversation, Message) {
     let conversation = Conversation::new(title);
     store.create_conversation(&conversation).unwrap();
     let prompt = Message::user(conversation.id, None, format!("{title} prompt"));
@@ -171,7 +171,7 @@ fn chat(store: &Store, title: &str) -> (Conversation, Message) {
     (conversation, prompt)
 }
 
-fn reply(store: &Store, parent: &Message, text: &str) -> Message {
+pub(super) fn reply(store: &Store, parent: &Message, text: &str) -> Message {
     let message = Message::assistant(
         parent.conversation_id,
         Some(parent.id),

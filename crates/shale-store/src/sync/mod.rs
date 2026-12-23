@@ -16,6 +16,8 @@ mod target;
 mod vault;
 
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
