@@ -436,6 +436,60 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
 }
 
 #[tokio::test]
+async fn external_config_import_skips_a_refused_url_and_names_the_server() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    // The server is disabled so that the engine does not try to launch it.
+    std::fs::write(
+        &config_path,
+        r#"{"mcpServers": {
+            "local": {"command": "shale-test-no-such-command", "disabled": true},
+            "tailnet": {"url": "https://100.101.102.103/mcp"}
+        }}"#,
+    )
+    .unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: config_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+    let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } if title.contains("Config") => {
+            assert_eq!(level, NotificationLevel::Warning, "{title}: {message}");
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        message.starts_with("Imported 1 MCP server and"),
+        "{message}"
+    );
+    assert!(
+        message.contains("\nSkipped MCP server `tailnet`:"),
+        "{message}"
+    );
+    let servers = store.list_mcp_servers().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "local");
+    handle.shutdown();
+}
+
+#[tokio::test]
 async fn external_config_import_reports_warnings_and_never_stores_placeholders() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("mcp.json");

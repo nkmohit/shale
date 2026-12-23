@@ -7,6 +7,7 @@ Shale is a GPU-native, local-first AI desktop client written in Rust on GPUI (`g
 ```
 crates/
 ├── shale-core       # Pure domain models, conversation tree, pricing, themes, command/event protocol (NO UI, NO network, NO disk)
+├── shale-net        # Shared SSRF/IP blocklist, DNS-pinning resolver, and proxy preflight for all HTTP clients
 ├── shale-store      # SQLite + FTS5 persistence, OS keychain SecretStore, export/import
 ├── shale-providers  # Streaming LLM clients (OpenAI, Anthropic, Google, OpenRouter, Ollama, LM Studio, OpenAI-compatible)
 ├── shale-mcp        # Model Context Protocol (MCP) client over stdio and HTTP transports
@@ -20,7 +21,8 @@ crates/
 1. `shale-core` must remain pure: zero UI, HTTP, SQLite, or filesystem dependencies.
 2. `shale-ui` must NEVER perform network requests, SQLite queries, or filesystem I/O. All side effects cross the boundary via `shale_core::events::AppCommand` and `shale_core::events::CoreEvent`.
 3. Never block the GPUI UI thread. All storage, streaming HTTP, and MCP process I/O run on background Tokio tasks.
-4. Depend on `gpui-kit` (not `gpui` directly) so the workspace resolves a single `gpui 0.3.0` crate in `Cargo.lock`.
+4. URL hygiene, IP/host blocklists, connect-time DNS validation, and proxy preflight live only in `shale-net`. Never copy them into another crate.
+5. Depend on `gpui-kit` (not `gpui` directly) so the workspace resolves a single `gpui 0.3.0` crate in `Cargo.lock`.
 
 ## GPUI & `gpui-kit` Conventions
 
@@ -31,7 +33,7 @@ crates/
 
 ## Error Handling
 
-- Library crates (`shale-core`, `shale-store`, `shale-providers`, `shale-mcp`) expose typed errors built with `thiserror`.
+- Library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`) expose typed errors built with `thiserror`.
 - Use `anyhow` only in application binaries (`shale-app`, `shale-bench`) and tests.
 - Never silently swallow errors on I/O or protocol boundaries; surface actionable messages via `CoreEvent::StreamError` or `CoreEvent::Notification`.
 - Every profile builds with `panic = "unwind"`: a panicking engine task is reported and the engine keeps running. Do not pass `-C force-unwind-tables=no`.
