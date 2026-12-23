@@ -4,6 +4,8 @@ pub mod activity;
 mod approval_args;
 mod approval_keys;
 mod arena;
+mod arena_history;
+mod arena_params;
 mod artifact_pane;
 mod composer;
 mod composer_paste;
@@ -321,6 +323,9 @@ pub struct ShaleRootView {
     /// input method; applied when the composition ends.
     pub(crate) held_mcp_replies: Vec<CoreEvent>,
     pub(crate) arena_composer_input: Option<Entity<TextareaState>>,
+    /// Composer text put there by reopening a run, as opposed to typed by the user.
+    pub(crate) arena_restored_prompt: Option<String>,
+    pub(crate) arena_param_form: Option<arena_params::ArenaParamForm>,
     pub(crate) quick_ask_input: Option<Entity<InputState>>,
     pub(crate) palette_input: Option<Entity<InputState>>,
     /// Model rows of the Command Palette, built on first use after it opens. Dropped when it
@@ -881,6 +886,8 @@ impl ShaleRootView {
             plain_text_draft: None,
             held_mcp_replies: Vec::new(),
             arena_composer_input: None,
+            arena_restored_prompt: None,
+            arena_param_form: None,
             quick_ask_input: None,
             palette_input: None,
             palette_model_rows: Default::default(),
@@ -1095,6 +1102,15 @@ impl ShaleRootView {
             (draft, items.get(self.state.slash_menu_selected).cloned())
         });
         self.refresh_untouched_rename_box(&event, window, cx);
+        // Loaded sessions reach every window, but only the one that asked for it reopens it.
+        let requested_arena_prompt = match &event {
+            CoreEvent::ArenaSessionLoaded { session, .. }
+                if self.state.arena_history.pending_reopen == Some(session.id) =>
+            {
+                Some(session.prompt.clone())
+            }
+            _ => None,
+        };
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The thread is gone, and with it the focused dialog and the button that opened it.
@@ -1112,6 +1128,13 @@ impl ShaleRootView {
                 .iter()
                 .position(|item| Some(item) == selected.as_ref())
                 .unwrap_or(0);
+        }
+        // The state keeps the request pending when it refuses the session.
+        if let Some(prompt) = requested_arena_prompt
+            && self.state.arena_history.pending_reopen.is_none()
+        {
+            self.reset_arena_scroll();
+            self.restore_arena_prompt(prompt, window, cx);
         }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -5608,6 +5631,18 @@ impl ShaleRootView {
         self.arena_sync_in_progress = false;
     }
 
+    /// Scrolls every Arena column back to the top without triggering proportional sync.
+    fn reset_arena_scroll(&mut self) {
+        for (handle, last_offset) in self
+            .arena_scroll_handles
+            .iter()
+            .zip(&mut self.arena_last_offsets)
+        {
+            handle.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+            *last_offset = 0.0;
+        }
+    }
+
     fn sync_arena_scroll_from_drift(&mut self) {
         if self.state.mode != AppMode::Arena || self.arena_sync_in_progress {
             return;
@@ -7005,6 +7040,7 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        self.state.arena_history.open = false;
         self.set_mode(AppMode::Arena, window, cx);
         self.ensure_arena_composer_input(window, cx)
             .update(cx, |s, cx| s.focus(window, cx));
@@ -7121,7 +7157,11 @@ impl ShaleRootView {
         if prompt.is_empty() {
             return;
         }
-        let mut targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
+        // Running with edits still in the parameter editor must use them, not drop them.
+        if !self.apply_arena_param_editor(cx) {
+            return;
+        }
+        let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
         }
@@ -7133,15 +7173,11 @@ impl ShaleRootView {
         }
         self.state.pending_arena_over_budget_confirm = false;
         arena_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.arena_restored_prompt = None;
         self.state.arena_slots = targets.clone();
+        self.state.arena_history.open = false;
 
         if let Some(point) = &self.state.arena_branch_point {
-            // Columns without parameters of their own answer the way this chat would.
-            for target in &mut targets {
-                if target.params == shale_core::ModelParams::default() {
-                    target.params = self.state.model_params.clone();
-                }
-            }
             let run = AppCommand::RunArenaFromConversation {
                 conversation_id: point.conversation_id,
                 leaf_id: point.leaf_id,
@@ -7964,6 +8000,12 @@ impl Render for ShaleRootView {
                         closed_artifact_list = true;
                     } else {
                         this.close_artifact_pane(cx);
+                    }
+                } else if !dismissed_transient && this.state.mode == AppMode::Arena {
+                    if this.state.arena_param_editor.is_some() {
+                        this.state.arena_param_editor = None;
+                    } else {
+                        this.state.arena_history.open = false;
                     }
                 }
                 if had_dialog_overlay {

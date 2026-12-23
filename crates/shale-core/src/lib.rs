@@ -39,7 +39,10 @@ pub mod web_search;
 pub use analytics::{
     CostPeriod, CostSummary, ModelCostBreakdown, SearchHit, UsageRecord, UsageSource,
 };
-pub use arena::{ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaSession, MAX_ARENA_COLUMNS};
+pub use arena::{
+    ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaSession, ArenaSessionSummary,
+    MAX_ARENA_COLUMNS,
+};
 pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
     MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts, extract_message_artifacts,
@@ -501,6 +504,25 @@ mod tests {
             estimate_cost_for_model(ProviderKind::Ollama, "llama3.3:70b", &simple_usage),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn arena_summary_shortens_prompt_and_interrupted_columns_become_cancelled() {
+        let column = || ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        let prompt = format!("\n  {}\nsecond line", "é".repeat(200));
+        let mut session = ArenaSession::new(prompt, vec![column(), column(), column()]).unwrap();
+        session.columns[0].status = MessageStatus::Complete;
+        session.columns[1].status = MessageStatus::Streaming;
+        session.pick_winner(0).unwrap();
+
+        let summary = ArenaSessionSummary::new(&session, false);
+        assert_eq!(summary.prompt_preview, format!("{}…", "é".repeat(160)));
+        assert_eq!(summary.winner_model_id(), Some("gpt-4.1"));
+
+        session.cancel_interrupted_columns();
+        assert_eq!(session.columns[0].status, MessageStatus::Complete);
+        assert_eq!(session.columns[1].status, MessageStatus::Cancelled);
+        assert_eq!(session.columns[2].status, MessageStatus::Cancelled);
     }
 
     #[test]

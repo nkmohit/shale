@@ -1089,6 +1089,205 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
 }
 
 #[tokio::test]
+async fn arena_history_lists_reopens_and_deletes_persisted_sessions() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let make_session = |prompt: &str, minutes_ago: i64| {
+        let mut col =
+            shale_core::ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+        col.content = "Answer".into();
+        // As left behind by a crash in the middle of a run.
+        col.status = MessageStatus::Streaming;
+        let mut session = shale_core::ArenaSession::new(prompt, vec![col.clone(), col]).unwrap();
+        session.columns[1].status = MessageStatus::Complete;
+        session.pick_winner(1).unwrap();
+        session.created_at -= chrono::Duration::minutes(minutes_ago);
+        store.save_arena_session(&session).unwrap();
+        session
+    };
+    let older = make_session("Older question", 10);
+    let newer = make_session("Newer question", 1);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let listed = |ev| match ev {
+        CoreEvent::ArenaSessionsListed { sessions, has_more } => Some((sessions, has_more)),
+        _ => None,
+    };
+    handle
+        .send(AppCommand::ListArenaSessions { limit: 1 })
+        .unwrap();
+    let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), listed).await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, newer.id);
+    assert_eq!(sessions[0].winner, Some(1));
+    assert!(!sessions[0].is_running);
+    assert!(has_more);
+
+    handle
+        .send(AppCommand::OpenArenaSession {
+            session_id: older.id,
+        })
+        .unwrap();
+    let reopened = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaSessionLoaded { session, .. } => Some(session),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reopened.id, older.id);
+    assert_eq!(reopened.winner, Some(1));
+    assert_eq!(reopened.columns[1].content, "Answer");
+    assert_eq!(
+        reopened.columns[0].status,
+        MessageStatus::Cancelled,
+        "an interrupted column must not reopen as live"
+    );
+
+    handle
+        .send(AppCommand::DeleteArenaSession {
+            session_id: older.id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaSessionDeleted { session_id } if session_id == older.id => Some(()),
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::ListArenaSessions { limit: 10 })
+        .unwrap();
+    let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), listed).await;
+    assert_eq!(sessions.len(), 1);
+    assert!(!has_more);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn unreadable_arena_session_is_skipped_with_a_notice() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let save_session = |prompt: &str, minutes_ago: i64, tokens_per_sec: f64| {
+        let mut col =
+            shale_core::ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+        col.status = MessageStatus::Complete;
+        col.latency = Some(shale_core::ResponseLatency {
+            ttft_ms: 1,
+            total_ms: 2,
+            tokens_per_sec,
+        });
+        let mut session = shale_core::ArenaSession::new(prompt, vec![col.clone(), col]).unwrap();
+        session.created_at -= chrono::Duration::minutes(minutes_ago);
+        store.save_arena_session(&session).unwrap();
+        session.id
+    };
+    let older = save_session("Older question", 10, 1.0);
+    // JSON has no NaN: it is written as null, which cannot be read back as a number.
+    let unreadable = save_session("Unreadable question", 5, f64::NAN);
+    assert!(store.load_arena_session(unreadable).is_err());
+    let newer = save_session("Newer question", 1, 1.0);
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // The skipped row still counts towards the page, so the older run stays reachable.
+    for (limit, expected, expected_more) in
+        [(2, vec![newer], true), (10, vec![newer, older], false)]
+    {
+        handle
+            .send(AppCommand::ListArenaSessions { limit })
+            .unwrap();
+        let (sessions, has_more) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ArenaSessionsListed { sessions, has_more } => Some((sessions, has_more)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(sessions.iter().map(|s| s.id).collect::<Vec<_>>(), expected);
+        assert_eq!(has_more, expected_more);
+        let notice = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title == "Arena History" => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .await;
+        assert!(notice.starts_with("1 past Arena run could not be read"));
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn running_arena_session_cannot_be_deleted_or_reopened() {
+    // Slow stream so the run is still live while the commands are handled.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(10.0, 5, 80))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+    let target = ArenaTarget::new(
+        ProviderKind::OpenAiCompatible,
+        MOCK_ARENA_MODELS[0].0,
+        ModelParams::default(),
+    );
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Slow question".into(),
+            targets: vec![target.clone(), target],
+        })
+        .unwrap();
+    let session_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session.id),
+        _ => None,
+    })
+    .await;
+
+    for cmd in [
+        AppCommand::DeleteArenaSession { session_id },
+        AppCommand::OpenArenaSession { session_id },
+    ] {
+        handle.send(cmd).unwrap();
+        recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::Notification { title, .. } if title == "Arena Run In Progress" => Some(()),
+            CoreEvent::ArenaSessionDeleted { .. } | CoreEvent::ArenaSessionLoaded { .. } => {
+                panic!("a running session must be left alone")
+            }
+            _ => None,
+        })
+        .await;
+    }
+    assert!(store.load_arena_session(session_id).is_ok());
+
+    handle.shutdown();
+    mock.shutdown().await;
+}
+
+#[tokio::test]
 async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persist_after_reopen() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let db_path = tmp.path().join("promote_e2e.sqlite3");
