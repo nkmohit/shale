@@ -71,6 +71,7 @@ pub(super) fn dispatch_run_quick_ask(
         state.emit(CoreEvent::QuickAskCompleted {
             request_id,
             usage: None,
+            cost_usd: None,
             latency: None,
             status: MessageStatus::Complete,
         });
@@ -139,6 +140,7 @@ pub(super) async fn run_quick_ask_stream(
         state.emit(CoreEvent::QuickAskCompleted {
             request_id: req.request_id,
             usage: None,
+            cost_usd: None,
             latency: None,
             status: MessageStatus::Cancelled,
         });
@@ -155,6 +157,7 @@ pub(super) async fn run_quick_ask_stream(
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,
                     usage: None,
+                    cost_usd: None,
                     latency: None,
                     status: MessageStatus::Cancelled,
                 });
@@ -172,6 +175,7 @@ pub(super) async fn run_quick_ask_stream(
         state.emit(CoreEvent::QuickAskCompleted {
             request_id: req.request_id,
             usage: None,
+            cost_usd: None,
             latency: None,
             status: MessageStatus::Cancelled,
         });
@@ -197,6 +201,7 @@ pub(super) async fn run_quick_ask_stream(
             state.emit(CoreEvent::QuickAskCompleted {
                 request_id: req.request_id,
                 usage: None,
+                cost_usd: None,
                 latency: None,
                 status: MessageStatus::Cancelled,
             });
@@ -207,6 +212,7 @@ pub(super) async fn run_quick_ask_stream(
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,
                     usage: None,
+                    cost_usd: None,
                     latency: None,
                     status: MessageStatus::Cancelled,
                 });
@@ -227,6 +233,7 @@ pub(super) async fn run_quick_ask_stream(
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
     let mut final_usage = None;
+    let mut final_cost = None;
     let mut final_latency = None;
 
     loop {
@@ -253,6 +260,7 @@ pub(super) async fn run_quick_ask_stream(
                 if summary.usage.is_some() {
                     final_usage = summary.usage;
                 }
+                final_cost = summary.cost_usd;
                 final_latency = Some(summary.latency);
             }
             Ok(CoalescedEvent::ToolCall { .. }) => {}
@@ -260,6 +268,7 @@ pub(super) async fn run_quick_ask_stream(
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,
                     usage: final_usage,
+                    cost_usd: final_cost,
                     latency: final_latency,
                     status: MessageStatus::Cancelled,
                 });
@@ -270,6 +279,7 @@ pub(super) async fn run_quick_ask_stream(
                     state.emit(CoreEvent::QuickAskCompleted {
                         request_id: req.request_id,
                         usage: final_usage,
+                        cost_usd: final_cost,
                         latency: final_latency,
                         status: MessageStatus::Cancelled,
                     });
@@ -292,11 +302,13 @@ pub(super) async fn run_quick_ask_stream(
     state.emit(CoreEvent::QuickAskCompleted {
         request_id: req.request_id,
         usage: final_usage,
+        cost_usd: final_cost,
         latency: final_latency,
         status,
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_promote_quick_ask(
     state: &Arc<EngineState>,
     prompt: String,
@@ -304,6 +316,7 @@ pub(super) async fn handle_promote_quick_ask(
     provider: ProviderKind,
     model_id: String,
     usage: Option<TokenUsage>,
+    cost_usd: Option<f64>,
     latency: Option<ResponseLatency>,
 ) {
     let store = Arc::clone(&state.store);
@@ -340,6 +353,7 @@ pub(super) async fn handle_promote_quick_ask(
                 MessageStatus::Complete,
             );
             assistant_msg.usage = usage;
+            assistant_msg.cost_usd = cost_usd;
             assistant_msg.latency = latency;
             tree.insert_message(assistant_msg)?;
             None

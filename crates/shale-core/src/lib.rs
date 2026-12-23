@@ -96,7 +96,7 @@ pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
     ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    default_model_pricing, estimate_cost_for_model, estimate_cost_with_pricing,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
@@ -780,6 +780,12 @@ mod tests {
         );
         a4.usage = Some(unpriced_usage);
         assert_eq!(a4.estimated_cost_usd(), None);
+        // A recorded cost wins over the price table and prices unknown models.
+        a4.cost_usd = Some(0.42);
+        assert_eq!(a4.estimated_cost_usd(), Some(0.42));
+        a4.cost_usd = Some(f64::NAN);
+        assert_eq!(a4.estimated_cost_usd(), None);
+        a4.cost_usd = None;
         let a4_id = tree.insert_message(a4).unwrap();
 
         // Add an inactive sibling branch off u2 with an expensive Opus turn.

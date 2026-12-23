@@ -3859,6 +3859,11 @@ impl ShaleRootView {
         } else {
             None
         };
+        let cost_usd = if can_promote_answer {
+            self.state.quick_ask.cost_usd
+        } else {
+            None
+        };
         let latency = if can_promote_answer {
             self.state.quick_ask.latency
         } else {
@@ -3895,6 +3900,7 @@ impl ShaleRootView {
                 provider,
                 model_id,
                 usage,
+                cost_usd,
                 latency,
             });
         }

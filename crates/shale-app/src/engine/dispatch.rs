@@ -195,6 +195,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             provider,
             model_id,
             usage,
+            cost_usd,
             latency,
         } => {
             // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
@@ -203,8 +204,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
-                    .await;
+                handle_promote_quick_ask(
+                    &s, prompt, response, provider, model_id, usage, cost_usd, latency,
+                )
+                .await;
             });
         }
         AppCommand::SearchConversations { query, limit } => {

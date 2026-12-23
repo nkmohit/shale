@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, ModelPricing,
+    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    estimate_cost_with_pricing,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -389,6 +390,75 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     );
 }
 
+/// Usage and cost of one assistant turn, summed over its provider requests.
+///
+/// The price is looked up once, when the turn starts, so a model refresh or a
+/// price change never alters the cost of a turn already under way. Each request
+/// is priced on its own because that is how providers bill tool rounds.
+#[derive(Debug, Clone)]
+pub(super) struct TurnSpend {
+    provider_kind: ProviderKind,
+    model_id: String,
+    pub(super) pricing: Option<ModelPricing>,
+    pub(super) usage: Option<TokenUsage>,
+    pub(super) cost_usd: Option<f64>,
+}
+
+impl TurnSpend {
+    pub(super) fn new(
+        provider_kind: ProviderKind,
+        model_id: impl Into<String>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
+        Self {
+            provider_kind,
+            model_id: model_id.into(),
+            pricing,
+            usage: None,
+            cost_usd: None,
+        }
+    }
+
+    /// Adds the usage reported by one provider request, if any.
+    pub(super) fn add_request(&mut self, usage: Option<TokenUsage>) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let request_cost = self.price(&usage);
+        self.cost_usd = match self.usage {
+            // One price applies to the whole turn, so either every request has
+            // a cost or none does.
+            Some(_) => self.cost_usd.zip(request_cost).map(|(a, b)| a + b),
+            None => request_cost,
+        };
+        self.usage = Some(self.usage.map_or(usage, |total| total + usage));
+    }
+
+    /// Usage and cost for a turn cancelled with `assistant_msg` as its partial
+    /// reply, including output the provider had not reported yet.
+    pub(super) fn resolve_cancelled(
+        &self,
+        assistant_msg: &Message,
+    ) -> (Option<TokenUsage>, Option<f64>) {
+        let Some(resolved) = resolve_cancelled_usage(self.usage, assistant_msg) else {
+            return (None, None);
+        };
+        let reported_output = self.usage.map_or(0, |u| u.output_tokens);
+        let unreported = TokenUsage {
+            output_tokens: resolved.output_tokens.saturating_sub(reported_output),
+            ..TokenUsage::default()
+        };
+        let cost_usd = self
+            .price(&unreported)
+            .map(|extra| self.cost_usd.unwrap_or(0.0) + extra);
+        (Some(resolved), cost_usd)
+    }
+
+    fn price(&self, usage: &TokenUsage) -> Option<f64> {
+        estimate_cost_with_pricing(self.pricing, self.provider_kind, &self.model_id, usage)
+    }
+}
+
 /// Resolves token usage for a cancelled stream turn.
 ///
 /// Prefers provider-reported usage when output tokens were already reported;
@@ -430,7 +500,7 @@ pub(super) fn resolve_cancelled_usage(
 pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
-    usage: Option<TokenUsage>,
+    spend: &TurnSpend,
     first_token_ms: Option<u64>,
     started: Instant,
     suppress_events: &AtomicBool,
@@ -442,7 +512,7 @@ pub(super) async fn finalize_cancelled(
         return;
     }
 
-    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
+    let (resolved_usage, resolved_cost) = spend.resolve_cancelled(assistant_msg);
     let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
     let total_ms = started.elapsed().as_millis() as u64;
     let latency = if first_token_ms.is_some() || out_tokens > 0 {
@@ -456,6 +526,7 @@ pub(super) async fn finalize_cancelled(
     };
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
+    assistant_msg.cost_usd = resolved_cost;
     assistant_msg.latency = latency;
 
     {
@@ -492,6 +563,7 @@ pub(super) async fn finalize_cancelled(
             conversation_id,
             message_id,
             usage: resolved_usage,
+            cost_usd: resolved_cost,
             latency,
             status: MessageStatus::Cancelled,
         },
@@ -554,13 +626,4 @@ pub(super) async fn persist_and_emit_stream_error(
             error,
         },
     )
-}
-
-pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x + y),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
 }

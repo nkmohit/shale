@@ -197,6 +197,7 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             usage: None,
+            cost_usd: None,
             latency: None,
         })
         .unwrap();
@@ -324,6 +325,7 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             conversation_id,
             message_id,
             usage,
+            cost_usd: _,
             latency,
             status: MessageStatus::Cancelled,
         } if conversation_id == conv_id && message_id == msg_id => Some((usage, latency)),

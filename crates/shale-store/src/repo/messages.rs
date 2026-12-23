@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, cost_usd";
 
 pub(super) struct MessageRow {
     id: String,
@@ -35,6 +35,7 @@ pub(super) struct MessageRow {
     latency_json: Option<String>,
     status_json: String,
     created_at: i64,
+    cost_usd: Option<f64>,
 }
 
 impl MessageRow {
@@ -54,6 +55,7 @@ impl MessageRow {
             latency_json: r.get(11)?,
             status_json: r.get(12)?,
             created_at: r.get(13)?,
+            cost_usd: r.get(14)?,
         })
     }
 
@@ -97,6 +99,7 @@ impl MessageRow {
             attachments,
             tool_calls,
             usage: parse_opt_json("message usage", self.usage_json)?,
+            cost_usd: self.cost_usd,
             latency: parse_opt_json("message latency", self.latency_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
             status,
@@ -135,6 +138,13 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
+/// Returns the cost to store for `m`: only a valid amount, and only alongside
+/// the usage it was computed from.
+fn cost_column(m: &Message) -> Option<f64> {
+    m.cost_usd
+        .filter(|usd| m.usage.is_some() && usd.is_finite() && *usd >= 0.0)
+}
+
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
@@ -142,8 +152,8 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             usage_cached_tokens, usage_cache_creation_tokens, cost_usd)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -166,6 +176,7 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         reason_tok,
         cache_tok,
         cache_create_tok,
+        cost_column(m),
     ])?;
     Ok(())
 }
@@ -223,7 +234,7 @@ impl Store {
     }
 
     /// Overwrites every mutable field (content, reasoning, model, provider,
-    /// attachments, tool calls, usage, latency, status) of an existing message.
+    /// attachments, tool calls, usage, cost, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_conn(|conn| {
@@ -236,7 +247,7 @@ impl Store {
                          latency_json = ?9, status_json = ?10, status = ?11,
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
+                         usage_cache_creation_tokens = ?16, cost_usd = ?17
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -256,6 +267,7 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
+                    cost_column(m),
                 ])?;
             expect_one(n, "message", m.id)
         })
@@ -340,7 +352,8 @@ impl Store {
         })
     }
 
-    /// Records (or clears) token usage for a message.
+    /// Records (or clears) token usage for a message. Clears any recorded cost,
+    /// which belonged to the previous usage.
     pub fn update_message_usage(
         &self,
         id: MessageId,
@@ -355,7 +368,8 @@ impl Store {
                      usage_output_tokens = ?4,
                      usage_reasoning_tokens = ?5,
                      usage_cached_tokens = ?6,
-                     usage_cache_creation_tokens = ?7
+                     usage_cache_creation_tokens = ?7,
+                     cost_usd = NULL
                  WHERE id = ?1",
                 params![
                     id.to_string(),

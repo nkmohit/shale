@@ -22,7 +22,7 @@ use super::mcp::{
 };
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
-use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
+use super::turns::{TurnSpend, finalize_cancelled, persist_and_emit_stream_error};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -153,14 +153,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
         let overall_started = Instant::now();
         let mut first_token_ms: Option<u64> = None;
-        let mut total_usage: Option<TokenUsage> = None;
+        let mut turn_spend = TurnSpend::new(provider_kind, model_id.clone(), None);
         let mut checkpoint_error_reported = false;
 
         if cancel.is_cancelled() {
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
-                total_usage,
+                &turn_spend,
                 first_token_ms,
                 overall_started,
                 &suppress_events,
@@ -180,7 +180,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     finalize_cancelled(
                         &state,
                         &mut assistant_msg,
-                        total_usage,
+                        &turn_spend,
                         first_token_ms,
                         overall_started,
                         &suppress_events,
@@ -216,7 +216,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
-                total_usage,
+                &turn_spend,
                 first_token_ms,
                 overall_started,
                 &suppress_events,
@@ -227,6 +227,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let effective_provider_id = Some(resolved_cfg.id);
+        turn_spend.pricing = state.cached_pricing(effective_provider_id, provider_kind, &model_id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -243,7 +244,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 finalize_cancelled(
                     &state,
                     &mut assistant_msg,
-                    total_usage,
+                    &turn_spend,
                     first_token_ms,
                     overall_started,
                     &suppress_events,
@@ -286,7 +287,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     finalize_cancelled(
                         &state,
                         &mut assistant_msg,
-                        total_usage,
+                        &turn_spend,
                         first_token_ms,
                         overall_started,
                         &suppress_events,
@@ -300,7 +301,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         finalize_cancelled(
                             &state,
                             &mut assistant_msg,
-                            total_usage,
+                            &turn_spend,
                             first_token_ms,
                             overall_started,
                             &suppress_events,
@@ -323,7 +324,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
-                .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
+                .with_pricing(turn_spend.pricing)
                 .with_started_at(round_started);
             let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
@@ -426,10 +427,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         round_finish = Some(summary.finish_reason);
                     }
                     Err(ProviderError::Cancelled) => {
+                        turn_spend.add_request(round_usage);
                         finalize_cancelled(
                             &state,
                             &mut assistant_msg,
-                            combine_usage(total_usage, round_usage),
+                            &turn_spend,
                             first_token_ms,
                             overall_started,
                             &suppress_events,
@@ -440,10 +442,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     }
                     Err(err) => {
                         if cancel.is_cancelled() {
+                            turn_spend.add_request(round_usage);
                             finalize_cancelled(
                                 &state,
                                 &mut assistant_msg,
-                                combine_usage(total_usage, round_usage),
+                                &turn_spend,
                                 first_token_ms,
                                 overall_started,
                                 &suppress_events,
@@ -468,13 +471,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_content_end = assistant_msg.content.len();
             let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             let round_span = (round_index, round_content_start, round_content_end);
-            total_usage = combine_usage(total_usage, round_usage);
+            turn_spend.add_request(round_usage);
 
             if cancel.is_cancelled() {
                 finalize_cancelled(
                     &state,
                     &mut assistant_msg,
-                    total_usage,
+                    &turn_spend,
                     first_token_ms,
                     overall_started,
                     &suppress_events,
@@ -518,7 +521,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     )
                     .await;
                 }
-                assistant_msg.usage = total_usage;
+                assistant_msg.usage = turn_spend.usage;
+                assistant_msg.cost_usd = turn_spend.cost_usd;
                 let emitted = persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
@@ -543,11 +547,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
                 let total_ms = overall_started.elapsed().as_millis() as u64;
                 let ttft_ms = first_token_ms.unwrap_or(total_ms);
-                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
+                let out_tokens = turn_spend.usage.map_or(0, |u| u.output_tokens);
                 let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
 
                 assistant_msg.status = MessageStatus::Complete;
-                assistant_msg.usage = total_usage;
+                assistant_msg.usage = turn_spend.usage;
+                assistant_msg.cost_usd = turn_spend.cost_usd;
                 assistant_msg.latency = Some(latency);
 
                 {
@@ -590,7 +595,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     CoreEvent::StreamFinished {
                         conversation_id,
                         message_id,
-                        usage: total_usage,
+                        usage: turn_spend.usage,
+                        cost_usd: turn_spend.cost_usd,
                         latency: Some(latency),
                         status: MessageStatus::Complete,
                     },
@@ -655,10 +661,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
                 let total_ms = overall_started.elapsed().as_millis() as u64;
                 let ttft_ms = first_token_ms.unwrap_or(total_ms);
-                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
+                let out_tokens = turn_spend.usage.map_or(0, |u| u.output_tokens);
                 let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
 
-                assistant_msg.usage = total_usage;
+                assistant_msg.usage = turn_spend.usage;
+                assistant_msg.cost_usd = turn_spend.cost_usd;
                 assistant_msg.latency = Some(latency);
 
                 let error_msg = format!(
@@ -708,7 +715,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 finalize_cancelled(
                     &state,
                     &mut assistant_msg,
-                    total_usage,
+                    &turn_spend,
                     first_token_ms,
                     overall_started,
                     &suppress_events,

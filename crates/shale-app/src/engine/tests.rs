@@ -4,7 +4,7 @@ use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provi
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
 };
-use super::turns::resolve_cancelled_usage;
+use super::turns::{TurnSpend, resolve_cancelled_usage};
 use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
@@ -142,6 +142,45 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
 }
 
 #[test]
+fn turn_spend_prices_each_request_and_unreported_cancelled_output() {
+    let msg = Message::assistant(
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenRouter,
+        "acme/live-only-1",
+        "A partial reply that was cancelled mid-stream.",
+        MessageStatus::Cancelled,
+    );
+    let request = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let live = Some(shale_core::ModelPricing::new(2.0, 6.0));
+
+    // Two tool rounds at $2 / $6 per million.
+    let mut spend = TurnSpend::new(ProviderKind::OpenRouter, "acme/live-only-1", live);
+    spend.add_request(Some(request));
+    spend.add_request(None);
+    spend.add_request(Some(request));
+    assert!((spend.cost_usd.unwrap() - 16.0).abs() < 1e-9);
+    assert_eq!(spend.resolve_cancelled(&msg), (spend.usage, spend.cost_usd));
+
+    // Cancelled before the provider reported usage: the estimate is priced live.
+    let spend = TurnSpend::new(ProviderKind::OpenRouter, "acme/live-only-1", live);
+    let (usage, cost) = spend.resolve_cancelled(&msg);
+    let output = usage.expect("estimated usage").output_tokens;
+    assert!(output > 0);
+    assert!((cost.unwrap() - output as f64 * 6.0 / 1e6).abs() < 1e-12);
+
+    // No price known: tokens are kept, but the cost stays unknown instead of $0.
+    let mut spend = TurnSpend::new(ProviderKind::OpenRouter, "acme/live-only-1", None);
+    spend.add_request(Some(request));
+    assert_eq!(spend.cost_usd, None);
+    assert_eq!(spend.resolve_cancelled(&msg), (Some(request), None));
+}
+
+#[test]
 fn select_provider_config_default_kind_is_deterministic() {
     for &kind in ProviderKind::ALL {
         let (k1, cfg1) = select_provider_config(&[], None, kind).expect("default fallback config");
@@ -251,6 +290,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
                 message_id: asst_id,
                 status: MessageStatus::Complete,
                 usage: None,
+                cost_usd: None,
                 latency: None,
             },
         )
@@ -340,6 +380,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
             message_id: sup_asst_id,
             status: MessageStatus::Complete,
             usage: None,
+            cost_usd: None,
             latency: None,
         },
     );

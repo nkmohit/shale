@@ -211,6 +211,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
                 CoreEvent::QuickAskCompleted {
                     request_id: 2,
                     usage: None,
+                    cost_usd: None,
                     latency: Some(shale_core::ResponseLatency::from_metrics(42, 320, 48)),
                     status: MessageStatus::Complete,
                 },
@@ -299,6 +300,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 CoreEvent::QuickAskCompleted {
                     request_id: 1,
                     usage: None,
+                    cost_usd: None,
                     latency: None,
                     status: MessageStatus::Complete,
                 },
@@ -371,6 +373,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 CoreEvent::QuickAskCompleted {
                     request_id: 2,
                     usage: None,
+                    cost_usd: None,
                     latency: None,
                     status: MessageStatus::Complete,
                 },

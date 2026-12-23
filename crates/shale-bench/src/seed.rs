@@ -741,6 +741,7 @@ fn make_message(
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at,
             status: MessageStatus::Complete,
@@ -786,6 +787,7 @@ fn make_message(
                 cached_tokens,
                 cache_creation_tokens: 0,
             }),
+            cost_usd: None,
             latency: Some(ResponseLatency::from_metrics(
                 ttft_ms,
                 total_ms,

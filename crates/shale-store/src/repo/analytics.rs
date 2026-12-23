@@ -19,8 +19,7 @@ impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
     /// from the usage recorded on stored messages and arena session columns.
     ///
-    /// Cost is priced per message with [`shale_core::estimate_cost_for_model`];
-    /// arena columns use their recorded `cost_usd` when finite and non-negative,
+    /// Messages and arena columns use the `cost_usd` recorded when they finished,
     /// falling back to [`shale_core::estimate_cost_for_model`]. Models without
     /// known pricing contribute tokens and increment `unpriced_requests` instead
     /// of silently counting as `$0.00`.
@@ -69,7 +68,11 @@ impl Store {
                         cached_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
                         cache_creation_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                     };
-                    let cost = estimate_cost_for_model(kind, &model, &usage);
+                    // Messages with and without a recorded cost arrive as separate
+                    // groups, so only the latter are estimated.
+                    let cost = row
+                        .get::<_, Option<f64>>(8)?
+                        .or_else(|| estimate_cost_for_model(kind, &model, &usage));
                     record_cost_group(acc, kind, model, count, usage, cost);
                     Ok(())
                 };
@@ -108,13 +111,14 @@ impl Store {
                             COALESCE(SUM(usage_output_tokens), 0),
                             COALESCE(SUM(usage_reasoning_tokens), 0),
                             COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                            COALESCE(SUM(usage_cache_creation_tokens), 0),
+                            SUM(cost_usd)
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
                        AND model_id IS NOT NULL
                        AND created_at >= ?1
-                     GROUP BY provider_id, model_id",
+                     GROUP BY provider_id, model_id, cost_usd IS NULL",
                 )?;
                 let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
                 while let Some(row) = msg_rows.next()? {
@@ -135,12 +139,13 @@ impl Store {
                             COALESCE(SUM(usage_output_tokens), 0),
                             COALESCE(SUM(usage_reasoning_tokens), 0),
                             COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                            COALESCE(SUM(usage_cache_creation_tokens), 0),
+                            SUM(cost_usd)
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
                        AND model_id IS NOT NULL
-                     GROUP BY provider_id, model_id",
+                     GROUP BY provider_id, model_id, cost_usd IS NULL",
                 )?;
                 let mut msg_rows = msg_stmt.query([])?;
                 while let Some(row) = msg_rows.next()? {

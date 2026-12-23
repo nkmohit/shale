@@ -6,6 +6,7 @@ use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
     MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency, TokenUsage,
+    estimate_cost_with_pricing,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
@@ -246,13 +247,14 @@ pub(super) async fn run_arena_column(
         }
     };
 
+    let pricing = state.cached_pricing(
+        Some(resolved_cfg.id),
+        target.provider_kind,
+        &target.model_id,
+    );
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(
-            Some(resolved_cfg.id),
-            target.provider_kind,
-            &target.model_id,
-        ))
+        .with_pricing(pricing)
         .with_started_at(started);
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
@@ -289,6 +291,10 @@ pub(super) async fn run_arena_column(
             }
             Ok(CoalescedEvent::Usage(u)) => {
                 final_usage = Some(u);
+                // Priced here too, because a cancelled or failed column never
+                // reaches `Finished`.
+                final_cost =
+                    estimate_cost_with_pricing(pricing, target.provider_kind, &target.model_id, &u);
             }
             Ok(CoalescedEvent::Finished(summary)) => {
                 if summary.usage.is_some() {

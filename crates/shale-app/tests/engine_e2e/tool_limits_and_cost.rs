@@ -681,6 +681,7 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
             usage: None,
+            cost_usd: None,
             latency: None,
         })
         .unwrap();

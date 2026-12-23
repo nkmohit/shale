@@ -274,6 +274,11 @@ pub struct Message {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// USD cost of `usage`, fixed when the turn finished at the prices known
+    /// then (OpenRouter's live per-model price when available). `None` when no
+    /// price was known, and for messages saved before costs were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
     pub created_at: DateTime<Utc>,
@@ -300,6 +305,7 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
@@ -328,6 +334,7 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: Utc::now(),
             status,
@@ -353,6 +360,7 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
@@ -378,20 +386,26 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
     }
 
-    /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// Returns this message's recorded [`Self::cost_usd`], so later price
+    /// changes do not alter what a finished turn cost. Without a recorded cost,
+    /// estimates one from `provider_id`, `model_id`, and `usage` using the
+    /// built-in price table.
     ///
-    /// Returns `None` when token usage, provider/model metadata, or model
-    /// pricing is unavailable.
+    /// Returns `None` when token usage is missing, or when no cost was recorded
+    /// and provider/model metadata or model pricing is unavailable.
     #[must_use]
     pub fn estimated_cost_usd(&self) -> Option<f64> {
         let usage = self.usage.as_ref()?;
+        if let Some(recorded) = self.cost_usd.filter(|usd| usd.is_finite() && *usd >= 0.0) {
+            return Some(recorded);
+        }
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
         crate::provider::estimate_cost_for_model(provider, model_id, usage)
@@ -790,6 +804,7 @@ impl ConversationTree {
             attachments,
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
@@ -801,8 +816,8 @@ impl ConversationTree {
     /// Forks a brand-new independent [`ConversationTree`] containing a clean copy of
     /// the path from the root down to and including `pivot_id`.
     ///
-    /// Cloned messages have their `usage` and `latency` cleared because those metrics
-    /// belong to the original conversation's API calls and must not be double-counted
+    /// Cloned messages have their `usage`, `cost_usd`, and `latency` cleared because those
+    /// metrics belong to the original conversation's API calls and must not be double-counted
     /// in cost analytics.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
         if !self.messages.contains_key(&pivot_id) {
@@ -832,6 +847,7 @@ impl ConversationTree {
             cloned.conversation_id = forked.conversation.id;
             cloned.parent_id = new_parent;
             cloned.usage = None;
+            cloned.cost_usd = None;
             cloned.latency = None;
             let inserted_id = forked.insert_message(cloned)?;
             new_parent = Some(inserted_id);

@@ -634,6 +634,7 @@ pub struct QuickAskState {
     pub is_streaming: bool,
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
+    pub cost_usd: Option<f64>,
     pub response_status: Option<MessageStatus>,
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
@@ -648,6 +649,7 @@ impl QuickAskState {
         self.error = None;
         self.latency = None;
         self.usage = None;
+        self.cost_usd = None;
         self.response_status = None;
     }
 
@@ -679,6 +681,7 @@ impl Default for QuickAskState {
             is_streaming: false,
             latency: None,
             usage: None,
+            cost_usd: None,
             response_status: None,
             active_request_id: None,
             next_request_id: 1,
@@ -2781,6 +2784,7 @@ impl ShaleUiState {
                 conversation_id,
                 message_id,
                 usage,
+                cost_usd,
                 latency,
                 status,
             } => {
@@ -2798,6 +2802,7 @@ impl ShaleUiState {
                     if let Some(msg) = tree.get_mut(message_id) {
                         let before = estimate_message_tokens(msg);
                         msg.usage = usage;
+                        msg.cost_usd = cost_usd;
                         msg.latency = latency;
                         msg.status = status;
                         let after = estimate_message_tokens(msg);
@@ -2950,6 +2955,7 @@ impl ShaleUiState {
             CoreEvent::QuickAskCompleted {
                 request_id,
                 usage,
+                cost_usd,
                 latency,
                 status,
             } => {
@@ -2959,6 +2965,7 @@ impl ShaleUiState {
                     self.quick_ask.response_status = Some(status.clone());
                     if usage.is_some() {
                         self.quick_ask.usage = usage;
+                        self.quick_ask.cost_usd = cost_usd;
                     }
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
@@ -6433,6 +6440,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
         usage: None,
+        cost_usd: None,
         response_status: Some(MessageStatus::Complete),
         active_request_id: None,
         next_request_id: 1,
@@ -8173,6 +8181,7 @@ mod tests {
             conversation_id: conv_id,
             message_id: a2_id,
             usage: None,
+            cost_usd: None,
             latency: None,
             status: MessageStatus::Complete,
         });
@@ -8662,13 +8671,15 @@ mod tests {
                 reasoning_tokens: 0,
                 ..TokenUsage::default()
             }),
+            cost_usd: Some(0.125),
             latency: None,
             status: MessageStatus::Complete,
         });
         let (usage, cost) = state.active_path_usage_and_cost();
         assert_eq!(usage.input_tokens, 1_000);
         assert_eq!(usage.output_tokens, 250);
-        assert!(cost > 0.0);
+        // The cost sent by the engine wins over the built-in price table.
+        assert!((cost - 0.125).abs() < 1e-12, "cost={cost}");
 
         let (nodes_after, forks_after) = state.cached_branch_map(40);
         assert_eq!(nodes_after.len(), 3);
@@ -9170,6 +9181,7 @@ mod tests {
             conversation_id: conv_id,
             message_id: a1_id,
             usage: None,
+            cost_usd: None,
             latency: None,
             status: MessageStatus::Complete,
         });

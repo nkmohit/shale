@@ -113,8 +113,9 @@ fn remap_tree_ids(
         }
         msg.parent_id = msg.parent_id.and_then(|pid| id_map.get(&pid).copied());
         // Remapped trees duplicate existing conversation/message rows in this store;
-        // clear usage and latency so cost analytics do not double-count spend.
+        // clear usage, cost, and latency so cost analytics do not double-count spend.
         msg.usage = None;
+        msg.cost_usd = None;
         msg.latency = None;
     }
     conv.active_leaf = conv.active_leaf.and_then(|lid| id_map.get(&lid).copied());

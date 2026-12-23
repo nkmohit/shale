@@ -532,6 +532,7 @@ pub enum AppCommand {
         provider: ProviderKind,
         model_id: String,
         usage: Option<TokenUsage>,
+        cost_usd: Option<f64>,
         latency: Option<ResponseLatency>,
     },
     /// Executes an FTS5 full-text search across stored conversations.
@@ -764,6 +765,7 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message_id: MessageId,
         usage: Option<TokenUsage>,
+        cost_usd: Option<f64>,
         latency: Option<ResponseLatency>,
         status: MessageStatus,
     },
@@ -806,6 +808,7 @@ pub enum CoreEvent {
     QuickAskCompleted {
         request_id: u64,
         usage: Option<TokenUsage>,
+        cost_usd: Option<f64>,
         latency: Option<ResponseLatency>,
         status: MessageStatus,
     },

@@ -809,6 +809,22 @@ pub fn estimate_cost_for_model(
     default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
 }
 
+/// Prices `usage` with `pricing` when the caller knows the model's current price
+/// (e.g. from OpenRouter's live catalog), falling back to
+/// [`estimate_cost_for_model`].
+#[must_use]
+pub fn estimate_cost_with_pricing(
+    pricing: Option<ModelPricing>,
+    provider: ProviderKind,
+    model_id: &str,
+    usage: &TokenUsage,
+) -> Option<f64> {
+    match pricing {
+        Some(pricing) => Some(pricing.estimate_cost_usd(usage)),
+        None => estimate_cost_for_model(provider, model_id, usage),
+    }
+}
+
 /// Fresh-install model. Anthropic's models overview (December 2026) recommends
 /// Claude Opus 5.5 for most workloads.
 pub const DEFAULT_MODEL_ID: &str = "claude-opus-5-5";

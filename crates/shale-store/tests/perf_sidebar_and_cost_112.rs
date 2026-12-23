@@ -242,6 +242,8 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     );
     m_b.created_at = now - Duration::days(2);
     m_b.usage = Some(u_b);
+    // Differs from the built-in table price, so the refund must use it too.
+    m_b.cost_usd = Some(99.0);
     store.insert_message(&m_b).unwrap();
 
     let mut cached: CostSummary = store
@@ -258,8 +260,8 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     assert_eq!(removed[0].2, "claude-opus-4-7");
     assert_eq!(removed[0].3, u_b);
 
-    for (_, kind, model, usage) in &removed {
-        let cost = estimate_cost_for_model(*kind, model, usage);
+    for (_, kind, model, usage, recorded_cost) in &removed {
+        let cost = recorded_cost.or_else(|| estimate_cost_for_model(*kind, model, usage));
         cached.remove_entry(*kind, model, *usage, cost);
     }
 

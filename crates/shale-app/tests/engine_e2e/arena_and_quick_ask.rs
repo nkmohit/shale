@@ -149,6 +149,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             usage: None,
+            cost_usd: None,
             latency: None,
         })
         .unwrap();
@@ -520,6 +521,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
             usage: Some(expected_usage),
+            cost_usd: None,
             latency: Some(expected_latency),
         })
         .unwrap();

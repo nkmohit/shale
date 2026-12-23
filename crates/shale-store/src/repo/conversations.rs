@@ -88,7 +88,9 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
 }
 
 /// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+///
+/// The last field is the cost recorded on the message, if any.
+pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage, Option<f64>);
 
 type RawConversationSummaryRow = (
     String,
@@ -355,7 +357,7 @@ impl Store {
                 "SELECT created_at, provider_id, model_id,
                         usage_input_tokens, usage_output_tokens,
                         usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
+                        usage_cache_creation_tokens, cost_usd
                  FROM messages
                  WHERE conversation_id = ?1
                    AND usage_input_tokens IS NOT NULL
@@ -385,7 +387,7 @@ impl Store {
                     )
                     .unwrap_or(0),
                 };
-                removed.push((created_at, kind, model, usage));
+                removed.push((created_at, kind, model, usage, row.get(8)?));
             }
             drop(rows);
             drop(stmt);

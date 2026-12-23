@@ -1525,6 +1525,7 @@ fn convert(
             attachments,
             tool_calls: Vec::new(),
             usage: None,
+            cost_usd: None,
             latency: None,
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,

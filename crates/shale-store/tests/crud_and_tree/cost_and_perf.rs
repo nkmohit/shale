@@ -76,6 +76,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
+        cost_usd: None,
         latency: None,
         created_at: Utc::now(),
         status: MessageStatus::Complete,
@@ -623,6 +624,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
+        cost_usd: None,
         latency: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
@@ -700,6 +702,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
+        cost_usd: None,
         latency: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
@@ -722,4 +725,81 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
 
     let _ = store.load_tree(conv_id).unwrap();
     assert_eq!(store.load_tree_call_count(), 2);
+}
+
+/// Issue #517: a cost recorded with a live price must survive storage and win
+/// over the built-in price table, while rows without one are still estimated.
+#[test]
+fn recorded_message_cost_is_stored_and_preferred_in_cost_summary() {
+    let store = mem_store();
+    let conv = Conversation::new("Live pricing");
+    store.create_conversation(&conv).unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let turn = |model: &str, cost_usd: Option<f64>| {
+        let mut m = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenRouter,
+            model,
+            "answer",
+            MessageStatus::Complete,
+        );
+        m.usage = Some(usage);
+        m.cost_usd = cost_usd;
+        m
+    };
+    // `acme/live-only-1` has no built-in price; `openai/gpt-4o` has one.
+    let live_only = turn("acme/live-only-1", Some(2.0));
+    let live_only_unpriced = turn("acme/live-only-1", None);
+    let invalid = turn("acme/live-only-1", Some(-1.0));
+    let mut repriced = turn("openai/gpt-4o", None);
+    let legacy = turn("openai/gpt-4o", None);
+    store
+        .insert_messages(&[
+            live_only.clone(),
+            live_only_unpriced,
+            invalid.clone(),
+            repriced.clone(),
+            legacy,
+        ])
+        .unwrap();
+    repriced.cost_usd = Some(9.0);
+    store.update_message(&repriced).unwrap();
+
+    assert_eq!(store.get_message(live_only.id).unwrap(), live_only);
+    assert_eq!(store.get_message(repriced.id).unwrap(), repriced);
+    assert_eq!(store.get_message(invalid.id).unwrap().cost_usd, None);
+
+    let table_price =
+        estimate_cost_for_model(ProviderKind::OpenRouter, "openai/gpt-4o", &usage).unwrap();
+    for summary in [
+        store.compute_cost_summary().unwrap(),
+        store
+            .compute_cost_summary_for_period(shale_core::CostPeriod::Last30Days, Utc::now())
+            .unwrap(),
+    ] {
+        let row = |model: &str| {
+            summary
+                .by_model
+                .iter()
+                .find(|r| r.model_id == model)
+                .unwrap()
+        };
+        let live = row("acme/live-only-1");
+        assert_eq!((live.request_count, live.unpriced_requests), (3, 2));
+        assert_eq!(live.usage.input_tokens, 3_000_000);
+        assert!((live.cost_usd - 2.0).abs() < 1e-9);
+        let gpt = row("openai/gpt-4o");
+        assert_eq!((gpt.request_count, gpt.unpriced_requests), (2, 0));
+        assert!((gpt.cost_usd - (9.0 + table_price)).abs() < 1e-9);
+    }
+
+    // New usage invalidates the cost that was computed from the old usage.
+    store
+        .update_message_usage(live_only.id, Some(&usage))
+        .unwrap();
+    assert_eq!(store.get_message(live_only.id).unwrap().cost_usd, None);
 }

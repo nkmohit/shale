@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
-    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_with_pricing,
 };
 
 use crate::error::ProviderError;
@@ -170,12 +170,12 @@ impl CoalesceState {
     }
 
     fn estimate_cost(&self, usage: Option<TokenUsage>) -> Option<f64> {
-        let usage = usage?;
-        if let Some(pricing) = self.config.pricing {
-            Some(pricing.estimate_cost_usd(&usage))
-        } else {
-            estimate_cost_for_model(self.config.provider_kind, &self.config.model_id, &usage)
-        }
+        estimate_cost_with_pricing(
+            self.config.pricing,
+            self.config.provider_kind,
+            &self.config.model_id,
+            &usage?,
+        )
     }
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {

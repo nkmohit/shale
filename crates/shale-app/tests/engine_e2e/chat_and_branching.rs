@@ -68,6 +68,7 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             conversation_id,
             message_id,
             usage,
+            cost_usd: _,
             latency,
             status,
         } if conversation_id == conv_id => {

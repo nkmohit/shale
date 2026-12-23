@@ -485,6 +485,7 @@ fn virtualized_sidebar_and_inspector_caches_avoid_rebuilds_during_streaming(
                         reasoning_tokens: 0,
                         ..shale_core::TokenUsage::default()
                     }),
+                    cost_usd: None,
                     latency: None,
                     status: MessageStatus::Complete,
                 },

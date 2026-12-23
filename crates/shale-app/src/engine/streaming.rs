@@ -430,6 +430,7 @@ impl EngineState {
             msg.reasoning.clone_from(&term.message.reasoning);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
+            msg.cost_usd = term.message.cost_usd;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }
@@ -468,6 +469,7 @@ impl EngineState {
             msg.reasoning.clone_from(&term.message.reasoning);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
+            msg.cost_usd = term.message.cost_usd;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }

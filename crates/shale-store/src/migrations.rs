@@ -392,6 +392,12 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: USD cost of each message, recorded when its turn finished.
+///
+/// Existing rows stay `NULL` because the price they were billed at is unknown;
+/// readers estimate those from the built-in price table.
+const V9_MESSAGE_COST: &str = "ALTER TABLE messages ADD COLUMN cost_usd REAL;";
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +439,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "message_cost",
+        sql: V9_MESSAGE_COST,
     },
 ];
 
