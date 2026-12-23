@@ -13,6 +13,7 @@ mod compaction;
 mod conversations;
 mod costs;
 mod dispatch;
+mod image_metadata;
 mod import_export;
 mod knowledge;
 mod mcp;

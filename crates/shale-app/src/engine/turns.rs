@@ -10,6 +10,7 @@ use shale_core::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::image_metadata::strip_attachment_metadata;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -53,7 +54,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         conversation_id,
         parent_id,
         content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -77,6 +78,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
+        strip_attachment_metadata(&mut attachments);
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
             None => match store.load_tree(conversation_id) {
@@ -204,7 +206,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         conversation_id,
         target_message_id,
         new_content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -225,6 +227,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
+        strip_attachment_metadata(&mut attachments);
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,

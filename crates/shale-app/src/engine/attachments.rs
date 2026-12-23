@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 
+use super::image_metadata::strip_image_metadata;
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
@@ -120,6 +121,12 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        // Phone photos carry GPS position, camera serial and capture time.
+        let stripped = strip_image_metadata(&bytes)?;
+        let (bytes, image_mime) = (
+            stripped.bytes,
+            stripped.reencoded_mime.unwrap_or(image_mime),
+        );
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         return Ok(Attachment {
