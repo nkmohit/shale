@@ -133,7 +133,7 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 /// Finds the largest byte index `<= max_bytes` that is a valid UTF-8 character
 /// boundary in `text`.
 #[must_use]
-fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+pub(crate) fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
     let mut cut = max_bytes.min(text.len());
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;

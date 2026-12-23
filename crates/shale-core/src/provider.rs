@@ -238,6 +238,14 @@ pub trait SecretStore: Send + Sync {
     fn has(&self, account: &str) -> CoreResult<bool> {
         Ok(self.get(account)?.is_some_and(|k| !k.is_empty()))
     }
+
+    /// Returns `true` if stored secrets survive an application restart.
+    ///
+    /// Callers must check this before removing the only other copy of a
+    /// credential. The default is the safe answer for volatile stores.
+    fn is_persistent(&self) -> bool {
+        false
+    }
 }
 
 /// Reasoning effort level for reasoning-capable models.

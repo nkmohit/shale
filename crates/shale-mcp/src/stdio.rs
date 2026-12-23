@@ -18,12 +18,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use shale_core::mcp_credentials::arg_credentials;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming};
+use crate::redact::{SecretScrubber, scrubbed_preview};
 use crate::transport::{
     LineRead, MAX_MESSAGE_BYTES, Transport, TransportEventSender, read_line_capped,
 };
@@ -55,6 +57,8 @@ pub const STDERR_MAX_LINES: usize = 200;
 /// Maximum number of stderr bytes retained for diagnostics.
 pub const STDERR_MAX_BYTES: usize = 64 * 1024;
 const STDERR_MAX_LINE_BYTES: usize = 4 * 1024;
+/// Bytes of a non-JSON stdout line shown in debug logs.
+const STDOUT_PREVIEW_BYTES: usize = 120;
 
 const ALLOWED_ENV_NAMES: &[&str] = &[
     "PATH",
@@ -92,33 +96,15 @@ fn is_allowed_host_var(name: &str) -> bool {
         || ALLOWED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Collects secret values from `config_env` to scrub from stderr diagnostics
-/// and error messages. Safe allow-listed host variables (e.g. `PATH`, `HOME`)
-/// and short values (`< 4` bytes) are excluded.
-fn collect_secret_redactions(config_env: &BTreeMap<String, String>) -> Vec<String> {
-    let mut secrets = Vec::new();
-    for (key, value) in config_env {
-        if is_allowed_host_var(key) {
-            continue;
-        }
-        let trimmed = value.trim();
-        if trimmed.len() >= 4 {
-            secrets.push(trimmed.to_owned());
-        }
-        if let Some(token) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let token = token.trim();
-            if token.len() >= 4 {
-                secrets.push(token.to_owned());
-            }
-        }
-    }
-    // Longest first so compound values are replaced cleanly before substrings.
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    secrets.dedup();
-    secrets
+/// Collects secret values from `args` and `config_env` to scrub from stderr
+/// diagnostics, logs, and error messages. Safe allow-listed host variables
+/// (e.g. `PATH`, `HOME`) are excluded.
+fn secret_scrubber(args: &[String], config_env: &BTreeMap<String, String>) -> SecretScrubber {
+    let env_values = config_env
+        .iter()
+        .filter(|(key, _)| !is_allowed_host_var(key))
+        .map(|(_, value)| value.clone());
+    SecretScrubber::new(env_values.chain(arg_credentials(args)))
 }
 
 /// Directories appended to `PATH` so GUI-launched apps (which inherit a
@@ -668,22 +654,13 @@ struct PendingState {
 struct Shared {
     pending: Mutex<PendingState>,
     stderr: Mutex<StderrRing>,
-    redactions: Vec<String>,
+    scrubber: SecretScrubber,
     child: tokio::sync::Mutex<Option<ManagedChild>>,
 }
 
 impl Shared {
     fn scrub(&self, text: &str) -> String {
-        if self.redactions.is_empty() {
-            return text.to_owned();
-        }
-        let mut out = text.to_owned();
-        for secret in &self.redactions {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), "[REDACTED]");
-            }
-        }
-        out
+        self.scrubber.scrub(text)
     }
 
     fn tail(&self) -> String {
@@ -877,7 +854,7 @@ impl StdioTransport {
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState::default()),
             stderr: Mutex::new(StderrRing::default()),
-            redactions: collect_secret_redactions(config_env),
+            scrubber: secret_scrubber(args, config_env),
             child: tokio::sync::Mutex::new(Some(managed)),
         });
         let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
@@ -1239,9 +1216,14 @@ async fn reader_task(
             Ok(messages) => messages,
             Err(err) => {
                 // Startup banners and stray log lines are expected; skip them.
-                let preview =
-                    shared.scrub(&String::from_utf8_lossy(&trimmed[..trimmed.len().min(120)]));
-                tracing::debug!(error = %err, line = %preview, "skipping non-json-rpc stdout line");
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let preview = scrubbed_preview(
+                        &String::from_utf8_lossy(trimmed),
+                        STDOUT_PREVIEW_BYTES,
+                        |text| shared.scrub(text),
+                    );
+                    tracing::debug!(error = %err, line = %preview, "skipping non-json-rpc stdout line");
+                }
                 continue;
             }
         };
@@ -1334,6 +1316,10 @@ impl Transport for StdioTransport {
         let _ = self.shutdown_tx.send(true);
         self.shared.reap_child().await;
         self.shared.fail_all("disconnected");
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        self.shared.scrub(text)
     }
 
     fn diagnostics(&self) -> Vec<String> {
@@ -1571,7 +1557,7 @@ mod tests {
         let shared = Shared {
             pending: Mutex::new(PendingState::default()),
             stderr: Mutex::new(StderrRing::default()),
-            redactions: Vec::new(),
+            scrubber: SecretScrubber::default(),
             child: tokio::sync::Mutex::new(None),
         };
         let (tx1, mut rx1) = oneshot::channel();

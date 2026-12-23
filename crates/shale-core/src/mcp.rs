@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::ToolCallId;
+use crate::mcp_credentials::{mask_args, mask_path};
 
 /// Placeholder substituted for redacted credential values in logs and URLs.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -36,9 +37,10 @@ pub fn parse_scoped_tool_key(key: &str) -> Option<(&str, &str)> {
     Some((server_id, tool_name))
 }
 
-/// Redacts embedded credentials (`userinfo@`), query strings (`?...`), and
-/// fragments (`#...`) from an MCP endpoint URL while preserving scheme, host,
-/// port, and path for display and diagnostics.
+/// Redacts embedded credentials (`userinfo@`), token-like path segments
+/// (`/s/<secret>/mcp`), query strings (`?...`), and fragments (`#...`) from an
+/// MCP endpoint URL while preserving scheme, host, port, and the rest of the
+/// path for display and diagnostics.
 ///
 /// This function never panics on malformed or non-ASCII inputs and is
 /// idempotent (`redact_url(&redact_url(u)) == redact_url(u)`).
@@ -84,7 +86,7 @@ pub fn redact_url(raw: &str) -> String {
     } else {
         out.push_str(authority);
     }
-    out.push_str(path);
+    out.push_str(&mask_path(path));
 
     if has_query {
         out.push('?');
@@ -99,9 +101,9 @@ pub fn redact_url(raw: &str) -> String {
 
 /// Transport configuration for connecting to an MCP server.
 ///
-/// Environment variables, HTTP headers, and URL credentials/query/fragment
-/// parameters are redacted in [`Debug`] output so tokens or credentials are
-/// never emitted to logs.
+/// Environment variables, HTTP headers, credentials recognised in `args` (see
+/// [`crate::mcp_credentials`]), and URL credentials, token-like path segments,
+/// query, and fragment are redacted in [`Debug`] output.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpTransport {
@@ -123,7 +125,8 @@ pub enum McpTransport {
 
 impl McpTransport {
     /// Returns a UI- and event-safe copy with all environment variable values,
-    /// HTTP header values, and URL credentials/query/fragment tokens stripped.
+    /// HTTP header values, argument credentials, and URL
+    /// credentials/path/query/fragment tokens stripped.
     ///
     /// Map keys are preserved with empty string values so UI views can still
     /// indicate which environment variables or headers are configured without
@@ -133,7 +136,7 @@ impl McpTransport {
         match self {
             Self::Stdio { command, args, env } => Self::Stdio {
                 command: command.clone(),
-                args: args.clone(),
+                args: mask_args(args),
                 env: env.keys().map(|k| (k.clone(), String::new())).collect(),
             },
             Self::Http { url, headers } => Self::Http {
@@ -154,7 +157,7 @@ impl fmt::Debug for McpTransport {
                     .collect();
                 f.debug_struct("Stdio")
                     .field("command", command)
-                    .field("args", args)
+                    .field("args", &mask_args(args))
                     .field("env", &redacted_env)
                     .finish()
             }
@@ -214,8 +217,8 @@ impl McpServerConfig {
     }
 
     /// Returns a copy safe to emit over [`crate::CoreEvent::McpServersUpdated`]
-    /// and retain in UI state: all stdio env values, HTTP header values, and
-    /// URL credentials/query/fragment tokens are removed.
+    /// and retain in UI state: all stdio env values, argument credentials, HTTP
+    /// header values, and URL credentials/path/query/fragment tokens are removed.
     #[must_use]
     pub fn redacted_for_ui(&self) -> Self {
         Self {
@@ -441,6 +444,29 @@ mod tests {
         }
         assert!(dbg.contains("mcp.example.com/v1"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn debug_and_ui_copies_mask_credentials_in_args_and_url_path() {
+        let stdio = McpTransport::Stdio {
+            command: "npx".into(),
+            args: vec!["postgresql://u:pw@h/d".into(), "--api-key=fake-key".into()],
+            env: BTreeMap::new(),
+        };
+        let http = McpTransport::Http {
+            url: "https://mcp.example.com/s/fake-path-secret/mcp".into(),
+            headers: BTreeMap::new(),
+        };
+        for transport in [stdio, http] {
+            let ui = transport.redacted_for_ui();
+            let json = serde_json::to_string(&ui).expect("serialize");
+            for text in [format!("{transport:?}"), json] {
+                for secret in ["pw", "fake-key", "fake-path-secret"] {
+                    assert!(!text.contains(secret), "leaked {secret}: {text}");
+                }
+            }
+            assert_eq!(ui.redacted_for_ui(), ui);
+        }
     }
 
     #[test]

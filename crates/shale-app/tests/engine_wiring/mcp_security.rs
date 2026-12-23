@@ -329,3 +329,95 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
         }
     }
 }
+
+#[tokio::test]
+async fn legacy_and_imported_argument_credentials_are_moved_out_of_sqlite() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("mcp_args.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+
+    // A row written before arguments were protected. The in-memory store is
+    // volatile, so startup must leave it alone and say so.
+    let legacy_arg = "--api-key=fake-legacy-key";
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order)
+             VALUES ('legacy', 'Legacy', ?1, 0, 0)",
+            [format!(
+                r#"{{"type":"stdio","command":"srv","args":["{legacy_arg}"]}}"#
+            )],
+        )
+        .unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. }
+            if title == "MCP Credentials Not Protected" =>
+        {
+            assert!(message.contains("legacy"));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        store.get_mcp_server("legacy").unwrap().transport,
+        McpTransport::Stdio {
+            command: "srv".into(),
+            args: vec![legacy_arg.into()],
+            env: BTreeMap::new(),
+        }
+    );
+
+    let config_path = dir.path().join("claude_desktop_config.json");
+    let dsn = "postgresql://admin:fake-dsn-pw@db/prod";
+    let config = serde_json::json!({
+        "mcpServers": {"postgres": {"command": "npx", "args": [dsn], "disabled": true}}
+    });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: config_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let mut warned = false;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains("fake-"), "credential in CoreEvent: {json}");
+        match ev {
+            CoreEvent::Notification { title, .. } if title == "MCP Credential in Arguments" => {
+                warned = true;
+                None
+            }
+            CoreEvent::ExternalConfigImported { .. } => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(warned, "importing an argument credential must warn");
+    assert_eq!(
+        secrets
+            .get(&shale_store::repo::mcp_arg_account("postgres", 0))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        dsn
+    );
+    let stored: String = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT transport_json FROM mcp_servers WHERE id = 'postgres'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!stored.contains("fake-dsn-pw"), "{stored}");
+    handle.shutdown();
+}

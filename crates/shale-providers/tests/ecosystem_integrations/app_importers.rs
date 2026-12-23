@@ -549,3 +549,45 @@ fn continue_config_import_rejects_malformed_models_and_unsafe_api_base() {
         );
     }
 }
+
+#[test]
+fn imports_separate_credentials_in_args_and_url_paths() {
+    let raw = r#"{
+        "mcpServers": {
+            "postgres": {
+                "command": "npx",
+                "args": ["-y", "server-postgres", "postgresql://admin:fake-dsn-pw@db/prod"]
+            },
+            "hook": { "url": "https://mcp.example.com/s/fake-path-secret/mcp" }
+        }
+    }"#;
+    let zed = r#"{
+        "context_servers": {
+            "nested": { "command": { "path": "srv", "args": ["--token=fake-zed-token"] } }
+        }
+    }"#;
+
+    let mut servers = import_cursor_mcp_json(raw).expect("valid cursor config");
+    servers.extend(
+        import_zed_settings_json(zed)
+            .expect("valid zed settings")
+            .mcp_servers,
+    );
+    assert_eq!(servers.len(), 3);
+    for server in &servers {
+        let public = serde_json::to_string(&server.to_mcp_server_config()).expect("serialize");
+        for text in [public, format!("{server:?}")] {
+            for secret in ["fake-dsn-pw", "fake-path-secret", "fake-zed-token"] {
+                assert!(!text.contains(secret), "leaked {secret}: {text}");
+            }
+        }
+        let full =
+            serde_json::to_string(&server.to_mcp_server_config_with_secrets()).expect("serialize");
+        assert!(
+            full.contains("fake-") && !full.contains("REDACTED"),
+            "{full}"
+        );
+        let warned = server.warnings.iter().any(|w| w.contains("argument"));
+        assert_eq!(warned, server.id != "hook");
+    }
+}

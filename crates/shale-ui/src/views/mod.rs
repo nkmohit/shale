@@ -31,6 +31,9 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
+use shale_core::mcp_credentials::{
+    first_unresolved_arg, placeholder_arg_index, url_path_is_masked,
+};
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
@@ -2903,6 +2906,33 @@ impl ShaleRootView {
             }
         };
 
+        // The form shows stored credentials as placeholders. Check that they can
+        // still be resolved while the user's input is intact.
+        let stored = self.editing_mcp_server_id.as_deref().and_then(|id| {
+            let mut servers = self.state.mcp_servers.iter();
+            servers.find(|(c, _)| c.id == id).map(|(c, _)| &c.transport)
+        });
+        let unresolved = match (&transport, stored) {
+            (McpTransport::Stdio { args, .. }, Some(McpTransport::Stdio { args: old, .. })) => {
+                first_unresolved_arg(old, args).is_some()
+            }
+            (McpTransport::Stdio { args, .. }, _) => first_unresolved_arg(&[], args).is_some(),
+            (McpTransport::Http { url, .. }, stored) => {
+                let base = |url: &str| url.split(['?', '#']).next().unwrap_or("").to_owned();
+                url_path_is_masked(url)
+                    && !matches!(stored, Some(McpTransport::Http { url: old, .. }) if base(old) == base(url))
+            }
+        };
+        if unresolved {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Re-enter MCP credential",
+                "The flag or text around a [REDACTED] placeholder was changed, so the stored credential no longer applies. Replace the placeholder with the credential and save again.",
+            );
+            cx.notify();
+            return;
+        }
+
         let is_edit = self.editing_mcp_server_id.is_some();
         let mut target_changed_with_kept_secrets = false;
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
@@ -2914,7 +2944,10 @@ impl ShaleRootView {
                 .map(|(c, _)| c);
             if let Some(prev) = existing {
                 let has_kept_secret = match &transport {
-                    McpTransport::Stdio { env, .. } => env.values().any(String::is_empty),
+                    McpTransport::Stdio { args, env, .. } => {
+                        env.values().any(String::is_empty)
+                            || args.iter().any(|a| placeholder_arg_index(a).is_some())
+                    }
                     McpTransport::Http { headers, .. } => headers.values().any(String::is_empty),
                 };
                 if has_kept_secret {

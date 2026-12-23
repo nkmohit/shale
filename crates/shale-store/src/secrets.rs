@@ -177,6 +177,10 @@ impl SecretStore for KeyringSecretStore {
         let entry = self.entry(account)?;
         map_keyring_error(entry.delete_credential()).map(|_| ())
     }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
 }
 
 /// Returns the platform's secure secret store.
@@ -576,6 +580,10 @@ impl SecretStore for DeferredSecretStore {
     fn delete(&self, account: &str) -> CoreResult<()> {
         let (backend, _) = self.wait_resolved_pair();
         backend.delete(account)
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.wait_status().is_persistent()
     }
 }
 

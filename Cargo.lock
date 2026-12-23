@@ -7278,6 +7278,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures",
  "gpui-kit",
+ "rusqlite",
  "serde_json",
  "shale-bench",
  "shale-core",
@@ -7348,6 +7349,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

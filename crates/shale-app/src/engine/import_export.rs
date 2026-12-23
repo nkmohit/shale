@@ -3,9 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
-};
+use shale_core::{ConversationId, CoreEvent, ExportFormat, ImportSummary, NotificationLevel};
 use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
@@ -13,6 +11,7 @@ use shale_store::{
     write_private_file_atomic,
 };
 
+use super::mcp::notify_argument_credentials;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -360,22 +359,10 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
         let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
 
         for srv in imported.mcp_servers {
-            let mut full_cfg = srv.to_mcp_server_config();
-            // Merge extracted secret env/headers transiently ONLY to hand them to
-            // `Store::upsert_mcp_server`, which writes all values exclusively into
+            // Secrets are merged back in transiently, ONLY to hand them to
+            // `Store::upsert_mcp_server`, which writes them exclusively into
             // `SecretStore` and strips every secret from SQLite `transport_json`.
-            match &mut full_cfg.transport {
-                McpTransport::Stdio { env, .. } => {
-                    for (k, secret) in &srv.secret_env_vars {
-                        env.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-                McpTransport::Http { headers, .. } => {
-                    for (k, secret) in &srv.secret_headers {
-                        headers.insert(k.clone(), secret.expose().to_owned());
-                    }
-                }
-            }
+            let full_cfg = srv.to_mcp_server_config_with_secrets();
             store.upsert_mcp_server(&full_cfg)?;
             let rehydrated = store.get_mcp_server(&full_cfg.id)?;
             rehydrated_servers.push(rehydrated);
@@ -415,6 +402,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
         Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
             let mcp_servers_imported = rehydrated_servers.len();
             for srv in rehydrated_servers {
+                notify_argument_credentials(state, &srv);
                 state.mcp.upsert_server(srv).await;
             }
             if mcp_servers_imported > 0 {

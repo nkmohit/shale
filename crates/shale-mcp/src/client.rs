@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use shale_core::mcp_credentials::{placeholder_arg_index, url_path_is_masked};
 use shale_core::{
     MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
     USER_CANCELLED_REASON,
@@ -19,6 +20,7 @@ use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
 use crate::output::{error_output, format_tool_result, truncate_utf8};
+use crate::redact::scrubbed_json_preview;
 use crate::stdio::StdioTransport;
 use crate::transport::{
     TOOLS_LIST_CHANGED_METHOD, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
@@ -42,6 +44,8 @@ pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
 pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 /// Maximum aggregate byte size of tool names, descriptions, and schemas retained per server.
 pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes of a server log notification written to Shale's own log.
+const MAX_SERVER_LOG_PREVIEW_BYTES: usize = 1024;
 const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default coalescing debounce window applied to `notifications/tools/list_changed`.
@@ -52,6 +56,26 @@ fn is_valid_tool_name(name: &str) -> bool {
         && name.len() <= MAX_TOOL_NAME_BYTES
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)
+}
+
+/// Refuses a configuration that still contains a masked credential, which means
+/// its keychain entry is gone. The server would otherwise receive the
+/// placeholder text and fail with a misleading authentication error.
+fn reject_missing_credentials(transport: &McpTransport) -> McpResult<()> {
+    let place = match transport {
+        McpTransport::Stdio { args, .. } => args
+            .iter()
+            .position(|arg| placeholder_arg_index(arg).is_some())
+            .map(|index| format!("argument {}", index + 1)),
+        McpTransport::Http { url, .. } => {
+            url_path_is_masked(url).then(|| "the server URL".to_owned())
+        }
+    };
+    place.map_or(Ok(()), |place| {
+        Err(McpError::InvalidConfig(format!(
+            "the credential in {place} is missing from the keychain; edit the server and enter it again"
+        )))
+    })
 }
 
 /// Sends `notifications/cancelled` if dropped while still armed.
@@ -180,6 +204,7 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        reject_missing_credentials(&config.transport)?;
         let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
             McpTransport::Stdio { command, args, env } => {
@@ -226,9 +251,12 @@ impl McpClient {
             }
             client.transport.shutdown().await;
             return Err(match err {
-                McpError::UnsupportedVersion(_) | McpError::Unauthorized => err,
+                McpError::UnsupportedVersion(version) => {
+                    McpError::UnsupportedVersion(client.transport.scrub(&version))
+                }
+                McpError::Unauthorized => err,
                 McpError::Spawn { .. } | McpError::InvalidConfig(_) => err,
-                _ => McpError::Protocol(message),
+                _ => McpError::Protocol(client.transport.scrub(&message)),
             });
         }
         tokio::spawn(event_loop(
@@ -716,7 +744,20 @@ async fn event_loop(
                             }
                         }
                         "notifications/message" => {
-                            tracing::debug!(server = %client.server_id, ?params, "mcp server log");
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                let preview = params.map_or_else(String::new, |params| {
+                                    scrubbed_json_preview(
+                                        &params,
+                                        MAX_SERVER_LOG_PREVIEW_BYTES,
+                                        |text| client.transport.scrub(text),
+                                    )
+                                });
+                                tracing::debug!(
+                                    server = %client.server_id,
+                                    params = %preview,
+                                    "mcp server log"
+                                );
+                            }
                         }
                         _ => {}
                     },
@@ -749,7 +790,8 @@ async fn event_loop(
                 refresh_fut = None;
                 if let Err(err) = res {
                     if let Some(client) = weak_client.upgrade() {
-                        tracing::warn!(server = %client.server_id, error = %err, "tool refresh failed");
+                        let error = client.transport.scrub(&err.to_string());
+                        tracing::warn!(server = %client.server_id, %error, "tool refresh failed");
                     } else {
                         return;
                     }

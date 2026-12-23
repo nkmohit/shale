@@ -119,10 +119,15 @@ Shale prevents this at process spawn:
 
 ### Secret Storage for MCP Credentials
 
-Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers):
+Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers). Some servers also take credentials in their arguments or URL:
 
-- **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every secret value and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>` or `mcp:<server_id>:header:<KEY>`. Only the key names remain in SQLite metadata.
-- **Log redaction**: `McpTransport`'s `Debug` implementation replaces all `env` and `headers` values with `"[REDACTED]"`.
+- **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every env value, header value, and URL query string and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>`, `mcp:<server_id>:header:<KEY>`, or `mcp:<server_id>:url:query`. Only the key names remain in SQLite metadata.
+- **Arguments and URL paths**: Shale recognizes connection strings with a user or password (`postgresql://user:pass@host/db`, `host=db password=...`), flags and variables named like a credential (`--api-key VALUE`, `--token=VALUE`, `-e GITHUB_TOKEN=VALUE`, `--header "Authorization: ..."`), common vendor token formats, and token-like URL path segments (`/s/<secret>/mcp`). The full argument goes to `mcp:<server_id>:arg:<N>` and the full URL to `mcp:<server_id>:url:path`. SQLite and the settings screen show a placeholder such as `postgresql://[REDACTED:2]@host/db`.
+- **Editing**: Leave a placeholder as it is to keep the stored credential. If you change its flag or the text around it, for example the host, enter the full value again.
+- **Existing servers**: Credentials that earlier versions saved in arguments or URL paths move to the keychain at startup. If the keychain is unavailable, they stay in the database, Shale shows a warning, and the next start tries again.
+- **Log redaction**: `McpTransport`'s `Debug` implementation masks all of the values above. Configured credentials are also removed from server stderr, error messages, non-JSON stdout previews, and `notifications/message` log entries, which are limited to 1 KiB.
+
+**Limits.** Recognition of credentials in arguments and URL paths is a heuristic, so a secret in an unusual form (for example a bare positional password) is stored and shown as entered. The keychain also cannot hide the arguments of a running process: other processes on the computer can read them, for example with `ps`. Shale warns when a server uses such an argument. Prefer `env` or `headers` whenever the server supports them.
 
 ---
 

@@ -624,3 +624,62 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_mcp_masks_argument_credentials_and_requires_reentry_when_edited(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let args_in = view.read(cx).new_mcp_args_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("Postgres", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("srv", window, cx));
+        args_in.update(cx, |s, cx| {
+            s.set_value("postgresql://u:fake-pw@db/prod", window, cx)
+        });
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            args_in.read(cx).value(),
+            "postgresql://[REDACTED:0]@db/prod"
+        );
+
+        // Pointing the masked password at another host is refused and the form
+        // keeps the user's input.
+        commands.lock().unwrap().clear();
+        args_in.update(cx, |s, cx| {
+            s.set_value("postgresql://[REDACTED:0]@other/prod", window, cx)
+        });
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(view.read(cx).editing_mcp_server_id(), Some("postgres"));
+        assert_eq!(
+            args_in.read(cx).value(),
+            "postgresql://[REDACTED:0]@other/prod"
+        );
+
+        args_in.update(cx, |s, cx| {
+            s.set_value("-v postgresql://[REDACTED:0]@db/prod", window, cx)
+        });
+        window.click("settings-add-mcp-btn", cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SaveMcpServer { .. }))
+        );
+    })
+    .unwrap();
+}

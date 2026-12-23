@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, PresetId,
-    ProviderId, ProviderKind,
+    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
+    PresetId, ProviderId, ProviderKind,
 };
 use shale_providers::detect_local_servers;
+use shale_store::repo::McpCredentialMigration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -345,8 +346,32 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
             let store = Arc::clone(&mcp_state.store);
-            match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
-                Ok(Ok(servers)) => {
+            let load = move || {
+                // A failed migration leaves the servers usable as they were.
+                let migration = store.migrate_inline_mcp_credentials().unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, "MCP credential migration failed");
+                    McpCredentialMigration::default()
+                });
+                store.list_mcp_servers().map(|servers| (servers, migration))
+            };
+            match tokio::task::spawn_blocking(load).await {
+                Ok(Ok((servers, migration))) => {
+                    if !migration.migrated.is_empty() {
+                        tracing::info!(
+                            servers = migration.migrated.len(),
+                            "moved MCP credentials from the database to the OS keychain"
+                        );
+                    }
+                    if !migration.deferred.is_empty() {
+                        mcp_state.notify(
+                            NotificationLevel::Warning,
+                            "MCP Credentials Not Protected",
+                            format!(
+                                "The OS keychain is unavailable, so credentials in the arguments or URL of these MCP servers are still stored unencrypted in the local database: {}. Shale will try again on the next start.",
+                                migration.deferred.join(", ")
+                            ),
+                        );
+                    }
                     if mcp_state.shutdown.is_cancelled() {
                         return;
                     }

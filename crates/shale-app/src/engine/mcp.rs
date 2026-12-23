@@ -6,8 +6,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
+    AppPreferences, ConversationId, CoreEvent, McpServerConfig, McpTransport, Message, MessageId,
     NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
 };
 use shale_mcp::DEFAULT_CALL_TIMEOUT;
@@ -598,6 +599,23 @@ pub(super) async fn handle_set_tool_always_allow(
     }
 }
 
+/// Warns when `server` passes a credential on its command line. The keychain
+/// protects the stored copy, but not the argument list of a running process.
+pub(super) fn notify_argument_credentials(state: &EngineState, server: &McpServerConfig) {
+    if let McpTransport::Stdio { args, .. } = &server.transport
+        && !arg_credentials(args).is_empty()
+    {
+        state.notify(
+            NotificationLevel::Warning,
+            "MCP Credential in Arguments",
+            format!(
+                "`{}` receives a credential as a command-line argument, which other processes on this computer can read while it runs. Use an environment variable instead if the server supports one.",
+                server.name
+            ),
+        );
+    }
+}
+
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
     let store = Arc::clone(&state.store);
     let server_id = config.id.clone();
@@ -610,6 +628,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     {
         Ok(Ok(rehydrated)) => {
             let should_connect = rehydrated.enabled;
+            notify_argument_credentials(state, &rehydrated);
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();

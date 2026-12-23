@@ -12,6 +12,7 @@ use shale_core::mcp::{
     DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
     REDACTED_PLACEHOLDER, redact_url,
 };
+use shale_core::mcp_credentials::{arg_credentials, url_path_credentials};
 use shale_core::{
     ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolCallId,
     ToolCallOutput, ToolCallRecord,
@@ -22,6 +23,7 @@ use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
 use crate::client::{CallHealth, ClientOptions, McpClient};
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
+use crate::redact::SecretScrubber;
 
 /// Longest per-call timeout honoured by [`McpManager::await_and_execute`].
 pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
@@ -31,9 +33,9 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_MCP_TOOL_
 /// disconnecting an unhealthy MCP server.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
-/// Scrubs configured secret env values, HTTP header values, and URL query /
-/// fragment / userinfo credentials from server error strings before they reach
-/// UI state or events.
+/// Scrubs configured secret env values, argument credentials, HTTP header
+/// values, and URL path / query / fragment / userinfo credentials from server
+/// error strings before they reach UI state or events.
 fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
     let mut out = text.to_owned();
     let scrub_token = |buf: &mut String, secret: &str| {
@@ -52,7 +54,8 @@ fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
         }
     };
     match &config.transport {
-        McpTransport::Stdio { env, .. } => {
+        McpTransport::Stdio { args, env, .. } => {
+            out = SecretScrubber::new(arg_credentials(args)).scrub(&out);
             for value in env.values() {
                 scrub_token(&mut out, value);
             }
@@ -92,6 +95,7 @@ fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
                     }
                 }
             }
+            out = SecretScrubber::new(url_path_credentials(url)).scrub(&out);
             for value in headers.values() {
                 let raw = value.trim();
                 scrub_token(&mut out, raw);

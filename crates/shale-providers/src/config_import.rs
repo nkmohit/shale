@@ -11,9 +11,9 @@
 //! - **Read-only & explicit**: [`default_external_config_paths`] only returns
 //!   candidate file locations as metadata and never touches the filesystem.
 //! - **Zero plaintext secret persistence**: Secret-looking environment variables,
-//!   HTTP headers, and provider `apiKey` fields are stripped from non-secret
-//!   configs and isolated inside [`SecretKey`] wrappers so callers persist them
-//!   exclusively in the OS keychain.
+//!   HTTP headers, arguments, URL paths, and provider `apiKey` fields are
+//!   stripped from non-secret configs and isolated inside [`SecretKey`] wrappers
+//!   so callers persist them exclusively in the OS keychain.
 //! - **Redacted diagnostics**: Every struct's [`fmt::Debug`] implementation and
 //!   every returned [`ProviderError`] scrubs credentials.
 //! - **SSRF & scheme guards**: Remote HTTP/SSE MCP endpoints and imported
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shale_core::ids::ProviderId;
 use shale_core::mcp::{McpServerConfig, McpTransport};
+use shale_core::mcp_credentials::{mask_args, mask_url_path};
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 use url::Url;
 
@@ -115,9 +116,9 @@ pub enum ImportedMcpTransport {
 
 /// An MCP server definition imported from an external desktop app or IDE.
 ///
-/// Secret-looking environment variables and HTTP headers are separated into
-/// [`Self::secret_env_vars`] and [`Self::secret_headers`] wrapped in [`SecretKey`]
-/// so callers store them exclusively in the OS keychain.
+/// Secret-looking environment variables, HTTP headers, arguments, and URL paths
+/// are separated into the `secret_*` fields wrapped in [`SecretKey`] so callers
+/// store them exclusively in the OS keychain.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedMcpServer {
     /// Sanitized lowercase identifier derived from the server key.
@@ -134,6 +135,12 @@ pub struct ImportedMcpServer {
     pub secret_env_vars: BTreeMap<String, SecretKey>,
     /// Secret-looking HTTP headers (`Header -> SecretKey`) for OS keychain storage ONLY.
     pub secret_headers: BTreeMap<String, SecretKey>,
+    /// Full text of arguments that contain a credential, by position. The
+    /// transport holds their masked form.
+    pub secret_args: BTreeMap<usize, SecretKey>,
+    /// Full endpoint URL when its path contains a credential. The transport
+    /// holds its masked form.
+    pub secret_url: Option<SecretKey>,
     /// Non-fatal warnings encountered while parsing this entry.
     pub warnings: Vec<String>,
 }
@@ -158,6 +165,8 @@ impl fmt::Debug for ImportedMcpServer {
             .field("enabled", &self.enabled)
             .field("secret_env_vars", &redacted_env)
             .field("secret_headers", &redacted_headers)
+            .field("secret_args", &self.secret_args.keys())
+            .field("has_secret_url", &self.secret_url.is_some())
             .field("warnings", &self.warnings)
             .finish()
     }
@@ -168,7 +177,9 @@ impl ImportedMcpServer {
     ///
     /// Secret env vars and secret headers are intentionally excluded; store them
     /// in the OS keychain using [`Self::keychain_account_for_env`] and
-    /// [`Self::keychain_account_for_header`].
+    /// [`Self::keychain_account_for_header`]. Arguments and URLs that contain a
+    /// credential are masked; [`Self::to_mcp_server_config_with_secrets`]
+    /// restores all of them.
     #[must_use]
     pub fn to_mcp_server_config(&self) -> McpServerConfig {
         let transport = match &self.transport {
@@ -189,6 +200,35 @@ impl ImportedMcpServer {
             enabled: self.enabled,
             tool_timeout_secs: None,
         }
+    }
+
+    /// Converts this imported entry into an [`McpServerConfig`] including every
+    /// extracted credential.
+    ///
+    /// Only pass the result to a store that moves credentials to the OS
+    /// keychain before persisting anything.
+    #[must_use]
+    pub fn to_mcp_server_config_with_secrets(&self) -> McpServerConfig {
+        let mut config = self.to_mcp_server_config();
+        let expose =
+            |(name, secret): (&String, &SecretKey)| (name.clone(), secret.expose().to_owned());
+        match &mut config.transport {
+            McpTransport::Stdio { args, env, .. } => {
+                env.extend(self.secret_env_vars.iter().map(expose));
+                for (index, secret) in &self.secret_args {
+                    if let Some(arg) = args.get_mut(*index) {
+                        *arg = secret.expose().to_owned();
+                    }
+                }
+            }
+            McpTransport::Http { url, headers } => {
+                headers.extend(self.secret_headers.iter().map(expose));
+                if let Some(secret) = &self.secret_url {
+                    *url = secret.expose().to_owned();
+                }
+            }
+        }
+        config
     }
 
     /// Recommended OS keychain account identifier for an extracted secret env var.
@@ -760,6 +800,38 @@ fn parse_string_vec(
     Ok(out)
 }
 
+const ARG_CREDENTIAL_WARNING: &str = "a command-line argument contains a credential, which other local processes can read while the server runs; use an environment variable if the server supports one";
+
+/// Masks arguments that contain credentials and returns their full text by
+/// position.
+fn partition_args(
+    args: Vec<String>,
+    warnings: &mut Vec<String>,
+) -> (Vec<String>, BTreeMap<usize, SecretKey>) {
+    let masked = mask_args(&args);
+    let secrets: BTreeMap<usize, SecretKey> = args
+        .into_iter()
+        .zip(&masked)
+        .enumerate()
+        .filter(|(_, (arg, masked))| arg != *masked)
+        .map(|(index, (arg, _))| (index, SecretKey::new(arg)))
+        .collect();
+    if !secrets.is_empty() {
+        warnings.push(ARG_CREDENTIAL_WARNING.to_owned());
+    }
+    (masked, secrets)
+}
+
+/// Masks a URL whose path contains a credential and returns the full URL.
+fn partition_url(url: String) -> (String, Option<SecretKey>) {
+    let masked = mask_url_path(&url);
+    if masked == url {
+        (url, None)
+    } else {
+        (masked, Some(SecretKey::new(url)))
+    }
+}
+
 type PartitionedMap = (BTreeMap<String, String>, BTreeMap<String, SecretKey>);
 
 fn partition_env_map(
@@ -915,7 +987,7 @@ fn parse_mcp_entry(
                 "MCP server `{name}`: HTTP/SSE server requires a non-empty `url`"
             )));
         };
-        let url = validate_mcp_url(name, raw_url)?;
+        let (url, secret_url) = partition_url(validate_mcp_url(name, raw_url)?);
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
@@ -931,6 +1003,8 @@ fn parse_mcp_entry(
             enabled,
             secret_env_vars,
             secret_headers,
+            secret_args: BTreeMap::new(),
+            secret_url,
             warnings,
         });
     }
@@ -952,6 +1026,7 @@ fn parse_mcp_entry(
         }
     };
     let args = parse_string_vec(name, "args", obj.get("args"))?;
+    let (args, secret_args) = partition_args(args, &mut warnings);
     let (env, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
 
     Ok(ImportedMcpServer {
@@ -962,6 +1037,8 @@ fn parse_mcp_entry(
         enabled,
         secret_env_vars,
         secret_headers: BTreeMap::new(),
+        secret_args,
+        secret_url: None,
         warnings,
     })
 }
@@ -1132,7 +1209,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let url = validate_mcp_url(name, raw_url)?;
+        let (url, secret_url) = partition_url(validate_mcp_url(name, raw_url)?);
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
@@ -1151,6 +1228,8 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             enabled,
             secret_env_vars,
             secret_headers,
+            secret_args: BTreeMap::new(),
+            secret_url,
             warnings,
         });
     }
@@ -1173,6 +1252,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             )));
         }
         let args = parse_string_vec(name, "command.args", cmd_obj.get("args"))?;
+        let (args, secret_args) = partition_args(args, &mut warnings);
         let env_source = cmd_obj.get("env").or_else(|| obj.get("env"));
         let (env, secret_env_vars) = partition_env_map(name, env_source, &mut warnings)?;
         return Ok(ImportedMcpServer {
@@ -1187,6 +1267,8 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             enabled,
             secret_env_vars,
             secret_headers: BTreeMap::new(),
+            secret_args,
+            secret_url: None,
             warnings,
         });
     }
