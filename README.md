@@ -57,12 +57,14 @@ All numbers below are reproducible **headless library and storage microbenchmark
 
 > **Measurement scope:** The CI gate table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Hardware-GPU full-GUI working-set RAM** (50 chats × 500 messages including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **native Metal/DirectX Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
-Reproduce all 7 deterministic headless CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
+`shale-bench ci` runs 13 gates in total. The other six are CPU or software-rendering proxies: headless GPUI scroll, token-to-pixel and keystroke-to-glyph timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
+
+Reproduce all 13 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 
 ```bash
-# Run all 7 deterministic release gates
+# Run all 13 CI gates (on a headless Linux host, prefix the second command with `xvfb-run -a`)
 cargo build --release -p shale-app -p shale-bench --locked
-./target/release/shale-bench ci --messages 100000 --binary target/release/shale --fail-on-budget
+./target/release/shale-bench ci --messages 100000 --binary target/release/shale --app-gates --fail-on-budget
 
 # Compare cold launch and full process-tree RSS/PSS on your machine (20 runs)
 ./target/release/shale-bench compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv
@@ -88,7 +90,7 @@ cargo build --release -p shale-app -p shale-bench --locked
   <tr>
     <td width="50%">
       <img src="docs/screenshots/providers-dark.png" alt="Shale Local Runtime Auto-Discovery and 29 Provider Presets">
-      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install alongside 29 cloud presets backed by the OS keychain.</p>
+      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install alongside 21 cloud and gateway presets backed by the OS keychain.</p>
     </td>
     <td width="50%">
       <img src="docs/screenshots/empty-state-dark.png" alt="Shale Raycast-Style Empty State and Quick Onboarding">

@@ -248,6 +248,12 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         "perf-and-size-gates must enforce real-binary --app-gates"
     );
     assert!(
+        perf_job.contains("--app-log-dir \"${RUNNER_TEMP}/bench-report/app-gate-logs\"")
+            && perf_job.contains("path: ${{ runner.temp }}/bench-report")
+            && perf_job.contains("if: ${{ !cancelled() }}"),
+        "perf-and-size-gates must upload the app gate logs even when a gate fails"
+    );
+    assert!(
         perf_job.contains("COMP_HEADROOM_MB") && perf_job.contains("LOW_HEADROOM_BYTES"),
         "perf-and-size-gates must track and warn on binary size headroom"
     );
