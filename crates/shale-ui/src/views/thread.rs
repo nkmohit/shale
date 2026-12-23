@@ -17,7 +17,10 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
     StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
-use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
+use shale_core::markdown::{
+    ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
+    split_rich_blocks,
+};
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
     ToolCallRecord,
@@ -2575,6 +2578,15 @@ fn strip_heading_prefix_if_safe<'a>(
     (trimmed, shifted)
 }
 
+/// Markdown that the find view shows for a block without a match. Math stays as written there.
+pub(crate) fn find_view_markdown(block: &MarkdownBlock, markdown: &str) -> String {
+    if matches!(block.kind, MarkdownBlockKind::CodeFence { .. }) {
+        markdown.to_owned()
+    } else {
+        escape_math_fences(markdown).into_owned()
+    }
+}
+
 /// Renders a message body with visible `StyledText::with_highlights` spans on every
 /// block containing In-Chat Find matches, while keeping non-matching blocks on the
 /// standard rich Markdown/Math/Mermaid renderer.
@@ -2628,7 +2640,9 @@ fn render_highlighted_message_body(
     }
 
     let mut children: Vec<gpui_kit::AnyElement> = Vec::with_capacity(blocks.len());
+    let mut dedenter = ListTextDedenter::for_single_blocks();
     for (block_idx, block) in blocks.into_iter().enumerate() {
+        let markdown = dedenter.dedent(content, &block, block.as_str(content));
         match block {
             RichBlock::Markdown(mb) => {
                 let raw = mb.as_str(content);
@@ -2643,7 +2657,7 @@ fn render_highlighted_message_body(
                     )
                         .into();
                     children.push(
-                        TextView::markdown(id, raw.to_owned())
+                        TextView::markdown(id, find_view_markdown(&mb, &markdown))
                             .style(md_style.clone())
                             .blockquote_style(bq_style.clone())
                             .selectable(true)

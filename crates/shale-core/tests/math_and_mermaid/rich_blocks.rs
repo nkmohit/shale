@@ -286,6 +286,66 @@ fn rich_blocks_unclosed_nested_math_ends_with_its_list_item() {
 }
 
 #[test]
+fn rich_blocks_keeps_lines_with_several_formulas_as_text() {
+    for line in [
+        "$$x = 1$$ or $$x = 2$$",
+        r"\[x = 1\] or \[x = 2\]",
+        "$$x$$ $$y$$",
+    ] {
+        for doc in [
+            line.to_owned(),
+            format!("- a\n  {line}\n"),
+            format!("1. Roots:\n    {line}\n2. b\n"),
+            // The second formula starts on the closing line of the first.
+            format!("1. Roots:\n    $$\n    y\n    $$ or {line}\n"),
+        ] {
+            assert_eq!(math_sources(&doc), [], "input: {doc:?}");
+        }
+    }
+    // An escaped delimiter does not end the formula.
+    assert_eq!(
+        math_sources(r"$$a \$$ b$$"),
+        [(r"a \$$ b".to_owned(), true)]
+    );
+}
+
+#[test]
+fn rich_blocks_reads_formula_lines_with_too_little_indentation() {
+    let closed = [
+        "1. Solve:\n\n    $$\nx = 1\n    $$\n\n2. Next\n",
+        "1. Solve:\n    $$\n  x = 1\n    $$\n2. Next\n",
+        "- a\n    - b\n      \\[\nx = 1\n\\]\n",
+        "- a\n    - b\n      \\[\n  x = 1 \\]\n    - c\n",
+    ];
+    for doc in closed {
+        assert_eq!(math_sources(doc), [("x = 1".to_owned(), true)], "{doc:?}");
+    }
+
+    // Without a closing delimiter in the same paragraph the lines stay list text.
+    let text = [
+        "- a\n    $$\nx = 1\n\nAfter.\n",
+        "- a\n    $$\nx = 1\n- b\n",
+        "- a\n    $$\n- b\n",
+    ];
+    for doc in text {
+        assert_eq!(math_sources(doc), [], "{doc:?}");
+    }
+
+    // While the message streams, the delimiter can still arrive.
+    assert_eq!(
+        math_sources("- a\n    $$\nx = 1"),
+        [("x = 1".to_owned(), false)]
+    );
+    // After a blank line, only the lines before the one with too little indentation are kept.
+    let doc = "- a\n    $$\n    x\n\n    y\nlazy\n\n- b\n";
+    assert_eq!(math_sources(doc), [("x\n\ny".to_owned(), false)]);
+    assert_eq!(
+        block_texts(doc),
+        ["- a\n", "$$\n    x\n\n    y\n", "lazy\n", "- b\n"]
+    );
+}
+
+#[test]
 fn rich_blocks_leaves_non_display_dollars_in_lists_alone() {
     let cases = [
         // Fenced and indented code inside list items.
@@ -313,13 +373,53 @@ fn rich_blocks_leaves_non_display_dollars_in_lists_alone() {
 }
 
 #[test]
+fn escape_math_fences_changes_only_unclosed_openers_in_containers() {
+    let cases = [
+        ("> $$x^2 +", "> \\$\\$x^2 +"),
+        (
+            "> - a\n>   - b\n>\n>     $$\n>     x",
+            "> - a\n>   - b\n>\n>     \\$\\$\n>     x",
+        ),
+        ("- $$x^2 +\r\n  y", "- \\$\\$x^2 +\r\n  y"),
+        ("- a\n  > $$x\n- b", "- a\n  > \\$\\$x\n- b"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(escape_math_fences(input), expected, "input: {input:?}");
+    }
+    let unchanged = [
+        "> $$x^2$$ holds",
+        "> costs $5 or $$6",
+        "> ```sh\n> $$\n> ```\n> a",
+        "> a\n>\n>     $$ in code",
+        "- a\n  ```\n  $$\n  ```",
+        "a $$",
+    ];
+    for input in unchanged {
+        assert_eq!(escape_math_fences(input), input);
+    }
+}
+
+#[test]
 fn rich_blocks_nested_math_streaming_never_unfreezes_text() {
-    let doc = "- a\n    - b\n      $$\n      x^2\n      $$\n      more\n    - c\n\n      \\[\n      y\n\nDone.\n";
-    let mut prev = 0usize;
-    for len in 0..=doc.len() {
-        let (frozen, tail) = split_rich_frozen_and_tail(&doc[..len]);
-        assert!(frozen >= prev, "regressed from {prev} to {frozen} at {len}");
-        assert_eq!(tail, &doc[frozen..len]);
-        prev = frozen;
+    let docs = [
+        "- a\n    - b\n      $$\n      x^2\n      $$\n      more\n    - c\n\n      \\[\n      y\n\nDone.\n",
+        // Openers that later turn out to be list text.
+        "- a\n    $$\nx = 1\n\nAfter.\n",
+        // The spaces before the closing delimiter arrive before the delimiter does.
+        "- a\n    $$\nx = 1\n    $$\n- b\n",
+        "- a\n    $$\n    x\n    $$ or $$y$$\n- b\n",
+        "- a\n    $$\n- b\n",
+    ];
+    for doc in docs {
+        let mut prev = 0usize;
+        for len in 0..=doc.len() {
+            let (frozen, tail) = split_rich_frozen_and_tail(&doc[..len]);
+            assert!(
+                frozen >= prev,
+                "regressed from {prev} to {frozen} at {len} in {doc:?}"
+            );
+            assert_eq!(tail, &doc[frozen..len]);
+            prev = frozen;
+        }
     }
 }
