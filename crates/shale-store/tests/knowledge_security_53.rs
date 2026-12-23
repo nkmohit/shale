@@ -670,7 +670,7 @@ fn format_cited_context_prompt_injection_hardening() {
         },
     ];
 
-    let formatted = format_cited_context(&adversarial, 4_000);
+    let formatted = format_cited_context(&adversarial, 4_000).text;
 
     // 1. Explicit non-instruction untrusted-data preamble.
     assert!(
@@ -710,7 +710,7 @@ fn format_cited_context_prompt_injection_hardening() {
 
     // 4. Tight budgets preserve UTF-8 char limit AND always close every opened XML tag!
     for budget in [0, 1, 10, 50, 120, 160, 200, 350, 450, 600, 750] {
-        let out = format_cited_context(&adversarial, budget);
+        let out = format_cited_context(&adversarial, budget).text;
         assert!(
             out.chars().count() <= budget,
             "budget {budget} exceeded: {} chars",
