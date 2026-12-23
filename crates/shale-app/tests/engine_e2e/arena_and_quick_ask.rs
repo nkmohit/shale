@@ -144,6 +144,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
             provider: ProviderKind::OpenAi,
@@ -515,6 +516,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
             provider: ProviderKind::OpenAiCompatible,
@@ -918,4 +920,238 @@ async fn running_arena_session_cannot_be_deleted_or_reopened() {
 
     handle.shutdown();
     mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persist_after_reopen() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let db_path = tmp.path().join("promote_e2e.sqlite3");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).expect("open file store"));
+
+    // Seed an existing conversation for Window 2 so we verify second-window selection isolation.
+    let win2_conv = shale_core::Conversation::new("Window 2 Dedicated Chat");
+    let win2_conv_id = win2_conv.id;
+    let mut win2_tree = shale_core::ConversationTree::new(win2_conv);
+    win2_tree
+        .insert_message(shale_core::Message::user(
+            win2_conv_id,
+            None,
+            "Keep this thread open in Window 2",
+        ))
+        .expect("insert win2 message");
+    store.save_tree(&win2_tree).expect("save win2 tree");
+
+    let (handle, mut rx_primary) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx_primary).await;
+    let mut rx_secondary = handle.event_broadcaster().subscribe();
+
+    // Window 1 starts on a blank chat (`multi_window_scoped = true`, `accept_initial_conversation = false`).
+    let mut win1 = shale_ui::ShaleUiState::default();
+    win1.multi_window_scoped = true;
+    win1.accept_initial_conversation = false;
+    // Window 2 displays `win2_conv_id`.
+    let mut win2 = shale_ui::ShaleUiState::default();
+    win2.multi_window_scoped = true;
+    win2.accept_initial_conversation = false;
+    win2.active_tree = Some(win2_tree);
+
+    // 1. Arena "Continue in chat" from blank Window 1 with pre-allocated ConversationId.
+    let arena_conv_id = shale_core::ConversationId::new();
+    win1.pending_conversation_id = Some(arena_conv_id);
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            conversation_id: Some(arena_conv_id),
+            prompt: "Compare lock-free queues and mutex queues".into(),
+            response: "Lock-free queues avoid blocking but require careful memory reclamation."
+                .into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        })
+        .expect("send Arena PromoteQuickAsk");
+
+    let mut win1_loaded = false;
+    let mut win1_summary = false;
+    let mut win2_loaded = false;
+    let mut win2_summary = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(win1_loaded && win1_summary && win2_loaded && win2_summary) {
+            tokio::select! {
+                Some(ev) = rx_primary.recv(), if !(win1_loaded && win1_summary) => {
+                    match &ev {
+                        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == arena_conv_id => {
+                            win1_loaded = true;
+                        }
+                        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == arena_conv_id => {
+                            win1_summary = true;
+                        }
+                        _ => {}
+                    }
+                    win1.apply_core_event(ev);
+                }
+                Ok(ev) = rx_secondary.recv(), if !(win2_loaded && win2_summary) => {
+                    match &ev {
+                        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == arena_conv_id => {
+                            win2_loaded = true;
+                        }
+                        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == arena_conv_id => {
+                            win2_summary = true;
+                        }
+                        _ => {}
+                    }
+                    win2.apply_core_event(ev);
+                }
+            }
+        }
+    })
+    .await
+    .expect("both windows should receive Arena promotion events");
+
+    assert_eq!(win1.active_conversation_id(), Some(arena_conv_id));
+    assert_eq!(win1.pending_conversation_id, None);
+    assert_eq!(win1.active_message_count(), 2);
+    assert_eq!(
+        win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+        "Lock-free queues avoid blocking but require careful memory reclamation."
+    );
+    assert!(win1.conversations.iter().any(|c| c.id == arena_conv_id));
+    assert_eq!(
+        win2.active_conversation_id(),
+        Some(win2_conv_id),
+        "second window must keep its own conversation after Arena Continue in chat"
+    );
+    assert!(win2.conversations.iter().any(|c| c.id == arena_conv_id));
+
+    // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces `arena_conv_id`.
+    let qa_conv_id = shale_core::ConversationId::new();
+    win1.pending_conversation_id = Some(qa_conv_id);
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            conversation_id: Some(qa_conv_id),
+            prompt: "How does SQLite FTS5 tokenize text?".into(),
+            response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-20250514".into(),
+            usage: None,
+            latency: None,
+        })
+        .expect("send Quick Ask PromoteQuickAsk");
+
+    let mut qa_win1_loaded = false;
+    let mut qa_win1_summary = false;
+    let mut qa_win2_loaded = false;
+    let mut qa_win2_summary = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(qa_win1_loaded && qa_win1_summary && qa_win2_loaded && qa_win2_summary) {
+            tokio::select! {
+                Some(ev) = rx_primary.recv(), if !(qa_win1_loaded && qa_win1_summary) => {
+                    match &ev {
+                        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == qa_conv_id => {
+                            qa_win1_loaded = true;
+                        }
+                        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == qa_conv_id => {
+                            qa_win1_summary = true;
+                        }
+                        _ => {}
+                    }
+                    win1.apply_core_event(ev);
+                }
+                Ok(ev) = rx_secondary.recv(), if !(qa_win2_loaded && qa_win2_summary) => {
+                    match &ev {
+                        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == qa_conv_id => {
+                            qa_win2_loaded = true;
+                        }
+                        CoreEvent::ConversationSummaryUpdated { summary } if summary.id == qa_conv_id => {
+                            qa_win2_summary = true;
+                        }
+                        _ => {}
+                    }
+                    win2.apply_core_event(ev);
+                }
+            }
+        }
+    })
+    .await
+    .expect("both windows should receive Quick Ask promotion events");
+
+    assert_eq!(win1.active_conversation_id(), Some(qa_conv_id));
+    assert_eq!(win1.pending_conversation_id, None);
+    assert_eq!(win1.active_message_count(), 2);
+    assert_eq!(
+        win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+        "FTS5 defaults to the unicode61 tokenizer with prefix indexing."
+    );
+    assert!(win1.conversations.iter().any(|c| c.id == qa_conv_id));
+    assert_eq!(
+        win2.active_conversation_id(),
+        Some(win2_conv_id),
+        "second window must keep its own conversation after Quick Ask Open in full chat"
+    );
+    assert!(win2.conversations.iter().any(|c| c.id == qa_conv_id));
+
+    handle.shutdown_and_wait().await;
+    drop(store);
+
+    // 3. Reopen SQLite + fresh engine and verify both promoted conversations persisted intact.
+    let reopened_store =
+        Arc::new(Store::open(&db_path, secrets.clone()).expect("reopen file store"));
+    let (reopened_handle, mut reopened_rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        reopened_store,
+        secrets,
+        test_engine_config(),
+    );
+    let reopened_list = recv_until(&mut reopened_rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationsLoaded { conversations, .. } => Some(conversations),
+        _ => None,
+    })
+    .await;
+    assert!(reopened_list.iter().any(|c| c.id == arena_conv_id));
+    assert!(reopened_list.iter().any(|c| c.id == qa_conv_id));
+    assert!(reopened_list.iter().any(|c| c.id == win2_conv_id));
+
+    reopened_handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: arena_conv_id,
+        })
+        .expect("select persisted arena conv");
+    let reloaded_arena = recv_until(&mut reopened_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == arena_conv_id => {
+            Some(tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(reloaded_arena.len(), 2);
+    assert_eq!(
+        reloaded_arena.current_active_path()[1].content,
+        "Lock-free queues avoid blocking but require careful memory reclamation."
+    );
+
+    reopened_handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: qa_conv_id,
+        })
+        .expect("select persisted qa conv");
+    let reloaded_qa = recv_until(&mut reopened_rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == qa_conv_id => {
+            Some(tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(reloaded_qa.len(), 2);
+    assert_eq!(
+        reloaded_qa.current_active_path()[1].content,
+        "FTS5 defaults to the unicode61 tokenizer with prefix indexing."
+    );
+
+    reopened_handle.shutdown_and_wait().await;
 }
