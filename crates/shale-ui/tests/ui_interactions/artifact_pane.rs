@@ -549,3 +549,56 @@ fn artifact_pane_mermaid_preview_does_not_collide_with_row_zero(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui::test]
+fn artifact_pane_unclosed_mermaid_preview_stops_streaming_with_its_message(
+    cx: &mut TestAppContext,
+) {
+    for (status, expected) in [
+        (MessageStatus::Streaming, "Mermaid · streaming"),
+        (
+            MessageStatus::Cancelled,
+            "Mermaid flowchart · TD (2 nodes · 1 edges · unterminated)",
+        ),
+    ] {
+        let mut tree = ConversationTree::new(Conversation::new("Stopped diagram"));
+        let conversation_id = tree.conversation().id;
+        let message_id = tree
+            .insert_message(Message::assistant(
+                conversation_id,
+                None,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                "```mermaid\nflowchart TD\n    A[Start] --> B[Finish]",
+                status,
+            ))
+            .expect("assistant message");
+        let mut state = shale_ui::ShaleUiState::default();
+        state.active_tree = Some(tree);
+        let (handle, view, _captured) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let artifact = v
+                    .state()
+                    .branch_artifacts()
+                    .first()
+                    .expect("artifact")
+                    .id
+                    .clone();
+                v.open_artifact_by_id(
+                    artifact,
+                    Some(0),
+                    Some(shale_ui::ArtifactViewMode::Preview),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let card_id = format!("mermaid-card-artifact-{}-v1-b0", message_id.as_uuid());
+            let card = window.find(gpui_kit::SharedString::from(card_id));
+            assert_eq!(card.label(), Some(expected));
+        })
+        .unwrap();
+    }
+}

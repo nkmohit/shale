@@ -1000,3 +1000,150 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     })
     .unwrap();
 }
+
+/// Mounts a chat whose row 1 is an assistant reply that is still streaming `content`.
+fn mount_streaming_reply(
+    cx: &mut TestAppContext,
+    content: &str,
+) -> (
+    gpui_kit::WindowHandle<gpui_kit::component::Root>,
+    gpui_kit::Entity<shale_ui::ShaleRootView>,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+) {
+    let mut tree = ConversationTree::new(Conversation::new("Streaming rich blocks"));
+    let conversation_id = tree.conversation().id;
+    let user_id = tree
+        .insert_message(Message::user(conversation_id, None, "Go"))
+        .expect("user message");
+    let reply_id = tree
+        .insert_message(Message::assistant(
+            conversation_id,
+            Some(user_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            content,
+            MessageStatus::Streaming,
+        ))
+        .expect("assistant message");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.active_tree = Some(tree);
+    let (handle, view, _) = mount_window(cx, state);
+    (handle, view, conversation_id, reply_id)
+}
+
+#[gpui_kit::test]
+fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut TestAppContext) {
+    // Each case: partial reply, card id, label while streaming, label parts after the stop.
+    let cases: [(&str, &str, &str, &[&str]); 5] = [
+        (
+            "```mermaid\nflowchart TD\n    A[Start] --> B[Fin",
+            "mermaid-card-r1-b0",
+            "Mermaid · streaming",
+            &["flowchart · TD", "2 nodes · 1 edges · unterminated"],
+        ),
+        (
+            "```mermaid\ngantt\n    title Pl",
+            "mermaid-card-r1-b0",
+            "Mermaid · streaming",
+            &["Mermaid · unterminated"],
+        ),
+        (
+            "$$\\alpha + \\beta",
+            "math-card-r1-b0",
+            "Math · streaming: \\alpha + \\beta",
+            &["Math · unterminated: ", "α"],
+        ),
+        (
+            "$$$ is a lot\n\nof money",
+            "math-card-r1-b0",
+            "Math · streaming: $ is a lot\n\nof money",
+            // Prose after a stray `$$` keeps its spaces and line breaks.
+            &["Math · unterminated: $ is a lot\n\nof money"],
+        ),
+        (
+            "$$ is a lot",
+            "math-card-r1-b0",
+            "Math · streaming: is a lot",
+            &["Math · unterminated: is a lot"],
+        ),
+    ];
+
+    for (content, card_id, streaming_label, stopped_parts) in cases {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, content);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(card_id).label(), Some(streaming_label));
+
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Cancelled,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let card = window.find(card_id);
+            let label = card.label().expect("card label");
+            assert!(!label.contains("streaming"), "{label:?}");
+            for part in stopped_parts {
+                assert!(label.contains(part), "{label:?} must contain {part:?}");
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn first_formula_in_a_long_streaming_reply_does_not_blank_the_body(cx: &mut TestAppContext) {
+    // Above gpui-kit's 4 KiB synchronous parse limit a new TextView state lays out an
+    // empty document until its background parse lands.
+    let prose = "A sentence of ordinary prose that wraps across the row. ".repeat(100);
+    assert!(prose.len() > 5_000);
+
+    // Inline math rewrites the first chunk; a display card adds a sibling after it.
+    for delta in ["Then $x$ follows.", "\n\n$$x + 1$$\n"] {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, &prose);
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row_height = |window: &gpui_kit::Window| -> f32 {
+                window.find(("msg-row", 1usize)).bounds().size.height.into()
+            };
+            let before = row_height(window);
+            assert!(before > 200., "prose must be laid out first: {before}");
+
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamDelta {
+                        conversation_id,
+                        message_id,
+                        text_delta: delta.into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            // No background task runs inside this closure, so this is the frame that
+            // used to be blank.
+            window.render_frame(cx);
+            let after = row_height(window);
+            assert!(
+                after >= before - 1.,
+                "row collapsed from {before} to {after} on {delta:?}"
+            );
+        })
+        .unwrap();
+    }
+}

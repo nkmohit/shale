@@ -35,7 +35,9 @@ use shale_core::{
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
-use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
+use crate::views::rich_blocks::{
+    BlockProgress, BoundedGenCache, render_mermaid_diagram_card_with_id_suffix,
+};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
@@ -467,6 +469,17 @@ impl ShaleRootView {
         pane
     }
 
+    /// Progress of `rev`, which counts as streaming only while its message is generated.
+    fn artifact_progress(&self, rev: &ArtifactRevision) -> BlockProgress {
+        let is_streaming = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(rev.message_id))
+            .is_some_and(|message| message.status.is_in_progress());
+        BlockProgress::new(rev.closed, is_streaming)
+    }
+
     fn render_artifact_header(
         &self,
         active: Option<&(ArtifactHistory, ArtifactRevision)>,
@@ -478,7 +491,7 @@ impl ShaleRootView {
         let (title, meta, version_count, current_version) = match active {
             Some((history, rev)) => {
                 let bytes = format_byte_size(rev.byte_len);
-                let live = if rev.closed { "" } else { " · streaming" };
+                let live = self.artifact_progress(rev).label_suffix();
                 let meta = format!("{} lines · {}{}", rev.line_count, bytes, live);
                 (
                     rev.title.clone(),
@@ -1282,7 +1295,7 @@ impl ShaleRootView {
             container = container.child(render_mermaid_diagram_card_with_id_suffix(
                 &id_suffix,
                 &rev.content,
-                rev.closed,
+                self.artifact_progress(rev),
                 p,
                 cx,
             ));

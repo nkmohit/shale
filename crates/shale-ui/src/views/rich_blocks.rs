@@ -1,9 +1,11 @@
 //! Native GPUI LaTeX math and Mermaid diagram rendering for chat messages.
 //!
 //! Splits message Markdown with [`shale_core::markdown::split_rich_blocks`], keeps
-//! plain Markdown on the single-`TextView` fast path, and renders closed display
-//! math (`$$...$$`, `\[...\]`) and Mermaid diagrams (`flowchart`, `sequenceDiagram`,
+//! plain Markdown on the single-`TextView` fast path, and renders display math
+//! (`$$...$$`, `\[...\]`) and Mermaid diagrams (`flowchart`, `sequenceDiagram`,
 //! `stateDiagram-v2`) using pure-Rust GPUI primitives and `PathBuilder` vectors.
+//! A block that is still open shows its source while the message streams, then gets a
+//! best-effort render once the stream has ended (see [`BlockProgress`]).
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -53,6 +55,70 @@ pub(crate) const fn uuid_element_key(uuid: uuid::Uuid, salt: u64) -> u64 {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+/// Element id of the `chunk_idx`-th Markdown `TextView` of a message body.
+///
+/// Chunk 0 is also the id of the single `TextView` on the plain path. A streaming body
+/// moves from the plain to the rich path when its first formula or diagram arrives, and
+/// sharing the id keeps the keyed `TextViewState` alive across that move. A new state
+/// would lose its fade tracking and, above gpui-kit's synchronous parse limit (4 KiB),
+/// lay out an empty document until the background parse lands.
+fn markdown_chunk_id(msg_id: MessageId, chunk_idx: usize) -> ElementId {
+    (
+        "msg-md",
+        uuid_element_key(msg_id.as_uuid(), chunk_idx as u64),
+    )
+        .into()
+}
+
+/// How far a delimited block (display math, Mermaid or artifact fence) has got.
+///
+/// A missing closing delimiter only means "more is coming" while its message is still
+/// being generated. After a stop, a `max_tokens` cut-off or an author's typo the
+/// delimiter never arrives, so the block must stop claiming to be streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockProgress {
+    /// The closing delimiter has been seen.
+    Closed,
+    /// No closing delimiter yet, and the message is still being generated.
+    Streaming,
+    /// No closing delimiter, and the message will not grow any further.
+    Unterminated,
+}
+
+impl BlockProgress {
+    /// Combines the parser's `closed` flag with the state of the owning message.
+    #[must_use]
+    pub(crate) const fn new(closed: bool, is_streaming: bool) -> Self {
+        match (closed, is_streaming) {
+            (true, _) => Self::Closed,
+            (false, true) => Self::Streaming,
+            (false, false) => Self::Unterminated,
+        }
+    }
+
+    /// Suffix appended to a block's label, empty for a closed block.
+    #[must_use]
+    pub(crate) const fn label_suffix(self) -> &'static str {
+        match self {
+            Self::Closed => "",
+            Self::Streaming => " · streaming",
+            Self::Unterminated => " · unterminated",
+        }
+    }
+}
+
+/// Returns `true` when the source of an unterminated math block is plausibly a cut-off
+/// formula, rather than prose that follows a stray `$$` (e.g. `$$$ is a lot`).
+///
+/// An unterminated block runs to the end of the message, and typesetting prose as LaTeX
+/// drops its spaces and line breaks. LaTeX allows neither a blank line nor an unescaped
+/// `$` in display math, and a formula nearly always has a command, script or relation.
+fn looks_like_partial_formula(source: &str) -> bool {
+    let has_blank_line = source.lines().any(|line| line.trim().is_empty());
+    let has_bare_dollar = source.replace(r"\$", "").contains('$');
+    !has_blank_line && !has_bare_dollar && source.contains(['\\', '^', '_', '=', '+', '<', '>'])
 }
 
 /// Fast ASCII case-insensitive substring check with zero heap allocations.
@@ -117,8 +183,7 @@ fn render_plain_markdown(
     enable_stream_fade: bool,
     workspace: Option<WeakEntity<ShaleRootView>>,
 ) -> AnyElement {
-    let md_id: ElementId = ("msg-md", uuid_element_key(msg_id.as_uuid(), 0)).into();
-    let tv = TextView::markdown(md_id, content)
+    let tv = TextView::markdown(markdown_chunk_id(msg_id, 0), content)
         .style(md_style)
         .blockquote_style(bq_style)
         .selectable(true)
@@ -586,11 +651,7 @@ pub(crate) fn render_rich_message_body(
             return;
         }
         let chunk = std::mem::take(buf);
-        let id: ElementId = (
-            "msg-md-chunk",
-            uuid_element_key(msg_id.as_uuid(), *chunk_idx as u64),
-        )
-            .into();
+        let id = markdown_chunk_id(msg_id, *chunk_idx);
         *chunk_idx += 1;
         let tv = TextView::markdown(id, chunk)
             .style(md_style.clone())
@@ -634,15 +695,17 @@ pub(crate) fn render_rich_message_body(
             }
             RichBlock::MathDisplay { source, closed, .. } => {
                 flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+                let progress = BlockProgress::new(closed, is_streaming);
                 children.push(
-                    render_math_display_card(row_ix, block_idx, &source, closed, p, cx)
+                    render_math_display_card(row_ix, block_idx, &source, progress, p, cx)
                         .into_any_element(),
                 );
             }
             RichBlock::Mermaid { source, closed, .. } => {
                 flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+                let progress = BlockProgress::new(closed, is_streaming);
                 children.push(
-                    render_mermaid_diagram_card(row_ix, block_idx, &source, closed, p, cx)
+                    render_mermaid_diagram_card(row_ix, block_idx, &source, progress, p, cx)
                         .into_any_element(),
                 );
             }
@@ -659,12 +722,13 @@ pub(crate) fn render_rich_message_body(
 }
 
 /// Renders a display LaTeX math block inside a centered hairline card with `Math` badge
-/// and a `Copy LaTeX` action.
+/// and a `Copy LaTeX` action. An unterminated block is typeset only when it still looks
+/// like a formula; otherwise its source is shown verbatim.
 fn render_math_display_card(
     row_ix: usize,
     block_idx: usize,
     source: &str,
-    closed: bool,
+    progress: BlockProgress,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
@@ -672,14 +736,16 @@ fn render_math_display_card(
     let trimmed = source.trim();
     let copy_latex = trimmed.to_owned();
 
-    let parsed = if closed {
-        Some(cached_parse_latex_detailed(trimmed))
-    } else {
-        None
+    let typeset = match progress {
+        BlockProgress::Closed => true,
+        BlockProgress::Streaming => false,
+        BlockProgress::Unterminated => looks_like_partial_formula(trimmed),
     };
+    let parsed = typeset.then(|| cached_parse_latex_detailed(trimmed));
+    let label_suffix = progress.label_suffix();
     let aria_label = match &parsed {
-        Some(pm) => format!("Math: {}", pm.unicode_label),
-        None => format!("Math: {trimmed}"),
+        Some(pm) => format!("Math{label_suffix}: {}", pm.unicode_label),
+        None => format!("Math{label_suffix}: {trimmed}"),
     };
 
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
@@ -752,11 +818,7 @@ fn render_math_display_card(
                                 .font_family(mono)
                                 .text_color(p.tertiary)
                                 .whitespace_nowrap()
-                                .child(if closed {
-                                    "LaTeX"
-                                } else {
-                                    "LaTeX · streaming"
-                                }),
+                                .child(format!("LaTeX{label_suffix}")),
                         ),
                 )
                 .child(
@@ -1129,18 +1191,19 @@ fn render_math_node(
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
+/// An unterminated block draws whatever part of the diagram arrived.
 pub(crate) fn render_mermaid_diagram_card(
     row_ix: usize,
     block_idx: usize,
     source: &str,
-    closed: bool,
+    progress: BlockProgress,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
     render_mermaid_diagram_card_with_id_suffix(
         &format!("r{row_ix}-b{block_idx}"),
         source,
-        closed,
+        progress,
         p,
         cx,
     )
@@ -1152,7 +1215,7 @@ pub(crate) fn render_mermaid_diagram_card(
 pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     id_suffix: &str,
     source: &str,
-    closed: bool,
+    progress: BlockProgress,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -1162,11 +1225,13 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     let card_id: SharedString = format!("mermaid-card-{id_suffix}").into();
     let copy_id: SharedString = format!("copy-mermaid-{id_suffix}").into();
 
-    if !closed {
+    let label_suffix = progress.label_suffix();
+
+    if progress == BlockProgress::Streaming {
         return render_mermaid_fallback_card(
             card_id,
             copy_id,
-            "Mermaid · streaming",
+            format!("Mermaid{label_suffix}").into(),
             trimmed,
             copy_source,
             p,
@@ -1176,10 +1241,15 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     }
 
     let Some(graph) = cached_parse_and_layout_mermaid(trimmed) else {
+        let subtitle = if progress == BlockProgress::Closed {
+            SharedString::new_static("Mermaid source")
+        } else {
+            format!("Mermaid{label_suffix}").into()
+        };
         return render_mermaid_fallback_card(
             card_id,
             copy_id,
-            "Mermaid source",
+            subtitle,
             trimmed,
             copy_source,
             p,
@@ -1196,7 +1266,11 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         (DiagramKind::Sequence, _) => "sequenceDiagram",
         (DiagramKind::State, _) => "stateDiagram-v2",
     };
-    let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    let stats_label = format!(
+        "{} nodes · {} edges{label_suffix}",
+        graph.nodes.len(),
+        graph.edges.len()
+    );
 
     let diagram_body = render_mermaid_canvas(graph, id_suffix, p, &mono);
 
@@ -1278,7 +1352,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
 fn render_mermaid_fallback_card(
     card_id: SharedString,
     copy_id: SharedString,
-    subtitle: &'static str,
+    subtitle: SharedString,
     source: &str,
     copy_source: String,
     p: ShalePalette,
@@ -1287,7 +1361,7 @@ fn render_mermaid_fallback_card(
     v_flex()
         .id(card_id)
         .test_support()
-        .aria_label(subtitle)
+        .aria_label(subtitle.clone())
         .w_full()
         .rounded(px(8.))
         .bg(p.surface)
@@ -1850,6 +1924,41 @@ mod tests {
                     "FALSE NEGATIVE: parser found rich content but guard returned false for: {input:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn block_progress_only_streams_while_the_message_does() {
+        assert_eq!(BlockProgress::new(true, true).label_suffix(), "");
+        assert_eq!(BlockProgress::new(true, false).label_suffix(), "");
+        assert_eq!(
+            BlockProgress::new(false, true).label_suffix(),
+            " · streaming"
+        );
+        assert_eq!(
+            BlockProgress::new(false, false).label_suffix(),
+            " · unterminated"
+        );
+    }
+
+    #[test]
+    fn partial_formula_check_separates_cut_off_math_from_prose() {
+        for formula in [
+            r"\frac{1}{x",
+            "E = mc^2",
+            "a_1 + a_2\n+ a_3",
+            r"\text{cost} = \$5",
+        ] {
+            assert!(looks_like_partial_formula(formula), "{formula:?}");
+        }
+        for prose in [
+            "",
+            "$ is a lot",
+            "is a lot of money",
+            "x = 1\n\nThe next paragraph is prose.",
+            "a = $5 and more",
+        ] {
+            assert!(!looks_like_partial_formula(prose), "{prose:?}");
         }
     }
 
