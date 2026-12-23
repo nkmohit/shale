@@ -447,3 +447,243 @@ async fn openai_list_models_excludes_responses_only_models() {
         ]
     );
 }
+
+const MAX_TOKENS_REJECTED: &str = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+
+/// A chat server that answers 400 with the message `reject` returns for a
+/// request body, or streams "ok". Records every body.
+async fn spawn_picky_server(
+    reject: fn(&Value) -> Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                let body: Value = serde_json::from_str(&body).expect("json body");
+                let rejection = reject(&body);
+                recorded.lock().await.push(body);
+                match rejection {
+                    Some(message) => (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": { "message": message } })),
+                    )
+                        .into_response(),
+                    None => sse_response(vec![Bytes::from_static(
+                        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )]),
+                }
+            }
+        }),
+    );
+    (format!("{}/v1", spawn_mock(app).await), bodies)
+}
+
+/// Sends one message with the params that a new chat has, and returns the
+/// request bodies that it took.
+async fn send_with_default_params(
+    provider: &dyn shale_providers::LlmProvider,
+    bodies: &Mutex<Vec<Value>>,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> (Result<(), ProviderError>, Vec<Value>) {
+    let params = ModelParams {
+        temperature: Some(0.5),
+        top_p: Some(0.75),
+        max_tokens: Some(8192),
+        reasoning_effort,
+        system_prompt: None,
+    };
+    let request = ChatRequest::new(model, vec![sample_user_msg("hi")], params);
+    let result = match provider
+        .stream_chat(request, CancellationToken::new())
+        .await
+    {
+        Ok(mut stream) => {
+            while let Some(part) = stream.next().await {
+                part.expect("clean part");
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    };
+    (result, std::mem::take(&mut *bodies.lock().await))
+}
+
+/// The optional parameters in `body`, in a fixed order.
+fn sent_params(body: &Value) -> Vec<&'static str> {
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning_effort",
+    ]
+    .into_iter()
+    .filter(|name| body.get(name).is_some())
+    .collect()
+}
+
+#[tokio::test]
+async fn openai_reasoning_models_behind_gateways_get_max_completion_tokens_at_once() {
+    let (base, bodies) = spawn_picky_server(|_| None).await;
+    let reasoning = ["max_completion_tokens", "reasoning_effort"].as_slice();
+    let ordinary = ["max_tokens", "temperature", "top_p", "reasoning_effort"].as_slice();
+    for (kind, model, expected) in [
+        (ProviderKind::OpenAiCompatible, "o4-mini", reasoning),
+        (ProviderKind::OpenAiCompatible, "azure/gpt-5", reasoning),
+        (ProviderKind::OpenRouter, "openai/o3", reasoning),
+        (ProviderKind::OpenAiCompatible, "gpt-4o", ordinary),
+        (ProviderKind::OpenAiCompatible, "mistral-large", ordinary),
+        // A local model with such a name is not one of OpenAI's hosted models.
+        (ProviderKind::LmStudio, "o1-tune", ordinary),
+    ] {
+        let provider = build_provider(
+            &provider_cfg(kind, base.clone()),
+            Some(SecretKey::new("sk-gateway-test")),
+        )
+        .expect("build");
+        let effort = Some(ReasoningEffort::Low);
+        let (result, sent) = send_with_default_params(&*provider, &bodies, model, effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), 1, "{model}");
+        assert_eq!(sent_params(&sent[0]), expected, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_deployment_learns_max_completion_tokens_from_the_400_and_remembers_it() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body["model"] == "plain" {
+            None
+        } else if body.get("max_tokens").is_some() {
+            Some(MAX_TOKENS_REJECTED)
+        } else if body.get("temperature").is_some() && body.get("reasoning_effort").is_some() {
+            Some("Unsupported value: 'temperature' does not support 0.5 with this model. Only the default (1) value is supported.")
+        } else {
+            None
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    result.expect("one retry fixes the request");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["max_tokens"], 8192);
+    assert_eq!(sent[1]["max_completion_tokens"], 8192);
+    // Only the rejected parameter changes.
+    let accepted = ["max_completion_tokens", "temperature", "top_p"];
+    assert_eq!(sent_params(&sent[1]), accepted);
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    result.expect("accepted");
+    assert_eq!(sent.len(), 1, "the accepted name is remembered");
+    assert_eq!(sent_params(&sent[0]), accepted);
+
+    // With reasoning on, this model also rejects `temperature`.
+    let effort = Some(ReasoningEffort::High);
+    let accepted = ["max_completion_tokens", "top_p", "reasoning_effort"];
+    for attempts in [3, 1] {
+        let (result, sent) =
+            send_with_default_params(&*provider, &bodies, "my-deployment", effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+
+    // What one model needs says nothing about another one, nor about the same
+    // one without reasoning.
+    let (_, sent) = send_with_default_params(&*provider, &bodies, "plain", None).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent_params(&sent[0]),
+        ["max_tokens", "temperature", "top_p"]
+    );
+    let (_, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].get("temperature").is_some());
+}
+
+#[tokio::test]
+async fn sampling_parameter_that_an_error_lists_as_supported_is_not_dropped_for_good() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("stream_options")
+            .map(|_| "Unknown parameter: stream_options. Supported: model, max_tokens, temperature")
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for _ in 0..2 {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent_params(&sent[0]),
+            ["max_tokens", "temperature", "top_p"]
+        );
+        assert_eq!(sent[1]["max_tokens"], 8192);
+    }
+}
+
+#[tokio::test]
+async fn server_that_knows_only_max_tokens_gets_it_for_a_reasoning_model_name() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("max_completion_tokens")
+            .map(|_| "[{'type': 'extra_forbidden', 'loc': ('body', 'max_completion_tokens'), 'msg': 'Extra inputs are not permitted', 'input': 8192}]")
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for attempts in [2, 1] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        assert_eq!(sent_params(&sent[attempts - 1]), ["max_tokens"]);
+    }
+}
+
+#[tokio::test]
+async fn token_limit_is_not_renamed_unless_the_server_rejects_its_name() {
+    for message in [
+        // Sent after the model has already generated tokens.
+        "Could not finish the message because max_tokens or model output limit was reached. Please try again with higher max_tokens.",
+        // vLLM
+        "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 4096 tokens.",
+        "max_tokens is too large: 8192. This model supports at most 4096 completion tokens.",
+        "Unknown parameter: 'messages[0].name'.",
+    ] {
+        assert_eq!(attempts_until_error(message).await, 1, "{message}");
+    }
+    // A server that keeps rejecting the request must not cause a loop.
+    assert_eq!(attempts_until_error(MAX_TOKENS_REJECTED).await, 2);
+}
+
+/// Requests sent to a server that answers every one with `message`.
+async fn attempts_until_error(message: &'static str) -> usize {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": { "message": message } })),
+                )
+            }
+        }),
+    );
+    let base = format!("{}/v1", spawn_mock(app).await);
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    let (result, _) =
+        send_with_default_params(&*provider, &Mutex::default(), "my-deployment", None).await;
+    let err = result.expect_err("every attempt is rejected");
+    assert!(err.to_string().contains(message), "{err}");
+    attempts.load(Ordering::SeqCst)
+}
