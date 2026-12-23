@@ -26,9 +26,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    build_provider_clients, byte_stream, drive_sse, join_url, sensitive_header, validate_base_url,
+    with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -44,7 +44,8 @@ const MAX_ACTIVE_BLOCKS: usize = 256;
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
-    base_url: BaseUrl,
+    chat_base: FallbackUrl,
+    models_base: FallbackUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
     meta_client: HardenedClient,
@@ -55,7 +56,7 @@ pub struct AnthropicProvider {
 impl fmt::Debug for AnthropicProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AnthropicProvider")
-            .field("base_url", &self.base_url.url)
+            .field("base_url", &self.chat_base.current())
             .field("has_api_key", &self.api_key.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .finish()
@@ -116,6 +117,10 @@ impl AnthropicProvider {
         }
         let api_key = api_key.filter(|k| !k.is_empty());
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        // `ANTHROPIC_BASE_URL`, Zed's `api_url`, and most gateways document the
+        // base without `/v1`, but some gateways serve `{base}/messages` directly.
+        let chat_base = FallbackUrl::new(with_api_version(&base_url.url, "v1"), &base_url.url);
+        let models_base = chat_base.for_other_endpoint();
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -123,7 +128,8 @@ impl AnthropicProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
-            base_url,
+            chat_base,
+            models_base,
             api_key,
             stream_client,
             meta_client,
@@ -739,15 +745,23 @@ impl LlmProvider for AnthropicProvider {
         let mut after_id: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
-            let url = match &after_id {
+            let path = match &after_id {
                 Some(cursor) => format!(
-                    "{}?limit=1000&after_id={}",
-                    join_url(&self.base_url.url, "models"),
+                    "models?limit=1000&after_id={}",
                     url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
                 ),
-                None => format!("{}?limit=1000", join_url(&self.base_url.url, "models")),
+                None => "models?limit=1000".to_owned(),
             };
-            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+            let json = match self
+                .models_base
+                .get_json(
+                    |base| {
+                        self.meta_client
+                            .get(join_url(base, &path))
+                            .headers(headers.clone())
+                    },
+                    &ctx,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -806,7 +820,6 @@ impl LlmProvider for AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
-        let url = join_url(&self.base_url.url, "messages");
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
             label: self.label(),
@@ -826,18 +839,20 @@ impl LlmProvider for AnthropicProvider {
             let sent_temp = built.body.get("temperature").is_some();
             let sent_top_p = built.body.get("top_p").is_some();
 
-            match send_request(
-                || {
-                    self.stream_client
-                        .post(&url)
-                        .headers(headers.clone())
-                        .json(&built.body)
-                },
-                &ctx,
-                &cancel,
-                Some(req.response_header_timeout),
-            )
-            .await
+            match self
+                .chat_base
+                .send_request(
+                    |base| {
+                        self.stream_client
+                            .post(join_url(base, "messages"))
+                            .headers(headers.clone())
+                            .json(&built.body)
+                    },
+                    &ctx,
+                    &cancel,
+                    Some(req.response_header_timeout),
+                )
+                .await
             {
                 Ok(r) => break r,
                 Err(ProviderError::Http {
@@ -962,12 +977,22 @@ impl LlmProvider for AnthropicProvider {
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
         let headers = self.build_headers(false)?;
-        let url = format!("{}?limit=1", join_url(&self.base_url.url, "models"));
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
+        let result = self
+            .models_base
+            .get_json(
+                |base| {
+                    self.meta_client
+                        .get(join_url(base, "models?limit=1"))
+                        .headers(headers.clone())
+                },
+                &ctx,
+            )
+            .await;
+        match result {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),
@@ -1480,6 +1505,24 @@ impl SseDecoder for AnthropicSseDecoder {
 mod tests {
     use super::*;
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
+
+    #[test]
+    fn versionless_base_urls_resolve_to_v1() {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+            cfg.base_url = base.into();
+            let provider = AnthropicProvider::new(&cfg, None).expect("build anthropic provider");
+            assert_eq!(
+                provider.chat_base.current(),
+                "https://api.anthropic.com/v1",
+                "base {base}"
+            );
+        }
+    }
 
     #[test]
     fn compacted_system_summary_is_preserved_in_anthropic_request() {
