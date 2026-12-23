@@ -8,12 +8,14 @@
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use crate::error::{CoreError, CoreResult};
 use crate::events::KnowledgeCitation;
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
@@ -27,7 +29,7 @@ use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
 /// This is **not** a cryptographic HashDoS-resistant hasher and is only used for
 /// internally indexed `MessageId` maps.
 #[derive(Clone, Debug)]
-struct FastIdBuildHasher {
+pub(crate) struct FastIdBuildHasher {
     seed: u64,
 }
 
@@ -50,7 +52,7 @@ impl BuildHasher for FastIdBuildHasher {
     }
 }
 
-struct FastIdHasher {
+pub(crate) struct FastIdHasher {
     state: u64,
 }
 
@@ -115,7 +117,7 @@ impl Hasher for FastIdHasher {
 }
 
 type IdMap<K, V> = HashMap<K, V, FastIdBuildHasher>;
-type IdSet<K> = HashSet<K, FastIdBuildHasher>;
+pub(crate) type IdSet<K> = HashSet<K, FastIdBuildHasher>;
 
 /// Author role of a message in a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -831,10 +833,42 @@ impl ConversationTree {
         };
 
         if has_branches && let Some(leaf) = tree.conversation.active_leaf {
-            tree.record_preferred_ancestry(leaf);
+            let Ok(()) = before_active_leaf_moves(&mut tree, None, Some(leaf));
         }
 
         Ok(tree)
+    }
+
+    /// Iterates over the remembered `(parent, child)` choice at every fork the user
+    /// has visited, in unspecified order.
+    ///
+    /// [`Self::from_messages`] can only infer the choices on the active path, so
+    /// persistence layers save these and hand them back to
+    /// [`Self::restore_branch_choices`] after a rebuild.
+    pub fn branch_choices(&self) -> impl Iterator<Item = (MessageId, MessageId)> + '_ {
+        self.preferred_child
+            .iter()
+            .map(|(&parent, &child)| (parent, child))
+    }
+
+    /// Restores choices saved from [`Self::branch_choices`] in `O(choices)` time.
+    ///
+    /// Choices already known to this tree win, so the active path is never
+    /// contradicted. Pairs that do not name a parent and its direct child are ignored:
+    /// a stale navigation hint must not make a conversation unloadable.
+    pub fn restore_branch_choices(
+        &mut self,
+        choices: impl IntoIterator<Item = (MessageId, MessageId)>,
+    ) {
+        for (parent, child) in choices {
+            if self
+                .messages
+                .get(&child)
+                .is_some_and(|m| m.parent_id == Some(parent))
+            {
+                self.preferred_child.entry(parent).or_insert(child);
+            }
+        }
     }
 
     /// Returns the conversation metadata header.
@@ -844,8 +878,17 @@ impl ConversationTree {
     }
 
     /// Returns a mutable reference to the conversation metadata header.
+    ///
+    /// Use [`Self::set_conversation`] when `active_leaf` may change, so that the
+    /// branch choices are kept.
     pub fn conversation_mut(&mut self) -> &mut Conversation {
         &mut self.conversation
+    }
+
+    /// Replaces the conversation metadata header, which may move the active leaf.
+    pub fn set_conversation(&mut self, conversation: Conversation) {
+        self.activate(conversation.active_leaf);
+        self.conversation = conversation;
     }
 
     /// Total number of messages across all branches in this conversation.
@@ -899,6 +942,27 @@ impl ConversationTree {
     /// have a place in history, and [`insert_new_message`](Self::insert_new_message)
     /// for messages that are being written now.
     pub fn insert_message(&mut self, message: Message) -> CoreResult<MessageId> {
+        let id = self.attach_message(message)?;
+        self.activate(Some(id));
+        Ok(id)
+    }
+
+    /// Inserts `messages` (parents before children) as extra branches, leaving the
+    /// active leaf and the branch that every existing fork opens as they are.
+    ///
+    /// Stops at the first invalid message; those before it stay in the tree.
+    pub fn insert_inactive_messages(&mut self, messages: Vec<Message>) -> CoreResult<()> {
+        for parent in messages.iter().filter_map(|m| m.parent_id) {
+            let Ok(()) = before_message_is_added(self, parent);
+        }
+        for message in messages {
+            self.attach_message(message)?;
+        }
+        Ok(())
+    }
+
+    /// Validates and indexes a message without touching the active leaf or any choice.
+    fn attach_message(&mut self, message: Message) -> CoreResult<MessageId> {
         if message.conversation_id != self.conversation.id {
             return Err(CoreError::ConversationMismatch {
                 message_id: message.id,
@@ -925,7 +989,6 @@ impl ConversationTree {
         let parent_id = message.parent_id;
         let created_at = message.created_at;
 
-        let was_active_leaf = parent_id == self.conversation.active_leaf;
         self.messages.insert(id, message);
         let sibs = self
             .children
@@ -945,16 +1008,6 @@ impl ConversationTree {
             });
             sibs.insert(pos, id);
         }
-        let has_siblings = sibs.len() > 1;
-
-        if was_active_leaf {
-            if has_siblings && let Some(parent) = parent_id {
-                self.preferred_child.insert(parent, id);
-            }
-        } else {
-            self.record_preferred_ancestry(id);
-        }
-        self.conversation.active_leaf = Some(id);
         if created_at > self.conversation.updated_at {
             self.conversation.updated_at = created_at;
         }
@@ -1203,8 +1256,9 @@ impl ConversationTree {
             return Err(CoreError::MessageNotFound(node_id));
         }
 
-        // Remember this branch on every ancestor up to root.
-        self.record_preferred_ancestry(node_id);
+        // Remember this branch on every ancestor up to root, and the branch being left
+        // before the descent below looks up the choices.
+        self.activate(Some(node_id));
 
         // Descend through preferred children (or latest child) until reaching a leaf.
         let mut cursor = node_id;
@@ -1228,7 +1282,7 @@ impl ConversationTree {
             }
         }
 
-        self.conversation.active_leaf = Some(cursor);
+        self.activate(Some(cursor));
         Ok(cursor)
     }
 
@@ -1309,37 +1363,6 @@ impl ConversationTree {
             }
         }
         Ok(removed)
-    }
-
-    /// Returns the remembered `(parent, child)` branch choices that a tree rebuilt by
-    /// [`Self::from_messages`] would not reproduce, because the chosen child is not the
-    /// newest sibling.
-    #[must_use]
-    pub fn branch_choices(&self) -> Vec<(MessageId, MessageId)> {
-        self.preferred_child
-            .iter()
-            .map(|(&parent, &child)| (parent, child))
-            .filter(|&(parent, child)| self.children_of(Some(parent)).last() != Some(&child))
-            .collect()
-    }
-
-    /// Reapplies choices from [`Self::branch_choices`] to a rebuilt tree.
-    ///
-    /// Choices whose messages are gone are ignored, and the current `active_leaf` wins
-    /// over an older choice on its path.
-    pub fn restore_branch_choices(&mut self, choices: &[(MessageId, MessageId)]) {
-        for &(parent, child) in choices {
-            if self
-                .messages
-                .get(&child)
-                .is_some_and(|message| message.parent_id == Some(parent))
-            {
-                self.preferred_child.insert(parent, child);
-            }
-        }
-        if let Some(leaf) = self.conversation.active_leaf {
-            self.record_preferred_ancestry(leaf);
-        }
     }
 
     /// Walks the whole tree in pre-order and returns one topology-only row per message.
@@ -1606,22 +1629,38 @@ impl ConversationTree {
             .fold(TokenUsage::default(), |acc, u| acc + u)
     }
 
-    fn record_preferred_ancestry(&mut self, start_id: MessageId) {
-        let mut child = start_id;
-        let limit = self.messages.len();
-        for _ in 0..=limit {
-            let Some(parent) = self.messages.get(&child).and_then(|m| m.parent_id) else {
-                break;
-            };
-            if self
-                .children
-                .get(&Some(parent))
-                .is_some_and(|kids| kids.len() > 1)
-            {
-                self.preferred_child.insert(parent, child);
-            }
-            child = parent;
-        }
+    /// Every change of the active leaf goes through here, or through
+    /// [`Self::set_conversation`], so that no branch choice is forgotten.
+    fn activate(&mut self, leaf: Option<MessageId>) {
+        let previous = self.conversation.active_leaf;
+        let Ok(()) = before_active_leaf_moves(self, previous, leaf);
+        self.conversation.active_leaf = leaf;
+    }
+}
+
+/// Lookups in a tree cannot fail.
+impl BranchChoices for ConversationTree {
+    type Error = Infallible;
+
+    fn parent_of(&self, id: MessageId) -> Result<Option<MessageId>, Infallible> {
+        Ok(self.messages.get(&id).and_then(|m| m.parent_id))
+    }
+
+    fn has_other_child(&self, parent: MessageId, child: MessageId) -> Result<bool, Infallible> {
+        Ok(self.children_of(Some(parent)).iter().any(|&id| id != child))
+    }
+
+    fn newest_child(&self, parent: MessageId) -> Result<Option<MessageId>, Infallible> {
+        Ok(self.children_of(Some(parent)).last().copied())
+    }
+
+    fn recorded_choice(&self, parent: MessageId) -> Result<Option<MessageId>, Infallible> {
+        Ok(self.preferred_child.get(&parent).copied())
+    }
+
+    fn record_choice(&mut self, parent: MessageId, child: MessageId) -> Result<(), Infallible> {
+        self.preferred_child.insert(parent, child);
+        Ok(())
     }
 }
 

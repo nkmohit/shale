@@ -25,7 +25,7 @@ use crate::db::{
 };
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{checkpoint_store_wal, quick_check_store};
-use crate::migrations::{latest_version, usage_ledger_backfill};
+use crate::migrations::{branch_choices_backfill, latest_version, usage_ledger_backfill};
 use crate::repo::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
 use crate::secrets::MemorySecretStore;
 use reader::{TableReader, key_bytes, read_key_index, read_other_rowids};
@@ -348,6 +348,13 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
     }
     repair_conversations(dest)?;
     reconnect_orphaned_messages(dest)?;
+    dest.execute(
+        "DELETE FROM branch_choices
+         WHERE conversation_id NOT IN (SELECT id FROM conversations)",
+        [],
+    )?;
+    // Adds only what is missing.
+    dest.execute_batch(branch_choices_backfill())?;
     repair_knowledge(dest, &mut report)?;
     dest.execute_batch(REBUILD_DERIVED_DATA)?;
 

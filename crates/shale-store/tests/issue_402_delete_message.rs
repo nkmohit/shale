@@ -71,7 +71,7 @@ fn deleting_a_branch_updates_search_summary_and_leaf_but_keeps_the_spend() {
     );
 
     let deleted = store
-        .delete_message_subtree(unwanted.id, Some(kept.id), None)
+        .delete_message_subtree(unwanted.id, Some(kept.id), None, None)
         .unwrap();
     assert_eq!(deleted, 3);
 
@@ -96,7 +96,9 @@ fn deleting_a_branch_updates_search_summary_and_leaf_but_keeps_the_spend() {
     assert_eq!(costs.total_requests, 3, "deleted answers were paid for too");
 
     // Deleting the only root leaves a valid, empty conversation.
-    let deleted = store.delete_message_subtree(prompt.id, None, None).unwrap();
+    let deleted = store
+        .delete_message_subtree(prompt.id, None, None, None)
+        .unwrap();
     assert_eq!(deleted, 2);
     let summary = store.get_conversation_summary(conv.id).unwrap();
     assert_eq!(summary.message_count, 0);
@@ -117,7 +119,7 @@ fn an_invalid_next_leaf_rolls_the_whole_deletion_back() {
 
     // The proposed leaf is itself inside the deleted subtree.
     assert!(matches!(
-        store.delete_message_subtree(prompt.id, Some(reply.id), Some(("Lost", None))),
+        store.delete_message_subtree(prompt.id, Some(reply.id), None, Some(("Lost", None))),
         Err(StoreError::Core(CoreError::MessageNotFound(id))) if id == reply.id
     ));
     let tree = store.load_tree(conv.id).unwrap();
@@ -125,7 +127,7 @@ fn an_invalid_next_leaf_rolls_the_whole_deletion_back() {
     assert_eq!(tree.conversation().title, "Rollback");
 
     assert!(matches!(
-        store.delete_message_subtree(MessageId::new(), None, None),
+        store.delete_message_subtree(MessageId::new(), None, None, None),
         Err(StoreError::NotFound { .. })
     ));
 }
@@ -151,7 +153,7 @@ fn title_origin_is_recorded_and_a_deleted_source_cannot_name_the_conversation() 
     assert_eq!(origin(), TitleOrigin::Message(prompt.id));
 
     store
-        .delete_message_subtree(prompt.id, None, Some(("New Chat", None)))
+        .delete_message_subtree(prompt.id, None, None, Some(("New Chat", None)))
         .unwrap();
     assert_eq!(
         (title().as_str(), origin()),
@@ -166,4 +168,36 @@ fn title_origin_is_recorded_and_a_deleted_source_cannot_name_the_conversation() 
 
     store.rename_conversation(conv.id, "Typed").unwrap();
     assert_eq!((title().as_str(), origin()), ("Typed", TitleOrigin::User));
+}
+
+/// The tree moves the choice at the parent to a neighbour, which need not be the newest child.
+#[test]
+fn a_reload_opens_the_neighbour_of_a_deleted_choice() {
+    let store = mem_store();
+    let conv = Conversation::new("Choices");
+    store.create_conversation(&conv).unwrap();
+    let start = Utc::now() - Duration::minutes(5);
+    let at = |secs| start + Duration::seconds(secs);
+    let prompt = user(conv.id, None, "prompt", at(0));
+    let viewed = answer(conv.id, prompt.id, "viewed answer", at(1));
+    let [x1, x2, x3] = [2, 3, 4].map(|s| user(conv.id, Some(viewed.id), "reply", at(s)));
+    let other = answer(conv.id, prompt.id, "other answer", at(5));
+    let (a, b, c, d) = (viewed.id, x1.id, x2.id, other.id);
+    store
+        .insert_messages(&[prompt, viewed, x1, x2, x3, other])
+        .unwrap();
+    store.set_active_leaf(conv.id, Some(c)).unwrap();
+    store.set_active_leaf(conv.id, Some(d)).unwrap();
+
+    let mut tree = store.load_tree(conv.id).unwrap();
+    tree.remove_subtree(c).unwrap();
+    let choice = tree.branch_choices().find(|&(parent, _)| parent == a);
+    assert_eq!(choice, Some((a, b)));
+    store
+        .delete_message_subtree(c, Some(d), choice, None)
+        .unwrap();
+
+    let mut reloaded = store.load_tree(conv.id).unwrap();
+    assert_eq!(tree.switch_to_branch(a).unwrap(), b);
+    assert_eq!(reloaded.switch_to_branch(a).unwrap(), b);
 }

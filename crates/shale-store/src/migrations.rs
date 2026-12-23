@@ -571,6 +571,54 @@ const V15_CONVERSATION_TITLE_SOURCE: &str = r#"
 ALTER TABLE conversations ADD COLUMN title_source TEXT;
 "#;
 
+/// Schema version 16: the child last viewed at each fork, so branch choices off
+/// the active path survive a reload.
+///
+/// There is deliberately no foreign key on the message ids: loading ignores
+/// stale pairs, and the conversation cascade removes the rows. Existing
+/// databases only know their active path, so that is recorded here before the
+/// next branch switch moves `active_leaf` away from it. Conversations without a
+/// fork cannot produce a row, so their messages are not read.
+const V16_BRANCH_CHOICES: &str = r#"
+CREATE TABLE branch_choices (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    parent_id       TEXT NOT NULL,
+    child_id        TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, parent_id)
+) WITHOUT ROWID;
+
+WITH RECURSIVE ancestry(conversation_id, child_id, parent_id) AS (
+    SELECT c.id, m.id, m.parent_id
+    FROM conversations c
+    JOIN messages m ON m.id = c.active_leaf AND m.conversation_id = c.id
+    WHERE c.id IN (
+        SELECT f.conversation_id FROM messages f WHERE f.id IN (
+            SELECT parent_id FROM messages WHERE parent_id IS NOT NULL
+            GROUP BY parent_id HAVING COUNT(*) > 1
+        )
+    )
+    UNION
+    SELECT a.conversation_id, m.id, m.parent_id
+    FROM ancestry a
+    JOIN messages m ON m.id = a.parent_id
+)
+INSERT OR IGNORE INTO branch_choices (conversation_id, parent_id, child_id)
+SELECT a.conversation_id, a.parent_id, a.child_id
+FROM ancestry a
+WHERE EXISTS (
+    SELECT 1 FROM messages s WHERE s.parent_id = a.parent_id AND s.id <> a.child_id
+);
+"#;
+
+/// The part of migration 16 that records the active path of every conversation, for a
+/// database rescue: there the migration ran before the rows were copied.
+pub(crate) fn branch_choices_backfill() -> &'static str {
+    let start = V16_BRANCH_CHOICES
+        .find("WITH RECURSIVE")
+        .unwrap_or_default();
+    &V16_BRANCH_CHOICES[start..]
+}
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -647,6 +695,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 15,
         name: "conversation_title_source",
         sql: V15_CONVERSATION_TITLE_SOURCE,
+    },
+    Migration {
+        version: 16,
+        name: "branch_choices",
+        sql: V16_BRANCH_CHOICES,
     },
 ];
 

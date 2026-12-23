@@ -142,7 +142,6 @@ pub struct EngineRegistryCounts {
     pub command_lanes: usize,
     pub cached_trees: usize,
     pub tree_versions: usize,
-    pub branch_choices: usize,
     pub provider_clients: usize,
     pub provider_resolutions: usize,
     pub http_clients: usize,
@@ -162,7 +161,6 @@ impl From<EngineRegistrySnapshot> for EngineRegistryCounts {
             command_lanes,
             cached_trees,
             tree_versions,
-            branch_choices,
             provider_clients,
             provider_resolutions,
             http_clients,
@@ -178,7 +176,6 @@ impl From<EngineRegistrySnapshot> for EngineRegistryCounts {
             command_lanes,
             cached_trees,
             tree_versions,
-            branch_choices,
             provider_clients,
             provider_resolutions,
             http_clients,
@@ -195,7 +192,7 @@ impl EngineRegistryCounts {
     /// Every counted registry with its ceiling between cycles. `alive_tasks` is gated on
     /// growth instead, because its resting value depends on idle connections.
     #[must_use]
-    pub const fn with_limits(&self) -> [(&'static str, usize, usize); 13] {
+    pub const fn with_limits(&self) -> [(&'static str, usize, usize); 12] {
         [
             ("active streams", self.active_streams, 0),
             ("command lanes", self.command_lanes, 0),
@@ -216,7 +213,6 @@ impl EngineRegistryCounts {
             // The engine sets no cap: one entry per conversation written to, and the soak
             // writes only to its pool.
             ("tree versions", self.tree_versions, CONVERSATION_POOL),
-            ("branch choices", self.branch_choices, CONVERSATION_POOL),
             (
                 "provider clients",
                 self.provider_clients,
@@ -914,7 +910,6 @@ mod tests {
             terminal_snapshots: SOAK_MAX_ENGINE_TERMINAL_SNAPSHOTS,
             cached_trees: SOAK_MAX_ENGINE_CACHED_TREES,
             tree_versions: CONVERSATION_POOL,
-            branch_choices: CONVERSATION_POOL,
             provider_clients: SOAK_MAX_ENGINE_PROVIDER_CLIENTS,
             http_clients: SOAK_MAX_ENGINE_HTTP_CLIENTS,
             cost_summaries: SOAK_MAX_ENGINE_COST_SUMMARIES,
@@ -923,7 +918,7 @@ mod tests {
         assert_eq!(at_cap.first_violation(), None);
 
         type Leak = fn(&mut EngineRegistryCounts);
-        let leaks: [(&str, Leak); 13] = [
+        let leaks: [(&str, Leak); 12] = [
             ("active streams", |c| c.active_streams += 1),
             ("command lanes", |c| c.command_lanes += 1),
             ("provider resolutions", |c| c.provider_resolutions += 1),
@@ -933,7 +928,6 @@ mod tests {
             ("terminal snapshots", |c| c.terminal_snapshots += 1),
             ("cached trees", |c| c.cached_trees += 1),
             ("tree versions", |c| c.tree_versions += 1),
-            ("branch choices", |c| c.branch_choices += 1),
             ("provider clients", |c| c.provider_clients += 1),
             ("HTTP clients", |c| c.http_clients += 1),
             ("cost summaries", |c| c.cost_summaries += 1),

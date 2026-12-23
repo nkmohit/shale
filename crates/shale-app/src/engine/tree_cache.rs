@@ -120,13 +120,9 @@ pub(super) struct TreeCacheStamp {
 /// write SQLite first and then update the cached tree, outside the conversation's command
 /// lane. When the tree is not cached that update has nothing to modify, so the version
 /// records that any tree read earlier is out of date (see [`TreeCacheStamp`]).
-///
-/// `branch_choices` keeps which nested branches were last viewed in trees that left the
-/// cache, because SQLite stores only the active leaf. It holds a few message ids per chat.
 pub(super) struct TreeCache {
     entries: HashMap<ConversationId, CachedTreeEntry>,
     versions: HashMap<ConversationId, u64>,
-    branch_choices: HashMap<ConversationId, Vec<(MessageId, MessageId)>>,
     next_seq: u64,
     global_epoch: u64,
     capacity: usize,
@@ -139,7 +135,6 @@ impl TreeCache {
         Self {
             entries: HashMap::with_capacity(capacity.min(16)),
             versions: HashMap::new(),
-            branch_choices: HashMap::new(),
             next_seq: 0,
             global_epoch: 0,
             capacity: capacity.max(1),
@@ -164,10 +159,6 @@ impl TreeCache {
 
     pub(super) fn version_count(&self) -> usize {
         self.versions.len()
-    }
-
-    pub(super) fn branch_choice_count(&self) -> usize {
-        self.branch_choices.len()
     }
 
     fn bump_seq(&mut self) -> u64 {
@@ -206,20 +197,7 @@ impl TreeCache {
             let Some(oldest_id) = victim else {
                 break;
             };
-            if let Some(tree) = self.remove_entry(oldest_id) {
-                self.remember_branch_choices(&tree);
-            }
-        }
-    }
-
-    /// Keeps the viewed branches of a tree that will not be cached any longer.
-    fn remember_branch_choices(&mut self, tree: &ConversationTree) {
-        let id = tree.conversation().id;
-        let choices = tree.branch_choices();
-        if choices.is_empty() {
-            self.branch_choices.remove(&id);
-        } else {
-            self.branch_choices.insert(id, choices);
+            self.remove_entry(oldest_id);
         }
     }
 
@@ -253,8 +231,6 @@ impl TreeCache {
         let id = tree.conversation().id;
         let seq = self.bump_seq();
         let estimated_bytes = estimate_tree_bytes(&tree);
-        // The cached tree now carries the choices itself.
-        self.branch_choices.remove(&id);
         if let Some(prev) = self.entries.insert(
             id,
             CachedTreeEntry {
@@ -283,14 +259,12 @@ impl TreeCache {
             // Neither `tree` nor an entry that predates the caller's own SQLite writes
             // can be trusted, so the next access reloads from SQLite.
             self.remove_entry(id);
-            self.remember_branch_choices(&tree);
         }
     }
 
     fn remove(&mut self, id: ConversationId) {
         self.bump_version(id);
         self.remove_entry(id);
-        self.branch_choices.remove(&id);
     }
 
     fn clear(&mut self) {
@@ -299,14 +273,13 @@ impl TreeCache {
         self.total_bytes = 0;
         // Stamps taken before the epoch change can no longer match.
         self.versions.clear();
-        self.branch_choices.clear();
     }
 
     fn update_conversation(&mut self, conv: &Conversation) {
         self.bump_version(conv.id);
         if let Some(entry) = self.entries.get_mut(&conv.id) {
             let old_title_cap = entry.tree.conversation().title.capacity();
-            *entry.tree.conversation_mut() = conv.clone();
+            entry.tree.set_conversation(conv.clone());
             let new_title_cap = entry.tree.conversation().title.capacity();
             entry.estimated_bytes = entry
                 .estimated_bytes
@@ -628,18 +601,12 @@ impl EngineState {
             })
     }
 
-    /// Reads a whole conversation from SQLite (blocking) and reapplies the nested branch
-    /// choices of its evicted tree. Use this for every tree that is shown or cached.
+    /// Reads a whole conversation from SQLite (blocking). Use this for every tree that is shown or cached.
     pub(super) fn load_tree_blocking(
         &self,
         conversation_id: ConversationId,
     ) -> shale_store::StoreResult<ConversationTree> {
-        let mut tree = self.store.load_tree(conversation_id)?;
-        if let Ok(cache) = self.tree_cache.lock()
-            && let Some(choices) = cache.branch_choices.get(&conversation_id)
-        {
-            tree.restore_branch_choices(choices);
-        }
+        let tree = self.store.load_tree(conversation_id)?;
         #[cfg(test)]
         self.run_after_tree_load_hook();
         Ok(tree)
