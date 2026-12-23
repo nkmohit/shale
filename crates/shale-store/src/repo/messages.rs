@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     ConversationId, Message, MessageId, MessageStatus, ProviderKind, ResponseLatency, Role,
@@ -171,8 +172,13 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
 
 /// Messages.
 impl Store {
-    /// Inserts one message and sets the conversation's `updated_at` to the current time.
-    pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
+    /// Inserts one message, marks the conversation as active now, and returns its new
+    /// `updated_at`.
+    ///
+    /// That is the current time, or slightly more than the next conversation in the
+    /// sidebar if the clock moved back. A caller that keeps the conversation in memory
+    /// must take over the returned value, or the two would sort differently.
+    pub fn insert_message(&self, message: &Message) -> StoreResult<DateTime<Utc>> {
         self.with_tx(|tx| {
             if let Some(parent_id) = message.parent_id {
                 validate_parent_in_conversation(
@@ -187,8 +193,8 @@ impl Store {
         })
     }
 
-    /// Inserts many messages atomically (parents may appear after children) and sets
-    /// `updated_at` of each affected conversation to the current time.
+    /// Inserts many messages atomically (parents may appear after children) and marks
+    /// each affected conversation as active now.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
             let mut touched: HashSet<ConversationId> = HashSet::new();

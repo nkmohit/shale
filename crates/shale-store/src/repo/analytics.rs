@@ -20,7 +20,8 @@ impl Store {
     /// from the usage recorded on stored messages and arena session columns.
     ///
     /// Messages are priced with [`shale_core::estimate_cost_for_model_at`] at the rates in
-    /// effect when they were created. Arena columns use their recorded `cost_usd` when
+    /// effect when they were created, or at today's rates if they are dated in the future
+    /// (see [`shale_core::Message::estimated_cost_usd`]). Arena columns use their recorded `cost_usd` when
     /// finite and non-negative, falling back to the rates at session creation. Models without
     /// known pricing contribute tokens and increment `unpriced_requests` instead
     /// of silently counting as `$0.00`.
@@ -35,7 +36,7 @@ impl Store {
         period: CostPeriod,
         now: DateTime<Utc>,
     ) -> StoreResult<CostSummary> {
-        self.compute_cost_summary_since(period.since(now))
+        self.compute_cost_summary_as_of(period.since(now), now)
     }
 
     /// Aggregates request counts, token usage, and USD cost per provider/model
@@ -45,7 +46,17 @@ impl Store {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
-        let price_changes = pricing_change_instants();
+        self.compute_cost_summary_as_of(since, Utc::now())
+    }
+
+    fn compute_cost_summary_as_of(
+        &self,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<CostSummary> {
+        // Without the changes still to come, usage dated in the future gets today's rates.
+        let mut price_changes = pricing_change_instants();
+        price_changes.retain(|&change| change <= now);
         let price_period = price_period_sql(&price_changes);
         self.with_read_snapshot(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
@@ -107,7 +118,7 @@ impl Store {
                                     col.provider_kind,
                                     &col.model_id,
                                     &usage,
-                                    created_at,
+                                    created_at.min(now),
                                 )
                             });
                         record_cost_group(acc, col.provider_kind, col.model_id, 1, usage, cost);

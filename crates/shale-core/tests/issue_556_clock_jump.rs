@@ -3,7 +3,8 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use shale_core::{
-    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus, ProviderKind,
+    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,
+    ProviderKind, TokenUsage, estimate_cost_for_model,
 };
 
 fn correct_time() -> DateTime<Utc> {
@@ -184,4 +185,32 @@ fn clamping_future_timestamps_keeps_order_and_leaves_the_past_alone() {
     );
     assert_eq!(tree.conversation().updated_at, now);
     assert_eq!(reload(&tree).children_of(Some(prompt_id)), order);
+}
+
+/// Every announced price change is behind a message dated ten years ahead, but the reply
+/// is written today and must cost what it costs today.
+#[test]
+fn reply_stamped_in_the_future_is_priced_at_the_rates_of_today() {
+    let usage = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let conversation = Conversation::new("Year ahead");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let mut prompt = Message::user(conversation_id, None, "Prompt");
+    prompt.created_at = Utc::now() + Duration::days(3650);
+    let prompt_id = tree.insert_message(prompt).unwrap();
+
+    let mut reply = reply_at(conversation_id, prompt_id, "Reply", Utc::now());
+    reply.provider_id = Some(ProviderKind::Google);
+    reply.model_id = Some("gemini-3.8-flash".into());
+    reply.usage = Some(usage);
+    let reply = tree.insert_new_message(reply).unwrap();
+    assert!(reply.created_at > Utc::now());
+
+    let today = estimate_cost_for_model(ProviderKind::Google, "gemini-3.8-flash", &usage);
+    assert!(today.is_some());
+    assert_eq!(reply.estimated_cost_usd(), today);
 }

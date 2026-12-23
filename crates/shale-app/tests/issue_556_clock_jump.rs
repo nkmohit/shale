@@ -41,6 +41,10 @@ async fn regenerate_after_clock_correction_is_persisted_as_the_newest_branch() {
     old_reply.created_at = fast + chrono::Duration::seconds(5);
     let old_reply_id = tree.insert_message(old_reply).unwrap();
     store.save_tree(&tree).unwrap();
+    // Also written while the clock was fast, just before the first chat.
+    let mut other = Conversation::new("Other");
+    other.updated_at = fast - chrono::Duration::minutes(5);
+    store.create_conversation(&other).unwrap();
 
     let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
@@ -81,4 +85,12 @@ async fn regenerate_after_clock_correction_is_persisted_as_the_newest_branch() {
     let stored = store.load_tree(conversation_id).unwrap();
     assert_eq!(stored.siblings(new_reply_id), expected);
     assert!(stored.conversation().updated_at < fast);
+
+    // The chat in use stays above the other one, in the store and in the open window.
+    let sidebar = store.list_conversations().unwrap();
+    assert_eq!(sidebar[0].id, conversation_id);
+    assert_eq!(
+        live.conversation().updated_at,
+        stored.conversation().updated_at
+    );
 }

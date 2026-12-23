@@ -444,6 +444,10 @@ impl Message {
     /// Estimates the USD cost for this message using its own recorded
     /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
     ///
+    /// `created_at` can lie in the future: after a clock jump,
+    /// [`ConversationTree::insert_new_message`] stamps messages later than the latest one
+    /// in the conversation. Such a message gets today's rates, not announced later ones.
+    ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
     #[must_use]
@@ -451,7 +455,8 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
+        let priced_at = self.created_at.min(Utc::now());
+        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, priced_at)
     }
 }
 
@@ -781,7 +786,10 @@ impl ConversationTree {
     /// passed in, or the order would change on reload.
     ///
     /// `updated_at` keeps the unadjusted time: it ranks this conversation against
-    /// others, so an old message stamped in the future must not hold it at the top.
+    /// others, so an old message stamped in the future must not hold it at the top. The
+    /// store knows those others and may choose a later time, which the caller takes over.
+    ///
+    /// Reads every message of the conversation to find the latest one: `O(N)`.
     pub fn insert_new_message(&mut self, mut message: Message) -> CoreResult<Message> {
         let written_at = message.created_at;
         let latest = self.messages.values().map(|m| m.created_at).max();
@@ -890,7 +898,8 @@ impl ConversationTree {
     }
 
     /// Non-destructively edits `target_id` by creating a new sibling branch sharing
-    /// the same parent and role, making the new message the active leaf.
+    /// the same parent and role, making the new message the active leaf. `O(N)`, like
+    /// [`insert_new_message`](Self::insert_new_message).
     pub fn edit_and_branch(
         &mut self,
         target_id: MessageId,

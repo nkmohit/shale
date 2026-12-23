@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use shale_core::{Conversation, ConversationTree, Message, MessageId, MessageStatus, ProviderKind};
+use shale_core::{
+    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus, ProviderKind,
+};
 use shale_store::{ImportOptions, MemorySecretStore, Store, export_conversation_json};
 
 fn mem_store() -> Store {
@@ -76,6 +78,66 @@ fn sidebar_and_branches_follow_activity_after_clock_correction() {
         store.load_tree(chat_a.id).unwrap().siblings(regenerated.id),
         (1, 2, vec![old_reply_id, regenerated.id])
     );
+}
+
+/// Creates an empty conversation last active `hours` from now, and returns its id.
+fn chat_active_in(store: &Store, title: &str, hours: i64, pinned: bool) -> ConversationId {
+    let mut conversation = Conversation::new(title);
+    conversation.updated_at = Utc::now() + Duration::hours(hours);
+    conversation.pinned = pinned;
+    store.create_conversation(&conversation).unwrap();
+    conversation.id
+}
+
+fn write_to(store: &Store, id: ConversationId) {
+    let stored = store.insert_message(&Message::user(id, None, "Hi"));
+    assert_eq!(
+        stored.unwrap(),
+        store.get_conversation(id).unwrap().updated_at
+    );
+}
+
+fn sidebar_titles(store: &Store) -> Vec<String> {
+    let sidebar = store.list_conversations().unwrap();
+    sidebar.into_iter().map(|c| c.title).collect()
+}
+
+#[test]
+fn writing_after_a_clock_correction_never_moves_a_chat_down() {
+    let store = mem_store();
+    chat_active_in(&store, "Year ahead", 24 * 365, false);
+    let a = chat_active_in(&store, "A", 4, false);
+    let b = chat_active_in(&store, "B", 3, false);
+    let c = chat_active_in(&store, "C", -1, false);
+    let order = ["Year ahead", "A", "B", "C"];
+    assert_eq!(sidebar_titles(&store), order);
+
+    // A stays above B, which was also used while the clock was fast.
+    write_to(&store, a);
+    assert_eq!(sidebar_titles(&store), order);
+    let updated_at = |id| store.get_conversation(id).unwrap().updated_at;
+    assert_eq!(updated_at(a), updated_at(b) + Duration::microseconds(1));
+
+    // Nothing holds B up any more, so it gets the correct time, and so does A after it.
+    write_to(&store, b);
+    assert_eq!(sidebar_titles(&store), order);
+    assert!(updated_at(b) <= Utc::now());
+    write_to(&store, a);
+    assert!(updated_at(a) <= Utc::now());
+
+    // From here on the sidebar follows activity again.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    write_to(&store, c);
+    assert_eq!(sidebar_titles(&store), ["Year ahead", "C", "A", "B"]);
+}
+
+#[test]
+fn a_pinned_chat_does_not_hold_up_an_unpinned_one() {
+    let store = mem_store();
+    chat_active_in(&store, "Pinned", 3, true);
+    let a = chat_active_in(&store, "A", 4, false);
+    write_to(&store, a);
+    assert!(store.get_conversation(a).unwrap().updated_at <= Utc::now());
 }
 
 #[test]

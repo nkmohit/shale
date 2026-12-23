@@ -138,7 +138,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        store.insert_message(&assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((
@@ -250,7 +250,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        store.insert_message(&assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
@@ -347,7 +347,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             MessageStatus::Streaming,
         );
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
-        store.insert_message(&assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))

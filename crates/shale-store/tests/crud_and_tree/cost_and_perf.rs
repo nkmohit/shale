@@ -782,13 +782,19 @@ fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
         store.insert_message(&msg).unwrap();
     }
 
+    // The clock at which the summaries are computed: all of this usage is in the past.
+    let now = change + Duration::days(7);
     // Two requests at $0.75 + $3.75 and one at $1.50 + $7.50, still one row per model.
-    let summary = store.compute_cost_summary().unwrap();
+    let summary = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+        .unwrap();
     assert_eq!(summary.by_model.len(), 1);
     assert_eq!(summary.total_requests, 3);
     assert!((summary.total_cost_usd - 18.00).abs() < 1e-9);
 
-    let since_change = store.compute_cost_summary_since(Some(change)).unwrap();
+    let since_change = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last7Days, now)
+        .unwrap();
     assert_eq!(since_change.total_requests, 1);
     assert!((since_change.total_cost_usd - 9.00).abs() < 1e-9);
 
@@ -803,7 +809,19 @@ fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
         let mut session = ArenaSession::new("Compare", vec![column]).unwrap();
         session.created_at = created_at;
         store.save_arena_session(&session).unwrap();
-        let total = store.compute_cost_summary().unwrap().total_cost_usd;
+        let total = store
+            .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+            .unwrap()
+            .total_cost_usd;
         assert!((total - expected_total).abs() < 1e-9, "got {total}");
     }
+    // Before the change, the usage dated after it is priced at the old rates.
+    let total = store
+        .compute_cost_summary_for_period(
+            shale_core::CostPeriod::AllTime,
+            change - Duration::hours(1),
+        )
+        .unwrap()
+        .total_cost_usd;
+    assert!((total - 22.50).abs() < 1e-9, "got {total}");
 }
