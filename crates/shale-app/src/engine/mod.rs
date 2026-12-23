@@ -32,6 +32,7 @@ mod web_tools;
 mod tests;
 
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
+pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -51,6 +52,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
@@ -131,6 +133,9 @@ pub struct EngineConfig {
     /// Optional release endpoint override (used in tests against local loopback mock servers).
     /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
     pub update_endpoint_override: Option<String>,
+    /// Optional base64 minisign public key replacing the compiled-in release
+    /// signing key (used in tests, which sign mock releases with throwaway keys).
+    pub update_public_key_override: Option<String>,
     /// Optional custom local runtime discovery targets (used in tests against loopback servers).
     pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
     /// Optional default export directory override for bare relative export filenames.
@@ -148,6 +153,10 @@ pub struct EngineConfig {
     /// Treats every endpoint as able to run provider-native web search (used in
     /// tests against local loopback mock servers).
     pub force_native_web_search_support: bool,
+    /// Channel to the app's single global hotkey daemon. The engine never owns a
+    /// daemon itself; when `None` (headless or tests), hotkey commands report an
+    /// inactive status.
+    pub hotkey_requests: Option<HotkeyRequestSender>,
 }
 
 impl Default for EngineConfig {
@@ -159,12 +168,14 @@ impl Default for EngineConfig {
             coalesce_window: DEFAULT_COALESCE_WINDOW,
             rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
             update_endpoint_override: None,
+            update_public_key_override: None,
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
+            hotkey_requests: None,
         }
     }
 }
@@ -174,6 +185,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the minisign public key trusted to sign the release checksum manifest.
+    #[must_use]
+    pub fn with_update_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.update_public_key_override = Some(public_key.into());
         self
     }
 
@@ -414,7 +432,6 @@ struct EngineState {
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
-    hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -469,7 +486,6 @@ impl ShaleEngine {
             }
         };
 
-        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -502,7 +518,6 @@ impl ShaleEngine {
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
-            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 

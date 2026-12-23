@@ -11,8 +11,8 @@ use shale_core::{
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, ProviderError,
-    coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, PromptReuse,
+    ProviderError, coalesce_stream,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -203,6 +203,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
+        let own_system_prompt = params.system_prompt.clone();
         let knowledge_citations = if use_knowledge {
             inject_knowledge_context(
                 &state,
@@ -230,6 +231,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .await;
             return;
         };
+
+        // Retrieved passages are appended to the system prompt for this turn only.
+        let has_turn_only_context = params.system_prompt != own_system_prompt;
+        let stable_system_bytes = own_system_prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
         let web = WebTurn::prepare(
@@ -289,10 +296,21 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             if let Some(web) = &web {
                 tools.extend(web.tool_specs());
             }
+            let prompt_reuse = if has_turn_only_context {
+                PromptReuse::Turn {
+                    stable_system_bytes,
+                    // Most turns make no tool call, so wait for the first one before
+                    // paying for a cache write. The last round has no successor.
+                    cache_messages: round > 0 && round + 1 < max_rounds,
+                }
+            } else {
+                PromptReuse::Conversation
+            };
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
+                .with_prompt_reuse(prompt_reuse)
                 .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
