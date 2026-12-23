@@ -92,6 +92,7 @@ impl ShaleRootView {
                         this.child(self.render_in_chat_find_bar(window, cx))
                     }),
             )
+            .children(self.render_elicitation_card(cx))
             .child(self.render_composer(window, cx))
             .into_any_element()
     }

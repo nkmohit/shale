@@ -337,6 +337,26 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
+    // Forward MCP requests for user input as they appear and disappear.
+    {
+        let input_state = Arc::clone(state);
+        let mut requests = input_state.mcp.elicitations().subscribe();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = input_state.shutdown.cancelled() => break,
+                    res = requests.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let requests = requests.borrow_and_update().clone();
+                        input_state.emit(CoreEvent::McpElicitationsUpdated { requests });
+                    }
+                }
+            }
+        }));
+    }
+
     if !state.config.quick_ask_mode {
         let mcp_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
@@ -567,6 +587,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         s.emit_mcp_snapshot();
+        s.emit_elicitations();
         s.emit_cost_summary().await;
     });
 }

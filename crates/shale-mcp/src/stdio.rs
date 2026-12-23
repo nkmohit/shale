@@ -1278,16 +1278,16 @@ fn dispatch(
             let sender = lock(&shared.pending).map.remove(&client_id);
             match sender {
                 Some(tx) => {
-                    let result = outcome.map_err(|e| McpError::Rpc {
-                        code: e.code,
-                        message: e.message,
-                    });
+                    let result = outcome.map_err(McpError::from);
                     let _ = tx.send(result);
                 }
                 None => tracing::debug!(id = client_id, "response for unknown or abandoned id"),
             }
         }
-        Incoming::Request { id, method, .. } => {
+        Incoming::Request { id, method, params } => {
+            if events.try_send_request(&id, &method, params, None) {
+                return;
+            }
             let reply = jsonrpc::reply_to_server_request(&id, &method);
             if let Ok(line) = serde_json::to_string(&reply)
                 && let Err(err) = reply_tx.try_send(line)
@@ -1328,6 +1328,10 @@ impl Transport for StdioTransport {
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let line = serde_json::to_string(&jsonrpc::notification(method, params))?;
         self.send_line(line).await
+    }
+
+    async fn respond(&self, reply: Value) -> McpResult<()> {
+        self.send_line(serde_json::to_string(&reply)?).await
     }
 
     async fn shutdown(&self) {

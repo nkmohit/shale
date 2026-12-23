@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::jsonrpc::{RpcErrorObject, codes};
+
 /// MCP client and transport errors.
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -18,6 +20,14 @@ pub enum McpError {
 
     #[error("json-rpc error ({code}): {message}")]
     Rpc { code: i64, message: String },
+
+    /// The server needs the user to complete URL elicitations first
+    /// (`-32042`). `data` is the untrusted `error.data` member.
+    #[error("json-rpc error (-32042): {message}")]
+    UrlElicitationRequired {
+        message: String,
+        data: Option<serde_json::Value>,
+    },
 
     #[error("mcp protocol error: {0}")]
     Protocol(String),
@@ -51,6 +61,22 @@ pub enum McpError {
 
     #[error("response exceeds the {0} byte limit")]
     ResponseTooLarge(usize),
+}
+
+impl From<RpcErrorObject> for McpError {
+    fn from(err: RpcErrorObject) -> Self {
+        if err.code == codes::URL_ELICITATION_REQUIRED {
+            Self::UrlElicitationRequired {
+                message: err.message,
+                data: err.data,
+            }
+        } else {
+            Self::Rpc {
+                code: err.code,
+                message: err.message,
+            }
+        }
+    }
 }
 
 impl From<reqwest::Error> for McpError {

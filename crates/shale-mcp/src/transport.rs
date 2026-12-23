@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::McpResult;
+use crate::jsonrpc::RequestId;
 
 /// Maximum size of one JSON-RPC line/event/body accepted from a server.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -21,6 +22,13 @@ pub const MAX_NOTIFICATION_METHOD_BYTES: usize = 256;
 /// `params` payload. Larger payloads are stripped before queueing.
 pub const MAX_NOTIFICATION_PARAMS_BYTES: usize = 16 * 1024;
 
+/// Maximum serialized size of a server request's `params` handed to the client.
+/// Larger payloads are stripped, so the request is answered as invalid.
+pub const MAX_SERVER_REQUEST_PARAMS_BYTES: usize = 64 * 1024;
+/// Server requests that can wait for the client's event loop.
+const SERVER_REQUEST_QUEUE_CAP: usize = 16;
+
+pub(crate) const ELICITATION_CREATE_METHOD: &str = "elicitation/create";
 pub(crate) const TOOLS_LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
 
 /// Asynchronous events surfaced by a transport outside of request/response.
@@ -30,6 +38,15 @@ pub enum TransportEvent {
     Notification {
         method: String,
         params: Option<Value>,
+    },
+    /// A server request that the client answers through [`Transport::respond`].
+    Request {
+        id: RequestId,
+        method: String,
+        params: Option<Value>,
+        /// Client request whose response stream carried this one. Only HTTP
+        /// can tell; stdio multiplexes everything on one pipe.
+        origin: Option<u64>,
     },
     /// The transport is permanently closed (process exit, EOF, ...).
     Closed(String),
@@ -86,6 +103,8 @@ pub(crate) fn json_exceeds_bytes(value: &Value, limit: usize) -> bool {
 #[derive(Debug, Clone)]
 pub struct TransportEventSender {
     notifications: mpsc::Sender<TransportEvent>,
+    requests: mpsc::Sender<TransportEvent>,
+    client_answers_requests: Arc<AtomicBool>,
     closed: watch::Sender<Option<String>>,
     tools_list_changed: watch::Sender<u64>,
     stats: Arc<TransportEventStats>,
@@ -95,6 +114,8 @@ pub struct TransportEventSender {
 #[derive(Debug)]
 pub struct TransportEventReceiver {
     notifications: mpsc::Receiver<TransportEvent>,
+    requests: mpsc::Receiver<TransportEvent>,
+    client_answers_requests: Arc<AtomicBool>,
     closed: watch::Receiver<Option<String>>,
     tools_list_changed: watch::Receiver<u64>,
     closed_emitted: bool,
@@ -107,18 +128,24 @@ pub struct TransportEventReceiver {
 #[must_use]
 pub fn transport_event_channel(capacity: usize) -> (TransportEventSender, TransportEventReceiver) {
     let (notifications_tx, notifications_rx) = mpsc::channel(capacity.max(1));
+    let (requests_tx, requests_rx) = mpsc::channel(SERVER_REQUEST_QUEUE_CAP);
+    let client_answers_requests = Arc::new(AtomicBool::new(false));
     let (closed_tx, closed_rx) = watch::channel(None);
     let (tools_list_changed_tx, tools_list_changed_rx) = watch::channel(0u64);
     let stats = Arc::new(TransportEventStats::default());
     (
         TransportEventSender {
             notifications: notifications_tx,
+            requests: requests_tx,
+            client_answers_requests: Arc::clone(&client_answers_requests),
             closed: closed_tx,
             tools_list_changed: tools_list_changed_tx,
             stats: Arc::clone(&stats),
         },
         TransportEventReceiver {
             notifications: notifications_rx,
+            requests: requests_rx,
+            client_answers_requests,
             closed: closed_rx,
             tools_list_changed: tools_list_changed_rx,
             closed_emitted: false,
@@ -135,8 +162,44 @@ impl TransportEventSender {
             TransportEvent::Notification { method, params } => {
                 self.send_notification(method, params);
             }
+            TransportEvent::Request {
+                id,
+                method,
+                params,
+                origin,
+            } => {
+                let _ = self.try_send_request(&id, &method, params, origin);
+            }
             TransportEvent::Closed(reason) => self.send_closed(reason),
         }
+    }
+
+    /// Hands an `elicitation/create` request to the client.
+    ///
+    /// Returns `false` when the transport has to answer the request itself:
+    /// other methods, a client that cannot ask the user, or a full queue.
+    pub(crate) fn try_send_request(
+        &self,
+        id: &RequestId,
+        method: &str,
+        params: Option<Value>,
+        origin: Option<u64>,
+    ) -> bool {
+        if method != ELICITATION_CREATE_METHOD
+            || !self.client_answers_requests.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let params =
+            params.filter(|value| !json_exceeds_bytes(value, MAX_SERVER_REQUEST_PARAMS_BYTES));
+        self.requests
+            .try_send(TransportEvent::Request {
+                id: id.clone(),
+                method: method.to_owned(),
+                params,
+                origin,
+            })
+            .is_ok()
     }
 
     /// Sends a server notification, applying size bounds, coalescing for
@@ -240,6 +303,11 @@ impl TransportEventSender {
 }
 
 impl TransportEventReceiver {
+    /// Declares that the client answers `elicitation/create` itself.
+    pub(crate) fn answer_requests(&self) {
+        self.client_answers_requests.store(true, Ordering::Release);
+    }
+
     /// Checks synchronously whether a `Closed` event is already pending.
     pub(crate) fn try_take_closed(&mut self) -> Option<String> {
         if self.closed_emitted {
@@ -257,6 +325,7 @@ impl TransportEventReceiver {
     pub async fn recv(&mut self) -> Option<TransportEvent> {
         let mut closed_open = true;
         let mut list_changed_open = true;
+        let mut requests_open = true;
         let mut notifications_open = true;
 
         loop {
@@ -274,7 +343,7 @@ impl TransportEventReceiver {
                     params: None,
                 });
             }
-            if !closed_open && !list_changed_open && !notifications_open {
+            if !closed_open && !list_changed_open && !requests_open && !notifications_open {
                 return None;
             }
             tokio::select! {
@@ -288,6 +357,14 @@ impl TransportEventReceiver {
                 res = self.tools_list_changed.changed(), if list_changed_open => {
                     if res.is_err() {
                         list_changed_open = false;
+                    }
+                }
+                // Ahead of notifications, so that a cancellation never overtakes
+                // the request it refers to.
+                msg = self.requests.recv(), if requests_open => {
+                    match msg {
+                        Some(event) => return Some(event),
+                        None => requests_open = false,
                     }
                 }
                 msg = self.notifications.recv(), if notifications_open => {
@@ -326,6 +403,12 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Sends a notification.
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()>;
+
+    /// Sends the reply to a server request received as
+    /// [`TransportEvent::Request`].
+    async fn respond(&self, _reply: Value) -> McpResult<()> {
+        Ok(())
+    }
 
     /// Records the negotiated protocol version (sent as a header over HTTP).
     fn set_protocol_version(&self, _version: &str) {}

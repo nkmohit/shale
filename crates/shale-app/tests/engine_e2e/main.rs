@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 mod arena_and_quick_ask;
 mod cancellation;
 mod chat_and_branching;
+mod elicitation;
 mod helpers;
 mod multi_window;
 mod tool_cancellation;

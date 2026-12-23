@@ -1,4 +1,4 @@
-//! Streamable HTTP transport (MCP `2025-03-26`).
+//! Streamable HTTP transport (MCP `2025-03-26` through `2025-11-25`).
 //!
 //! Every client message is a separate `POST` to a single endpoint. Responses
 //! are either a single JSON body or a `text/event-stream` carrying zero or
@@ -34,6 +34,11 @@ const ERROR_BODY_SNIPPET: usize = 512;
 /// response stream or batch to prevent reply amplification.
 pub const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 8;
 
+/// Maximum number of elicitations accepted per HTTP response stream. Higher
+/// than [`MAX_SERVER_REQUESTS_PER_RESPONSE`] because a tool may walk the user
+/// through several steps and the client rate limits prompts itself.
+const MAX_ELICITATIONS_PER_RESPONSE: usize = 64;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -61,7 +66,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_loopback_host(url: &Url) -> bool {
+pub(crate) fn is_loopback_host(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -352,6 +357,8 @@ struct SessionState {
 #[derive(Default)]
 struct ReplyBudget {
     sent: usize,
+    /// Requests handed to the client, which answers them on its own time.
+    handed_over: usize,
     aborted: bool,
 }
 
@@ -681,10 +688,7 @@ impl HttpTransport {
                 outcome,
             } => {
                 if resp_id.as_ref().and_then(RequestId::as_client_id) == Some(id) {
-                    Some(outcome.map_err(|e| McpError::Rpc {
-                        code: e.code,
-                        message: e.message,
-                    }))
+                    Some(outcome.map_err(McpError::from))
                 } else {
                     tracing::debug!("ignoring http response with unmatched id");
                     None
@@ -693,8 +697,16 @@ impl HttpTransport {
             Incoming::Request {
                 id: server_id,
                 method,
-                ..
+                params,
             } => {
+                if budget.handed_over < MAX_ELICITATIONS_PER_RESPONSE
+                    && self
+                        .events
+                        .try_send_request(&server_id, &method, params, Some(id))
+                {
+                    budget.handed_over += 1;
+                    return None;
+                }
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
                         tracing::warn!(
@@ -845,6 +857,14 @@ impl Transport for HttpTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
+        tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
+            .await
+            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
+            .map(|_| ())
+    }
+
+    async fn respond(&self, reply: Value) -> McpResult<()> {
+        let body = serde_json::to_string(&reply)?;
         tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
             .await
             .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?

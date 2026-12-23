@@ -8,6 +8,7 @@ pub mod arena;
 pub mod artifact;
 pub mod context_budget;
 pub mod diff;
+pub mod elicitation;
 pub mod error;
 pub mod events;
 pub mod ids;
@@ -49,6 +50,10 @@ pub use diff::{
     build_side_by_side, build_side_by_side_hunks, collapse_hunks, compute_line_diff,
     detect_artifact_kind, extract_fenced_artifacts, format_unified_diff, parse_unified_diff,
 };
+pub use elicitation::{
+    ElicitationField, ElicitationFieldKind, ElicitationKind, ElicitationOption, ElicitationRequest,
+    ElicitationResponse, ElicitationTextFormat, ElicitationUrlWarning,
+};
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
@@ -58,8 +63,8 @@ pub use events::{
     SendMode, UpdateCheckStatus,
 };
 pub use ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId,
+    ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, MessageId, PresetId,
+    ProviderId, ToolCallId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,

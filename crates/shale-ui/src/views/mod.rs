@@ -4,6 +4,7 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+mod elicitation;
 mod empty_state;
 mod inspector;
 pub mod overlays;
@@ -33,9 +34,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
-    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ElicitationId, Folder, FolderId,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
@@ -196,6 +197,8 @@ pub struct ShaleRootView {
     pub(crate) mcp_secret_rows: Vec<McpSecretRowInput>,
     pub(crate) mcp_form_transport: McpFormTransport,
     pub(crate) editing_mcp_server_id: Option<String>,
+    /// Unsent answers to MCP requests for user input.
+    elicitation_drafts: HashMap<ElicitationId, elicitation::ElicitationDraft>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
     /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
@@ -998,6 +1001,7 @@ impl ShaleRootView {
             mcp_secret_rows,
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
+            elicitation_drafts: HashMap::new(),
             approval_preview_cache: RefCell::default(),
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
@@ -1054,6 +1058,7 @@ impl ShaleRootView {
         {
             self.cancel_edit_mcp_server(window, cx);
         }
+        self.sync_elicitation_drafts(window, cx);
         if let Some(count) = effect.reset_scroller {
             self.scroller.update(cx, |s, cx| {
                 s.reset(count, cx);
@@ -5513,6 +5518,22 @@ impl Render for ShaleRootView {
             AppMode::Chat => self.render_thread(window, cx).into_any_element(),
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
+        };
+        // Chat places the card above its composer. Elsewhere it goes below the
+        // page, because a tool call can wait while the user looks at something else.
+        let center = match self.state.mode {
+            AppMode::Chat => center,
+            AppMode::Arena | AppMode::Settings => match self.render_elicitation_card(cx) {
+                Some(card) => v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(center)
+                    .child(card)
+                    .into_any_element(),
+                None => center,
+            },
         };
 
         let viewport_w: f32 = window.viewport_size().width.into();

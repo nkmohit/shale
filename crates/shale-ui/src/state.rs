@@ -1638,6 +1638,8 @@ pub struct ShaleUiState {
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
+    /// MCP requests for user input that wait for an answer, oldest first.
+    pub elicitations: Vec<shale_core::ElicitationRequest>,
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
@@ -1795,6 +1797,7 @@ impl Default for ShaleUiState {
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
+            elicitations: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
@@ -3032,6 +3035,9 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+            }
+            CoreEvent::McpElicitationsUpdated { requests } => {
+                self.elicitations = requests;
             }
             CoreEvent::SearchResults {
                 query,
@@ -6527,6 +6533,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         presets,
         active_preset_id: rust_preset_id,
         mcp_servers,
+        elicitations: Vec::new(),
         mcp_tools,
         mcp_enabled_in_composer: true,
         knowledge_folders,

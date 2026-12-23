@@ -373,6 +373,21 @@ pub(crate) fn visible_label(text: &str) -> String {
     out
 }
 
+/// Like [`visible_label`] for running text: reveals hidden scalars but keeps
+/// quotes and line breaks as they are.
+#[must_use]
+pub(crate) fn visible_prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_hidden_or_bidi(ch) {
+            out.push_str(&chip_text(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn nesting_exceeds(value: &Value, max_depth: usize) -> bool {
     let mut stack = vec![(value, 0usize)];
     while let Some((node, depth)) = stack.pop() {

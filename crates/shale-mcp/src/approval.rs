@@ -566,6 +566,11 @@ impl ApprovalGate {
         self.state().entries.get(&id).map(|e| e.record.clone())
     }
 
+    /// Conversation a call was registered for.
+    pub(crate) fn conversation_of(&self, id: ToolCallId) -> Option<ConversationId> {
+        self.state().entries.get(&id)?.conversation_id
+    }
+
     /// Returns all calls currently waiting for a decision.
     #[must_use]
     pub fn pending(&self) -> Vec<ToolCallRecord> {

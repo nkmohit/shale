@@ -1,5 +1,7 @@
 //! MCP client: handshake, tool discovery and `tools/call` over any transport.
 
+mod input;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -10,11 +12,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
-    USER_CANCELLED_REASON,
+    ConversationId, MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport,
+    ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
+use self::input::{CallOutcome, InputState};
+use crate::elicitation::ElicitationBroker;
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
@@ -26,7 +30,10 @@ use crate::transport::{
 };
 
 /// Protocol revision requested during `initialize`.
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
+///
+/// URL mode elicitation needs `2025-11-25`. Servers that do not support it
+/// answer with the older revision they prefer.
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
 /// Protocol revisions the client can speak.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -119,6 +126,13 @@ impl Default for ClientOptions {
     }
 }
 
+/// The tool call a request belongs to, used to attribute server prompts.
+#[derive(Debug, Clone)]
+pub(crate) struct CallContext {
+    pub(crate) tool_name: String,
+    pub(crate) conversation_id: Option<ConversationId>,
+}
+
 /// Transport health classification returned alongside a tool call output.
 #[derive(Debug, Clone)]
 pub(crate) enum CallHealth {
@@ -159,6 +173,7 @@ pub struct McpClient {
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
+    input: InputState,
     session_generation: AtomicU64,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
@@ -179,7 +194,28 @@ impl fmt::Debug for McpClient {
 
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
+    ///
+    /// The client cannot ask the user anything, so it does not offer
+    /// elicitation. See [`Self::connect_interactive`].
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        Self::connect_with(config, options, None).await
+    }
+
+    /// Like [`Self::connect`], but offers elicitation to the server and sends
+    /// its requests for user input to `broker`.
+    pub async fn connect_interactive(
+        config: &McpServerConfig,
+        options: ClientOptions,
+        broker: ElicitationBroker,
+    ) -> McpResult<Arc<Self>> {
+        Self::connect_with(config, options, Some(broker)).await
+    }
+
+    async fn connect_with(
+        config: &McpServerConfig,
+        options: ClientOptions,
+        broker: Option<ElicitationBroker>,
+    ) -> McpResult<Arc<Self>> {
         let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
             McpTransport::Stdio { command, args, env } => {
@@ -189,7 +225,8 @@ impl McpClient {
                 Arc::new(HttpTransport::new(url, headers, events_tx)?)
             }
         };
-        Self::from_transport(config.id.clone(), transport, events_rx, options).await
+        let input = InputState::new(config.name.clone(), broker);
+        Self::from_parts(config.id.clone(), transport, events_rx, options, input).await
     }
 
     /// Completes the handshake over an already-constructed transport.
@@ -199,6 +236,20 @@ impl McpClient {
         events: TransportEventReceiver,
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
+        let input = InputState::new(server_id.clone(), None);
+        Self::from_parts(server_id, transport, events, options, input).await
+    }
+
+    async fn from_parts(
+        server_id: String,
+        transport: Arc<dyn Transport>,
+        events: TransportEventReceiver,
+        options: ClientOptions,
+        input: InputState,
+    ) -> McpResult<Arc<Self>> {
+        if input.can_ask() {
+            events.answer_requests();
+        }
         let (changes, _) = watch::channel(0);
         let client = Arc::new(Self {
             server_id,
@@ -207,6 +258,7 @@ impl McpClient {
             options,
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
+            input,
             session_generation: AtomicU64::new(0),
             reinit: tokio::sync::Mutex::new(()),
             changes,
@@ -301,7 +353,7 @@ impl McpClient {
     async fn handshake(&self) -> McpResult<()> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
+            "capabilities": self.input.capabilities(),
             "clientInfo": {"name": "shale", "version": env!("CARGO_PKG_VERSION")},
         });
         let result = self
@@ -310,7 +362,7 @@ impl McpClient {
                 Some(params),
                 self.options.initialize_timeout,
                 false,
-                false,
+                None,
             )
             .await?;
         let version = result
@@ -344,16 +396,17 @@ impl McpClient {
     /// timeout still sends reason `"timeout"` and does not also emit the
     /// user-cancel notification.
     ///
-    /// When `track_progress` is `true`, a `_meta.progressToken` matching the
-    /// JSON-RPC request id is attached and each matching `notifications/progress`
-    /// resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
+    /// When `call` is set, the request is a tool call: a `_meta.progressToken`
+    /// matching the JSON-RPC request id is attached and each matching
+    /// `notifications/progress` resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
+    /// The deadline does not run while the server waits for the user.
     async fn request_once(
         &self,
         method: &str,
         mut params: Option<Value>,
         timeout: Duration,
         cancellable: bool,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut cancel_on_drop = cancellable.then(|| CancelNotifyOnDrop {
@@ -363,7 +416,7 @@ impl McpClient {
             armed: true,
         });
 
-        let outcome = if track_progress {
+        let outcome = if let Some(call) = call {
             if let Some(Value::Object(ref mut map)) = params {
                 match map.get_mut("_meta") {
                     Some(Value::Object(meta)) => {
@@ -380,7 +433,10 @@ impl McpClient {
                 notifiers: &self.progress_notifiers,
                 id,
             };
-            let hard_deadline =
+            let active_call = self.input.begin_call(id, call);
+            let mut waiting_for_user = active_call.waiting_for_user();
+            let mut waiting_since: Option<tokio::time::Instant> = None;
+            let mut hard_deadline =
                 tokio::time::Instant::now() + MAX_PROGRESS_EXTENDED_TIMEOUT.max(timeout);
             let mut req_fut = self.transport.request(id, method, params);
             let mut deadline = Box::pin(tokio::time::sleep(timeout));
@@ -388,7 +444,24 @@ impl McpClient {
             loop {
                 tokio::select! {
                     result = &mut req_fut => break Ok(result),
-                    () = &mut deadline => break Err(()),
+                    () = &mut deadline, if waiting_since.is_none() => break Err(()),
+                    Ok(()) = waiting_for_user.changed() => {
+                        let now = tokio::time::Instant::now();
+                        let waiting = *waiting_for_user.borrow_and_update() > 0;
+                        match (waiting, waiting_since) {
+                            (true, None) => waiting_since = Some(now),
+                            (false, Some(since)) => {
+                                // The user's time is not the server's: give the
+                                // call a fresh window and move the cap along.
+                                waiting_since = None;
+                                hard_deadline += now - since;
+                                let next = (now + timeout).min(hard_deadline);
+                                at_cap = next >= hard_deadline;
+                                deadline.as_mut().reset(next);
+                            }
+                            _ => {}
+                        }
+                    }
                     () = progress_notify.notified(), if !at_cap => {
                         let next = (tokio::time::Instant::now() + timeout).min(hard_deadline);
                         if next >= hard_deadline {
@@ -436,17 +509,16 @@ impl McpClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        track_progress: bool,
+        call: Option<&CallContext>,
     ) -> McpResult<Value> {
         let generation = self.session_generation.load(Ordering::Acquire);
         match self
-            .request_once(method, params.clone(), timeout, true, track_progress)
+            .request_once(method, params.clone(), timeout, true, call)
             .await
         {
             Err(McpError::SessionExpired) => {
                 self.reinitialize(generation).await?;
-                self.request_once(method, params, timeout, true, track_progress)
-                    .await
+                self.request_once(method, params, timeout, true, call).await
             }
             other => other,
         }
@@ -477,7 +549,7 @@ impl McpClient {
                     "tools/list",
                     Some(params.unwrap_or_else(|| json!({}))),
                     self.options.list_timeout,
-                    false,
+                    None,
                 )
                 .await?;
             let page = result
@@ -602,7 +674,7 @@ impl McpClient {
     /// they become error outputs so the model can react.
     pub(crate) async fn call_tool_checked(
         &self,
-        name: &str,
+        call: &CallContext,
         arguments: Value,
         timeout: Duration,
     ) -> (ToolCallOutput, CallHealth) {
@@ -611,13 +683,17 @@ impl McpClient {
         } else {
             arguments
         };
-        let params = json!({"name": name, "arguments": arguments});
-        match self
-            .request("tools/call", Some(params), timeout, true)
-            .await
-        {
+        let params = json!({"name": call.tool_name, "arguments": arguments});
+        let result = match self.call_with_input(params, timeout, call).await {
+            CallOutcome::Finished(result) => result,
+            // The server is fine; the call just cannot go on.
+            CallOutcome::Stopped(reason) => return (error_output(reason), CallHealth::Healthy),
+        };
+        match result {
             Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
-            Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
+            Err(
+                McpError::Rpc { message, .. } | McpError::UrlElicitationRequired { message, .. },
+            ) => (error_output(message), CallHealth::Healthy),
             Err(McpError::Timeout(after)) => {
                 let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
                 (error_output(&msg), CallHealth::TransientFailure(msg))
@@ -695,7 +771,16 @@ async fn event_loop(
                         client.mark_closed(&reason);
                         return;
                     }
+                    TransportEvent::Request { id, params, origin, .. } => {
+                        client.answer_elicitation(id, params, origin);
+                    }
                     TransportEvent::Notification { method, params } => match method.as_str() {
+                        "notifications/cancelled" => {
+                            client.input.cancel_server_request(params.as_ref());
+                        }
+                        "notifications/elicitation/complete" => {
+                            client.input.complete_url(params.as_ref());
+                        }
                         TOOLS_LIST_CHANGED_METHOD => {
                             tools_dirty = true;
                             if refresh_fut.is_none() && debounce_sleep.is_none() {
@@ -767,6 +852,13 @@ mod tests {
     use super::*;
     use crate::transport::TransportEventSender;
     use async_trait::async_trait;
+
+    fn long_job() -> CallContext {
+        CallContext {
+            tool_name: "long_job".to_owned(),
+            conversation_id: None,
+        }
+    }
 
     struct ProgressMockTransport {
         events_tx: TransportEventSender,
@@ -849,7 +941,7 @@ mod tests {
         // notification resets the 320ms inactivity deadline with generous
         // scheduling headroom so it succeeds deterministically on busy CI runners.
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(320))
+            .call_tool_checked(&long_job(), json!({}), Duration::from_millis(320))
             .await;
         assert!(!out.is_error, "expected success, got: {}", out.content);
         assert_eq!(out.content, "completed with progress");
@@ -878,7 +970,7 @@ mod tests {
         .expect("connect");
 
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(120))
+            .call_tool_checked(&long_job(), json!({}), Duration::from_millis(120))
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("timed out"));

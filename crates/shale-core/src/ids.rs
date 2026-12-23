@@ -95,6 +95,10 @@ define_id!(
     ToolCallId
 );
 define_id!(
+    /// Unique identifier for a pending MCP elicitation (server request for user input).
+    ElicitationId
+);
+define_id!(
     /// Unique identifier for a multi-model arena comparison session.
     ArenaSessionId
 );

@@ -24,8 +24,9 @@ use super::knowledge::{
     handle_toggle_knowledge_folder,
 };
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
-    handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_respond_to_elicitation,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+    handle_set_tool_always_allow,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -52,8 +53,8 @@ use super::turns::{
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
 /// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
-/// `SearchConversations`) complete synchronously in microseconds; all SQLite,
-/// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
+/// `RespondToElicitation`, `SearchConversations`) complete synchronously in microseconds;
+/// all SQLite, keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
 pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
     match cmd {
         AppCommand::SendMessage {
@@ -333,6 +334,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             reason,
         } => {
             dispatch_deny_tool_call(state, conversation_id, message_id, tool_call_id, reason);
+        }
+        AppCommand::RespondToElicitation {
+            elicitation_id,
+            response,
+        } => {
+            dispatch_respond_to_elicitation(state, elicitation_id, response);
         }
         AppCommand::SetToolAlwaysAllow {
             server_id,

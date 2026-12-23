@@ -356,6 +356,7 @@ impl ShaleRootView {
                             ),
                     ),
             )
+            .children(self.render_elicitation_card(cx))
             .child(self.render_composer(window, cx))
     }
 }

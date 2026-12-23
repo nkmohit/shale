@@ -4,12 +4,15 @@
 //! records what it receives into an optional log file.
 //!
 //! Usage: `shale-mcp-reference-server [--root DIR] [--log FILE]
-//! [--page-size N] [--string-ids]`
+//! [--page-size N] [--string-ids] [--elicit]`
+//!
+//! `--elicit` adds tools that need user input in each shape the protocol has
+//! defined. They finish with the client's answer as their text.
 
 #[path = "tools.rs"]
 mod tools;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +26,7 @@ struct Config {
     log: Option<PathBuf>,
     page_size: usize,
     string_ids: bool,
+    elicit: bool,
 }
 
 struct Server {
@@ -30,6 +34,8 @@ struct Server {
     out: Mutex<std::io::Stdout>,
     cancelled: Mutex<HashSet<String>>,
     extra_tool: AtomicBool,
+    /// `tools/call` ids waiting for the reply to `elicitation/create`.
+    waiting_calls: Mutex<HashMap<String, Value>>,
 }
 
 impl Server {
@@ -75,6 +81,22 @@ impl Server {
         if self.extra_tool.load(Ordering::SeqCst) {
             specs.push(tools::extra_tool_spec());
         }
+        if self.config.elicit {
+            for name in [
+                "ask_form",
+                "ask_secret",
+                "ask_url",
+                "ask_and_cancel",
+                "ask_page_error",
+                "ask_input_required",
+            ] {
+                specs.push(json!({
+                    "name": name,
+                    "description": "Needs input from the user.",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }));
+            }
+        }
         specs
     }
 
@@ -93,6 +115,85 @@ impl Server {
         self.respond(id, result);
     }
 
+    /// Sends `elicitation/create` and leaves the tool call open for its reply.
+    fn elicit(&self, call_id: &Value, params: Value) {
+        let request_id = format!("elicit-{call_id}");
+        self.waiting_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id.clone(), call_id.clone());
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "elicitation/create",
+            "params": params
+        }));
+    }
+
+    fn call_elicit_tool(&self, name: &str, id: &Value, params: &Value) -> bool {
+        let form = |field: &str| {
+            json!({
+                "message": "Which workspace?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {field: {"type": "string"}},
+                    "required": [field]
+                }
+            })
+        };
+        let page = json!({
+            "mode": "url",
+            "elicitationId": "page-1",
+            "url": "https://example.com/connect",
+            "message": "Sign in to continue"
+        });
+        match name {
+            "ask_form" => self.elicit(id, form("workspace")),
+            "ask_secret" => self.elicit(id, form("api_key")),
+            "ask_url" => self.elicit(id, page),
+            "ask_and_cancel" => {
+                self.elicit(id, form("workspace"));
+                self.send(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": format!("elicit-{id}")}
+                }));
+            }
+            // The second attempt succeeds, as if the page had been completed.
+            "ask_page_error" if self.extra_tool.swap(true, Ordering::SeqCst) => {
+                self.respond(id, tools::text_result("connected"));
+            }
+            "ask_page_error" => self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": self.id_out(id),
+                "error": {
+                    "code": -32042,
+                    "message": "Authorization is required",
+                    "data": {"elicitations": [page]}
+                }
+            })),
+            "ask_input_required" => match params.get("inputResponses") {
+                Some(answers) => {
+                    let state = &params["requestState"];
+                    let text = json!({"answers": answers, "state": state, "arguments": params["arguments"]});
+                    self.respond(id, tools::text_result(text.to_string()));
+                }
+                None => self.respond(
+                    id,
+                    json!({
+                        "resultType": "input_required",
+                        "inputRequests": {
+                            "ws": {"method": "elicitation/create", "params": form("workspace")}
+                        },
+                        "requestState": "opaque+/="
+                    }),
+                ),
+            },
+            _ => return false,
+        }
+        true
+    }
+
     fn call_tool(self: &Arc<Self>, id: &Value, params: &Value) {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
@@ -100,6 +201,9 @@ impl Server {
             .cloned()
             .unwrap_or_else(|| json!({}));
         self.log(&format!("tools/call {name}"));
+        if self.config.elicit && self.call_elicit_tool(name, id, params) {
+            return;
+        }
         match name {
             "sleep" => {
                 let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0);
@@ -147,6 +251,7 @@ impl Server {
             (Some(method), Some(id)) => match method {
                 "initialize" => {
                     self.log("initialize");
+                    self.log(&format!("capabilities {}", params["capabilities"]));
                     self.respond(
                         id,
                         json!({
@@ -181,6 +286,17 @@ impl Server {
                 }
             }
             (None, Some(id)) => {
+                let call = id.as_str().and_then(|id| {
+                    self.waiting_calls
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(id)
+                });
+                if let Some(call) = call {
+                    let answer = message.get("result").or_else(|| message.get("error"));
+                    let text = answer.map(Value::to_string).unwrap_or_default();
+                    self.respond(&call, tools::text_result(text));
+                }
                 let outcome = if message.get("error").is_some() {
                     format!(
                         "error {}",
@@ -208,6 +324,7 @@ fn parse_args() -> Config {
         log: None,
         page_size: 100,
         string_ids: false,
+        elicit: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -217,6 +334,7 @@ fn parse_args() -> Config {
             "--page-size" => {
                 config.page_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(100);
             }
+            "--elicit" => config.elicit = true,
             "--string-ids" => config.string_ids = true,
             _ => {}
         }
@@ -230,6 +348,7 @@ fn main() {
         out: Mutex::new(std::io::stdout()),
         cancelled: Mutex::new(HashSet::new()),
         extra_tool: AtomicBool::new(false),
+        waiting_calls: Mutex::new(HashMap::new()),
     });
     // Noisy startup output that is deliberately not JSON-RPC.
     println!("*** shale reference mcp server v0.1.0 starting ***");

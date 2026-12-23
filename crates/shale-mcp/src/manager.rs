@@ -19,7 +19,8 @@ use shale_core::{
 use tokio::sync::watch;
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
-use crate::client::{CallHealth, ClientOptions, McpClient};
+use crate::client::{CallContext, CallHealth, ClientOptions, McpClient};
+use crate::elicitation::ElicitationBroker;
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
 
@@ -141,6 +142,7 @@ impl ServerEntry {
 struct Inner {
     servers: Mutex<Vec<ServerEntry>>,
     gate: ApprovalGate,
+    elicitations: ElicitationBroker,
     changes: watch::Sender<u64>,
     options: ClientOptions,
 }
@@ -220,6 +222,7 @@ impl McpManager {
             inner: Arc::new(Inner {
                 servers: Mutex::new(Vec::new()),
                 gate: ApprovalGate::new(),
+                elicitations: ElicitationBroker::default(),
                 changes,
                 options,
             }),
@@ -237,6 +240,12 @@ impl McpManager {
     #[must_use]
     pub fn gate(&self) -> &ApprovalGate {
         &self.inner.gate
+    }
+
+    /// Server requests for user input that wait for an answer.
+    #[must_use]
+    pub fn elicitations(&self) -> &ElicitationBroker {
+        &self.inner.elicitations
     }
 
     // ---- server lifecycle -------------------------------------------------
@@ -328,7 +337,12 @@ impl McpManager {
         if let Some(previous) = previous {
             previous.close().await;
         }
-        let result = McpClient::connect(&config, self.inner.options).await;
+        let result = McpClient::connect_interactive(
+            &config,
+            self.inner.options,
+            self.inner.elicitations.clone(),
+        )
+        .await;
         let outcome = {
             let mut servers = self.inner.servers();
             match servers.iter_mut().find(|s| s.config.id == server_id) {
@@ -887,13 +901,13 @@ impl McpManager {
                     let effective_timeout = server_timeout
                         .unwrap_or(timeout)
                         .clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
+                    let context = CallContext {
+                        tool_name: record.tool_name.clone(),
+                        conversation_id: gate.conversation_of(tool_call_id),
+                    };
                     guard.started = true;
                     let (out, health) = client
-                        .call_tool_checked(
-                            &record.tool_name,
-                            record.arguments.clone(),
-                            effective_timeout,
-                        )
+                        .call_tool_checked(&context, record.arguments.clone(), effective_timeout)
                         .await;
                     // Leave `started` set across `record_health`. A fatal call
                     // awaits `client.close()`, and dropping there must stay

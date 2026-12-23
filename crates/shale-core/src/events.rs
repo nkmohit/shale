@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
+use crate::elicitation::{ElicitationRequest, ElicitationResponse};
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, ElicitationId, FolderId, MessageId, PresetId, ProviderId,
+    ToolCallId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -597,6 +599,11 @@ pub enum AppCommand {
         tool_call_id: ToolCallId,
         reason: String,
     },
+    /// Answers an MCP server's pending request for user input.
+    RespondToElicitation {
+        elicitation_id: ElicitationId,
+        response: ElicitationResponse,
+    },
     /// Grants or revokes server-scoped `Always allow` permission for `(server_id, tool_name)`.
     SetToolAlwaysAllow {
         server_id: String,
@@ -833,6 +840,11 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
+    /// Every MCP request for user input that is still waiting, oldest first.
+    ///
+    /// Always the complete list, so a request that was answered, withdrawn by
+    /// its server, or ended with its tool call disappears from the UI.
+    McpElicitationsUpdated { requests: Vec<ElicitationRequest> },
     /// Full-text search hits returned along with server-side query latency.
     SearchResults {
         query: String,
