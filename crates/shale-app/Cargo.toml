@@ -43,3 +43,60 @@ x11rb = "0.13.2"
 [dev-dependencies]
 shale-bench = { path = "../shale-bench" }
 tempfile.workspace = true
+
+# Both package formats install the tree that packaging/linux/build-packages.sh
+# stages under target/linux-package, so their file lists must stay identical.
+[package.metadata.deb]
+name = "shale"
+maintainer = "Shale Contributors"
+copyright = "Shale Contributors"
+section = "net"
+priority = "optional"
+extended-description = """
+Shale is a lightweight, GPU-native, local-first AI desktop client with
+multi-provider streaming, branching conversation trees, side-by-side model
+comparison, local full-text and folder knowledge search, OS keychain credential
+storage, and deny-by-default MCP tool execution."""
+# $auto covers the linked libraries. The binary opens the Vulkan loader, EGL and
+# the Wayland client at run time and reads the fontconfig configuration directly,
+# so dpkg-shlibdeps cannot see those.
+depends = "$auto, libvulkan1, libegl1, libwayland-client0, libwayland-egl1, fontconfig-config"
+recommends = "mesa-vulkan-drivers | vulkan-icd, gnome-keyring | org.freedesktop.secrets, xdg-desktop-portal"
+assets = [
+    ["../../target/linux-package/usr/bin/shale", "usr/bin/shale", "755"],
+    ["../../target/linux-package/usr/share/applications/dev.shale.app.desktop", "usr/share/applications/dev.shale.app.desktop", "644"],
+    ["../../target/linux-package/usr/share/metainfo/dev.shale.app.metainfo.xml", "usr/share/metainfo/dev.shale.app.metainfo.xml", "644"],
+    ["../../target/linux-package/usr/share/icons/hicolor/scalable/apps/shale.svg", "usr/share/icons/hicolor/scalable/apps/shale.svg", "644"],
+    ["../../target/linux-package/usr/share/licenses/shale/LICENSE", "usr/share/licenses/shale/LICENSE", "644"],
+    ["../../target/linux-package/usr/share/licenses/shale/THIRD_PARTY_LICENSES", "usr/share/licenses/shale/THIRD_PARTY_LICENSES", "644"],
+    ["../../target/linux-package/usr/share/shale/package-format", "usr/share/shale/package-format", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "shale"
+summary = "GPU-native, local-first AI desktop client"
+license = "Apache-2.0"
+url = "https://github.com/nkmohit/shale"
+assets = [
+    { source = "target/linux-package/usr/bin/shale", dest = "/usr/bin/shale", mode = "755" },
+    { source = "target/linux-package/usr/share/applications/dev.shale.app.desktop", dest = "/usr/share/applications/dev.shale.app.desktop", mode = "644" },
+    { source = "target/linux-package/usr/share/metainfo/dev.shale.app.metainfo.xml", dest = "/usr/share/metainfo/dev.shale.app.metainfo.xml", mode = "644" },
+    { source = "target/linux-package/usr/share/icons/hicolor/scalable/apps/shale.svg", dest = "/usr/share/icons/hicolor/scalable/apps/shale.svg", mode = "644" },
+    { source = "target/linux-package/usr/share/licenses/shale/LICENSE", dest = "/usr/share/licenses/shale/LICENSE", mode = "644" },
+    { source = "target/linux-package/usr/share/licenses/shale/THIRD_PARTY_LICENSES", dest = "/usr/share/licenses/shale/THIRD_PARTY_LICENSES", mode = "644" },
+    { source = "target/linux-package/usr/share/shale/package-format", dest = "/usr/share/shale/package-format", mode = "644" },
+]
+
+# Library capabilities instead of package names, because Fedora and openSUSE
+# name the packages differently. Linked libraries are added automatically.
+[package.metadata.generate-rpm.requires]
+"libvulkan.so.1()(64bit)" = "*"
+"libEGL.so.1()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+fontconfig = "*"
+
+[package.metadata.generate-rpm.recommends]
+mesa-vulkan-drivers = "*"
+gnome-keyring = "*"
+xdg-desktop-portal = "*"

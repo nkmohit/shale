@@ -464,3 +464,75 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
         ".zsync sidecar must never be selected as a downloadable release asset"
     );
 }
+
+#[tokio::test]
+async fn updater_offers_the_installed_package_format_for_the_matching_arch() {
+    // GitHub lists assets alphabetically, so the packages come before the tarball.
+    let suffixes = ["deb", "flatpak", "rpm", "tar.gz"];
+    let names: Vec<String> = [TARGET_LINUX_ARM64, TARGET_LINUX_X86_64]
+        .iter()
+        .flat_map(|target| suffixes.map(|suffix| format!("shale-0.4.0-{target}.{suffix}")))
+        .collect();
+    let release = |names: &[String]| {
+        json!({
+            "tag_name": "v0.4.0",
+            "html_url": "https://github.com/nkmohit/shale/releases/tag/v0.4.0",
+            "assets": names
+                .iter()
+                .map(|name| json!({
+                    "name": name,
+                    "browser_download_url": format!("https://github.com/dl/{name}")
+                }))
+                .collect::<Vec<_>>()
+        })
+    };
+    let all_assets = release(&names);
+    let tarball_only = release(&[format!("shale-0.4.0-{TARGET_LINUX_X86_64}.tar.gz")]);
+    let app = Router::new()
+        .route("/all", get(move || async move { axum::Json(all_assets) }))
+        .route(
+            "/tarball",
+            get(move || async move { axum::Json(tarball_only) }),
+        );
+    let base = spawn_mock(app).await;
+
+    let selected = async |path: &str, target: &str, format: Option<LinuxPackageFormat>| {
+        let status = UpdateChecker::with_endpoint(format!("{base}/{path}"))
+            .expect("checker")
+            .with_target(target)
+            .with_package_format(format)
+            .check_latest_release("0.1.0")
+            .await
+            .expect("update check");
+        let UpdateStatus::UpdateAvailable(info) = status else {
+            panic!("expected UpdateAvailable");
+        };
+        info.asset_name
+    };
+
+    for target in [TARGET_LINUX_ARM64, TARGET_LINUX_X86_64] {
+        for (format, suffix) in [
+            (Some(LinuxPackageFormat::Deb), "deb"),
+            (Some(LinuxPackageFormat::Rpm), "rpm"),
+            (Some(LinuxPackageFormat::Flatpak), "flatpak"),
+            // An unpackaged installation must not be offered a package.
+            (None, "tar.gz"),
+        ] {
+            assert_eq!(
+                selected("all", target, format).await,
+                Some(format!("shale-0.4.0-{target}.{suffix}"))
+            );
+        }
+    }
+
+    // A release without the installed format offers no asset rather than another format.
+    assert_eq!(
+        selected(
+            "tarball",
+            TARGET_LINUX_X86_64,
+            Some(LinuxPackageFormat::Deb)
+        )
+        .await,
+        None
+    );
+}

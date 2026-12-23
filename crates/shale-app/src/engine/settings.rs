@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -7,7 +8,7 @@ use shale_core::{
     PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
     import_zed_theme_json,
 };
-use shale_providers::{UpdateChecker, UpdateStatus};
+use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateStatus};
 
 use crate::cli::APP_VERSION;
 
@@ -28,13 +29,57 @@ pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: Pr
     }
 }
 
+/// Reads the marker that the `.deb`, `.rpm` and Flatpak packages install next to
+/// the binary (`<prefix>/bin/shale` and `<prefix>/share/shale/package-format`).
+///
+/// Returns `None` for every other installation, such as an AppImage, a tarball
+/// or a local build.
+pub(super) fn linux_package_format_for(executable: &Path) -> Option<LinuxPackageFormat> {
+    let prefix = executable.parent()?.parent()?;
+    let marker_path = prefix.join("share/shale/package-format");
+    let marker = match std::fs::read_to_string(&marker_path) {
+        Ok(marker) => marker,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the installed package format");
+            return None;
+        }
+    };
+    let format = LinuxPackageFormat::from_marker(&marker);
+    if format.is_none() {
+        tracing::warn!("installed package format marker is not recognized");
+    }
+    format
+}
+
+async fn installed_linux_package_format() -> Option<LinuxPackageFormat> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let detected = tokio::task::spawn_blocking(|| match std::env::current_exe() {
+        Ok(executable) => linux_package_format_for(&executable),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not locate the running executable");
+            None
+        }
+    })
+    .await;
+    match detected {
+        Ok(format) => format,
+        Err(err) => {
+            tracing::error!(error = %err, "package format detection panicked");
+            None
+        }
+    }
+}
+
 pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     let checker_res = match &state.config.update_endpoint_override {
         Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
         None => UpdateChecker::new(),
     };
     let checker = match checker_res {
-        Ok(c) => c,
+        Ok(c) => c.with_package_format(installed_linux_package_format().await),
         Err(err) => {
             let message = err.to_string();
             state.emit(CoreEvent::UpdateCheckCompleted {

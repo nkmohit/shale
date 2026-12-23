@@ -1,0 +1,43 @@
+# Flatpak manifest for Shale.
+#
+# It packages an already built release binary, not the Rust sources.
+# packaging/linux/build-packages.sh stages the files that the .deb, .rpm and
+# Flatpak share (including the AppStream metainfo) under target/linux-package
+# and then runs flatpak-builder on this file.
+id: dev.shale.app
+branch: stable
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: shale
+# Exported icons must carry the application ID. This also rewrites Icon= in the
+# desktop entry.
+rename-icon: shale
+# Deliberately no host filesystem or host command access: folders are opened
+# through the portal, and stdio MCP servers can only run what the sandbox holds.
+finish-args:
+  # Provider APIs, local model runtimes on localhost, and remote MCP servers.
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # API keys live only in the desktop's Secret Service (GNOME Keyring, KWallet).
+  - --talk-name=org.freedesktop.secrets
+modules:
+  - name: shale
+    buildsystem: simple
+    build-options:
+      # The release binary is already stripped.
+      no-debuginfo: true
+      strip: false
+    build-commands:
+      - install -Dm755 usr/bin/shale /app/bin/shale
+      - install -Dm644 usr/share/applications/dev.shale.app.desktop -t /app/share/applications
+      - install -Dm644 usr/share/metainfo/dev.shale.app.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 usr/share/icons/hicolor/scalable/apps/shale.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 usr/share/licenses/shale/LICENSE usr/share/licenses/shale/THIRD_PARTY_LICENSES -t /app/share/licenses/dev.shale.app
+      - install -Dm644 usr/share/shale/package-format -t /app/share/shale
+    sources:
+      - type: dir
+        path: ../../../target/linux-package

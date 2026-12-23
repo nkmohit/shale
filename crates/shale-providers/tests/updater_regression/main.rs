@@ -19,11 +19,12 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use shale_providers::updater::{
-    ALLOWED_ASSET_REDIRECT_HOSTS, MAX_ASSET_REDIRECTS, MAX_UPDATE_RESPONSE_BYTES, SemVer,
-    TARGET_LINUX_ARM64, TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_MACOS_X86_64,
-    TARGET_UNKNOWN, TARGET_WINDOWS_ARM64, TARGET_WINDOWS_X86_64, UpdateChecker, UpdateError,
-    UpdateStatus, current_platform_target, is_allowed_asset_redirect_host, parse_sha256_sums,
-    platform_target_for, sha256_hex, validate_asset_redirect_url, verify_bytes_sha256,
+    ALLOWED_ASSET_REDIRECT_HOSTS, LinuxPackageFormat, MAX_ASSET_REDIRECTS,
+    MAX_UPDATE_RESPONSE_BYTES, SemVer, TARGET_LINUX_ARM64, TARGET_LINUX_X86_64, TARGET_MACOS_ARM64,
+    TARGET_MACOS_X86_64, TARGET_UNKNOWN, TARGET_WINDOWS_ARM64, TARGET_WINDOWS_X86_64,
+    UpdateChecker, UpdateError, UpdateStatus, current_platform_target,
+    is_allowed_asset_redirect_host, parse_sha256_sums, platform_target_for, sha256_hex,
+    validate_asset_redirect_url, verify_bytes_sha256,
 };
 
 mod checksums_and_platforms;

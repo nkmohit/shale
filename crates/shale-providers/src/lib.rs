@@ -76,10 +76,10 @@ pub use sse::{
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
 pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
 pub use updater::{
-    DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
-    TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
-    UpdateChecker, UpdateError, UpdateStatus, ct_eq, current_platform_target, parse_sha256_sums,
-    sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
+    DEFAULT_GITHUB_RELEASE_URL, LinuxPackageFormat, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo,
+    SemVer, Sha256, TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64,
+    UPDATE_CHECK_TIMEOUT, UpdateChecker, UpdateError, UpdateStatus, ct_eq, current_platform_target,
+    parse_sha256_sums, sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
 };
 pub use url_context::{
     FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_REDIRECTS, URL_CONTEXT_TIMEOUT,

@@ -3,6 +3,7 @@ use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
+    linux_package_format_for,
 };
 use super::turns::resolve_cancelled_usage;
 use super::*;
@@ -10,8 +11,33 @@ use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
     ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
 };
+use shale_providers::LinuxPackageFormat;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex as AsyncMutex, watch};
+
+#[test]
+fn package_format_marker_is_read_relative_to_the_installed_binary() {
+    let prefix = tempfile::tempdir().expect("create tempdir");
+    let executable = prefix.path().join("bin/shale");
+    assert_eq!(linux_package_format_for(&executable), None, "no marker");
+
+    let marker_dir = prefix.path().join("share/shale");
+    std::fs::create_dir_all(&marker_dir).expect("create marker directory");
+    for (marker, expected) in [
+        ("deb\n", Some(LinuxPackageFormat::Deb)),
+        ("rpm\n", Some(LinuxPackageFormat::Rpm)),
+        ("flatpak\n", Some(LinuxPackageFormat::Flatpak)),
+        ("snap\n", None),
+        ("", None),
+    ] {
+        std::fs::write(marker_dir.join("package-format"), marker).expect("write marker");
+        assert_eq!(
+            linux_package_format_for(&executable),
+            expected,
+            "{marker:?}"
+        );
+    }
+}
 
 #[test]
 fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
