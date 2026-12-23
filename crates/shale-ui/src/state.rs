@@ -27,7 +27,7 @@ use shale_core::{
     SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
     TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
+    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
@@ -1192,6 +1192,15 @@ struct MessageTextEntry {
     content_len: usize,
     content_ptr: usize,
     dirty: bool,
+    /// Counts for `content`, computed when first requested and dropped when it changes.
+    counts: Option<MessageTextCounts>,
+}
+
+/// Word and estimated token counts of one message body, shown in its hover badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessageTextCounts {
+    pub(crate) words: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
@@ -1201,6 +1210,7 @@ struct MessageTextCache {
     entries: HashMap<MessageId, MessageTextEntry>,
     order: VecDeque<MessageId>,
     allocations: u64,
+    count_scans: u64,
 }
 
 impl MessageTextCache {
@@ -1242,6 +1252,7 @@ impl MessageTextCache {
             entry.content_len = len;
             entry.content_ptr = ptr;
             entry.dirty = false;
+            entry.counts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1261,11 +1272,35 @@ impl MessageTextCache {
                 content_len: len,
                 content_ptr: ptr,
                 dirty: false,
+                counts: None,
             },
         );
         self.order.push_back(msg_id);
         self.allocations = self.allocations.saturating_add(1);
         shared
+    }
+
+    fn counts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        // Refreshes the entry first, which drops counts of outdated text.
+        self.get_or_insert(conv_id, msg_id, content);
+        let cached = self.entries.get(&msg_id).and_then(|entry| entry.counts);
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let counts = MessageTextCounts {
+            words: word_count(content),
+            tokens: estimate_tokens(content),
+        };
+        self.count_scans = self.count_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.counts = Some(counts);
+        }
+        counts
     }
 }
 
@@ -2127,6 +2162,20 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Returns the word and token counts of message `msg_id` on the active conversation,
+    /// scanning `content` only when it changed since the last call.
+    #[must_use]
+    pub(crate) fn message_text_counts(
+        &self,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .counts(conv_id, msg_id, content)
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -6327,10 +6376,82 @@ fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Counts whitespace-delimited words in a message body.
+/// Counts words in a message body.
+///
+/// Words are whitespace-delimited, except that each Han, Kana, Bopomofo, Hangul, and Thai
+/// character counts as one word, because most of those scripts put no spaces between words.
 #[must_use]
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    text.split_whitespace().map(words_in_token).sum()
+}
+
+/// Counts the words in one whitespace-delimited `token`.
+///
+/// A token without per-character scripts is one word, whatever its punctuation. In a mixed
+/// token such as `"Rust（语言）"`, each run of other letters or digits is one more word and
+/// punctuation only separates.
+fn words_in_token(token: &str) -> usize {
+    if token.is_ascii() {
+        return 1;
+    }
+    let mut per_character_words = 0usize;
+    let mut other_runs = 0usize;
+    let mut in_other_run = false;
+    for ch in token.chars() {
+        if extends_previous_character(ch) {
+            continue;
+        }
+        if counts_as_own_word(ch) {
+            per_character_words += 1;
+            in_other_run = false;
+        } else if ch.is_alphanumeric() {
+            if !in_other_run {
+                other_runs += 1;
+            }
+            in_other_run = true;
+        } else {
+            in_other_run = false;
+        }
+    }
+    if per_character_words == 0 {
+        1
+    } else {
+        per_character_words + other_runs
+    }
+}
+
+/// Whether [`word_count`] counts `ch` as a word by itself.
+const fn counts_as_own_word(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai consonants, vowels written on the line, and repetition signs.
+        '\u{0E01}'..='\u{0E30}' | '\u{0E32}' | '\u{0E40}'..='\u{0E46}'
+        // Hangul: leading Jamo (one per decomposed syllable), compatibility Jamo, syllables.
+        | '\u{1100}'..='\u{115F}' | '\u{3131}'..='\u{318E}' | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        // Hiragana and Katakana, including the prolonged sound mark and halfwidth forms.
+        | '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}'
+        // Bopomofo.
+        | '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}'
+        // Han ideographs, their iteration and numeral signs, and the supplementary planes.
+        | '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFD}'
+    )
+}
+
+/// Whether `ch` is a mark that [`word_count`] treats as part of the character before it, so
+/// that composed and decomposed forms of the same text have the same count.
+const fn extends_previous_character(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai vowel signs and tone marks.
+        '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        // Vowel and trailing Jamo of a decomposed Hangul syllable.
+        | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'
+        // Combining and halfwidth Kana voicing marks.
+        | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}'
+    )
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -6502,13 +6623,6 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
     } else {
         list.push(updated);
     }
-}
-
-/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 { 0 } else { chars.div_ceil(4) }
 }
 
 /// Shortens long model identifiers into compact pill labels.
@@ -10554,6 +10668,118 @@ mod tests {
             long < short * 10 + std::time::Duration::from_micros(500),
             "per-delta cost grew with message length: {short:?} -> {long:?}"
         );
+    }
+
+    #[test]
+    fn composer_and_token_rate_use_the_core_token_estimator() {
+        let mut state = ShaleUiState::default();
+        for (text, chars_div_4) in [
+            ("你好世界，今天天气很好，我们去公园散步吧。", 6),
+            ("日本語のテキストを入力してください。これはテストです。", 7),
+            ("Привет мир, это тестовое предложение.", 10),
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇯🇵", 3),
+        ] {
+            let estimate = state.composer_token_estimate(text);
+            assert_eq!(estimate, shale_core::estimate_tokens(text));
+            assert!(estimate > chars_div_4, "{text}: {estimate}");
+            // The gauge on the same row adds only the message framing overhead.
+            assert_eq!(
+                state.next_turn_context_budget(text).breakdown.draft_tokens,
+                estimate + shale_core::MESSAGE_OVERHEAD_TOKENS
+            );
+        }
+
+        // 4 characters: one token by chars/4, four by the core estimator.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            text_delta: "你好世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(state.token_rate_samples.last().copied(), Some(4.0 * 22.0));
+    }
+
+    #[test]
+    fn word_count_handles_scripts_without_spaces() {
+        for (text, expected) in [
+            ("", 0),
+            (" \n\t", 0),
+            // Spaced scripts keep plain whitespace-delimited counting.
+            ("Hello world, don't stop - ever.", 6),
+            ("Привет мир, это тест.", 4),
+            ("naïve café — déjà-vu", 4),
+            ("🚀 done", 2),
+            ("你好世界", 4),
+            ("你好，世界。", 4),
+            ("こんにちは\u{3000}カタカナー", 10),
+            ("한국어 단어", 5),
+            // Marks belong to the character they modify.
+            ("สวัสดี", 4),
+            ("น้ำ", 1),
+            ("か\u{3099}", 1),
+            ("\u{1112}\u{1161}\u{11AB}", 1),
+            ("ｶﾞ", 1),
+            // Mixed tokens count Latin and digit runs once, and punctuation never.
+            ("**你好**!", 2),
+            ("使用Rust（2024版）编写", 7),
+        ] {
+            assert_eq!(word_count(text), expected, "{text:?}");
+        }
+        assert_eq!(word_count(&"漢".repeat(500)), 500);
+    }
+
+    #[test]
+    fn message_text_counts_scan_only_changed_text() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Counts");
+        let conv_id = conv.id;
+        let reply = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "local-model",
+            "你好",
+            MessageStatus::Streaming,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![reply]).expect("tree")),
+        });
+        let counts = |state: &ShaleUiState| {
+            let tree = state.active_tree.as_ref().expect("tree");
+            let content = &tree.get(reply_id).expect("reply").content;
+            state.message_text_counts(reply_id, content)
+        };
+        let scans = |state: &ShaleUiState| state.message_text_cache.borrow().count_scans;
+
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 2,
+                    tokens: 2
+                }
+            );
+        }
+        assert_eq!(scans(&state), 1);
+
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: "世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(scans(&state), 1, "applying a delta must not scan the reply");
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 4,
+                    tokens: 4
+                }
+            );
+        }
+        assert_eq!(scans(&state), 2);
     }
 
     #[test]
