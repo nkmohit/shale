@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use shale_app::cli::{
     DatabaseLocationNotice, RestoreNotice, StartupNotice, database_location_notices,
@@ -32,15 +31,15 @@ use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, repor
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
-    HotkeyRequest, HotkeyRequestSender, ShaleEngine, backup_summary, execute_backup_db,
-    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut, restore_summary,
-    version_text,
+    HotkeyRequest, HotkeyRequestSender, RssSnapshot, ShaleEngine, backup_summary,
+    execute_backup_db, execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut,
+    restore_summary, version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 #[cfg(unix)]
 use crate::app_lifecycle::quit_on_termination_signal;
@@ -50,8 +49,9 @@ use crate::app_lifecycle::{
 use crate::hotkey_router::HotkeyWindowRouter;
 use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
-    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_hotkey_request_loop,
-    spawn_primary_window_bridge, spawn_secondary_window_loop,
+    PrimaryWindowBridgeConfig, RssWindowCoordinator, SecondaryWindowBridgeConfig,
+    spawn_hotkey_request_loop, spawn_primary_window_bridge, spawn_rss_fanout_task,
+    spawn_secondary_window_loop,
 };
 
 fn main() -> ExitCode {
@@ -205,6 +205,8 @@ struct PreparedApp {
     on_command: CommandCallback,
     on_new_window: NewWindowCallback,
     rss_atomic: Arc<AtomicU64>,
+    rss_coordinator: Arc<RssWindowCoordinator>,
+    rss_update_rx: watch::Receiver<RssSnapshot>,
     hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
     hotkey_request_rx: mpsc::UnboundedReceiver<HotkeyRequest>,
     request_hotkey: Arc<DeferredHotkeyDaemon>,
@@ -253,7 +255,6 @@ impl PreparedApp {
         let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
         let engine_cfg = EngineConfig {
-            rss_poll_interval: Duration::from_secs(1),
             quick_ask_mode: config.quick_ask,
             hotkey_requests: Some(hotkey_requests),
             ..EngineConfig::default()
@@ -279,6 +280,8 @@ impl PreparedApp {
         });
 
         let rss_atomic = engine_handle.rss_bytes_atomic();
+        let rss_coordinator = RssWindowCoordinator::new(engine_handle.rss_telemetry_control());
+        let rss_update_rx = engine_handle.subscribe_rss();
         let quick_ask = config.quick_ask;
         let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
         let integrity_store = Arc::downgrade(&store);
@@ -320,6 +323,8 @@ impl PreparedApp {
             on_command,
             on_new_window,
             rss_atomic,
+            rss_coordinator,
+            rss_update_rx,
             hotkey_rx,
             hotkey_request_rx,
             request_hotkey,
@@ -352,6 +357,13 @@ impl PreparedApp {
 
         let hotkey_router = HotkeyWindowRouter::default();
 
+        spawn_rss_fanout_task(
+            cx,
+            Arc::clone(&self.rss_coordinator),
+            self.rss_update_rx,
+            self.shutdown.ui_stop_token(),
+        );
+
         spawn_secondary_window_loop(
             cx,
             SecondaryWindowBridgeConfig {
@@ -360,6 +372,7 @@ impl PreparedApp {
                 on_command: Arc::clone(&self.on_command),
                 on_new_window: Arc::clone(&self.on_new_window),
                 rss_atomic: Arc::clone(&self.rss_atomic),
+                rss_coordinator: Arc::clone(&self.rss_coordinator),
                 deferred_secrets: Arc::clone(&self.deferred_secrets),
                 hotkey_router: hotkey_router.clone(),
                 ui_stop: self.shutdown.ui_stop_token(),
@@ -383,6 +396,7 @@ impl PreparedApp {
                 deferred_hotkey_inline: self.deferred_hotkey_inline,
                 deferred_secrets: self.deferred_secrets,
                 rss_atomic: self.rss_atomic,
+                rss_coordinator: self.rss_coordinator,
                 integrity_store: self.integrity_store,
                 integrity_db_path: self.integrity_db_path,
                 shutdown: self.shutdown,

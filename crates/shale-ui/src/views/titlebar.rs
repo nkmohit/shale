@@ -18,7 +18,7 @@ use crate::views::{ShaleRootView, keyed_focus_handle};
 /// Viewport width below which the title bar switches to compact button widths.
 const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
 /// Viewport width below which secondary title bar items (perf chip, shortcuts icon) hide.
-const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
+pub(crate) const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
 /// Default macOS leading padding applied by `gpui-kit`'s `TitleBar` (`TITLE_BAR_LEFT_PADDING`).
 const GPUI_KIT_MACOS_TITLEBAR_LEFT_PADDING: f32 = 80.0;
 /// Default non-macOS leading padding applied by `gpui-kit`'s `TitleBar` (`TITLE_BAR_LEFT_PADDING`).

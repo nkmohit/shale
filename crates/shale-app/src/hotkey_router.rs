@@ -139,7 +139,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use shale_app::{
         HotkeyDaemon, MockHotkeyBackend, MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID,
-        ShortcutBinding,
+        ShortcutBinding, rss_sampler::rss_telemetry_channel,
     };
     use shale_core::{ConversationId, SecretStore};
     use shale_store::secrets::{DeferredSecretStore, MemorySecretStore};
@@ -147,7 +147,9 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::window_bridge::{SecondaryWindowBridgeConfig, spawn_secondary_window_loop};
+    use crate::window_bridge::{
+        RssWindowCoordinator, SecondaryWindowBridgeConfig, spawn_secondary_window_loop,
+    };
 
     type OpenWindow = (AnyWindowHandle, WeakEntity<ShaleRootView>);
 
@@ -208,6 +210,7 @@ mod tests {
                         on_command,
                         on_new_window: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
+                        rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
                         deferred_secrets: secrets,
                         hotkey_router: router.clone(),
                         ui_stop: ui_stop.clone(),
