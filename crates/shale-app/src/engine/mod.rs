@@ -18,6 +18,7 @@ mod image_metadata;
 mod import_export;
 mod knowledge;
 mod mcp;
+mod mcp_context;
 mod models;
 mod providers;
 mod quick_ask;

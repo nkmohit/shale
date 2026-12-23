@@ -1,6 +1,7 @@
-//! MCP client: handshake, tool discovery and `tools/call` over any transport.
+//! MCP client: handshake, tool, prompt and resource discovery, and requests
+//! over any transport.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,20 +11,27 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
-    USER_CANCELLED_REASON,
+    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport,
+    ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
+use crate::context::{
+    CatalogEntry, McpParts, McpPromptMessage, McpResourceContent, parse_completion_values,
+    parse_prompt, parse_prompt_messages, parse_resource, parse_resource_contents,
+    parse_resource_template,
+};
 use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
-use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
+use crate::jsonrpc::{MAX_JSON_DEPTH, codes, exceeds_json_depth};
 use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::stdio::StdioTransport;
 use crate::transport::{
-    TOOLS_LIST_CHANGED_METHOD, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
-    TransportEventReceiver, transport_event_channel,
+    PROMPTS_LIST_CHANGED_METHOD, RESOURCES_LIST_CHANGED_METHOD, TOOLS_LIST_CHANGED_METHOD,
+    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, TransportEventReceiver,
+    transport_event_channel,
 };
 
 /// Protocol revision requested during `initialize`.
@@ -43,9 +51,13 @@ pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
 pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 /// Maximum aggregate byte size of tool names, descriptions, and schemas retained per server.
 pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum entries retained from each prompt, resource, or template list.
+pub const MAX_CATALOG_ENTRIES: usize = 500;
+/// First protocol revision whose `completion/complete` accepts `context`.
+const COMPLETION_CONTEXT_VERSION: &str = "2025-06-18";
 const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Default coalescing debounce window applied to `notifications/tools/list_changed`.
+/// Default coalescing debounce window applied to `list_changed` notifications.
 pub const DEFAULT_LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(150);
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -177,6 +189,21 @@ struct ClientState {
     protocol_version: Option<String>,
     server_name: Option<String>,
     supports_tools: bool,
+    prompts: Vec<McpPromptSpec>,
+    resources: Vec<McpResourceSpec>,
+    resource_templates: Vec<McpResourceTemplateSpec>,
+    /// Error of the latest request for each list that failed, by list name.
+    list_errors: BTreeMap<&'static str, String>,
+    supports_prompts: bool,
+    supports_resources: bool,
+    supports_completions: bool,
+}
+
+/// Counts refreshes requested for the prompt and resource lists.
+#[derive(Debug, Clone, Copy, Default)]
+struct CatalogRequests {
+    prompts: u64,
+    resources: u64,
 }
 
 const MAX_PROGRESS_EXTENDED_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
@@ -213,6 +240,7 @@ pub struct McpClient {
     unreachable_call: Arc<Notify>,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
+    catalog_requests: watch::Sender<CatalogRequests>,
 }
 
 impl fmt::Debug for McpClient {
@@ -251,6 +279,7 @@ impl McpClient {
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
         let (changes, _) = watch::channel(0);
+        let (catalog_requests, catalog_rx) = watch::channel(CatalogRequests::default());
         let client = Arc::new(Self {
             server_id,
             transport,
@@ -264,6 +293,7 @@ impl McpClient {
             unreachable_call: Arc::new(Notify::new()),
             reinit: tokio::sync::Mutex::new(()),
             changes,
+            catalog_requests,
         });
         let setup = async {
             client.handshake().await?;
@@ -290,6 +320,14 @@ impl McpClient {
             events,
             options.list_changed_debounce,
         ));
+        // Prompts and resources load in the background: they are optional, so a
+        // slow or failing list must not delay or break the connection.
+        tokio::spawn(catalog_loop(
+            Arc::downgrade(&client),
+            catalog_rx,
+            options.list_changed_debounce,
+        ));
+        client.request_catalog_refresh(true, true);
         Ok(client)
     }
 
@@ -323,6 +361,35 @@ impl McpClient {
         lock(&self.state).tools.iter().any(|t| t.name == name)
     }
 
+    /// Snapshot of the discovered prompts and resources.
+    ///
+    /// Filled in the background after connecting; [`Self::subscribe`] reports
+    /// each change. Failure texts are the server's own words; use
+    /// [`McpManager::catalog`](crate::McpManager::catalog) for display.
+    #[must_use]
+    pub fn catalog(&self) -> McpCatalog {
+        let state = lock(&self.state);
+        McpCatalog {
+            prompts: state.prompts.clone(),
+            resources: state.resources.clone(),
+            resource_templates: state.resource_templates.clone(),
+            completion_server_ids: state
+                .supports_completions
+                .then(|| self.server_id.clone())
+                .into_iter()
+                .collect(),
+            list_failures: state
+                .list_errors
+                .iter()
+                .map(|(list, error)| McpListFailure {
+                    server_id: self.server_id.clone(),
+                    list: (*list).to_owned(),
+                    error: error.clone(),
+                })
+                .collect(),
+        }
+    }
+
     /// Reason the connection closed, if it did.
     #[must_use]
     pub fn closed_reason(&self) -> Option<String> {
@@ -342,7 +409,8 @@ impl McpClient {
         self.transport.diagnostics()
     }
 
-    /// Receiver bumped whenever tools change or the connection closes.
+    /// Receiver bumped whenever tools, prompts, or resources change or the
+    /// connection closes.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
@@ -397,9 +465,15 @@ impl McpClient {
             .pointer("/serverInfo/name")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        state.supports_tools = result
-            .pointer("/capabilities/tools")
-            .is_some_and(Value::is_object);
+        let supports = |capability: &str| {
+            result
+                .pointer(&format!("/capabilities/{capability}"))
+                .is_some_and(Value::is_object)
+        };
+        state.supports_tools = supports("tools");
+        state.supports_prompts = supports("prompts");
+        state.supports_resources = supports("resources");
+        state.supports_completions = supports("completions");
         Ok(())
     }
 
@@ -783,6 +857,217 @@ impl McpClient {
         Ok(tools)
     }
 
+    /// Asks the background loop to re-list prompts and/or resources, ignoring
+    /// lists the server does not advertise.
+    fn request_catalog_refresh(&self, prompts: bool, resources: bool) {
+        let (prompts, resources) = {
+            let state = lock(&self.state);
+            (
+                prompts && state.supports_prompts,
+                resources && state.supports_resources,
+            )
+        };
+        if prompts || resources {
+            self.catalog_requests.send_modify(|requests| {
+                requests.prompts += u64::from(prompts);
+                requests.resources += u64::from(resources);
+            });
+        }
+    }
+
+    /// Fetches every page of a list, applying the same page, cursor, entry, and
+    /// byte caps as `tools/list`.
+    async fn list_all<T>(
+        &self,
+        method: &'static str,
+        field: &'static str,
+        parse: fn(&str, &Value) -> Option<CatalogEntry<T>>,
+    ) -> McpResult<Vec<T>> {
+        let mut items = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut total_bytes = 0usize;
+        let mut params = json!({});
+        for _ in 0..MAX_LIST_PAGES {
+            let result = self
+                .request(method, Some(params), self.options.list_timeout, false)
+                .await?;
+            let page = result
+                .get(field)
+                .and_then(Value::as_array)
+                .ok_or_else(|| McpError::Protocol(format!("{method} result has no `{field}`")))?;
+            let mut invalid = 0usize;
+            for raw in page {
+                let Some(entry) = parse(&self.server_id, raw) else {
+                    invalid += 1;
+                    continue;
+                };
+                if seen_keys.contains(&entry.key) {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                if items.len() >= MAX_CATALOG_ENTRIES || total_bytes > MAX_TOTAL_TOOL_METADATA_BYTES
+                {
+                    tracing::warn!(server = %self.server_id, method, "mcp list reached its size cap; truncating");
+                    return Ok(items);
+                }
+                seen_keys.insert(entry.key);
+                items.push(entry.item);
+            }
+            if invalid > 0 {
+                tracing::warn!(server = %self.server_id, method, invalid, "skipped invalid mcp list entries");
+            }
+            let Some(next) = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= MAX_CURSOR_BYTES)
+            else {
+                break;
+            };
+            if !seen_cursors.insert(next.to_owned()) {
+                tracing::warn!(server = %self.server_id, method, "mcp list repeated a nextCursor; stopping pagination");
+                break;
+            }
+            params = json!({"cursor": next});
+        }
+        Ok(items)
+    }
+
+    /// Lists every prompt and replaces the cached list.
+    pub async fn refresh_prompts(&self) -> McpResult<()> {
+        let prompts = self.list_all("prompts/list", "prompts", parse_prompt).await;
+        self.store_list("prompts", |state| &mut state.prompts, prompts)
+    }
+
+    /// Lists every resource and resource template and replaces both cached lists.
+    pub async fn refresh_resources(&self) -> McpResult<()> {
+        let (resources, templates) = tokio::join!(
+            self.list_all("resources/list", "resources", parse_resource),
+            self.list_all(
+                "resources/templates/list",
+                "resourceTemplates",
+                parse_resource_template
+            ),
+        );
+        // Either list is useful alone, so keep whichever one succeeded.
+        let resources = self.store_list("resources", |state| &mut state.resources, resources);
+        let templates = match templates {
+            // Templates are optional for servers with the `resources` capability.
+            Err(McpError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND => Ok(Vec::new()),
+            other => other,
+        };
+        let templates = self.store_list(
+            "resource templates",
+            |state| &mut state.resource_templates,
+            templates,
+        );
+        resources.and(templates)
+    }
+
+    /// Replaces a cached list, or keeps it and records why the request failed so
+    /// that the server's status can show it.
+    fn store_list<T: PartialEq>(
+        &self,
+        list: &'static str,
+        slot: fn(&mut ClientState) -> &mut Vec<T>,
+        result: McpResult<Vec<T>>,
+    ) -> McpResult<()> {
+        let (changed, outcome) = {
+            let mut state = lock(&self.state);
+            match result {
+                Ok(items) => {
+                    let had_error = state.list_errors.remove(list).is_some();
+                    let cached = slot(&mut state);
+                    let changed = *cached != items;
+                    *cached = items;
+                    (changed || had_error, Ok(()))
+                }
+                Err(err) => {
+                    let text = err.to_string();
+                    let previous = state.list_errors.insert(list, text.clone());
+                    (previous.as_ref() != Some(&text), Err(err))
+                }
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        outcome
+    }
+
+    /// Expands a prompt through `prompts/get`.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> McpResult<McpParts<McpPromptMessage>> {
+        let params = json!({"name": name, "arguments": arguments});
+        let result = self
+            .request("prompts/get", Some(params), timeout, false)
+            .await?;
+        parse_prompt_messages(&result)
+            .ok_or_else(|| McpError::Protocol("prompts/get result has no `messages`".into()))
+    }
+
+    /// Reads a resource through `resources/read`.
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Duration,
+    ) -> McpResult<McpParts<McpResourceContent>> {
+        let result = self
+            .request("resources/read", Some(json!({"uri": uri})), timeout, false)
+            .await?;
+        parse_resource_contents(&result)
+            .ok_or_else(|| McpError::Protocol("resources/read result has no `contents`".into()))
+    }
+
+    /// Requests argument suggestions through `completion/complete`.
+    ///
+    /// Returns no suggestions when the server lacks the `completions` capability.
+    pub async fn complete_argument(
+        &self,
+        reference: &McpCompletionRef,
+        argument_name: &str,
+        value: &str,
+        context: &BTreeMap<String, String>,
+    ) -> McpResult<Vec<String>> {
+        let supports_context = {
+            let state = lock(&self.state);
+            if !state.supports_completions {
+                return Ok(Vec::new());
+            }
+            // Revisions are ISO dates, so string order is release order.
+            state
+                .protocol_version
+                .as_deref()
+                .is_some_and(|version| version >= COMPLETION_CONTEXT_VERSION)
+        };
+        let reference = match reference {
+            McpCompletionRef::Prompt { name } => json!({"type": "ref/prompt", "name": name}),
+            McpCompletionRef::ResourceTemplate { uri_template } => {
+                json!({"type": "ref/resource", "uri": uri_template})
+            }
+        };
+        let mut params = json!({
+            "ref": reference,
+            "argument": {"name": argument_name, "value": value},
+        });
+        if supports_context && !context.is_empty() {
+            params["context"] = json!({"arguments": context});
+        }
+        let result = self
+            .request(
+                "completion/complete",
+                Some(params),
+                self.options.list_timeout,
+                false,
+            )
+            .await?;
+        Ok(parse_completion_values(&result))
+    }
+
     /// Invokes `tools/call` and classifies transport health for [`crate::McpManager`].
     ///
     /// Restricted to `pub(crate)` so external callers cannot bypass the
@@ -899,6 +1184,10 @@ async fn event_loop(
                                 debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                             }
                         }
+                        PROMPTS_LIST_CHANGED_METHOD => client.request_catalog_refresh(true, false),
+                        RESOURCES_LIST_CHANGED_METHOD => {
+                            client.request_catalog_refresh(false, true);
+                        }
                         "notifications/progress" => {
                             if let Some(token) = params
                                 .as_ref()
@@ -993,6 +1282,52 @@ async fn event_loop(
                 }
             }
         }
+    }
+}
+
+/// Re-lists prompts and resources when asked, one refresh at a time.
+///
+/// Runs apart from [`event_loop`] so a slow catalog cannot hold back a
+/// `tools/list` refresh. Ends when the client is dropped or closed.
+async fn catalog_loop(
+    weak_client: std::sync::Weak<McpClient>,
+    mut requests: watch::Receiver<CatalogRequests>,
+    debounce: Duration,
+) {
+    let mut handled = CatalogRequests::default();
+    let mut first = true;
+    while requests.changed().await.is_ok() {
+        if !std::mem::take(&mut first) {
+            tokio::time::sleep(debounce).await;
+        }
+        let requested = *requests.borrow_and_update();
+        let Some(client) = weak_client.upgrade() else {
+            return;
+        };
+        if client.closed_reason().is_some() {
+            return;
+        }
+        let prompts = async {
+            if requested.prompts != handled.prompts {
+                client.refresh_prompts().await
+            } else {
+                Ok(())
+            }
+        };
+        let resources = async {
+            if requested.resources != handled.resources {
+                client.refresh_resources().await
+            } else {
+                Ok(())
+            }
+        };
+        let (prompts, resources) = tokio::join!(prompts, resources);
+        for (list, result) in [("prompts", prompts), ("resources", resources)] {
+            if let Err(err) = result {
+                tracing::warn!(server = %client.server_id, list, error = %err, "mcp list refresh failed");
+            }
+        }
+        handled = requested;
     }
 }
 

@@ -7,6 +7,7 @@ mod composer;
 mod delete_confirm;
 mod empty_state;
 mod inspector;
+mod mcp_context;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
@@ -40,12 +41,13 @@ use shale_core::{
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
     McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::mcp_context::{ActivePromptVarFill, FillField, FillSource};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -122,14 +124,6 @@ pub(crate) struct SidebarListSyncKey {
 }
 
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
-/// Active inline template variable fill session inside the Composer card.
-pub(crate) struct ActivePromptVarFill {
-    pub(crate) template: PromptTemplate,
-    pub(crate) variables: Vec<PromptVariable>,
-    pub(crate) inputs: Vec<Entity<InputState>>,
-}
-
-/// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
@@ -159,6 +153,9 @@ pub struct ShaleRootView {
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
+    /// MCP replies that arrived while the user was composing a character with an
+    /// input method; applied when the composition ends.
+    pub(crate) held_mcp_replies: Vec<CoreEvent>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -553,9 +550,9 @@ impl ShaleRootView {
                     this.drop_draft_model_if_composer_empty(cx);
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
-                    if this.state.slash_menu_selected >= matches.len() {
-                        this.state.slash_menu_selected = 0;
-                    }
+                    // Typing re-sorts the list. A selection kept by position could
+                    // point at a server prompt after a command was typed in full.
+                    this.state.slash_menu_selected = 0;
                     if this.state.slash_menu_open {
                         this.state.mention_menu_open = false;
                         this.state.mention_trigger = None;
@@ -588,6 +585,13 @@ impl ShaleRootView {
                 _ => {}
             },
         ));
+
+        // A composition can end without a change event, so watch every update.
+        subscriptions.push(
+            cx.observe_in(&composer_input, window, |this, _, window, cx| {
+                this.apply_held_mcp_replies(window, cx);
+            }),
+        );
 
         // Inline Inspector System Prompt live sync to active model_params.system_prompt
         subscriptions.push(cx.subscribe_in(
@@ -879,8 +883,16 @@ impl ShaleRootView {
                                 this.cycle_prompt_var_focus(shift, window, cx);
                                 cx.stop_propagation();
                             }
+                            "down" | "up" if !shift => {
+                                let delta = if key == "down" { 1 } else { -1 };
+                                if this.move_fill_suggestion(delta, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }
                             "enter" if !shift => {
-                                this.commit_prompt_var_fill(window, cx);
+                                if !this.accept_selected_fill_suggestion(window, cx) {
+                                    this.commit_prompt_var_fill(window, cx);
+                                }
                                 cx.stop_propagation();
                             }
                             "escape" => {
@@ -983,6 +995,7 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             active_prompt_vars: None,
+            held_mcp_replies: Vec::new(),
             arena_composer_input,
             quick_ask_input,
             palette_input,
@@ -1105,6 +1118,20 @@ impl ShaleRootView {
             self.bump_arena_entrance_generation();
         }
         let was_confirming_delete = self.state.pending_delete.is_some();
+        let Some(event) = self.apply_mcp_context_event(event, window, cx) else {
+            return;
+        };
+        // The slash menu keeps its selection by row, and new lists move the rows.
+        let selected_slash_item = (self.state.slash_menu_open
+            && matches!(
+                event,
+                CoreEvent::McpCatalogUpdated { .. } | CoreEvent::McpServersUpdated { .. }
+            ))
+        .then(|| {
+            let draft = self.composer_input.read(cx).value();
+            let items = self.state.filtered_slash_menu_items(&draft);
+            (draft, items.get(self.state.slash_menu_selected).cloned())
+        });
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The thread is gone, and with it the focused dialog and the button that opened it.
@@ -1114,6 +1141,14 @@ impl ShaleRootView {
         }
         if effect.conversation_changed {
             self.clear_conversation_view_caches();
+        }
+        if let Some((draft, selected)) = selected_slash_item {
+            self.state.slash_menu_selected = self
+                .state
+                .filtered_slash_menu_items(&draft)
+                .iter()
+                .position(|item| Some(item) == selected.as_ref())
+                .unwrap_or(0);
         }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -3437,11 +3472,18 @@ impl ShaleRootView {
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.active_prompt_vars = Some(ActivePromptVarFill {
-            template,
-            variables,
+        let fields = variables
+            .into_iter()
+            .map(|var| FillField {
+                name: var.name,
+                required: false,
+            })
+            .collect();
+        self.active_prompt_vars = Some(ActivePromptVarFill::new(
+            FillSource::Template(template),
+            fields,
             inputs,
-        });
+        ));
         cx.notify();
     }
 
@@ -3479,15 +3521,13 @@ impl ShaleRootView {
         let Some(active) = self.active_prompt_vars.take() else {
             return;
         };
-        let mut values = BTreeMap::new();
-        for (var, input) in active.variables.iter().zip(active.inputs.iter()) {
-            let val = input.read(cx).value().to_string();
-            if !val.is_empty() {
-                values.insert(var.name.clone(), val);
-            }
-        }
+        let FillSource::Template(ref template) = active.source else {
+            self.commit_mcp_fill(active, window, cx);
+            return;
+        };
+        let values = active.values(cx);
         let builtins = self.build_prompt_builtin_context(cx);
-        let rendered = active.template.render_with_context(&values, &builtins);
+        let rendered = template.render_with_context(&values, &builtins);
         self.composer_input.update(cx, |s, cx| {
             s.set_value(rendered.text, window, cx);
             s.focus(window, cx);
@@ -3579,6 +3619,7 @@ impl ShaleRootView {
                     _ => {}
                 }
             }
+            SlashMenuItem::McpPrompt(item) => self.begin_mcp_prompt(item.prompt, window, cx),
             SlashMenuItem::Prompt(tpl) => {
                 let cmd_name = tpl.command.clone();
                 self.state.prompt_library.record_use(&cmd_name);
@@ -3760,6 +3801,16 @@ impl ShaleRootView {
                     window_id: self.state.window_id,
                     url,
                 });
+                cx.notify();
+            }
+            MentionEntry::AttachMcpResource(resource) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.request_mcp_resource(resource.server_id, resource.uri);
+                cx.notify();
+            }
+            MentionEntry::FillMcpResourceTemplate(template) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.begin_mcp_resource_template(template, window, cx);
                 cx.notify();
             }
         }
@@ -5604,6 +5655,7 @@ impl ShaleRootView {
             && self.state.editing_message_id.is_none()
             && self.state.composer_attachments.is_empty()
             && self.state.pending_url_fetches.is_empty()
+            && self.state.pending_mcp_requests.is_empty()
             && self.composer_input.read(cx).value().trim().is_empty()
     }
 

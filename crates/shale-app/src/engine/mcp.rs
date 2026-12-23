@@ -1003,6 +1003,9 @@ impl EngineState {
             servers: self.mcp.servers(),
             tools: self.mcp.tools(),
         });
+        self.emit(CoreEvent::McpCatalogUpdated {
+            catalog: self.mcp.catalog(),
+        });
     }
 
     fn pending_always_allow_revocations(&self) -> MutexGuard<'_, HashMap<String, usize>> {

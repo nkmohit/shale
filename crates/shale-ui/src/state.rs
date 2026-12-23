@@ -21,7 +21,8 @@ use shale_core::{
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
@@ -114,7 +115,7 @@ pub struct SlashCommand {
 /// Actionable item shown in the Composer inline `@` context mention popover.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MentionEntry {
-    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `).
+    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `, `@mcp `).
     SelectCategory(MentionCategory),
     /// Attaches an indexed local file via [`AppCommand::AttachFiles`].
     AttachIndexedFile(IndexedFileEntry),
@@ -133,7 +134,34 @@ pub enum MentionEntry {
     AttachKnowledgePassage(KnowledgePreviewHit),
     /// Fetches and attaches a public `https://` URL off-thread.
     FetchUrl(String),
+    /// Reads and attaches a resource listed by a connected MCP server.
+    AttachMcpResource(McpResourceSpec),
+    /// Opens the URI variable form of an MCP resource template.
+    FillMcpResourceTemplate(McpResourceTemplateSpec),
 }
+
+/// MCP prompt or resource request whose reply has not arrived yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMcpRequest {
+    pub id: McpRequestId,
+    /// `"{server}: {prompt or URI}"`, shown while loading and on failure.
+    pub label: String,
+}
+
+/// What to add at the end of `draft` so that `text` follows as its own paragraph.
+pub(crate) fn text_below_draft(draft: &str, text: &str) -> String {
+    let separator = if draft.is_empty() || draft.ends_with("\n\n") {
+        ""
+    } else if draft.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{separator}{text}")
+}
+
+/// Maximum MCP prompts listed in the `/` menu at once; typing narrows the list.
+const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 
 /// Ordered catalog of built-in Composer `/` slash commands.
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
@@ -253,8 +281,19 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
 pub enum SlashMenuItem {
     /// Reusable prompt template from [`PromptLibrary`].
     Prompt(PromptTemplate),
+    /// Prompt offered by a connected MCP server.
+    McpPrompt(McpPromptMenuItem),
     /// Built-in workspace command (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     Action(SlashCommand),
+}
+
+/// MCP server prompt as listed in the Composer `/` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPromptMenuItem {
+    /// `/server:prompt`, without whitespace so that it can be typed in full.
+    pub command: String,
+    pub server_name: String,
+    pub prompt: McpPromptSpec,
 }
 
 impl SlashMenuItem {
@@ -263,6 +302,7 @@ impl SlashMenuItem {
     pub fn name(&self) -> &str {
         match self {
             Self::Prompt(tpl) => &tpl.command,
+            Self::McpPrompt(item) => &item.command,
             Self::Action(cmd) => cmd.name,
         }
     }
@@ -920,6 +960,8 @@ struct ComposerDraft {
     model: Option<ModelSelection>,
     /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
     pending_url_fetches: Vec<String>,
+    /// MCP requests made for this draft whose replies have not arrived yet.
+    pending_mcp_requests: Vec<PendingMcpRequest>,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -2102,6 +2144,8 @@ pub struct ShaleUiState {
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
+    pub mcp_catalog: McpCatalog,
+    pub pending_mcp_requests: Vec<PendingMcpRequest>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
     /// Tools shown as always allowed. For display only: this copy can be out of
@@ -2290,6 +2334,8 @@ impl Default for ShaleUiState {
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
+            mcp_catalog: McpCatalog::default(),
+            pending_mcp_requests: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
@@ -3375,6 +3421,7 @@ impl ShaleUiState {
         let previous_attachments =
             std::mem::replace(&mut self.composer_attachments, target_attachments);
         let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        let previous_mcp_requests = std::mem::take(&mut self.pending_mcp_requests);
         // The edit itself uses the window's model.
         let previous_model = self.composer_draft_model.take();
         if self.editing_message_id.replace(target_id).is_none() {
@@ -3383,6 +3430,7 @@ impl ShaleUiState {
                 attachments: previous_attachments,
                 model: previous_model,
                 pending_url_fetches: previous_url_fetches,
+                pending_mcp_requests: previous_mcp_requests,
             });
         }
         self.reset_composer_transients();
@@ -3391,7 +3439,7 @@ impl ShaleUiState {
 
     /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
     ///
-    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    /// Pages and MCP replies still loading for the edit are forgotten, so they cannot land in the draft later.
     ///
     /// Returns the stashed text to load into the composer, or `None` when no edit was active.
     #[must_use]
@@ -3400,6 +3448,7 @@ impl ShaleUiState {
         let draft = self.stashed_composer_draft.take().unwrap_or_default();
         self.composer_attachments = draft.attachments;
         self.pending_url_fetches = draft.pending_url_fetches;
+        self.pending_mcp_requests = draft.pending_mcp_requests;
         self.composer_draft_model = draft.model;
         self.reset_composer_transients();
         Some(draft.text)
@@ -3972,6 +4021,13 @@ impl ShaleUiState {
                 // An open edit form may show a server that this changed or removed.
                 effect.sync_secret_store_placeholders = true;
             }
+            CoreEvent::McpCatalogUpdated { catalog } => {
+                self.mcp_catalog = catalog;
+            }
+            // `ShaleRootView` consumes these replies because they edit its inputs.
+            CoreEvent::McpContextReady { .. }
+            | CoreEvent::McpContextFailed { .. }
+            | CoreEvent::McpCompletionsReady { .. } => {}
             CoreEvent::SearchResults {
                 window_id,
                 request_seq,
@@ -5092,6 +5148,101 @@ impl ShaleUiState {
         draft_tokens.saturating_add(attachment_tokens)
     }
 
+    /// Display name of an MCP server, falling back to its id. The id is added
+    /// when another server has the same name.
+    #[must_use]
+    pub fn mcp_server_name(&self, server_id: &str) -> String {
+        let Some(name) = self
+            .mcp_servers
+            .iter()
+            .find(|(cfg, _)| cfg.id == server_id)
+            .map(|(cfg, _)| cfg.name.as_str())
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return server_id.to_owned();
+        };
+        let is_shared = self
+            .mcp_servers
+            .iter()
+            .any(|(cfg, _)| cfg.id != server_id && cfg.name.trim() == name.trim());
+        if is_shared {
+            format!("{name} ({server_id})")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Why prompt or resource lists of a server are missing or outdated, one line
+    /// per list, or `None` when all of them loaded.
+    #[must_use]
+    pub fn mcp_list_failure(&self, server_id: &str) -> Option<String> {
+        let reasons: Vec<String> = self
+            .mcp_catalog
+            .list_failures
+            .iter()
+            .filter(|failure| failure.server_id == server_id)
+            .map(|failure| format!("Could not load {}: {}", failure.list, failure.error))
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
+    /// Removes a pending MCP request, returning its label if this window made it.
+    pub(crate) fn take_mcp_request(&mut self, id: McpRequestId) -> Option<String> {
+        let idx = self.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        Some(self.pending_mcp_requests.remove(idx).label)
+    }
+
+    /// Adds an MCP reply to the draft that Edit & Branch set aside, if that draft
+    /// asked for it. Returns the label of the request.
+    pub(crate) fn add_mcp_reply_to_stashed_draft(
+        &mut self,
+        id: McpRequestId,
+        text: Option<&str>,
+        attachments: &mut Vec<Attachment>,
+    ) -> Option<String> {
+        let draft = self.stashed_composer_draft.as_mut()?;
+        let idx = draft.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        let label = draft.pending_mcp_requests.remove(idx).label;
+        draft.attachments.append(attachments);
+        if let Some(text) = text {
+            let addition = text_below_draft(&draft.text, text);
+            draft.text.push_str(&addition);
+        }
+        Some(label)
+    }
+
+    /// MCP resources, then templates, matching a filter folded with [`fold_for_match`].
+    fn mcp_mention_entries(
+        &self,
+        filter_key: &str,
+        max_resources: usize,
+        max_templates: usize,
+    ) -> Vec<MentionEntry> {
+        let matches = |server_id: &str, name: &str, title: Option<&str>, uri: &str| {
+            [name, title.unwrap_or(""), uri]
+                .iter()
+                .any(|text| fold_for_match(text).contains(filter_key))
+                || fold_for_match(&self.mcp_server_name(server_id)).contains(filter_key)
+        };
+        let resources = self
+            .mcp_catalog
+            .resources
+            .iter()
+            .filter(|r| matches(&r.server_id, &r.name, r.title.as_deref(), &r.uri))
+            .take(max_resources)
+            .cloned()
+            .map(MentionEntry::AttachMcpResource);
+        let templates = self
+            .mcp_catalog
+            .resource_templates
+            .iter()
+            .filter(|t| matches(&t.server_id, &t.name, t.title.as_deref(), &t.uri_template))
+            .take(max_templates)
+            .cloned()
+            .map(MentionEntry::FillMcpResourceTemplate);
+        resources.chain(templates).collect()
+    }
+
     /// Computes the ordered list of entries to display in the composer `@` context
     /// mention popover for the currently active [`MentionTrigger`].
     #[must_use]
@@ -5105,6 +5256,7 @@ impl ShaleUiState {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
+                    .filter(|cat| *cat != MentionCategory::Mcp || self.mcp_catalog.has_resources())
                     .filter(|cat| {
                         filter_key.is_empty()
                             || cat.keyword().contains(&filter_key)
@@ -5130,6 +5282,7 @@ impl ShaleUiState {
                             enabled: folder.enabled,
                         });
                     }
+                    entries.extend(self.mcp_mention_entries(&filter_key, 4, 2));
                 }
                 entries
             }
@@ -5181,6 +5334,7 @@ impl ShaleUiState {
                 };
                 vec![MentionEntry::FetchUrl(url)]
             }
+            Some(MentionCategory::Mcp) => self.mcp_mention_entries(&filter_key, 6, 4),
         }
     }
 
@@ -6921,8 +7075,16 @@ impl ShaleUiState {
         }
     }
 
-    /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
-    /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// Lists everything the Composer `/` menu offers for `draft`.
+    ///
+    /// The order decides what `Enter` runs, so nothing an MCP server supplies may
+    /// come before Shale's own entries:
+    /// 1. the built-in action (`/fork`, `/arena`, `/system`, `/export`, `/theme`,
+    ///    `/clear`) whose name was typed in full,
+    /// 2. saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
+    /// 3. other matching built-in actions,
+    /// 4. MCP server prompts, always named `/server:prompt`: first the one whose
+    ///    name was typed in full, then the others grouped by server.
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -6932,23 +7094,83 @@ impl ShaleUiState {
             return Vec::new();
         }
         let needle = trimmed.to_ascii_lowercase();
-        let mut items: Vec<SlashMenuItem> = self
-            .prompt_library
-            .search(trimmed)
-            .into_iter()
-            .map(|m| SlashMenuItem::Prompt(m.template.clone()))
-            .collect();
-
         let rest = needle.trim_start_matches('/');
-        for cmd in BUILTIN_SLASH_ACTIONS {
-            if needle == "/"
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.description.to_ascii_lowercase().contains(rest)
-            {
-                items.push(SlashMenuItem::Action(*cmd));
-            }
-        }
+        let exact_action = BUILTIN_SLASH_ACTIONS.iter().find(|cmd| cmd.name == needle);
+        let mut items: Vec<SlashMenuItem> = exact_action
+            .into_iter()
+            .map(|cmd| SlashMenuItem::Action(*cmd))
+            .collect();
+        items.extend(
+            self.prompt_library
+                .search(trimmed)
+                .into_iter()
+                .map(|m| SlashMenuItem::Prompt(m.template.clone())),
+        );
+        items.extend(
+            BUILTIN_SLASH_ACTIONS
+                .iter()
+                .filter(|cmd| exact_action.is_none_or(|exact| exact.name != cmd.name))
+                .filter(|cmd| {
+                    needle == "/"
+                        || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                        || cmd.description.to_ascii_lowercase().contains(rest)
+                })
+                .map(|cmd| SlashMenuItem::Action(*cmd)),
+        );
+        // The catalog lists one server after another, so order gives the groups.
+        let prompts = &self.mcp_catalog.prompts;
+        let exact_prompt = needle
+            .contains(':')
+            .then(|| {
+                prompts.iter().position(|prompt| {
+                    self.mcp_prompt_command(prompt)
+                        .eq_ignore_ascii_case(&needle)
+                })
+            })
+            .flatten();
+        items.extend(
+            exact_prompt
+                .into_iter()
+                .chain((0..prompts.len()).filter(|idx| Some(*idx) != exact_prompt))
+                .filter_map(|idx| {
+                    let prompt = &prompts[idx];
+                    let command = self.mcp_prompt_command(prompt);
+                    let matched = [
+                        command.as_str(),
+                        prompt.title.as_deref().unwrap_or(""),
+                        prompt.description.as_str(),
+                    ]
+                    .iter()
+                    .any(|text| text.to_ascii_lowercase().contains(rest));
+                    matched.then(|| {
+                        SlashMenuItem::McpPrompt(McpPromptMenuItem {
+                            command,
+                            server_name: self.mcp_server_name(&prompt.server_id),
+                            prompt: prompt.clone(),
+                        })
+                    })
+                })
+                .take(MAX_MCP_PROMPT_MENU_ITEMS),
+        );
         items
+    }
+
+    /// Name under which a server prompt is shown and typed: `/server:prompt`.
+    ///
+    /// The prefix is always there, so no prompt name can pass for a built-in
+    /// command, whatever letters or case it uses. Spaces and invisible characters
+    /// become `-`, so a name can neither look blank nor hide a part of itself.
+    #[must_use]
+    pub fn mcp_prompt_command(&self, prompt: &McpPromptSpec) -> String {
+        format!(
+            "/{}:{}",
+            self.mcp_server_name(&prompt.server_id),
+            prompt.name
+        )
+        .replace(
+            |c: char| c.is_whitespace() || c.is_control() || shale_core::is_invisible_char(c),
+            "-",
+        )
     }
 
     /// Returns `(scope_chip_label, is_custom_override)` for the active thread's effective system prompt.
