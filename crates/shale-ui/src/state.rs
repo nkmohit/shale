@@ -2547,6 +2547,28 @@ impl ShaleUiState {
             .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
     }
 
+    /// Explains why connected MCP tools are not sent with the next message, or returns `None`
+    /// when they are sent or when there are none.
+    #[must_use]
+    pub fn unsent_mcp_tools_notice(&self) -> Option<String> {
+        let count = self.connected_mcp_tool_count();
+        if count == 0 {
+            return None;
+        }
+        let tools = if count == 1 { "tool is" } else { "tools are" };
+        if !self.model_params.tools_enabled {
+            return Some(format!("Tools are off; {count} MCP {tools} not sent"));
+        }
+        // The listing of the selected provider knows best what its server supports.
+        let model = self
+            .active_provider_id
+            .and_then(|id| self.models_by_provider_id.get(&id))
+            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id))
+            .or_else(|| self.active_model_info())?;
+        (!model.supports_tools)
+            .then(|| format!("This model can't use tools; {count} MCP {tools} not sent"))
+    }
+
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
@@ -6644,6 +6666,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
                     .into(),
             ),
+            tools_enabled: true,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,

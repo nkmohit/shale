@@ -1,13 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, Role,
 };
-use shale_providers::ChatRequest;
 
+use super::utility_completion::{UtilityCompletion, run_utility_completion};
 use super::*;
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
@@ -94,6 +93,12 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
 
 /// Runs a lightweight non-streaming text collection against a resolved provider client
 /// (used for background auto-titling and branch compaction).
+///
+/// A model that is known to reason gets twice `timeout`, because it may think even when asked
+/// not to.
+///
+/// # Errors
+/// Returns a user-facing reason when the model produced no usable text.
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
     provider_id: Option<ProviderId>,
@@ -102,31 +107,34 @@ pub(super) async fn collect_provider_completion(
     prompt: String,
     params: ModelParams,
     timeout: Duration,
-) -> Option<String> {
-    let (_cfg, client) = state
-        .resolve_provider_client(provider_id, provider)
-        .await
-        .ok()?;
-    let cancel = state.shutdown.child_token();
-    let synthetic_conv = ConversationId::new();
-    let user_msg = Message::user(synthetic_conv, None, prompt);
-    let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params);
-
-    let fut = async {
-        let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
-        let mut collected = String::new();
-        while let Some(item) = part_stream.next().await {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
-                collected.push_str(&delta);
-            }
-        }
-        Some(collected)
+) -> Result<String, String> {
+    let (cfg, client) = state.resolve_provider_client(provider_id, provider).await?;
+    let is_reasoning_model = state
+        .cached_model_info(Some(cfg.id), provider, model_id)
+        .is_some_and(|model| model.supports_reasoning);
+    let timeout = if is_reasoning_model {
+        timeout * 2
+    } else {
+        timeout
     };
-
-    tokio::time::timeout(timeout, fut).await.ok().flatten()
+    let cancel = state.shutdown.child_token();
+    let request = UtilityCompletion {
+        model_id: model_id.to_owned(),
+        prompt,
+        params,
+        is_reasoning_model,
+    };
+    tokio::time::timeout(
+        timeout,
+        run_utility_completion(client.as_ref(), request, &cancel),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "the model did not answer within {} seconds",
+            timeout.as_secs()
+        ))
+    })
 }
 
 /// Spawns a fire-and-forget background task to refine a new conversation's title
@@ -202,7 +210,7 @@ pub(super) fn maybe_spawn_background_auto_title(
             ..ModelParams::default()
         };
 
-        let Some(raw) = collect_provider_completion(
+        let Ok(raw) = collect_provider_completion(
             &state,
             provider_id,
             provider,
@@ -212,7 +220,7 @@ pub(super) fn maybe_spawn_background_auto_title(
             Duration::from_secs(12),
         )
         .await
-        else {
+        .inspect_err(|reason| tracing::debug!(%reason, "background auto-title skipped")) else {
             return;
         };
 
@@ -353,6 +361,7 @@ pub(super) async fn handle_regenerate_title(
         Duration::from_secs(12),
     )
     .await
+    .ok()
     .and_then(|raw| sanitize_llm_title(&raw))
     .or_else(|| derive_conversation_title(&first_user))
     .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());

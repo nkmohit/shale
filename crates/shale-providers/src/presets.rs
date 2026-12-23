@@ -28,7 +28,7 @@ use crate::http::{
     HardenedClient, HostClass, join_url, read_body_capped, shared_loopback_discovery_client,
     validate_base_url,
 };
-use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
+use crate::local_detect::{load_model_capabilities, parse_lm_studio_models, parse_ollama_tags};
 
 /// Upper bound on any local discovery probe timeout so callers cannot hang.
 pub const MAX_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2018,7 +2018,8 @@ async fn probe_runtime(
     base_url: String,
     timeout: Duration,
 ) -> Option<DiscoveredLocalRuntime> {
-    match target.probe_kind {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut found = match target.probe_kind {
         LocalProbeKind::OllamaTags => probe_ollama_runtime(client, target, base_url, timeout).await,
         LocalProbeKind::OpenAiModels => {
             probe_openai_runtime(client, target, base_url, timeout).await
@@ -2026,7 +2027,18 @@ async fn probe_runtime(
         LocalProbeKind::KoboldCpp => {
             probe_koboldcpp_runtime(client, target, base_url, timeout).await
         }
-    }
+    }?;
+    // Uses only what is left of `timeout`, so a slow server cannot delay the scan.
+    load_model_capabilities(
+        client,
+        found.kind,
+        &found.base_url,
+        &reqwest::header::HeaderMap::new(),
+        &mut found.models,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+    Some(found)
 }
 
 async fn probe_ollama_runtime(

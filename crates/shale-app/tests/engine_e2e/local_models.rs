@@ -1,0 +1,475 @@
+//! Local models without tool support (#567) and reasoning models in utility calls (#569).
+
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+use shale_core::{AppPreferences, AutoTitleMode, Conversation, ConversationId, Message};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::helpers::*;
+use super::*;
+
+/// Bodies of all `/v1/chat/completions` requests, in order.
+type ChatBodies = Arc<Mutex<Vec<Value>>>;
+
+const PLAIN_MODEL: &str = "gemma3:latest";
+const REASONING_MODEL: &str = "deepseek-r1:8b";
+
+fn sse(delta: Value, finish_reason: &str) -> String {
+    let content = json!({ "choices": [{ "index": 0, "delta": delta }] });
+    let finish =
+        json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }] });
+    format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n")
+}
+
+/// Minimal Ollama: `gemma3` cannot use tools and `deepseek-r1` thinks. `show_works` decides
+/// whether `/api/show` reports that. `answer` returns the status and body of each chat request.
+async fn spawn_mock_ollama(
+    show_works: bool,
+    answer: impl Fn(&Value) -> (u16, String) + Send + Sync + 'static,
+) -> (String, ChatBodies) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ollama");
+    let base_url = format!("http://{}", listener.local_addr().expect("local_addr"));
+    let bodies = ChatBodies::default();
+    let recorded = Arc::clone(&bodies);
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded);
+            let answer = Arc::clone(&answer);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let (head, body) = loop {
+                    let Ok(read @ 1..) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let expected = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, length)| length.trim().parse().unwrap_or(0));
+                    if body.len() >= expected {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let (status, content_type, response) = if head.starts_with("GET /api/tags") {
+                    let models =
+                        json!({ "models": [{ "name": PLAIN_MODEL }, { "name": REASONING_MODEL }] });
+                    (200, "application/json", models.to_string())
+                } else if head.starts_with("POST /api/show") && show_works {
+                    let capabilities = if body["model"] == REASONING_MODEL {
+                        json!(["completion", "thinking"])
+                    } else {
+                        json!(["completion", "vision"])
+                    };
+                    let shown = json!({ "capabilities": capabilities });
+                    (200, "application/json", shown.to_string())
+                } else if head.starts_with("POST /v1/chat/completions") {
+                    let (status, response) = answer(&body);
+                    recorded.lock().unwrap().push(body);
+                    (status, "text/event-stream", response)
+                } else {
+                    (404, "application/json", "{}".to_owned())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (base_url, bodies)
+}
+
+struct TestEngine {
+    handle: shale_app::EngineHandle,
+    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    store: Arc<Store>,
+    // Holds the crash flag of the mock MCP server.
+    _tmp: tempfile::TempDir,
+}
+
+impl TestEngine {
+    async fn spawn(base_url: String) -> Self {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+        let (handle, mut rx) = ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&store),
+            secrets,
+            test_engine_config(),
+        );
+        wait_bootstrap(&mut rx).await;
+        configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::Ollama).await;
+        Self {
+            handle,
+            rx,
+            store,
+            _tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    async fn connect_mcp_tools(&mut self) {
+        let crash_flag = self._tmp.path().join("never-created");
+        self.handle
+            .send(AppCommand::SaveMcpServer {
+                config: mock_stdio_mcp_config("mock", &crash_flag),
+            })
+            .unwrap();
+        recv_until(&mut self.rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    async fn refresh_models(&mut self) -> Vec<shale_core::ModelInfo> {
+        self.handle
+            .send(AppCommand::RefreshModels {
+                provider_id: None,
+                provider: ProviderKind::Ollama,
+            })
+            .unwrap();
+        recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ModelsUpdated {
+                provider_id: Some(_),
+                provider: ProviderKind::Ollama,
+                models,
+            } => Some(models),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Sends a message and waits for the reply. Returns the warnings shown meanwhile.
+    async fn send(&mut self, model_id: &str, params: ModelParams) -> Vec<String> {
+        self.handle
+            .send(AppCommand::SendMessage {
+                conversation_id: ConversationId::new(),
+                parent_id: None,
+                content: "hi".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::Ollama,
+                model_id: model_id.into(),
+                params,
+                use_knowledge: false,
+            })
+            .unwrap();
+        let mut warnings = Vec::new();
+        recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamFinished { .. } => Some(()),
+            CoreEvent::StreamError { error, .. } => panic!("the turn failed: {error}"),
+            CoreEvent::Notification {
+                level: NotificationLevel::Warning,
+                message,
+                ..
+            } => {
+                warnings.push(message);
+                None
+            }
+            _ => None,
+        })
+        .await;
+        warnings
+    }
+
+    /// Stores a finished exchange and returns its conversation.
+    fn seed_exchange(&self) -> ConversationId {
+        let conversation = Conversation::new("New Chat");
+        let id = conversation.id;
+        self.store.create_conversation(&conversation).unwrap();
+        let user = Message::user(id, None, "Explain how a B-tree handles page splits");
+        self.store.insert_message(&user).unwrap();
+        let reply = Message::assistant(
+            id,
+            Some(user.id),
+            ProviderKind::Ollama,
+            REASONING_MODEL,
+            "A full page is divided in two.",
+            MessageStatus::Complete,
+        );
+        self.store.insert_message(&reply).unwrap();
+        self.store.set_active_leaf(id, Some(reply.id)).unwrap();
+        id
+    }
+
+    async fn regenerate_title(&mut self, conversation_id: ConversationId) -> String {
+        self.handle
+            .send(AppCommand::RegenerateTitle {
+                conversation_id,
+                provider_id: None,
+                provider: ProviderKind::Ollama,
+                model_id: REASONING_MODEL.into(),
+            })
+            .unwrap();
+        recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ConversationUpdated { conversation }
+                if conversation.id == conversation_id =>
+            {
+                Some(conversation.title)
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Compacts the branch. Returns the summary and the notification that reports the result.
+    async fn compact(
+        &mut self,
+        conversation_id: ConversationId,
+    ) -> (String, NotificationLevel, String) {
+        self.handle
+            .send(AppCommand::CompactBranch {
+                conversation_id,
+                pivot_message_id: None,
+                provider_id: None,
+                provider: ProviderKind::Ollama,
+                model_id: REASONING_MODEL.into(),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+        let mut summary_id = None;
+        let (level, message) = recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::BranchCompacted {
+                summary_message_id, ..
+            } => {
+                summary_id = Some(summary_message_id);
+                None
+            }
+            CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } if title.starts_with("Branch Compacted") => Some((level, message)),
+            _ => None,
+        })
+        .await;
+        let summary = self.store.get_message(summary_id.unwrap()).unwrap().content;
+        (summary, level, message)
+    }
+}
+
+fn ok_answer(_: &Value) -> (u16, String) {
+    (200, sse(json!({ "content": "hello" }), "stop"))
+}
+
+/// Answers like Ollama does when a request offers tools to a model that cannot use them.
+fn refuse_tools(body: &Value) -> (u16, String) {
+    if body.get("tools").is_some() {
+        let message = format!("registry.ollama.ai/library/{PLAIN_MODEL} does not support tools");
+        return (400, json!({ "error": { "message": message } }).to_string());
+    }
+    ok_answer(body)
+}
+
+#[tokio::test]
+async fn tools_are_not_offered_to_models_without_tool_support() {
+    let (base_url, bodies) = spawn_mock_ollama(true, refuse_tools).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+    let models = engine.refresh_models().await;
+    assert!(models.iter().all(|model| !model.supports_tools));
+
+    let warnings = engine.send(PLAIN_MODEL, ModelParams::default()).await;
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        1,
+        "the first request must already be accepted"
+    );
+    assert!(bodies[0].get("tools").is_none());
+    // The composer chip explains it, so there is no toast on every turn.
+    assert!(warnings.is_empty(), "{warnings:?}");
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn refused_tools_are_retried_once_and_remembered() {
+    let (base_url, bodies) = spawn_mock_ollama(false, refuse_tools).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+    let models = engine.refresh_models().await;
+    assert!(
+        models.iter().all(|model| model.supports_tools),
+        "without /api/show the model is assumed to accept tools"
+    );
+
+    let warnings = engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("2 MCP tools were not sent"),
+        "{warnings:?}"
+    );
+    assert!(
+        engine
+            .send(PLAIN_MODEL, ModelParams::default())
+            .await
+            .is_empty()
+    );
+
+    let offered: Vec<bool> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| body.get("tools").is_some())
+        .collect();
+    assert_eq!(offered, [true, false, false]);
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn tools_toggle_controls_whether_tools_are_offered() {
+    let (base_url, bodies) = spawn_mock_ollama(false, ok_answer).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+
+    for tools_enabled in [true, false] {
+        let params = ModelParams {
+            tools_enabled,
+            ..ModelParams::default()
+        };
+        assert!(engine.send(PLAIN_MODEL, params).await.is_empty());
+    }
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0]["tools"].as_array().map(Vec::len), Some(2));
+    assert!(bodies[1].get("tools").is_none());
+    engine.handle.shutdown();
+}
+
+/// Thinks through the whole output limit unless thinking is turned off.
+fn think_unless_disabled(body: &Value) -> (u16, String) {
+    let (delta, finish) = if body["reasoning_effort"] == "none" {
+        (json!({ "content": "B-Tree Page Splits" }), "stop")
+    } else {
+        (json!({ "reasoning": "The user wants" }), "length")
+    };
+    (200, sse(delta, finish))
+}
+
+#[tokio::test]
+async fn titles_turn_thinking_off_for_known_reasoning_models() {
+    let (base_url, bodies) = spawn_mock_ollama(true, think_unless_disabled).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.refresh_models().await;
+    let conversation_id = engine.seed_exchange();
+
+    let title = engine.regenerate_title(conversation_id).await;
+
+    assert_eq!(title, "B-Tree Page Splits");
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["reasoning_effort"], "none");
+    assert_eq!(bodies[0]["max_tokens"], 512);
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn titles_retry_without_thinking_when_only_reasoning_arrives() {
+    let (base_url, bodies) = spawn_mock_ollama(true, think_unless_disabled).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    // The models are not listed, so nothing says that this one reasons.
+    let conversation_id = engine.seed_exchange();
+
+    let title = engine.regenerate_title(conversation_id).await;
+
+    assert_eq!(title, "B-Tree Page Splits");
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("reasoning_effort").is_none());
+    assert_eq!(bodies[0]["max_tokens"], 24);
+    assert_eq!(bodies[1]["reasoning_effort"], "none");
+    assert_eq!(bodies[1]["max_tokens"], 512);
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn background_auto_title_works_for_reasoning_models() {
+    let (base_url, _bodies) = spawn_mock_ollama(true, |body| {
+        if body["max_tokens"].is_null() {
+            return ok_answer(body);
+        }
+        think_unless_disabled(body)
+    })
+    .await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.refresh_models().await;
+    engine
+        .handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                auto_title_mode: AutoTitleMode::ActiveModel,
+                ..AppPreferences::default()
+            },
+        })
+        .unwrap();
+    engine
+        .handle
+        .send(AppCommand::SendMessage {
+            conversation_id: ConversationId::new(),
+            parent_id: None,
+            content: "Explain how a B-tree handles page splits".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Ollama,
+            model_id: REASONING_MODEL.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    recv_until(&mut engine.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation }
+            if conversation.title == "B-Tree Page Splits" =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn compaction_uses_the_model_summary_of_a_reasoning_model() {
+    let (base_url, bodies) = spawn_mock_ollama(true, think_unless_disabled).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.refresh_models().await;
+    let conversation_id = engine.seed_exchange();
+
+    let (summary, level, _) = engine.compact(conversation_id).await;
+
+    assert_eq!(summary, "B-Tree Page Splits");
+    assert_eq!(level, NotificationLevel::Success);
+    assert_eq!(bodies.lock().unwrap()[0]["max_tokens"], 4096);
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn compaction_says_why_it_fell_back_to_the_offline_summary() {
+    let only_reasoning = |_: &Value| (200, sse(json!({ "reasoning": "Let me think" }), "stop"));
+    let (base_url, bodies) = spawn_mock_ollama(true, only_reasoning).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    let conversation_id = engine.seed_exchange();
+
+    let (summary, level, message) = engine.compact(conversation_id).await;
+
+    assert_eq!(bodies.lock().unwrap().len(), 2, "one retry, not more");
+    assert!(summary.contains("Compacted Branch Summary"));
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(message.contains("only returned its thinking"), "{message}");
+    engine.handle.shutdown();
+}

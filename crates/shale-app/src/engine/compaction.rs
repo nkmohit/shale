@@ -164,7 +164,7 @@ pub(super) async fn handle_compact_branch(
         ..ModelParams::default()
     };
 
-    let summary_text = collect_provider_completion(
+    let (summary_text, fallback_reason) = match collect_provider_completion(
         state,
         provider_id,
         provider,
@@ -174,9 +174,10 @@ pub(super) async fn handle_compact_branch(
         Duration::from_secs(30),
     )
     .await
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
+    {
+        Ok(summary) => (summary, None),
+        Err(reason) => (build_offline_compaction_summary(&snapshot), Some(reason)),
+    };
 
     // Guard against conversation deletion or app shutdown while the provider summary was in flight.
     if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
@@ -237,13 +238,24 @@ pub(super) async fn handle_compact_branch(
             state
                 .emit_conversation_summary_updated(conversation_id)
                 .await;
-            state.notify(
-                NotificationLevel::Success,
-                "Branch Compacted",
-                format!(
-                    "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
-                ),
-            );
+            if let Some(reason) = fallback_reason {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Branch Compacted Without AI Summary",
+                    format!(
+                        "{model_id} did not write a summary: {}. Shale used a basic outline of {compacted_count} messages instead ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map.",
+                        reason.trim_end_matches('.')
+                    ),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "Branch Compacted",
+                    format!(
+                        "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
+                    ),
+                );
+            }
         }
         Ok(Err(err)) => {
             let reason = format!("{err}");

@@ -25,6 +25,7 @@ mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
+mod utility_completion;
 
 #[cfg(test)]
 mod tests;
@@ -394,6 +395,8 @@ struct EngineState {
     active_quick_ask: Mutex<Option<QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    /// Models whose server refused tools, whatever the catalogs say. Cleared by a model refresh.
+    tool_less_models: Mutex<HashSet<(ProviderId, String)>>,
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
@@ -480,6 +483,7 @@ impl ShaleEngine {
             active_quick_ask: Mutex::new(None),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
+            tool_less_models: Mutex::new(HashSet::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),

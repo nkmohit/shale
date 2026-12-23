@@ -1140,6 +1140,41 @@ impl ShaleRootView {
             card = card.child(chip_row);
         }
 
+        // Why connected MCP tools are left out of the next message
+        if let Some(notice) = self.state.unsent_mcp_tools_notice() {
+            card = card.child(
+                h_flex().px(px(12.)).pt(px(8.)).child(
+                    h_flex()
+                        .id("composer-tools-not-sent-chip")
+                        .test_support()
+                        .aria_label(notice.clone())
+                        .min_w_0()
+                        .max_w_full()
+                        .px(px(7.))
+                        .py(px(3.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded_md()
+                        .bg(p.warning.opacity(0.12))
+                        .border_1()
+                        .border_color(p.warning.opacity(0.35))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(p.warning),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(p.foreground)
+                                .child(notice),
+                        ),
+                ),
+            );
+        }
+
         // Compact click-to-preview strip for the selected attachment chip
         if let Some(preview_id) = preview_attachment_id
             && let Some(att) = attachments.iter().find(|a| a.id == preview_id)

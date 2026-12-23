@@ -227,6 +227,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let effective_provider_id = Some(resolved_cfg.id);
+        // Servers such as Ollama refuse the whole request when it offers tools to a model that
+        // cannot use them. The composer tells the user when tools are left out.
+        let mut offer_tools = params.tools_enabled
+            && !state.model_lacks_tools(resolved_cfg.id, provider_kind, &model_id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -269,7 +273,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let tools = state.mcp.tools();
+            let tools = if offer_tools {
+                state.mcp.tools()
+            } else {
+                Vec::new()
+            };
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
@@ -280,7 +288,21 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 ));
 
             let round_started = Instant::now();
-            let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
+            let stream_result = client.stream_chat(chat_req.clone(), cancel.clone()).await;
+            if chat_req.tools_were_rejected() {
+                offer_tools = false;
+                state.mark_model_tool_less(resolved_cfg.id, provider_kind, &model_id);
+                let tools = match chat_req.tools.len() {
+                    1 => "1 MCP tool was".to_owned(),
+                    count => format!("{count} MCP tools were"),
+                };
+                state.notify(
+                    NotificationLevel::Warning,
+                    "MCP Tools Not Sent",
+                    format!("{model_id} can't use tools; {tools} not sent."),
+                );
+            }
+            let part_stream = match stream_result {
                 Ok(s) => s,
                 Err(ProviderError::Cancelled) => {
                     finalize_cancelled(

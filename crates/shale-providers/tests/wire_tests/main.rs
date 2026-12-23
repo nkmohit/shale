@@ -47,6 +47,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod anthropic_and_gemini;
+mod local_models;
 mod openai;
 mod streaming_and_billing;
 

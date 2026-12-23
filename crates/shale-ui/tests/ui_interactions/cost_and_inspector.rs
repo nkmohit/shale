@@ -233,6 +233,67 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn composer_explains_why_mcp_tools_are_not_sent(cx: &mut TestAppContext) {
+    const CHIP: &str = "composer-tools-not-sent-chip";
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let active_model = state.active_model_id.clone();
+    let tool_count = state.connected_mcp_tool_count();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        // The toggle keeps the servers connected and only affects the request.
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(format!(
+                "Tools are off; {tool_count} MCP tools are not sent"
+            ))
+        );
+        assert_eq!(view.read(cx).state().connected_mcp_tool_count(), tool_count);
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        view.update(cx, |view, cx| {
+            for model in &mut view.state_mut().models {
+                if model.id == active_model {
+                    model.supports_tools = false;
+                }
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(format!(
+                "This model can't use tools; {tool_count} MCP tools are not sent"
+            ))
+        );
+    })
+    .unwrap();
+
+    let saved: Vec<bool> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::SavePreferences { preferences } => {
+                Some(preferences.model_params.tools_enabled)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [false, true]);
+}
+
+#[gpui_kit::test]
 fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
     cx: &mut TestAppContext,
 ) {

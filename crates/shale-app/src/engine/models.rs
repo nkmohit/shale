@@ -50,6 +50,10 @@ pub(super) async fn handle_refresh_models(
                     if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                         by_id.insert(cfg.id, models.clone());
                     }
+                    // The fresh listing decides again, because a model may have been replaced.
+                    if let Ok(mut tool_less) = state.tool_less_models.lock() {
+                        tool_less.retain(|(provider_id, _)| *provider_id != cfg.id);
+                    }
                     if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
                         && let Ok(mut cat) = state.model_catalog.lock()
                     {
@@ -148,6 +152,93 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
 }
 
 impl EngineState {
+    /// Looks up a model by its exact id. The listing of the exact provider wins over the
+    /// listing shared by all providers of the same kind.
+    pub(super) fn cached_model_info(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<ModelInfo> {
+        let find = |models: &Vec<ModelInfo>| -> Option<ModelInfo> {
+            models.iter().find(|m| m.id == model_id).cloned()
+        };
+        provider_id
+            .and_then(|pid| {
+                self.model_catalog_by_provider
+                    .lock()
+                    .ok()
+                    .and_then(|map| find(map.get(&pid)?))
+            })
+            .or_else(|| {
+                self.model_catalog
+                    .lock()
+                    .ok()
+                    .and_then(|map| find(map.get(&provider)?))
+            })
+    }
+
+    /// Whether a model is known not to accept tools. Unknown models are assumed to accept them.
+    pub(super) fn model_lacks_tools(
+        &self,
+        provider_id: ProviderId,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> bool {
+        let refused_before = self.tool_less_models.lock().is_ok_and(|models| {
+            models
+                .iter()
+                .any(|(pid, id)| *pid == provider_id && id == model_id)
+        });
+        refused_before
+            || self
+                .cached_model_info(Some(provider_id), provider, model_id)
+                .is_some_and(|model| !model.supports_tools)
+    }
+
+    /// Remembers that a server refused tools for a model, so that later turns do not offer them,
+    /// and updates the listings the UI shows.
+    pub(super) fn mark_model_tool_less(
+        &self,
+        provider_id: ProviderId,
+        provider: ProviderKind,
+        model_id: &str,
+    ) {
+        if let Ok(mut models) = self.tool_less_models.lock() {
+            models.insert((provider_id, model_id.to_owned()));
+        }
+        let clear_flag = |models: &mut Vec<ModelInfo>| -> Option<Vec<ModelInfo>> {
+            let model = models.iter_mut().find(|m| m.id == model_id)?;
+            model.supports_tools = false;
+            Some(models.clone())
+        };
+        let own_listing = self
+            .model_catalog_by_provider
+            .lock()
+            .ok()
+            .and_then(|mut map| clear_flag(map.get_mut(&provider_id)?));
+        // Custom endpoints of the same kind are different servers, so their shared listing
+        // must not change because one of them refused tools.
+        let kind_listing = if provider == ProviderKind::OpenAiCompatible {
+            None
+        } else {
+            self.model_catalog
+                .lock()
+                .ok()
+                .and_then(|mut map| clear_flag(map.get_mut(&provider)?))
+        };
+        let update = own_listing
+            .map(|models| (Some(provider_id), models))
+            .or_else(|| kind_listing.map(|models| (None, models)));
+        if let Some((provider_id, models)) = update {
+            self.emit(CoreEvent::ModelsUpdated {
+                provider_id,
+                provider,
+                models,
+            });
+        }
+    }
+
     pub(super) fn cached_pricing(
         &self,
         provider_id: Option<ProviderId>,

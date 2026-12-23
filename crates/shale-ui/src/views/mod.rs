@@ -180,6 +180,7 @@ pub struct ShaleRootView {
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
     pub(crate) preset_editor_provider: Option<ProviderKind>,
     pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) preset_editor_tools_enabled: bool,
     pub(crate) preset_editor_mcp_servers: Vec<String>,
     pub(crate) editing_prompt_id: Option<String>,
     pub(crate) prompt_cmd_input: Entity<InputState>,
@@ -990,6 +991,7 @@ impl ShaleRootView {
             preset_editor_hotkey_slot: None,
             preset_editor_provider: None,
             preset_editor_reasoning_effort: None,
+            preset_editor_tools_enabled: true,
             preset_editor_mcp_servers: Vec::new(),
             editing_prompt_id: None,
             prompt_cmd_input,
@@ -2058,6 +2060,7 @@ impl ShaleRootView {
         self.preset_editor_hotkey_slot = None;
         self.preset_editor_provider = None;
         self.preset_editor_reasoning_effort = None;
+        self.preset_editor_tools_enabled = true;
         self.preset_editor_mcp_servers.clear();
         self.new_preset_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2089,6 +2092,7 @@ impl ShaleRootView {
         self.preset_editor_hotkey_slot = preset.hotkey_slot;
         self.preset_editor_provider = preset.default_provider;
         self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
+        self.preset_editor_tools_enabled = preset.default_params.tools_enabled;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
         self.new_preset_name_input
             .update(cx, |s, cx| s.set_value(preset.name.clone(), window, cx));
@@ -2314,6 +2318,7 @@ impl ShaleRootView {
             max_tokens,
             reasoning_effort: self.preset_editor_reasoning_effort,
             system_prompt: None,
+            tools_enabled: self.preset_editor_tools_enabled,
         };
         let preset = AssistantPreset {
             id: preset_id,

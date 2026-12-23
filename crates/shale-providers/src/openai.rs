@@ -35,7 +35,9 @@ use crate::http::{
     build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
     sensitive_header, validate_base_url,
 };
-use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
+use crate::local_detect::{
+    MODEL_CAPABILITY_TIMEOUT, load_model_capabilities, parse_lm_studio_models, parse_ollama_tags,
+};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
@@ -249,10 +251,8 @@ impl OpenAiProvider {
             if let Some(max_tokens) = req.params.max_tokens {
                 body.insert("max_completion_tokens".into(), json!(max_tokens.max(1)));
             }
-            if opts.include_reasoning_effort
-                && let Some(effort) = req.params.reasoning_effort
-            {
-                body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+            if let Some(effort) = self.reasoning_effort_value(req, opts) {
+                body.insert("reasoning_effort".into(), Value::String(effort));
             }
         } else {
             if opts.include_temperature
@@ -271,14 +271,13 @@ impl OpenAiProvider {
             // Non-reasoning OpenAI models reject `reasoning_effort` with HTTP 400;
             // only forward it to non-OpenAI OpenAI-compatible gateways when enabled.
             if self.kind != ProviderKind::OpenAi
-                && opts.include_reasoning_effort
-                && let Some(effort) = req.params.reasoning_effort
+                && let Some(effort) = self.reasoning_effort_value(req, opts)
             {
-                body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+                body.insert("reasoning_effort".into(), Value::String(effort));
             }
         }
 
-        if !req.tools.is_empty() {
+        if opts.include_tools && !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .wire_tools()
                 .map(|(wire_name, spec)| {
@@ -297,11 +296,80 @@ impl OpenAiProvider {
 
         Ok(Value::Object(body))
     }
+
+    /// The `reasoning_effort` to send: the user's choice, or the lowest level the server is
+    /// expected to accept when the request asks for minimal reasoning.
+    fn reasoning_effort_value(
+        &self,
+        req: &ChatRequest,
+        opts: OpenAiRequestOptions,
+    ) -> Option<String> {
+        if !opts.include_reasoning_effort {
+            return None;
+        }
+        if let Some(effort) = req.params.reasoning_effort {
+            return Some(effort.to_string());
+        }
+        if !req.minimize_reasoning {
+            return None;
+        }
+        // Local runtimes turn thinking off with "none". gpt-oss always reasons and only knows
+        // low, medium and high, and hosted APIs do not agree on "none", so those get "low".
+        let can_turn_off = self.kind.is_local()
+            && opts.allow_effort_none
+            && !req.model.to_ascii_lowercase().contains("gpt-oss");
+        Some(if can_turn_off { "none" } else { "low" }.to_owned())
+    }
+
+    /// Lists the models without asking the server about each model's capabilities.
+    async fn fetch_model_listing(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.require_key_if_needed(true)?;
+        let headers = self.build_headers(false)?;
+        let ctx = ReqCtx {
+            label: self.label(),
+            secret: self.api_key.as_ref(),
+        };
+
+        if self.kind == ProviderKind::Ollama {
+            let tags_url = join_url(&self.ollama_root(), "api/tags");
+            if let Ok(json) = get_json(
+                || self.meta_client.get(&tags_url).headers(headers.clone()),
+                &ctx,
+            )
+            .await
+            {
+                return Ok(parse_ollama_tags(&json));
+            }
+        }
+
+        let url = join_url(&self.api_base(), "models");
+        let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
+        let models = match self.kind {
+            ProviderKind::OpenAi => parse_openai_models(&json),
+            ProviderKind::OpenRouter => parse_openrouter_models(&json),
+            ProviderKind::LmStudio => parse_lm_studio_models(&json),
+            ProviderKind::Ollama => parse_ollama_v1_models(&json),
+            _ => parse_compat_models(self.kind, &json),
+        };
+        Ok(models)
+    }
+}
+
+/// Whether a rejected request can be explained by the thinking level Shale chose itself.
+/// `lower` is the lowercased server message.
+///
+/// Ollama answers `invalid reasoning value: 'none'` (releases that predate "none") or
+/// `"<model>" does not support thinking`, neither of which names the parameter.
+fn rejects_minimized_reasoning(lower: &str) -> bool {
+    lower.contains("reasoning") || lower.contains("does not support thinking")
 }
 
 #[derive(Clone, Copy)]
 struct OpenAiRequestOptions {
     include_stream_options: bool,
+    include_tools: bool,
+    /// Whether "none" may still be tried to turn thinking off for a minimized request.
+    allow_effort_none: bool,
     include_reasoning_effort: bool,
     include_temperature: bool,
     include_top_p: bool,
@@ -311,6 +379,8 @@ impl Default for OpenAiRequestOptions {
     fn default() -> Self {
         Self {
             include_stream_options: true,
+            include_tools: true,
+            allow_effort_none: true,
             include_reasoning_effort: true,
             include_temperature: true,
             include_top_p: true,
@@ -431,34 +501,18 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        self.require_key_if_needed(true)?;
-        let headers = self.build_headers(false)?;
-        let ctx = ReqCtx {
-            label: self.label(),
-            secret: self.api_key.as_ref(),
-        };
-
-        if self.kind == ProviderKind::Ollama {
-            let tags_url = join_url(&self.ollama_root(), "api/tags");
-            if let Ok(json) = get_json(
-                || self.meta_client.get(&tags_url).headers(headers.clone()),
-                &ctx,
+        let mut models = self.fetch_model_listing().await?;
+        if self.kind.is_local() {
+            load_model_capabilities(
+                &self.meta_client,
+                self.kind,
+                &self.base_url.url,
+                &self.build_headers(false)?,
+                &mut models,
+                MODEL_CAPABILITY_TIMEOUT,
             )
-            .await
-            {
-                return Ok(parse_ollama_tags(&json));
-            }
+            .await;
         }
-
-        let url = join_url(&self.api_base(), "models");
-        let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
-        let models = match self.kind {
-            ProviderKind::OpenAi => parse_openai_models(&json),
-            ProviderKind::OpenRouter => parse_openrouter_models(&json),
-            ProviderKind::LmStudio => parse_lm_studio_models(&json),
-            ProviderKind::Ollama => parse_ollama_v1_models(&json),
-            _ => parse_compat_models(self.kind, &json),
-        };
         Ok(models)
     }
 
@@ -479,6 +533,7 @@ impl LlmProvider for OpenAiProvider {
         let resp = loop {
             let body = self.build_request_body(&req, opts)?;
             let sent_stream_options = body.get("stream_options").is_some();
+            let sent_tools = body.get("tools").is_some();
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
             let sent_temperature = body.get("temperature").is_some();
             let sent_top_p = body.get("top_p").is_some();
@@ -509,7 +564,23 @@ impl LlmProvider for OpenAiProvider {
                         opts.include_stream_options = false;
                         changed = true;
                     }
-                    if sent_reasoning_effort
+                    // Ollama refuses the whole request when the model has no tool support.
+                    if sent_tools && lower.contains("does not support tools") {
+                        req.mark_tools_rejected();
+                        opts.include_tools = false;
+                        changed = true;
+                    }
+                    if sent_reasoning_effort && req.params.reasoning_effort.is_none() {
+                        // Shale picked this level, so step down: "none", then "low", then unset.
+                        if rejects_minimized_reasoning(&lower) {
+                            if body["reasoning_effort"] == "none" {
+                                opts.allow_effort_none = false;
+                            } else {
+                                opts.include_reasoning_effort = false;
+                            }
+                            changed = true;
+                        }
+                    } else if sent_reasoning_effort
                         && opts.include_reasoning_effort
                         && (lower.contains("reasoning_effort")
                             || lower.contains("reasoning effort"))
@@ -539,6 +610,7 @@ impl LlmProvider for OpenAiProvider {
                             provider = self.label(),
                             status,
                             include_stream_options = opts.include_stream_options,
+                            include_tools = opts.include_tools,
                             include_reasoning_effort = opts.include_reasoning_effort,
                             include_temperature = opts.include_temperature,
                             include_top_p = opts.include_top_p,
@@ -571,7 +643,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
-        match self.list_models().await {
+        match self.fetch_model_listing().await {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),
