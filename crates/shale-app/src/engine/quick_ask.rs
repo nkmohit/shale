@@ -189,7 +189,8 @@ pub(super) async fn run_quick_ask_stream(
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
     let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
-        .with_prompt_reuse(PromptReuse::OneOff);
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_response_header_timeout(state.response_header_timeout());
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {

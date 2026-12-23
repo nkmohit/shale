@@ -41,7 +41,7 @@ All nine parsers that process untrusted bytes (provider SSE streams, Markdown bl
 
 - **Stable corpus replay:** `cargo test --manifest-path fuzz/Cargo.toml --no-default-features`
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
-- **Automated smoke runs:** `.github/workflows/fuzz.yml` runs both the stable corpus replay check and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
+- **Automated smoke runs:** `.github/workflows/fuzz.yml` runs the stable corpus replay check on pull requests that touch the fuzz harness or the parser crates, and runs both the replay and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
 
 ## Reporting a Vulnerability
 

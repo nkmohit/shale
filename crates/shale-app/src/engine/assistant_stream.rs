@@ -292,6 +292,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
+                .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
                     provider_kind,
