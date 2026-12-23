@@ -15,6 +15,7 @@ use crate::diff::{
     collapse_hunks, compute_line_diff, detect_artifact_kind, extract_reply_artifacts,
     parse_unified_diff,
 };
+use crate::filename::{is_portable_filename_char, portable_file_name, trim_file_name};
 use crate::ids::MessageId;
 use crate::tree::{ConversationTree, Message, MessageStatus};
 
@@ -395,6 +396,9 @@ pub fn format_line_quote(
 }
 
 /// Derives a safe, path-traversal-free filename for saving an artifact to disk.
+///
+/// The result is valid on every desktop OS: letters of every script are kept, Windows
+/// device names such as `con.py` are renamed, and overlong names are shortened.
 #[must_use]
 pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind) -> String {
     // Take only the basename after any '/' or '\' separator.
@@ -402,16 +406,19 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
 
     let mut clean = String::with_capacity(base.len());
     for ch in base.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-            clean.push(ch);
-        } else if ch.is_whitespace() {
+        if ch.is_whitespace() {
             clean.push('-');
+        } else if ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '-' | '_')
+            || (!ch.is_ascii() && is_portable_filename_char(ch))
+        {
+            clean.push(ch);
         }
     }
 
-    let trimmed = clean.trim_matches(|c| c == '.' || c == '-');
+    let trimmed = trim_file_name(&clean);
     if !trimmed.is_empty() && trimmed.contains('.') {
-        return trimmed.to_owned();
+        return portable_file_name(trimmed);
     }
 
     let stem = if trimmed.is_empty() {
@@ -420,7 +427,7 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
         trimmed
     };
     let ext = default_extension(language, kind);
-    format!("{stem}.{ext}")
+    portable_file_name(&format!("{stem}.{ext}"))
 }
 
 fn default_extension(language: Option<&str>, kind: ArtifactKind) -> &'static str {
@@ -811,6 +818,20 @@ mod tests {
             sanitize_artifact_filename("Mermaid Diagram", None, ArtifactKind::Mermaid),
             "Mermaid-Diagram.mmd"
         );
+        assert_eq!(
+            sanitize_artifact_filename("src/データ.py", None, ArtifactKind::Code),
+            "データ.py"
+        );
+        assert_eq!(
+            sanitize_artifact_filename("con", Some("python"), ArtifactKind::Code),
+            "con_.py"
+        );
+        assert_eq!(
+            sanitize_artifact_filename("\u{200B}", Some("python"), ArtifactKind::Code),
+            "artifact.py"
+        );
+        let long = sanitize_artifact_filename(&"x".repeat(400), None, ArtifactKind::Html);
+        assert!(long.len() < 200 && long.ends_with("x.html"), "{long}");
 
         let quoted = format_line_quote("src/main.rs", Some("rust"), "a\nb\nc\nd", 2, 3);
         assert!(quoted.contains("Regarding `src/main.rs` (L2-L3):"));

@@ -363,101 +363,250 @@ pub fn format_unified_diff(
 
 /// Parses a unified diff text into [`DiffHunk`]s without panicking on malformed or
 /// truncated streaming diffs.
+///
+/// Also accepts the looser patches LLMs commonly write: `@@` headers without line
+/// ranges, file sections and whole patches without any `@@` header, and headers whose
+/// counts promise more lines than follow. Hunks without ranges are numbered from line 1,
+/// relative to the start of the hunk.
 #[must_use]
 pub fn parse_unified_diff(patch: &str) -> Vec<DiffHunk> {
-    let mut hunks = Vec::new();
-    let mut current: Option<DiffHunk> = None;
-    let mut old_cursor = 1usize;
-    let mut new_cursor = 1usize;
-    let mut old_remaining = 0usize;
-    let mut new_remaining = 0usize;
+    let lines = split_diff_lines(patch);
+    let hunks = parse_patch_hunks(&lines, false);
+    if !hunks.is_empty() {
+        return hunks;
+    }
 
-    for raw_line in patch.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
-            if let Some(prev) = current.take() {
-                hunks.push(prev);
-            }
-            old_cursor = old_start.max(1);
-            new_cursor = new_start.max(1);
-            old_remaining = old_count;
-            new_remaining = new_count;
-            current = Some(DiffHunk {
+    // No recognizable structure at all: still show bare `+`/`-` lines as changes.
+    let mut fallback = parse_patch_hunks(&lines, true);
+    fallback.retain(|hunk| hunk.lines.iter().any(DiffLine::is_change));
+    fallback
+}
+
+/// Parses the hunks in `lines`. With `headerless`, `+`/`-`/context lines open a hunk
+/// anywhere; otherwise they do so only directly after a file header.
+fn parse_patch_hunks(lines: &[&str], headerless: bool) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<OpenHunk> = None;
+    // Whether a body line outside any hunk starts one. File headers set this so that a
+    // file section without an `@@` line is not dropped.
+    let mut body_opens_hunk = headerless;
+    let mut idx = 0usize;
+
+    while let Some(&line) = lines.get(idx) {
+        let following = lines.get(idx + 1..).unwrap_or(&[]);
+        idx += 1;
+
+        let opened = parse_hunk_header(line)
+            .map(OpenHunk::ranged)
+            .or_else(|| is_rangeless_hunk_header(line).then(OpenHunk::rangeless));
+        if let Some(opened) = opened {
+            hunks.extend(current.replace(opened).and_then(OpenHunk::finish));
+            continue;
+        }
+
+        if line.starts_with("\\ No newline at end of file") {
+            continue;
+        }
+        if is_file_header_pair(line, following, current.as_ref()) {
+            hunks.extend(current.take().and_then(OpenHunk::finish));
+            body_opens_hunk = true;
+            idx += 1; // The `+++ ` line belongs to this header.
+            continue;
+        }
+        if let Some(marker) = line.strip_prefix("*** ")
+            && is_apply_patch_marker(marker)
+        {
+            hunks.extend(current.take().and_then(OpenHunk::finish));
+            body_opens_hunk = headerless || !marker.starts_with("End ");
+            continue;
+        }
+        // Only treat a lone `--- ` / `+++ ` as a file header once the hunk's expected old
+        // and new line counts are satisfied so genuine deleted `-- ...` or added
+        // `++ ...` lines inside a hunk are preserved.
+        let hunk_complete = current.as_ref().is_some_and(OpenHunk::is_complete);
+        if line.starts_with("diff --git ")
+            || (hunk_complete && (line.starts_with("--- ") || line.starts_with("+++ ")))
+        {
+            hunks.extend(current.take().and_then(OpenHunk::finish));
+            body_opens_hunk = headerless;
+            continue;
+        }
+
+        if current.is_none() && body_opens_hunk && line.starts_with([' ', '+', '-']) {
+            current = Some(OpenHunk::rangeless());
+        }
+        if let Some(hunk) = current.as_mut() {
+            hunk.push_body_line(line);
+        }
+    }
+
+    hunks.extend(current.and_then(OpenHunk::finish));
+    hunks
+}
+
+/// A hunk whose body is still being read by [`parse_patch_hunks`].
+struct OpenHunk {
+    hunk: DiffHunk,
+    /// `false` when the patch gave no line ranges, so counts come from the body.
+    has_ranges: bool,
+    old_cursor: usize,
+    new_cursor: usize,
+    /// Lines the header still promises (`usize::MAX`, so never satisfied, without ranges).
+    old_remaining: usize,
+    new_remaining: usize,
+    /// Completely empty raw lines at the end of the body so far, kept as blank context.
+    trailing_empty_lines: usize,
+}
+
+impl OpenHunk {
+    fn ranged((old_start, old_count, new_start, new_count): (usize, usize, usize, usize)) -> Self {
+        Self {
+            hunk: DiffHunk {
                 old_start,
                 old_count,
                 new_start,
                 new_count,
                 lines: Vec::new(),
-            });
-            continue;
+            },
+            has_ranges: true,
+            old_cursor: old_start.max(1),
+            new_cursor: new_start.max(1),
+            old_remaining: old_count,
+            new_remaining: new_count,
+            trailing_empty_lines: 0,
         }
+    }
 
-        let Some(hunk) = current.as_mut() else {
-            continue;
-        };
-
-        if line.starts_with("\\ No newline at end of file") {
-            continue;
+    fn rangeless() -> Self {
+        Self {
+            has_ranges: false,
+            ..Self::ranged((1, usize::MAX, 1, usize::MAX))
         }
-        let hunk_complete = old_remaining == 0 && new_remaining == 0;
-        // Stop current hunk if a new file header starts in a multi-file patch.
-        // Only treat `--- ` / `+++ ` as file headers once the hunk's expected old
-        // and new line counts are satisfied so genuine deleted `-- ...` or added
-        // `++ ...` lines inside a hunk are preserved.
-        if line.starts_with("diff --git ")
-            || (hunk_complete && (line.starts_with("--- ") || line.starts_with("+++ ")))
-        {
-            if let Some(prev) = current.take() {
-                hunks.push(prev);
-            }
-            continue;
-        }
+    }
 
+    const fn is_complete(&self) -> bool {
+        self.old_remaining == 0 && self.new_remaining == 0
+    }
+
+    fn push_body_line(&mut self, line: &str) {
         if let Some(rest) = line.strip_prefix(' ') {
-            hunk.lines.push(DiffLine::Equal {
-                old_line: old_cursor,
-                new_line: new_cursor,
-                content: rest.to_owned(),
-            });
-            old_cursor = old_cursor.saturating_add(1);
-            new_cursor = new_cursor.saturating_add(1);
-            old_remaining = old_remaining.saturating_sub(1);
-            new_remaining = new_remaining.saturating_sub(1);
+            self.push_context(rest);
+            self.trailing_empty_lines = 0;
         } else if let Some(rest) = line.strip_prefix('+') {
-            hunk.lines.push(DiffLine::Added {
-                new_line: new_cursor,
+            self.hunk.lines.push(DiffLine::Added {
+                new_line: self.new_cursor,
                 content: rest.to_owned(),
             });
-            new_cursor = new_cursor.saturating_add(1);
-            new_remaining = new_remaining.saturating_sub(1);
+            self.new_cursor = self.new_cursor.saturating_add(1);
+            self.new_remaining = self.new_remaining.saturating_sub(1);
+            self.trailing_empty_lines = 0;
         } else if let Some(rest) = line.strip_prefix('-') {
-            hunk.lines.push(DiffLine::Removed {
-                old_line: old_cursor,
+            self.hunk.lines.push(DiffLine::Removed {
+                old_line: self.old_cursor,
                 content: rest.to_owned(),
             });
-            old_cursor = old_cursor.saturating_add(1);
-            old_remaining = old_remaining.saturating_sub(1);
-        } else if line.is_empty() {
+            self.old_cursor = self.old_cursor.saturating_add(1);
+            self.old_remaining = self.old_remaining.saturating_sub(1);
+            self.trailing_empty_lines = 0;
+        } else if line.is_empty() && self.old_remaining > 0 && self.new_remaining > 0 {
             // Some editors strip the leading space on blank context lines.
-            if old_remaining > 0 && new_remaining > 0 {
-                hunk.lines.push(DiffLine::Equal {
-                    old_line: old_cursor,
-                    new_line: new_cursor,
-                    content: String::new(),
-                });
-                old_cursor = old_cursor.saturating_add(1);
-                new_cursor = new_cursor.saturating_add(1);
-                old_remaining = old_remaining.saturating_sub(1);
-                new_remaining = new_remaining.saturating_sub(1);
-            }
+            self.push_context("");
+            self.trailing_empty_lines += 1;
         }
     }
 
-    if let Some(last) = current {
-        hunks.push(last);
+    fn push_context(&mut self, content: &str) {
+        self.hunk.lines.push(DiffLine::Equal {
+            old_line: self.old_cursor,
+            new_line: self.new_cursor,
+            content: content.to_owned(),
+        });
+        self.old_cursor = self.old_cursor.saturating_add(1);
+        self.new_cursor = self.new_cursor.saturating_add(1);
+        self.old_remaining = self.old_remaining.saturating_sub(1);
+        self.new_remaining = self.new_remaining.saturating_sub(1);
     }
 
-    hunks
+    /// Closes the hunk, or returns `None` for a hunk without ranges and without a body
+    /// (apply_patch stacks headers such as `@@ class A` and `@@ def f():`).
+    fn finish(mut self) -> Option<DiffHunk> {
+        if !self.is_complete() {
+            // Without matching counts to vouch for them, empty lines at the end separate
+            // sections of the patch rather than being context.
+            let kept = self
+                .hunk
+                .lines
+                .len()
+                .saturating_sub(self.trailing_empty_lines);
+            self.hunk.lines.truncate(kept);
+        }
+        if !self.has_ranges {
+            if self.hunk.lines.is_empty() {
+                return None;
+            }
+            let count = |side: fn(&DiffLine) -> Option<usize>| {
+                self.hunk.lines.iter().filter_map(side).count()
+            };
+            let (old_count, new_count) = (count(DiffLine::old_line), count(DiffLine::new_line));
+            self.hunk.old_count = old_count;
+            self.hunk.new_count = new_count;
+        }
+        Some(self.hunk)
+    }
+}
+
+/// Returns `true` when `line` and the first of the `following` lines are the `--- ` /
+/// `+++ ` header of a file rather than a removed `-- ...` and an added `++ ...` line of
+/// the open hunk `current`.
+fn is_file_header_pair(line: &str, following: &[&str], current: Option<&OpenHunk>) -> bool {
+    let Some(old_label) = line.strip_prefix("--- ") else {
+        return false;
+    };
+    let Some(new_label) = following.first().and_then(|l| l.strip_prefix("+++ ")) else {
+        return false;
+    };
+    let Some(hunk) = current else {
+        return true;
+    };
+    if hunk.is_complete() || labels_name_one_file(old_label, new_label) {
+        return true;
+    }
+    // Counts are unmet and the labels are inconclusive (a rename, or changed comments).
+    // A file header is followed by a hunk. So is a change that ends its hunk, but then the
+    // pair supplies exactly the lines that were still missing.
+    let pair_completes_hunk = hunk.old_remaining == 1 && hunk.new_remaining == 1;
+    let before_hunk = following
+        .get(1)
+        .is_some_and(|l| parse_hunk_header(l).is_some() || is_rangeless_hunk_header(l));
+    before_hunk && !pair_completes_hunk
+}
+
+/// Returns `true` when `---`/`+++` labels are unmistakably file names: git's `a/` and
+/// `b/` prefixes, `/dev/null` on one side, or the same name on both sides.
+fn labels_name_one_file(old_label: &str, new_label: &str) -> bool {
+    // `diff -u` appends a tab and a timestamp to the name.
+    let [old_name, new_name] =
+        [old_label, new_label].map(|label| label.split('\t').next().unwrap_or("").trim());
+    (old_name.starts_with("a/") && new_name.starts_with("b/"))
+        || old_name == "/dev/null"
+        || new_name == "/dev/null"
+        || old_name == new_name
+}
+
+/// Returns `true` for the text after `*** ` in the section markers of OpenAI's
+/// apply_patch format.
+fn is_apply_patch_marker(marker: &str) -> bool {
+    [
+        "Begin Patch",
+        "End Patch",
+        "End of File",
+        "Add File: ",
+        "Update File: ",
+        "Delete File: ",
+        "Move to: ",
+    ]
+    .iter()
+    .any(|known| marker.starts_with(known))
 }
 
 /// Aligns a sequence of [`DiffLine`]s into side-by-side rows with 1-based line numbers.
@@ -757,6 +906,16 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let (old_start, old_count) = parse_range_spec(old_part)?;
     let (new_start, new_count) = parse_range_spec(new_part)?;
     Some((old_start, old_count, new_start, new_count))
+}
+
+/// Returns `true` for hunk headers without line ranges, such as `@@` or `@@ def f(): @@`.
+///
+/// `@@ -` introduces ranges, so a header that starts that way and does not parse is
+/// malformed rather than rangeless.
+fn is_rangeless_hunk_header(line: &str) -> bool {
+    line.strip_prefix("@@").is_some_and(|rest| {
+        rest.trim().is_empty() || (rest.starts_with(' ') && !rest.starts_with(" -"))
+    })
 }
 
 fn parse_range_spec(spec: &str) -> Option<(usize, usize)> {

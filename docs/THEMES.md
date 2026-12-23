@@ -68,7 +68,7 @@ Cool stone canvas with subtle blue-grey cast (`ShaleThemeTokens::shale_dark()`):
 | --- | --- | --- |
 | `keyword` | `#B79CFF` | Regular |
 | `string` | `#9BD8A4` | Regular |
-| `comment` | `#7B808E` | Italic |
+| `comment` | `#848895` | Italic |
 | `function` | `#8FB4FF` | Regular |
 | `type_name` | `#6FD3C7` | Regular |
 | `number` | `#F0A46A` | Regular |
@@ -101,10 +101,10 @@ Warm paper-stone chrome over a crisp white reading canvas (`ShaleThemeTokens::sh
 | `primary_hover` / `link` | `text_accent` | `#3B45C2` | Links and primary hover state |
 | `ring` | *(derived)* | `#4A55D680` | Keyboard focus ring (50% alpha) |
 | `selection` | `selection` | `#4A55D626` | Text and item selection highlight (15% alpha) |
-| `success` | `success` | `#1D864E` | Connected status, approved tool calls, fastest telemetry |
-| `warning` | `warning` | `#A86C18` | Pending MCP tool approval border and badge |
-| `danger` | `error` | `#C93737` | Errors, denied tool calls, destructive actions |
-| `info` | *(derived)* | `#2B7FB8` | Informational status badges |
+| `success` | `success` | `#1A7645` | Connected status, approved tool calls, fastest telemetry |
+| `warning` | `warning` | `#905C15` | Pending MCP tool approval border and badge |
+| `danger` | `error` | `#BF3333` | Errors, denied tool calls, destructive actions |
+| `info` | *(derived)* | `#246B9C` | Informational status badges |
 
 #### Shale Light Syntax Palette (`SyntaxColors`)
 
@@ -112,12 +112,12 @@ Warm paper-stone chrome over a crisp white reading canvas (`ShaleThemeTokens::sh
 | --- | --- | --- |
 | `keyword` | `#693FCC` | Regular |
 | `string` | `#287347` | Regular |
-| `comment` | `#6D6C66` | Italic |
+| `comment` | `#666560` | Italic |
 | `function` | `#3046C9` | Regular |
 | `type_name` | `#0E746A` | Regular |
-| `number` | `#AE5317` | Regular |
+| `number` | `#A64F16` | Regular |
 | `operator` | `#4A4944` | Regular |
-| `constant` | `#9E5B10` | Regular |
+| `constant` | `#98580F` | Regular |
 | `variable` | `#1B1A17` | Regular |
 | `punctuation` | `#65645E` | Regular |
 
@@ -183,28 +183,28 @@ Returned together by `shale_core::theme::builtin_community_themes()` and individ
 | `border` | `#45475A` | `#504945` | `#3B4261` | `#DFDAD9` |
 | `border_subtle` | `#313244` | `#3C3836` | `#24283B` | `#F4EDE8` |
 | `text` | `#CDD6F4` | `#EBDBB2` | `#C0CAF5` | `#575279` |
-| `text_muted` | `#A6ADC8` | `#A89984` | `#9AA5CE` | `#797593` |
+| `text_muted` | `#A6ADC8` | `#BDAE93` | `#9AA5CE` | `#635F7A` |
 | `text_accent` / `accent` | `#CBA6F7` | `#FABD2F` | `#7AA2F7` | `#286983` |
 | `accent_foreground` | `#1E1E2E` | `#282828` | `#1A1B26` | `#FAF4ED` |
 | `selection` | `#CBA6F733` | `#FABD2F33` | `#7AA2F733` | `#907AA926` |
 | `success` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#286983` |
-| `warning` | `#F9E2AF` | `#FE8019` | `#E0AF68` | `#EA9D34` |
-| `error` | `#F38BA8` | `#FB4934` | `#F7768E` | `#B4637A` |
+| `warning` | `#F9E2AF` | `#FE8019` | `#E0AF68` | `#935B0F` |
+| `error` | `#F38BA8` | `#FC8071` | `#F7768E` | `#A14D65` |
 
 ### Community Syntax Palettes (`SyntaxColors`)
 
 | `SyntaxColors` Field | Catppuccin Mocha | Gruvbox Dark | Tokyo Night | Rosé Pine Dawn |
 | --- | --- | --- | --- | --- |
-| `keyword` | `#CBA6F7` | `#FB4934` | `#BB9AF7` | `#286983` |
-| `string` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#B3741E` |
-| `comment` *(italic)* | `#6C7086` | `#928374` | `#565F89` | `#9893A5` |
-| `function` | `#89B4FA` | `#8EC07C` | `#7AA2F7` | `#B4637A` |
-| `type_name` | `#F9E2AF` | `#FABD2F` | `#2AC3DE` | `#56949F` |
-| `number` | `#FAB387` | `#D3869B` | `#FF9E64` | `#907AA9` |
-| `operator` | `#89DCEB` | `#FE8019` | `#89DDFF` | `#797593` |
-| `constant` | `#FAB387` | `#D3869B` | `#FF9E64` | `#907AA9` |
+| `keyword` | `#CBA6F7` | `#FC8071` | `#BB9AF7` | `#286983` |
+| `string` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#905D18` |
+| `comment` *(italic)* | `#999DAD` | `#AEA397` | `#8F97B9` | `#6B6579` |
+| `function` | `#89B4FA` | `#8EC07C` | `#7AA2F7` | `#A14D65` |
+| `type_name` | `#F9E2AF` | `#FABD2F` | `#2AC3DE` | `#416F77` |
+| `number` | `#FAB387` | `#D791A4` | `#FF9E64` | `#755E91` |
+| `operator` | `#89DCEB` | `#FE8019` | `#89DDFF` | `#66627D` |
+| `constant` | `#FAB387` | `#D791A4` | `#FF9E64` | `#755E91` |
 | `variable` | `#CDD6F4` | `#EBDBB2` | `#C0CAF5` | `#575279` |
-| `punctuation` | `#9399B2` | `#BDAE93` | `#737AA2` | `#797593` |
+| `punctuation` | `#979DB5` | `#BDAE93` | `#959AB8` | `#66627D` |
 
 ---
 
