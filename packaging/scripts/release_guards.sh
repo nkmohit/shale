@@ -2,7 +2,8 @@
 # Release guards for tag pushes.
 #
 # Tag pushes (any event other than workflow_dispatch) fail closed when Apple
-# signing/notarization secrets or Windows Authenticode secrets are missing.
+# signing/notarization secrets, Windows Authenticode secrets, or the public key
+# for the checksum manifest are missing.
 # workflow_dispatch keeps the unsigned dry-run path.
 #
 # stdout is a machine-readable plan or a version string. Secret values are
@@ -13,6 +14,14 @@
 #     notary=yes|no
 #   windows-plan
 #     signing=yes|no
+#   checksums-plan
+#     signing=yes|no
+#     Requires a public key in crates/shale-providers/release-signing.pub
+#     (override the path with RELEASE_PUBLIC_KEY_FILE in tests). Rejects
+#     MINISIGN_SECRETS_EXPOSED=true, which means that the signing secrets are
+#     readable outside the protected `release` environment. Whether that
+#     environment holds them is only known to sign_checksums.sh, which fails
+#     without them.
 #   print-workspace-version
 #   compare-versions <ref-name> <workspace-version>
 #   assert-tag-version
@@ -29,7 +38,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
-  echo "usage: release_guards.sh <macos-plan|windows-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version|verify-windows-exe>" >&2
+  echo "usage: release_guards.sh <macos-plan|windows-plan|checksums-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version|verify-windows-exe>" >&2
   exit 2
 }
 
@@ -115,6 +124,29 @@ windows_plan() {
   if (( ${#missing[@]} > 0 )); then
     if [[ "$(signing_mode)" == "required" ]]; then
       echo "::error::Tag release requires Windows Authenticode signing secrets: $(join_by ', ' "${missing[@]}")" >&2
+      exit 1
+    fi
+    printf 'signing=no\n'
+    return 0
+  fi
+  printf 'signing=yes\n'
+}
+
+# The key file always has an "untrusted comment:" line. Any other non-blank line
+# is the public key.
+release_public_key_pinned() {
+  local key_file="${RELEASE_PUBLIC_KEY_FILE:-${REPO_ROOT}/crates/shale-providers/release-signing.pub}"
+  grep -qvE '^[[:space:]]*(untrusted comment:.*)?$' "${key_file}"
+}
+
+checksums_plan() {
+  if [[ "${MINISIGN_SECRETS_EXPOSED:-false}" == "true" ]]; then
+    echo "::error::MINISIGN_SECRET_KEY and MINISIGN_PASSWORD must exist only in the release environment. Delete the repository or organization secrets." >&2
+    exit 1
+  fi
+  if ! release_public_key_pinned; then
+    if [[ "$(signing_mode)" == "required" ]]; then
+      echo "::error::Tag release requires a public key in crates/shale-providers/release-signing.pub" >&2
       exit 1
     fi
     printf 'signing=no\n'
@@ -247,6 +279,9 @@ main() {
       ;;
     windows-plan)
       windows_plan
+      ;;
+    checksums-plan)
+      checksums_plan
       ;;
     print-workspace-version)
       workspace_version_from_metadata
