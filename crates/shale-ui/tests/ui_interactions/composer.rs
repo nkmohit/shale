@@ -800,3 +800,291 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
 }
+
+#[gpui_kit::test]
+fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_threads(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let assert_toolbar_in_bounds = |window: &gpui_kit::Window,
+                                    control_ids: &[&'static str],
+                                    vw: f32,
+                                    vh: f32,
+                                    ctx_label: &str| {
+        let composer = window.find("shale-composer").bounds();
+        let card = window.find("shale-composer-card").bounds();
+        let toolbar = window.find("composer-toolbar").bounds();
+
+        let composer_top: f32 = composer.top().into();
+        let composer_bottom: f32 = composer.bottom().into();
+        let card_left: f32 = card.left().into();
+        let card_right: f32 = card.right().into();
+        let card_top: f32 = card.top().into();
+        let card_bottom: f32 = card.bottom().into();
+        let toolbar_left: f32 = toolbar.left().into();
+        let toolbar_right: f32 = toolbar.right().into();
+        let toolbar_top: f32 = toolbar.top().into();
+        let toolbar_bottom: f32 = toolbar.bottom().into();
+
+        assert!(
+            composer_top >= 0.0 && composer_bottom <= vh + 0.5,
+            "{ctx_label}: composer [{composer_top}..{composer_bottom}] exceeds viewport height {vh}"
+        );
+        assert!(
+            card_left >= 0.0 && card_right <= vw + 0.5 && card_bottom <= vh + 0.5,
+            "{ctx_label}: composer card ({card_left}, {card_top})..({card_right}, {card_bottom}) exceeds {vw}x{vh}"
+        );
+        assert!(
+            toolbar_left >= card_left - 0.5
+                && toolbar_right <= card_right + 0.5
+                && toolbar_top >= card_top - 0.5
+                && toolbar_bottom <= card_bottom + 0.5,
+            "{ctx_label}: composer toolbar ({toolbar_left}, {toolbar_top})..({toolbar_right}, {toolbar_bottom}) escapes composer card ({card_left}, {card_top})..({card_right}, {card_bottom})"
+        );
+
+        let mut rects: Vec<(&str, f32, f32, f32, f32)> = Vec::with_capacity(control_ids.len());
+        for &id in control_ids {
+            let b = window
+                .try_find(id)
+                .unwrap_or_else(|| panic!("{ctx_label}: expected `{id}` to be rendered"))
+                .bounds();
+            let left: f32 = b.left().into();
+            let top: f32 = b.top().into();
+            let right: f32 = b.right().into();
+            let bottom: f32 = b.bottom().into();
+            let width: f32 = b.size.width.into();
+            let height: f32 = b.size.height.into();
+
+            assert!(
+                width > 0.5 && height > 0.5,
+                "{ctx_label}: `{id}` has non-positive size ({width}x{height})"
+            );
+            assert!(
+                left >= toolbar_left - 0.5
+                    && right <= toolbar_right + 0.5
+                    && top >= toolbar_top - 0.5
+                    && bottom <= toolbar_bottom + 0.5,
+                "{ctx_label}: `{id}` bounds ({left}, {top})..({right}, {bottom}) escape toolbar ({toolbar_left}, {toolbar_top})..({toolbar_right}, {toolbar_bottom})"
+            );
+            assert!(
+                left >= 0.0 && right <= vw + 0.5 && top >= 0.0 && bottom <= vh + 0.5,
+                "{ctx_label}: `{id}` bounds ({left}, {top})..({right}, {bottom}) escape window {vw}x{vh}"
+            );
+            rects.push((id, left, top, right, bottom));
+        }
+
+        // Send button must remain anchored to the right edge of the composer card even when wrapped.
+        if let Some((_, _, _, send_right, _)) =
+            rects.iter().find(|(id, ..)| *id == "composer-send-btn")
+        {
+            assert!(
+                card_right - send_right <= 24.0,
+                "{ctx_label}: send button right edge {send_right} drifted away from composer card right edge {card_right}"
+            );
+        }
+
+        // No two peer toolbar controls may overlap each other.
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (id_a, al, at, ar, ab) = rects[i];
+                let (id_b, bl, bt, br, bb) = rects[j];
+                let overlaps_x = al < br - 0.5 && bl < ar - 0.5;
+                let overlaps_y = at < bb - 0.5 && bt < ab - 0.5;
+                assert!(
+                    !(overlaps_x && overlaps_y),
+                    "{ctx_label}: `{id_a}` ({al}, {at})..({ar}, {ab}) overlaps `{id_b}` ({bl}, {bt})..({br}, {bb})"
+                );
+            }
+        }
+
+        // The RAG text label inside composer-knowledge-toggle must remain visible and contained.
+        let rag_chip = window.find("composer-knowledge-toggle").bounds();
+        let rag_label = window
+            .try_find("composer-knowledge-toggle-label")
+            .unwrap_or_else(|| {
+                panic!("{ctx_label}: expected RAG label inside composer-knowledge-toggle")
+            })
+            .bounds();
+        let rl_w: f32 = rag_label.size.width.into();
+        let rl_h: f32 = rag_label.size.height.into();
+        assert!(
+            rl_w > 0.5 && rl_h > 0.5,
+            "{ctx_label}: RAG label has non-positive size ({rl_w}x{rl_h})"
+        );
+        let rl_left: f32 = rag_label.left().into();
+        let rl_right: f32 = rag_label.right().into();
+        let chip_left: f32 = rag_chip.left().into();
+        let chip_right: f32 = rag_chip.right().into();
+        assert!(
+            rl_left >= chip_left - 0.5 && rl_right <= chip_right + 0.5,
+            "{ctx_label}: RAG label [{rl_left}..{rl_right}] escapes RAG chip [{chip_left}..{chip_right}]"
+        );
+    };
+
+    // Part 1: demo_showcase_state() at 900x600 with sidebar open, attachment, knowledge folder & MCP tools,
+    // comparing 100% and 140% font scale (and even with Inspector manually toggled open).
+    let mut demo = demo_showcase_state();
+    demo.sidebar_collapsed = false;
+    assert!(!demo.composer_attachments.is_empty());
+    assert!(!demo.knowledge_folders.is_empty());
+    assert!(demo.connected_mcp_tool_count() > 0);
+    // Mark demo messages complete so composer-send-btn is rendered alongside all controls.
+    if let Some(tree) = demo.active_tree.as_mut()
+        && let Some(leaf) = tree.conversation().active_leaf
+        && let Some(msg) = tree.get_mut(leaf)
+    {
+        msg.status = MessageStatus::Complete;
+    }
+
+    let cb_demo: CommandCallback = Arc::new(|_| {});
+    let mut demo_view_slot = None;
+    let demo_handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(demo, cb_demo, window, cx));
+        demo_view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let demo_view = demo_view_slot.expect("demo root view mounted");
+
+    let demo_controls = [
+        "composer-attach-btn",
+        "composer-model-picker",
+        "composer-preset-pill",
+        "composer-mcp-toggle",
+        "composer-knowledge-toggle",
+        "composer-context-gauge",
+        "composer-token-estimate",
+        "composer-send-btn",
+    ];
+
+    cx.update_window(demo_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !demo_view.read(cx).state().sidebar_collapsed,
+            "sidebar must be open at 900x600"
+        );
+        assert_toolbar_in_bounds(window, &demo_controls, 900.0, 600.0, "demo 900x600 @ 100%");
+
+        // Scale UI font to 140% and verify every control stays strictly in bounds and reachable.
+        demo_view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+        assert_toolbar_in_bounds(window, &demo_controls, 900.0, 600.0, "demo 900x600 @ 140%");
+
+        // Even if the user manually opens Inspector at 900x600 @ 140%, no toolbar control clips.
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-inspector").is_some());
+        assert_toolbar_in_bounds(
+            window,
+            &demo_controls,
+            900.0,
+            600.0,
+            "demo 900x600 @ 140% + inspector open",
+        );
+        window.click("toggle-inspector", cx);
+        window.render_frame(cx);
+
+        // Verify keyboard focusability and live click reachability at 140%.
+        for id in [
+            "composer-attach-btn",
+            "composer-model-picker",
+            "composer-preset-pill",
+            "composer-mcp-toggle",
+            "composer-knowledge-toggle",
+            "composer-context-gauge",
+            "composer-send-btn",
+        ] {
+            assert!(
+                window.find(id).focused().is_some(),
+                "demo 900x600 @ 140%: `{id}` must expose a keyboard focus handle"
+            );
+        }
+
+        assert!(demo_view.read(cx).state().mcp_enabled_in_composer);
+        window.click("composer-mcp-toggle", cx);
+        window.render_frame(cx);
+        assert!(!demo_view.read(cx).state().mcp_enabled_in_composer);
+
+        assert!(demo_view.read(cx).state().knowledge_rag_enabled);
+        window.click("composer-knowledge-toggle", cx);
+        window.render_frame(cx);
+        assert!(!demo_view.read(cx).state().knowledge_rag_enabled);
+    })
+    .unwrap();
+
+    // Part 2: benchmark_10k_state() at 900x600 with sidebar open, 140% font scale, active knowledge
+    // folder and active MCP tools so both the context meter and Compact branch chip are visible.
+    let template = demo_showcase_state();
+    let mut bench = benchmark_10k_state();
+    bench.sidebar_collapsed = false;
+    bench.knowledge_folders = template.knowledge_folders;
+    bench.knowledge_rag_enabled = true;
+    bench.mcp_servers = template.mcp_servers;
+    bench.mcp_tools = template.mcp_tools;
+    bench.mcp_enabled_in_composer = true;
+    bench.models = template.models;
+    bench.rebuild_active_path_cache();
+
+    let captured_bench: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_bench = captured_bench.clone();
+    let cb_bench: CommandCallback = Arc::new(move |cmd| {
+        if let Ok(mut guard) = sink_bench.lock() {
+            guard.push(cmd);
+        }
+    });
+    let mut bench_view_slot = None;
+    let bench_handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(bench, cb_bench, window, cx));
+        bench_view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let bench_view = bench_view_slot.expect("bench root view mounted");
+
+    let bench_controls = [
+        "composer-attach-btn",
+        "composer-model-picker",
+        "composer-preset-pill",
+        "composer-mcp-toggle",
+        "composer-knowledge-toggle",
+        "composer-compact-branch-chip",
+        "composer-context-gauge",
+        "composer-send-btn",
+    ];
+
+    cx.update_window(bench_handle.into(), |_, window, cx| {
+        bench_view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("composer-compact-branch-chip").is_some(),
+            "benchmark_10k_state must display Compact branch chip"
+        );
+        assert_toolbar_in_bounds(
+            window,
+            &bench_controls,
+            900.0,
+            600.0,
+            "benchmark_10k 900x600 @ 140%",
+        );
+
+        // Verify Compact branch, MCP, and RAG chips remain clickable at 900x600 @ 140%.
+        window.click("composer-mcp-toggle", cx);
+        window.click("composer-knowledge-toggle", cx);
+        window.click("composer-compact-branch-chip", cx);
+        window.render_frame(cx);
+        assert!(!bench_view.read(cx).state().mcp_enabled_in_composer);
+        assert!(!bench_view.read(cx).state().knowledge_rag_enabled);
+    })
+    .unwrap();
+
+    let emitted = captured_bench.lock().unwrap();
+    assert!(
+        emitted
+            .iter()
+            .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
+        "clicking Compact branch chip at 900x600 @ 140% must emit AppCommand::CompactBranch"
+    );
+}

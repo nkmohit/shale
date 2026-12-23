@@ -1390,4 +1390,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn model_listings_price_free_variants_at_zero() {
+        // No `pricing` object, so both parsers fall back to the built-in table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "deepseek/deepseek-r1:free" },
+                { "id": "deepseek/deepseek-r1" },
+            ]
+        });
+        for models in [
+            parse_compat_models(ProviderKind::OpenAiCompatible, &listing),
+            parse_openrouter_models(&listing),
+        ] {
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].pricing, Some(ModelPricing::free()));
+            assert_eq!(
+                models[1].pricing,
+                default_model_pricing("deepseek/deepseek-r1")
+            );
+            assert_ne!(models[1].pricing, Some(ModelPricing::free()));
+        }
+    }
 }
