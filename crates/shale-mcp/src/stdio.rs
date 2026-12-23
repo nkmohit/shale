@@ -1,7 +1,9 @@
 //! Stdio transport: newline-delimited JSON-RPC over a child process.
 //!
 //! Security properties:
-//! * the command is executed directly (never through a shell);
+//! * the command is executed directly, never as a shell command line (Windows
+//!   batch files such as `npx.cmd` need `cmd.exe`, which the Rust standard
+//!   library invokes with escaped arguments);
 //! * the child starts from a cleared environment containing only a small
 //!   allow-list of host variables plus the server's configured `env`, so
 //!   Shale's own provider API keys never reach MCP servers;
@@ -56,11 +58,15 @@ pub const STDERR_MAX_LINES: usize = 200;
 pub const STDERR_MAX_BYTES: usize = 64 * 1024;
 const STDERR_MAX_LINE_BYTES: usize = 4 * 1024;
 
+/// Host variables forwarded to MCP servers. Together with
+/// [`WINDOWS_ALLOWED_ENV_NAMES`] this covers the default set that the official
+/// MCP SDKs forward on each platform, which servers are written against.
 const ALLOWED_ENV_NAMES: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
     "LOGNAME",
+    "SHELL",
     "LANG",
     "TERM",
     "TMPDIR",
@@ -74,7 +80,24 @@ const ALLOWED_ENV_NAMES: &[&str] = &[
     "PATHEXT",
     "COMSPEC",
 ];
+/// Additional names forwarded on Windows only, in upper case.
+const WINDOWS_ALLOWED_ENV_NAMES: &[&str] = &[
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "SYSTEMDRIVE",
+    "USERNAME",
+    "WINDIR",
+];
 const ALLOWED_ENV_PREFIXES: &[&str] = &["LC_", "XDG_"];
+
+/// Extensions that `CreateProcessW` (or, for batch files, the Rust standard
+/// library through `cmd.exe`) can launch, in the default `PATHEXT` order.
+const WINDOWS_EXECUTABLE_EXTENSIONS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -82,23 +105,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn is_allowed_host_var(name: &str) -> bool {
-    let name = if cfg!(windows) {
+/// Compares environment variable names. Windows treats them as
+/// case-insensitive and usually spells the search path `Path`.
+///
+/// This and the other helpers taking `windows` receive the platform as an
+/// argument, so the Windows rules are unit tested on every host.
+fn env_names_match(a: &str, b: &str, windows: bool) -> bool {
+    if windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn is_allowed_host_var(name: &str, windows: bool) -> bool {
+    let name = if windows {
         name.to_ascii_uppercase()
     } else {
         name.to_owned()
     };
     ALLOWED_ENV_NAMES.contains(&name.as_str())
+        || (windows && WINDOWS_ALLOWED_ENV_NAMES.contains(&name.as_str()))
         || ALLOWED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Collects secret values from `config_env` to scrub from stderr diagnostics
 /// and error messages. Safe allow-listed host variables (e.g. `PATH`, `HOME`)
-/// and short values (`< 4` bytes) are excluded.
-fn collect_secret_redactions(config_env: &BTreeMap<String, String>) -> Vec<String> {
+/// and short values (`< 4` bytes) are excluded. A configured `USERNAME` is
+/// still scrubbed on Windows, because servers also use that name for logins.
+fn collect_secret_redactions(config_env: &BTreeMap<String, String>, windows: bool) -> Vec<String> {
     let mut secrets = Vec::new();
     for (key, value) in config_env {
-        if is_allowed_host_var(key) {
+        if is_allowed_host_var(key, windows) && !env_names_match(key, "USERNAME", windows) {
             continue;
         }
         let trimmed = value.trim();
@@ -123,13 +161,11 @@ fn collect_secret_redactions(config_env: &BTreeMap<String, String>) -> Vec<Strin
 
 /// Directories appended to `PATH` so GUI-launched apps (which inherit a
 /// minimal `PATH`) can still find common toolchains such as `npx` or `uvx`.
-fn standard_user_bins(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
+fn standard_user_bins(home: Option<&Path>, windows: bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if !windows {
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    }
     if let Some(home) = home {
         for rel in [".cargo/bin", ".local/bin", ".volta/bin", ".bun/bin"] {
             dirs.push(home.join(rel));
@@ -142,10 +178,14 @@ fn standard_user_bins(home: Option<&Path>) -> Vec<PathBuf> {
 /// standard user bin directories that are not already present.
 #[must_use]
 pub fn augmented_path(host_path: Option<&OsStr>, home: Option<&Path>) -> OsString {
+    augmented_path_for(host_path, home, cfg!(windows))
+}
+
+fn augmented_path_for(host_path: Option<&OsStr>, home: Option<&Path>, windows: bool) -> OsString {
     let mut entries: Vec<PathBuf> = host_path
         .map(|p| std::env::split_paths(p).collect())
         .unwrap_or_default();
-    for dir in standard_user_bins(home) {
+    for dir in standard_user_bins(home, windows) {
         if !entries.contains(&dir) {
             entries.push(dir);
         }
@@ -156,10 +196,23 @@ pub fn augmented_path(host_path: Option<&OsStr>, home: Option<&Path>) -> OsStrin
 /// Computes the complete environment for an MCP subprocess.
 ///
 /// Only allow-listed host variables are forwarded; `config_env` is applied
-/// on top. Everything else (notably `*_API_KEY` variables) is dropped.
+/// on top. Everything else (notably `*_API_KEY` variables) is dropped. The
+/// search path is always stored under the key `PATH`, whatever its spelling
+/// on Windows.
 pub fn build_child_env<I>(
     host: I,
     config_env: &BTreeMap<String, String>,
+) -> McpResult<BTreeMap<OsString, OsString>>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    build_child_env_for(host, config_env, cfg!(windows))
+}
+
+fn build_child_env_for<I>(
+    host: I,
+    config_env: &BTreeMap<String, String>,
+    windows: bool,
 ) -> McpResult<BTreeMap<OsString, OsString>>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -169,57 +222,111 @@ where
     let mut home = None;
     for (key, value) in host {
         let Some(name) = key.to_str() else { continue };
-        if !is_allowed_host_var(name) {
+        if !is_allowed_host_var(name, windows) {
             continue;
         }
-        if name == "PATH" {
-            host_path = Some(value.clone());
+        if env_names_match(name, "PATH", windows) {
+            // Inserted below under the canonical key, once it is known
+            // whether the server configuration replaces it.
+            host_path = Some(value);
+            continue;
         }
-        if name == "HOME" || name == "USERPROFILE" {
+        if env_names_match(name, "HOME", windows) || env_names_match(name, "USERPROFILE", windows) {
             home = Some(PathBuf::from(&value));
         }
         env.insert(key, value);
     }
+    let mut configured_path = None;
     for (key, value) in config_env {
         if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
             return Err(McpError::InvalidConfig(format!(
                 "invalid environment variable `{key}`"
             )));
         }
+        if env_names_match(key, "PATH", windows) {
+            configured_path = Some(OsString::from(value));
+            continue;
+        }
+        if windows {
+            // Drop a host variable that differs only in case, so that the map
+            // holds one entry per variable and the configured value wins.
+            env.retain(|existing: &OsString, _| !existing.eq_ignore_ascii_case(key));
+        }
         env.insert(OsString::from(key), OsString::from(value));
     }
-    let configured_path = config_env.contains_key("PATH");
-    if !configured_path {
-        env.insert(
-            OsString::from("PATH"),
-            augmented_path(host_path.as_deref(), home.as_deref()),
-        );
-    }
+    env.insert(
+        OsString::from("PATH"),
+        configured_path
+            .unwrap_or_else(|| augmented_path_for(host_path.as_deref(), home.as_deref(), windows)),
+    );
     Ok(env)
 }
 
-/// Resolves `command` against `path` so a missing executable produces an
-/// actionable error instead of an opaque spawn failure.
-fn resolve_command(command: &str, path: &OsStr) -> McpResult<PathBuf> {
+/// Lists the suffixes to try, in order, when looking for `command`.
+///
+/// On Windows an extensionless file is normally a POSIX shell script (Node.js
+/// installs `npx` next to `npx.cmd`) that `CreateProcessW` rejects, so the bare
+/// name is skipped in favour of the `PATHEXT` extensions. `PATHEXT` entries that
+/// cannot be launched directly, such as `.JS`, are ignored.
+fn executable_suffixes(command: &str, pathext: Option<&OsStr>, windows: bool) -> Vec<String> {
+    if !windows {
+        return vec![String::new()];
+    }
+    let is_launchable = |ext: &str| WINDOWS_EXECUTABLE_EXTENSIONS.contains(&ext);
+    let mut suffixes: Vec<String> = pathext
+        .unwrap_or_default()
+        .to_string_lossy()
+        .split(';')
+        .map(|ext| ext.trim().to_ascii_lowercase())
+        .filter(|ext| is_launchable(ext))
+        .collect();
+    if suffixes.is_empty() {
+        suffixes.extend(WINDOWS_EXECUTABLE_EXTENSIONS.iter().map(|&ext| ext.into()));
+    }
+    if let Some(ext) = Path::new(command).extension() {
+        let ext = format!(".{}", ext.to_string_lossy().to_ascii_lowercase());
+        if is_launchable(&ext) {
+            suffixes.insert(0, String::new());
+        } else {
+            // The dot may belong to the name (`python3.11`), so look for
+            // `python3.11.exe` before the literal file.
+            suffixes.push(String::new());
+        }
+    }
+    suffixes
+}
+
+/// Resolves `command` against the `PATH` (and, on Windows, `PATHEXT`) of the
+/// child environment `env`, so a missing executable produces an actionable
+/// error instead of an opaque spawn failure.
+fn resolve_command(
+    command: &str,
+    env: &BTreeMap<OsString, OsString>,
+    windows: bool,
+) -> McpResult<PathBuf> {
+    let pathext = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, value)| value.as_os_str());
+    let suffixes = executable_suffixes(command, pathext, windows);
     let candidate = Path::new(command);
     if candidate.components().count() > 1 || candidate.is_absolute() {
-        return if candidate.is_file() {
-            Ok(candidate.to_path_buf())
-        } else {
-            Err(McpError::Spawn {
+        return suffixes
+            .iter()
+            .map(|suffix| PathBuf::from(format!("{command}{suffix}")))
+            // An explicit path to an extensionless file is still honoured when
+            // there is no launchable sibling.
+            .chain([candidate.to_path_buf()])
+            .find(|path| path.is_file())
+            .ok_or_else(|| McpError::Spawn {
                 command: command.to_owned(),
                 message: "command not found: no such file".into(),
-            })
-        };
+            });
     }
-    let extensions: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    for dir in std::env::split_paths(path) {
-        for ext in extensions {
-            let full = dir.join(format!("{command}{ext}"));
+    let path = env.get(OsStr::new("PATH")).cloned().unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for suffix in &suffixes {
+            let full = dir.join(format!("{command}{suffix}"));
             if full.is_file() {
                 return Ok(full);
             }
@@ -815,8 +922,7 @@ impl StdioTransport {
             return Err(McpError::InvalidConfig("argument contains NUL".into()));
         }
         let env = build_child_env(std::env::vars_os(), config_env)?;
-        let path = env.get(OsStr::new("PATH")).cloned().unwrap_or_default();
-        let program = resolve_command(command, &path)?;
+        let program = resolve_command(command, &env, cfg!(windows))?;
 
         let mut cmd = Command::new(&program);
         cmd.args(args)
@@ -877,7 +983,7 @@ impl StdioTransport {
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState::default()),
             stderr: Mutex::new(StderrRing::default()),
-            redactions: collect_secret_redactions(config_env),
+            redactions: collect_secret_redactions(config_env, cfg!(windows)),
             child: tokio::sync::Mutex::new(Some(managed)),
         });
         let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
@@ -1352,6 +1458,19 @@ mod tests {
             .collect()
     }
 
+    fn child_env(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        host(pairs).into_iter().collect()
+    }
+
+    /// Creates empty files called `names` in a fresh temporary directory.
+    fn dir_with_files(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn child_env_drops_secrets_and_keeps_safe_vars() {
         let env = build_child_env(
@@ -1405,6 +1524,164 @@ mod tests {
         assert!(build_child_env(host(&[]), &bad).is_err());
     }
 
+    /// Default variables of the TypeScript and Python MCP SDKs.
+    const SDK_DEFAULTS_WINDOWS: &[&str] = &[
+        "APPDATA",
+        "COMSPEC",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LOCALAPPDATA",
+        "PATH",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "USERNAME",
+        "USERPROFILE",
+        "WINDIR",
+    ];
+    const SDK_DEFAULTS_UNIX: &[&str] = &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
+
+    #[test]
+    fn child_env_forwards_mcp_sdk_defaults() {
+        for (names, windows) in [(SDK_DEFAULTS_WINDOWS, true), (SDK_DEFAULTS_UNIX, false)] {
+            let pairs: Vec<_> = names.iter().map(|&name| (name, "value")).collect();
+            let env = build_child_env_for(host(&pairs), &BTreeMap::new(), windows).unwrap();
+            for name in names {
+                assert!(env.contains_key(OsStr::new(name)), "{name} missing");
+            }
+        }
+        // Windows spells most of these in mixed case.
+        assert!(is_allowed_host_var("ProgramFiles(x86)", true));
+        assert!(is_allowed_host_var("SystemDrive", true));
+        assert!(!is_allowed_host_var("OpenAI_Api_Key", true));
+        assert!(!is_allowed_host_var("USERNAME", false));
+    }
+
+    #[test]
+    fn windows_child_env_merges_mixed_case_path_into_one_key() {
+        let env = build_child_env_for(
+            host(&[("Path", r"C:\nodejs"), ("UserProfile", "profile")]),
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        let path_keys: Vec<_> = env
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(path_keys, [OsStr::new("PATH")]);
+
+        let path = &env[OsStr::new("PATH")];
+        // Compare the text, because `:` in `C:` separates entries on Unix hosts.
+        assert!(path.to_string_lossy().starts_with(r"C:\nodejs"), "{path:?}");
+        #[cfg(windows)]
+        assert_eq!(
+            std::env::split_paths(path).next(),
+            Some(PathBuf::from(r"C:\nodejs"))
+        );
+        let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert!(entries.contains(&Path::new("profile").join(".local/bin")));
+        for posix in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            assert!(!entries.contains(&PathBuf::from(posix)), "{posix} added");
+        }
+    }
+
+    #[test]
+    fn windows_config_env_overrides_host_vars_case_insensitively() {
+        let config = BTreeMap::from([
+            ("Path".to_owned(), "custom".to_owned()),
+            ("temp".to_owned(), "configured".to_owned()),
+        ]);
+        let host_vars = [("PATH", "host-bin"), ("TEMP", "host-temp")];
+        let env = build_child_env_for(host(&host_vars), &config, true).unwrap();
+        assert_eq!(
+            env,
+            child_env(&[("PATH", "custom"), ("temp", "configured")])
+        );
+
+        // Elsewhere names differing in case are different variables.
+        let env = build_child_env_for(host(&host_vars), &config, false).unwrap();
+        assert_eq!(env[OsStr::new("Path")], OsString::from("custom"));
+        assert_eq!(env[OsStr::new("TEMP")], OsString::from("host-temp"));
+        assert!(
+            env[OsStr::new("PATH")]
+                .to_string_lossy()
+                .starts_with("host-bin")
+        );
+    }
+
+    #[test]
+    fn configured_username_is_still_redacted_on_windows() {
+        let config = BTreeMap::from([
+            ("Username".to_owned(), "service-login".to_owned()),
+            ("ProgramFiles".to_owned(), "program-dir".to_owned()),
+        ]);
+        assert_eq!(collect_secret_redactions(&config, true), ["service-login"]);
+    }
+
+    #[test]
+    fn windows_resolution_prefers_launchable_file_over_posix_shim() {
+        let dir = dir_with_files(&["npx", "npx.cmd", "npx.js", "tool.exe", "tool.cmd"]);
+        // Start from the host spelling `Path` to cover the merged environment.
+        let env = build_child_env_for(
+            [
+                (OsString::from("Path"), dir.path().as_os_str().to_owned()),
+                (
+                    OsString::from("PathExt"),
+                    OsString::from(".JS;.COM;.EXE;.BAT;.CMD"),
+                ),
+            ],
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        let resolve = |command: &str| resolve_command(command, &env, true).unwrap();
+        assert_eq!(resolve("npx"), dir.path().join("npx.cmd"));
+        assert_eq!(resolve("npx.cmd"), dir.path().join("npx.cmd"));
+        assert_eq!(resolve("tool"), dir.path().join("tool.exe"));
+
+        // The same applies to an explicit path to the shim.
+        let shim = dir.path().join("npx");
+        assert_eq!(resolve(shim.to_str().unwrap()), dir.path().join("npx.cmd"));
+        // Unix keeps using the exact name.
+        assert_eq!(resolve_command("npx", &env, false).unwrap(), shim);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_command_picks_npx_cmd_on_windows() {
+        let dir = dir_with_files(&["npx", "npx.cmd"]);
+        let env = build_child_env(
+            [(OsString::from("Path"), dir.path().as_os_str().to_owned())],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_command("npx", &env, cfg!(windows)).unwrap(),
+            dir.path().join("npx.cmd")
+        );
+    }
+
+    #[test]
+    fn windows_suffixes_follow_pathext_and_fall_back() {
+        let suffixes = |command, pathext: Option<&str>| {
+            executable_suffixes(command, pathext.map(OsStr::new), true)
+        };
+        assert_eq!(suffixes("npx", Some(".CMD;.EXE")), [".cmd", ".exe"]);
+        for unusable in [None, Some(""), Some(".JS;.PY")] {
+            assert_eq!(suffixes("npx", unusable), WINDOWS_EXECUTABLE_EXTENSIONS);
+        }
+        assert_eq!(suffixes("npx.CMD", Some(".EXE")), ["", ".exe"]);
+        assert_eq!(suffixes("python3.11", Some(".EXE")), [".exe", ""]);
+        assert_eq!(executable_suffixes("npx", None, false), [""]);
+    }
+
     #[test]
     fn stderr_ring_is_bounded() {
         let mut ring = StderrRing::default();
@@ -1425,7 +1702,8 @@ mod tests {
 
     #[test]
     fn missing_command_is_actionable() {
-        let err = resolve_command("definitely-not-a-real-binary-xyz", OsStr::new("/usr/bin"))
+        let env = child_env(&[("PATH", "/usr/bin")]);
+        let err = resolve_command("definitely-not-a-real-binary-xyz", &env, cfg!(windows))
             .unwrap_err()
             .to_string();
         assert!(err.contains("command not found"), "{err}");
