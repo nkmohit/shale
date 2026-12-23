@@ -1259,3 +1259,87 @@ fn global_search_enter_jumps_to_hit_exactly_once_after_effect_flush(cx: &mut Tes
         "pressing Return in Global Search must emit SelectConversation exactly once"
     );
 }
+
+#[gpui_kit::test]
+fn global_search_says_when_results_are_incomplete_and_repeats_itself(cx: &mut TestAppContext) {
+    use shale_core::SearchIndexStatus;
+
+    let mut state = demo_showcase_state();
+    let window_id = state.window_id;
+    let hits = std::mem::take(&mut state.search_hits);
+    let (handle, view, commands) = mount_window(cx, state);
+    let results = |request_seq, hits: &[shale_core::SearchHit]| CoreEvent::SearchResults {
+        window_id,
+        request_seq,
+        query: "编程".into(),
+        hits: hits.to_vec(),
+        elapsed_ms: 1,
+    };
+    let status = |status| CoreEvent::SearchIndexStatusChanged { status };
+    let searches = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::SearchConversations {
+                    request_seq, query, ..
+                } => Some((*request_seq, query.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        let input = view.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("编程", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let first_seq = searches().last().expect("a search was sent").0;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let apply = |event, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        };
+        let notice = |window: &gpui_kit::Window| {
+            window
+                .try_find("search-incomplete-notice")
+                .and_then(|n| n.label().map(str::to_owned))
+        };
+
+        // No hits yet, but older messages are still being prepared.
+        let updating = SearchIndexStatus::Updating { percent: 40 };
+        apply(status(updating), window, cx);
+        apply(results(first_seq, &[]), window, cx);
+        assert!(notice(window).is_some_and(|n| n.contains("40% done")));
+        assert!(window.try_find("search-no-matches").is_none());
+
+        // The notice also stays next to hits, and after the update has stopped.
+        apply(status(SearchIndexStatus::Paused), window, cx);
+        apply(results(first_seq, &hits[1..]), window, cx);
+        assert!(notice(window).is_some());
+        assert!(window.try_find("search-hit-0").is_some());
+        window.press("down", cx);
+        let selected = view.read(cx).state().global_search_selected;
+        assert_eq!(selected, 1);
+
+        // The end of the update repeats the search and keeps the selected hit.
+        apply(status(SearchIndexStatus::Ready), window, cx);
+        assert_eq!(searches().last(), Some(&(first_seq + 1, "编程".to_owned())));
+        assert!(notice(window).is_some());
+        apply(results(first_seq + 1, &hits), window, cx);
+        assert!(notice(window).is_none());
+        assert_eq!(view.read(cx).state().global_search_selected, 2);
+
+        // Only a complete answer may say that nothing matches.
+        apply(results(first_seq + 1, &[]), window, cx);
+        assert!(window.try_find("search-no-matches").is_some());
+        assert_eq!(searches().last().unwrap().0, first_seq + 1);
+    })
+    .unwrap();
+}
