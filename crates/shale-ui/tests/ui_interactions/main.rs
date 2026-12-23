@@ -33,6 +33,7 @@ mod approvals;
 mod arena;
 mod arena_controls;
 mod artifact_pane;
+mod branch_map;
 mod chat;
 mod composer;
 mod cost_and_inspector;

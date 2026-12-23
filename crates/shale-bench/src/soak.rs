@@ -417,7 +417,7 @@ async fn run_soak_with_provider(
             tree: Box::new(tree.clone()),
         });
         let _ = ui_state.sidebar_display_rows();
-        let _ = ui_state.cached_branch_map(64);
+        let _ = ui_state.cached_branch_map();
         let _ = ui_state.active_path_node(0);
         let _ = ui_state.active_path_usage_and_cost();
         workload.conversation_switches += 1;
@@ -563,7 +563,7 @@ async fn run_soak_with_provider(
             ui_state.apply_core_event(CoreEvent::ConversationUpdated {
                 conversation: tree.conversation().clone(),
             });
-            let _ = ui_state.cached_branch_map(64);
+            let _ = ui_state.cached_branch_map();
             workload.branch_switches += 1;
         }
 

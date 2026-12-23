@@ -480,6 +480,12 @@ impl Message {
         }
     }
 
+    /// First non-empty line of the content, cut to `max_chars` characters.
+    #[must_use]
+    pub fn preview_line(&self, max_chars: usize) -> String {
+        snippet_preview(&self.content, max_chars)
+    }
+
     /// Estimates the USD cost for this message using its own recorded
     /// `provider_id`, `model_id`, and `usage`, which sums every request of a
     /// tool-calling turn, at the rates in effect when it was created.
@@ -531,6 +537,20 @@ pub struct SubtreeNode {
     pub model_id: Option<String>,
     pub status: MessageStatus,
     pub children: Vec<MessageId>,
+}
+
+/// Topology-only row of the inspector branch map, in the same pre-order as [`SubtreeNode`].
+///
+/// Owns no heap data, so a map of a 10,000-message tree stays cheap to build and cache;
+/// text is resolved through [`Message::preview_line`] only for the rows actually drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchMapRow {
+    pub message_id: MessageId,
+    pub depth: usize,
+    pub sibling_index: usize,
+    pub sibling_count: usize,
+    pub is_on_active_path: bool,
+    pub is_active_leaf: bool,
 }
 
 /// Search match result within a single message on the active conversation path.
@@ -1063,12 +1083,12 @@ impl ConversationTree {
         }
     }
 
-    /// Generates a pre-order flattened branch tree map for the right inspector panel.
+    /// Walks the whole tree in pre-order and returns one topology-only row per message.
     ///
     /// Uses an explicit heap-allocated stack (zero recursion), so trees of arbitrary
     /// depth (10,000+ messages) are traversed safely without risking call-stack overflow.
     #[must_use]
-    pub fn subtree_map(&self) -> Vec<SubtreeNode> {
+    pub fn branch_map_rows(&self) -> Vec<BranchMapRow> {
         let total = self.messages.len();
         if total == 0 {
             return Vec::new();
@@ -1110,9 +1130,9 @@ impl ConversationTree {
             if out.len() >= total {
                 break;
             }
-            let Some(msg) = self.messages.get(&frame.message_id) else {
+            if !self.messages.contains_key(&frame.message_id) {
                 continue;
-            };
+            }
             let kids = self.children_of(Some(frame.message_id));
             let kid_count = kids.len();
             if kid_count > 0 {
@@ -1126,22 +1146,43 @@ impl ConversationTree {
                     });
                 }
             }
-            out.push(SubtreeNode {
+            out.push(BranchMapRow {
                 message_id: frame.message_id,
-                parent_id: msg.parent_id,
-                role: msg.role,
-                preview: snippet_preview(&msg.content, 64),
                 depth: frame.depth,
                 sibling_index: frame.sibling_index,
                 sibling_count: frame.sibling_count,
                 is_on_active_path: active_set.contains(&frame.message_id),
                 is_active_leaf: active_leaf == Some(frame.message_id),
-                model_id: msg.model_id.clone(),
-                status: msg.status.clone(),
-                children: kids.to_vec(),
             });
         }
         out
+    }
+
+    /// Generates a pre-order flattened branch tree map with message previews and metadata.
+    ///
+    /// Same rows and order as [`Self::branch_map_rows`], with owned text per message.
+    #[must_use]
+    pub fn subtree_map(&self) -> Vec<SubtreeNode> {
+        self.branch_map_rows()
+            .into_iter()
+            .filter_map(|row| {
+                let msg = self.messages.get(&row.message_id)?;
+                Some(SubtreeNode {
+                    message_id: row.message_id,
+                    parent_id: msg.parent_id,
+                    role: msg.role,
+                    preview: msg.preview_line(64),
+                    depth: row.depth,
+                    sibling_index: row.sibling_index,
+                    sibling_count: row.sibling_count,
+                    is_on_active_path: row.is_on_active_path,
+                    is_active_leaf: row.is_active_leaf,
+                    model_id: msg.model_id.clone(),
+                    status: msg.status.clone(),
+                    children: self.children_of(Some(row.message_id)).to_vec(),
+                })
+            })
+            .collect()
     }
 
     /// Searches all messages on the current active path for case-insensitive occurrences
