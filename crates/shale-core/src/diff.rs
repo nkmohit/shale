@@ -600,10 +600,20 @@ pub fn detect_artifact_kind(fence_info: Option<&str>, content: &str) -> Artifact
 ///
 /// `content` is the code as CommonMark defines it: the indentation of the enclosing list
 /// items and of the opening fence is removed from every line. Fences inside blockquotes are
-/// not extracted.
+/// not extracted. Code that is not indented enough for its list item still belongs to the block
+/// if a closing fence follows; then only the indentation that all lines share is removed.
+///
+/// `markdown` is read as a finished reply. Messages that may still grow go through
+/// [`extract_message_artifacts`](crate::extract_message_artifacts), which knows their status.
 #[must_use]
 pub fn extract_fenced_artifacts(markdown: &str) -> Vec<DetectedArtifact> {
-    extract_fenced_code(markdown)
+    extract_reply_artifacts(markdown, true)
+}
+
+/// Like [`extract_fenced_artifacts`]. With `complete` set to `false` a block whose closing fence
+/// has not arrived stays open, even when its last lines are not indented for the list item.
+pub(crate) fn extract_reply_artifacts(markdown: &str, complete: bool) -> Vec<DetectedArtifact> {
+    extract_fenced_code(markdown, complete)
         .into_iter()
         .map(|block| {
             let info = (!block.info.is_empty()).then_some(block.info);

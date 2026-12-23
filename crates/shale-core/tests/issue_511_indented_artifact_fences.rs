@@ -1,6 +1,8 @@
 //! Regression tests for Issue #511: fenced artifacts inside list items must have the list
 //! indentation removed, at any nesting depth, exactly as CommonMark defines the code text.
 
+use proptest::prelude::*;
+use shale_core::markdown::{MarkdownBlockKind, split_markdown_blocks};
 use shale_core::{
     ConversationId, DetectedArtifact, Message, MessageStatus, ProviderKind,
     extract_fenced_artifacts, extract_message_artifacts,
@@ -250,4 +252,212 @@ fn hostile_nesting_is_scanned_in_linear_time() {
     assert!(extract_fenced_artifacts(&markers).is_empty());
     let quotes = "> ".repeat(100_000);
     assert!(extract_fenced_artifacts(&quotes).is_empty());
+}
+
+/// A file name and its code.
+type NamedFile = (String, String);
+
+/// Named files as the extraction before #511 found them: it paired the fences of the top-level
+/// block splitter, which ignores list items, and kept all indentation.
+fn files_before_511(markdown: &str) -> Vec<NamedFile> {
+    split_markdown_blocks(markdown)
+        .iter()
+        .filter_map(|block| {
+            let MarkdownBlockKind::CodeFence { closed, .. } = block.kind else {
+                return None;
+            };
+            let lines: Vec<&str> = block.as_str(markdown).lines().collect();
+            let (_, name) = lines.first()?.split_once(':')?;
+            let code = lines.get(1..lines.len() - usize::from(closed))?;
+            (!name.trim().is_empty()).then(|| (name.trim().to_owned(), code.join("\n")))
+        })
+        .collect()
+}
+
+/// Named files that the artifact pane lists for a reply with this text and status.
+fn listed_files(markdown: &str, status: MessageStatus) -> Vec<NamedFile> {
+    let message = Message::assistant(
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenAi,
+        "model",
+        markdown.to_owned(),
+        status,
+    );
+    extract_message_artifacts(&message)
+        .into_iter()
+        .filter_map(|artifact| Some((artifact.filename?, artifact.content)))
+        .collect()
+}
+
+/// Drops the whitespace, because removing indentation is the purpose of #511.
+fn without_whitespace(files: Vec<NamedFile>) -> Vec<NamedFile> {
+    files
+        .into_iter()
+        .map(|(name, code)| (name, code.split_whitespace().collect()))
+        .collect()
+}
+
+/// Checks that `markdown` lists the files it listed before #511 with the same code, when it is
+/// finished and after every character while it streams.
+fn assert_no_file_is_lost(markdown: &str) {
+    assert_eq!(
+        without_whitespace(listed_files(markdown, MessageStatus::Complete)),
+        without_whitespace(files_before_511(markdown)),
+        "finished reply {markdown:?}"
+    );
+    for (end, _) in markdown.char_indices() {
+        let prefix = &markdown[..end];
+        assert_eq!(
+            without_whitespace(listed_files(prefix, MessageStatus::Streaming)),
+            without_whitespace(files_before_511(prefix)),
+            "streaming reply {prefix:?}"
+        );
+    }
+}
+
+#[test]
+fn code_or_closing_fence_at_column_zero_loses_no_file() {
+    let next_file = "\n2. Start it:\n   ```bash:start.sh\n   ./app\n   ```\n";
+    let cases = [
+        (
+            "heredoc body at column 0",
+            "1. Write the config:\n   ```bash:setup.sh\n   cat > app.conf <<'EOF'\nport = 80\nEOF\n   ```\n",
+            "setup.sh",
+            "   cat > app.conf <<'EOF'\nport = 80\nEOF",
+        ),
+        (
+            "all code at column 0",
+            "1. Create it:\n   ```python:a.py\ndef f():\n    return 1\n\nf()\n   ```\n",
+            "a.py",
+            "def f():\n    return 1\n\nf()",
+        ),
+        (
+            "only the closing fence at column 0",
+            "1. Create it:\n   ```python:a.py\n   def f():\n       return 1\n```\n",
+            "a.py",
+            "def f():\n    return 1",
+        ),
+        (
+            "everything after the opening fence at column 0",
+            "1. Create it:\n   ```python:a.py\nx = 1\n```\n",
+            "a.py",
+            "x = 1",
+        ),
+        (
+            "blank line before code at column 0",
+            "1. Create it:\n   ```python:a.py\n   import os\n\nprint(os.name)\n   ```\n",
+            "a.py",
+            "   import os\n\nprint(os.name)",
+        ),
+        (
+            "code that looks like list items",
+            "1. Create it:\n   ```yaml:a.yml\nsteps:\n- one\n- two\n   ```\n",
+            "a.yml",
+            "steps:\n- one\n- two",
+        ),
+        (
+            "all code at column 0 with a fence inside",
+            "1. Create it:\n   ```markdown:README.md\n# App\n```sh\nrun\n```\n",
+            "README.md",
+            "# App\n```sh\nrun",
+        ),
+        (
+            "Windows line endings",
+            "1. Create it:\r\n   ```python:a.py\r\n   x\r\ny\r\n   ```\r\n",
+            "a.py",
+            "   x\r\ny",
+        ),
+    ];
+    for (case, step, name, code) in cases {
+        let markdown = format!("{step}{next_file}");
+        assert_eq!(
+            listed_files(&markdown, MessageStatus::Complete),
+            [
+                (name.to_owned(), code.to_owned()),
+                ("start.sh".to_owned(), "./app".to_owned()),
+            ],
+            "{case}"
+        );
+        assert_no_file_is_lost(&markdown);
+    }
+}
+
+#[test]
+fn nested_fence_with_text_at_column_zero_keeps_its_code() {
+    let next_file = "\n   - next\n     ```sh:next.sh\n     go\n     ```\n";
+    for (body, code) in [
+        (
+            "     cat <<EOF\nport\nEOF\n     ```\n",
+            "     cat <<EOF\nport\nEOF",
+        ),
+        ("     x\n       y\n```\n", "x\n  y"),
+        ("x\n```\n", "x"),
+    ] {
+        let markdown = format!("1. a\n   - b\n     ```sh:a.sh\n{body}{next_file}");
+        assert_eq!(contents(&markdown), [code, "go"], "{markdown:?}");
+    }
+    // The nested fence is never closed, so the two bare fences are a block of their own.
+    assert_eq!(
+        contents("1. a\n   - b\n     ```sh\n     x\n\n```\nplain\n```\n"),
+        ["x\n", "plain"]
+    );
+}
+
+#[test]
+fn unclosed_fence_ends_before_the_next_file() {
+    assert_eq!(
+        contents("1. a\n   ```sh:a.sh\n   x\n\n2. b\n   ```sh:b.sh\n   y\n   ```\n"),
+        ["x\n", "y"]
+    );
+}
+
+#[test]
+fn reply_that_was_cut_off_keeps_code_at_column_zero() {
+    let code = "   cat <<EOF\n\nport = 80\n";
+    let markdown = format!("1. a\n   ```sh:a.sh\n{code}");
+    for status in [
+        MessageStatus::Cancelled,
+        MessageStatus::Error("connection lost".to_owned()),
+    ] {
+        assert_eq!(
+            listed_files(&markdown, status),
+            [("a.sh".to_owned(), code.to_owned())]
+        );
+    }
+}
+
+/// One numbered step with a named file, whose code lines and closing fence each keep or lose
+/// the list indentation.
+fn step_with_file() -> impl Strategy<Value = String> {
+    let indent = prop_oneof![Just("   "), Just("")];
+    let code = prop::sample::select(vec![
+        "x = 1", "    y()", "", "- item", "1. one", "# note", "> quote", "---", "a | b", "EOF",
+    ]);
+    (
+        prop::collection::vec((indent.clone(), code), 0..5),
+        indent,
+        prop::sample::select(vec!["", "\n", "\n   Then:\n\n", "\nProse.\n\n"]),
+    )
+        .prop_map(|(lines, closing_indent, after)| {
+            let code: String = lines
+                .iter()
+                .map(|(indent, code)| format!("{indent}{code}\n"))
+                .collect();
+            format!("   ```py:file.py\n{code}{closing_indent}```\n{after}")
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn closed_files_in_steps_are_never_lost(steps in prop::collection::vec(step_with_file(), 1..4)) {
+        let markdown: String = steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| format!("{}. Step:\n{step}", index + 1))
+            .collect();
+        assert_no_file_is_lost(&markdown);
+    }
 }

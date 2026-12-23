@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, LineDiff, SideBySideHunk, build_side_by_side_hunks,
-    collapse_hunks, compute_line_diff, detect_artifact_kind, extract_fenced_artifacts,
+    collapse_hunks, compute_line_diff, detect_artifact_kind, extract_reply_artifacts,
     parse_unified_diff,
 };
 use crate::ids::MessageId;
-use crate::tree::{ConversationTree, Message};
+use crate::tree::{ConversationTree, Message, MessageStatus};
 
 /// Minimum line count for an unnamed plain-code fence to be auto-extracted into
 /// the branch artifact list.
@@ -248,7 +248,7 @@ pub fn extract_branch_artifacts(messages: &[&Message]) -> Vec<ArtifactHistory> {
     let mut key_to_index: HashMap<String, usize> = HashMap::new();
 
     for msg in messages {
-        let detected = extract_fenced_artifacts(&msg.content);
+        let detected = extract_reply_artifacts(&msg.content, msg.status == MessageStatus::Complete);
         let mut per_message_unnamed_slot: HashMap<String, usize> = HashMap::new();
 
         for (block_index, block) in detected.into_iter().enumerate() {
@@ -328,7 +328,7 @@ pub fn extract_branch_artifacts(messages: &[&Message]) -> Vec<ArtifactHistory> {
 /// compact clickable artifact pills on assistant messages).
 #[must_use]
 pub fn extract_message_artifacts(message: &Message) -> Vec<ArtifactRevision> {
-    extract_fenced_artifacts(&message.content)
+    extract_reply_artifacts(&message.content, message.status == MessageStatus::Complete)
         .into_iter()
         .enumerate()
         .filter(|(_, block)| is_extractable_artifact(block))
