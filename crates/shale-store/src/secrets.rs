@@ -17,11 +17,11 @@
 //! never include secret values.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use shale_core::{CoreError, CoreResult, SecretKey, SecretStore};
+use shale_core::{CoreError, CoreResult, SecretKey, SecretStore, SecretTransaction};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -357,7 +357,7 @@ struct ProbeInner {
     /// user removed does not come back when a late probe exposes the keychain.
     /// After an upgrade this holds only changes that the keychain rejected.
     session_changes: Mutex<HashMap<String, Option<SecretKey>>>,
-    /// Held shared by `set`/`delete` and exclusively while a late probe replays
+    /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively while a late probe replays
     /// `session_changes`, so no write can slip between the replay and the switch
     /// to the keychain. Never held while waiting for the probe.
     mutation_gate: RwLock<()>,
@@ -759,6 +759,67 @@ impl SecretStore for DeferredSecretStore {
 
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.apply_change(account, None)
+    }
+
+    fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
+        let _ = self.wait_status();
+        let shared = self
+            .inner
+            .mutation_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.inner.keychain().is_some() {
+            // Prior values are visible, and the backend never changes again.
+            return None;
+        }
+        Some(Box::new(SessionTransaction {
+            inner: &self.inner,
+            _shared: shared,
+            previous: Vec::new(),
+        }))
+    }
+}
+
+/// Undoable changes to [`ProbeInner::session_changes`].
+///
+/// Rolling back restores what was recorded for each account, including that
+/// nothing was, so a later upgrade leaves the keychain entry alone. Holding the
+/// mutation gate keeps a late probe from replaying changes that may be undone.
+struct SessionTransaction<'a> {
+    inner: &'a ProbeInner,
+    _shared: RwLockReadGuard<'a, ()>,
+    /// Entries replaced by this transaction, oldest first. The outer `Option` is
+    /// `None` if the account had no recorded change.
+    previous: Vec<(String, Option<Option<SecretKey>>)>,
+}
+
+impl SessionTransaction<'_> {
+    fn record(&mut self, account: &str, change: Option<SecretKey>) {
+        let previous =
+            lock_ignoring_poison(&self.inner.session_changes).insert(account.to_owned(), change);
+        self.previous.push((account.to_owned(), previous));
+    }
+}
+
+impl SecretTransaction for SessionTransaction<'_> {
+    fn set(&mut self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.record(account, Some(secret.clone()));
+        Ok(())
+    }
+
+    fn delete(&mut self, account: &str) -> CoreResult<()> {
+        self.record(account, None);
+        Ok(())
+    }
+
+    fn rollback(self: Box<Self>) {
+        let mut changes = lock_ignoring_poison(&self.inner.session_changes);
+        for (account, previous) in self.previous.iter().rev() {
+            match previous {
+                Some(change) => changes.insert(account.clone(), change.clone()),
+                None => changes.remove(account),
+            };
+        }
     }
 }
 

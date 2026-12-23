@@ -1,13 +1,15 @@
 //! Regression tests for Issue #401: an OS keychain probe that answers after its
 //! timeout must upgrade the session to the keychain instead of being discarded.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shale_core::{CoreError, CoreResult, SecretKey, SecretStore};
+use shale_core::{CoreError, CoreResult, McpServerConfig, McpTransport, SecretKey, SecretStore};
+use shale_store::repo::mcp_header_account;
 use shale_store::secrets::{DeferredSecretStore, LateProbeReport, SecretBackendStatus};
-use shale_store::{MemorySecretStore, StoreError, StoreResult};
+use shale_store::{MemorySecretStore, Store, StoreError, StoreResult};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(20);
 const TEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -183,4 +185,151 @@ fn observers_run_immediately_after_a_late_probe_and_never_after_a_timely_one() {
     let reports = late_reports(&timely);
     assert_eq!(timely.wait_status(), SecretBackendStatus::Keychain);
     assert!(reports.try_recv().is_err());
+}
+
+fn docs_server(headers: &[(&str, &str)]) -> McpServerConfig {
+    McpServerConfig {
+        id: "docs".to_owned(),
+        name: "Docs".to_owned(),
+        transport: McpTransport::Http {
+            url: "http://127.0.0.1:9/mcp".to_owned(),
+            headers: headers
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+/// Makes every later write to `mcp_servers` fail at commit time, which is after
+/// the store has already changed the secrets.
+fn fail_mcp_commits(db_path: &std::path::Path) {
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE commit_child (
+                 id INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_update AFTER UPDATE ON mcp_servers
+                 BEGIN INSERT INTO commit_child VALUES (1); END;
+             CREATE TRIGGER fail_delete AFTER DELETE ON mcp_servers
+                 BEGIN INSERT INTO commit_child VALUES (1); END;",
+        )
+        .unwrap();
+}
+
+/// Returns a store whose keychain holds the credentials of a saved MCP server
+/// with headers `A` and `B`, reopened in a session whose probe timed out.
+struct McpSession {
+    _dir: tempfile::TempDir,
+    db_path: std::path::PathBuf,
+    keychain: Arc<MemorySecretStore>,
+    deferred: Arc<DeferredSecretStore>,
+    answer: Sender<ProbeResult>,
+    store: Store,
+}
+
+impl McpSession {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("shale.db");
+        let keychain = Arc::new(MemorySecretStore::new());
+        Store::open(&db_path, Arc::clone(&keychain) as _)
+            .unwrap()
+            .upsert_mcp_server(&docs_server(&[("A", "saved-a"), ("B", "saved-b")]))
+            .unwrap();
+        let (deferred, answer) = timed_out_store();
+        let store = Store::open(&db_path, Arc::clone(&deferred) as _).unwrap();
+        Self {
+            _dir: dir,
+            db_path,
+            keychain,
+            deferred,
+            answer,
+            store,
+        }
+    }
+
+    /// Lets the probe succeed and returns the keychain values of `A` and `B`.
+    fn upgrade(&self) -> [Option<String>; 2] {
+        let reports = late_reports(&self.deferred);
+        self.answer
+            .send(Ok(Arc::clone(&self.keychain) as _))
+            .unwrap();
+        let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(report.status, SecretBackendStatus::Keychain);
+        ["A", "B"].map(|key| value(&*self.keychain, &mcp_header_account("docs", key)))
+    }
+}
+
+#[test]
+fn rolled_back_mcp_changes_never_touch_saved_credentials_on_upgrade() {
+    let session = McpSession::new();
+    fail_mcp_commits(&session.db_path);
+
+    // Overwrites A and removes B, then fails to commit.
+    session
+        .store
+        .upsert_mcp_server(&docs_server(&[("A", "never-committed")]))
+        .expect_err("the commit must fail");
+    session
+        .store
+        .delete_mcp_server("docs")
+        .expect_err("the commit must fail");
+
+    assert_eq!(
+        session.upgrade(),
+        [Some("saved-a".to_owned()), Some("saved-b".to_owned())]
+    );
+}
+
+#[test]
+fn rolled_back_mcp_change_keeps_earlier_session_changes() {
+    let session = McpSession::new();
+    // The user replaces A and removes B; a later save then fails to commit.
+    session
+        .store
+        .upsert_mcp_server(&docs_server(&[("A", "new-a")]))
+        .unwrap();
+    fail_mcp_commits(&session.db_path);
+    session
+        .store
+        .upsert_mcp_server(&docs_server(&[("A", "never"), ("B", "never")]))
+        .expect_err("the commit must fail");
+
+    assert_eq!(session.upgrade(), [Some("new-a".to_owned()), None]);
+}
+
+#[test]
+fn committed_mcp_removal_is_replayed_on_upgrade() {
+    let session = McpSession::new();
+    assert!(session.store.delete_mcp_server("docs").unwrap());
+    assert_eq!(session.upgrade(), [None, None]);
+}
+
+#[test]
+fn late_probe_waits_for_an_open_transaction_that_may_roll_back() {
+    let keychain = Arc::new(MemorySecretStore::new());
+    keychain.set("key", &SecretKey::new("saved")).unwrap();
+    let (deferred, answer) = timed_out_store();
+    let reports = late_reports(&deferred);
+
+    let mut transaction = deferred.begin_transaction().expect("session-only store");
+    transaction.set("key", &SecretKey::new("undone")).unwrap();
+    answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
+    assert!(
+        reports.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the upgrade must not replay changes that can still be undone"
+    );
+    transaction.rollback();
+
+    reports.recv_timeout(TEST_DEADLINE).unwrap();
+    assert_eq!(value(&*keychain, "key").as_deref(), Some("saved"));
+    assert!(
+        deferred.begin_transaction().is_none(),
+        "the keychain shows prior values, so callers undo changes themselves"
+    );
 }

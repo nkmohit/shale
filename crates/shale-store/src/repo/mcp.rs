@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
-use shale_core::{CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore};
+use shale_core::{
+    CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
+};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -160,12 +162,40 @@ enum SecretOp {
     Delete(String),
 }
 
-/// Applies `ops` against `secrets`, recording each account's prior value so
-/// callers can roll back on subsequent secret-store or SQLite commit failures.
-fn apply_secret_ops(
-    secrets: &dyn SecretStore,
-    ops: Vec<SecretOp>,
-) -> StoreResult<Vec<(String, Option<SecretKey>)>> {
+/// How to undo the changes made by [`apply_secret_ops`]. Dropping it keeps them.
+enum SecretUndo<'a> {
+    /// The store undoes its own changes because it cannot see prior values.
+    Transaction(Box<dyn SecretTransaction + 'a>),
+    /// Prior values to write back.
+    PriorValues(&'a dyn SecretStore, Vec<(String, Option<SecretKey>)>),
+}
+
+impl SecretUndo<'_> {
+    fn roll_back(self) {
+        match self {
+            Self::Transaction(transaction) => transaction.rollback(),
+            Self::PriorValues(secrets, prior) => rollback_secret_ops(secrets, prior),
+        }
+    }
+}
+
+/// Applies `ops` against `secrets`, returning how to undo them if the SQLite
+/// commit fails. Undoes them itself if one of them fails.
+fn apply_secret_ops(secrets: &dyn SecretStore, ops: Vec<SecretOp>) -> StoreResult<SecretUndo<'_>> {
+    if let Some(mut transaction) = secrets.begin_transaction() {
+        for op in ops {
+            let result = match op {
+                SecretOp::Set(account, value) => transaction.set(&account, &value),
+                SecretOp::Delete(account) => transaction.delete(&account),
+            };
+            if let Err(err) = result {
+                transaction.rollback();
+                return Err(err.into());
+            }
+        }
+        return Ok(SecretUndo::Transaction(transaction));
+    }
+
     let mut rollback: Vec<(String, Option<SecretKey>)> = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
@@ -199,7 +229,7 @@ fn apply_secret_ops(
             }
         }
     }
-    Ok(rollback)
+    Ok(SecretUndo::PriorValues(secrets, rollback))
 }
 
 /// Restores accounts modified by [`apply_secret_ops`] in reverse order.
@@ -395,9 +425,9 @@ impl Store {
                 ops.push(SecretOp::Delete(account));
             }
 
-            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
+            let undo = apply_secret_ops(self.secrets().as_ref(), ops)?;
             if let Err(err) = tx.commit() {
-                rollback_secret_ops(self.secrets().as_ref(), rollback);
+                undo.roll_back();
                 return Err(err.into());
             }
             Ok(())
@@ -444,9 +474,9 @@ impl Store {
                 .into_iter()
                 .map(SecretOp::Delete)
                 .collect();
-            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
+            let undo = apply_secret_ops(self.secrets().as_ref(), ops)?;
             if let Err(err) = tx.commit() {
-                rollback_secret_ops(self.secrets().as_ref(), rollback);
+                undo.roll_back();
                 return Err(err.into());
             }
             Ok(true)

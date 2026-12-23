@@ -238,6 +238,33 @@ pub trait SecretStore: Send + Sync {
     fn has(&self, account: &str) -> CoreResult<bool> {
         Ok(self.get(account)?.is_some_and(|k| !k.is_empty()))
     }
+
+    /// Starts a group of changes that may need to be undone, for stores that
+    /// cannot currently see every persisted secret.
+    ///
+    /// Normally `get` returns the true prior value, so callers can undo a change
+    /// by writing that value back, and this returns `None`. While persistent
+    /// storage is out of reach, an existing secret looks absent, and "restoring"
+    /// that absence would delete it. Such a store returns a transaction that
+    /// knows how to undo its own changes.
+    fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
+        None
+    }
+}
+
+/// Undoable group of changes returned by [`SecretStore::begin_transaction`].
+///
+/// Changes apply immediately. Dropping the transaction keeps them. Other methods
+/// of the store must not be called on the same thread while it is alive.
+pub trait SecretTransaction {
+    /// Stores or overwrites the secret under `account`.
+    fn set(&mut self, account: &str, secret: &SecretKey) -> CoreResult<()>;
+
+    /// Deletes the secret stored under `account`. Succeeds if already absent.
+    fn delete(&mut self, account: &str) -> CoreResult<()>;
+
+    /// Undoes every change made through this transaction.
+    fn rollback(self: Box<Self>);
 }
 
 /// Reasoning effort level for reasoning-capable models.
