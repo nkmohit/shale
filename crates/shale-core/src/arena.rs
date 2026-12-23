@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::events::KnowledgeCitation;
-use crate::ids::{ArenaSessionId, ConversationId, MessageId};
+use crate::ids::{ArenaSessionId, ConversationId, MessageId, ProviderId};
 use crate::outside_text::TextOrigin;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
 use crate::tree::{Attachment, Message, MessageStatus, count_images};
@@ -51,6 +51,9 @@ pub struct ArenaAttemptUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaColumn {
     pub model_id: String,
+    /// Provider instance the column was routed to, when the target pinned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
     pub provider_kind: ProviderKind,
     pub params: ModelParams,
     pub content: String,
@@ -90,6 +93,7 @@ impl ArenaColumn {
     ) -> Self {
         Self {
             model_id: model_id.into(),
+            provider_id: None,
             provider_kind,
             params,
             content: String::new(),

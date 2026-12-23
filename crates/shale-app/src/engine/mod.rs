@@ -78,8 +78,8 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, AttachmentId, ConversationId, CoreEvent,
-    CostPeriod, MessageId, ModelInfo, ModelParams, NotificationLevel, ProviderId, ProviderKind,
-    SecretStore, ToolRefusal, WindowId,
+    CostPeriod, DiscoveredRuntimeSummary, MessageId, ModelInfo, ModelParams, NotificationLevel,
+    ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -859,6 +859,8 @@ struct EngineState {
     /// are listed again or the server changes.
     tool_refusals: Mutex<HashSet<ToolRefusal>>,
     local_contexts: Mutex<LocalContexts>,
+    /// Result of the last scan for local servers, for windows that open later.
+    last_runtime_scan: Mutex<Option<Vec<DiscoveredRuntimeSummary>>>,
     provider_cache: Mutex<ProviderClientCache>,
     /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
     key_saves: Arc<KeySaves>,
@@ -1026,6 +1028,7 @@ impl ShaleEngine {
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             tool_refusals: Mutex::new(HashSet::new()),
+            last_runtime_scan: Mutex::new(None),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             key_saves: Arc::default(),
             session_only_keys_shown: AtomicBool::new(false),

@@ -315,6 +315,24 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
     if state.is_message_streaming(conversation_id, assistant_message_id) {
         return;
     }
+    // Checked before anything is stopped or stored, so that the reply can still be continued.
+    let store = Arc::clone(&state.store);
+    let stored = tokio::task::spawn_blocking(move || store.get_message(assistant_message_id)).await;
+    let mut provider_id = provider_id;
+    if let Ok(Ok(Message {
+        provider_id: Some(provider),
+        model_id: Some(model_id),
+        ..
+    })) = stored
+    {
+        provider_id = match state.choose_provider(provider_id, provider).await {
+            Ok(id) => id,
+            Err(reason) => {
+                state.ask_for_provider(format!("{model_id}: {reason}"));
+                return;
+            }
+        };
+    }
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,

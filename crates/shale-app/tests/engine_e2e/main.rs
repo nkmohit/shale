@@ -37,7 +37,7 @@ mod local_runtime;
 mod multi_window;
 mod new_profile_theme;
 mod output_limit;
-mod preset_tool_scope;
+mod provider_choice;
 mod reasoning_without_open_tag;
 mod refused_background_requests;
 mod running_work;

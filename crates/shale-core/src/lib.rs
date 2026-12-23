@@ -91,17 +91,15 @@ pub use elicitation::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    ActivePreset, AppCommand, AppPreferences, ArenaTarget, AutoTitleMode,
-    ConversationKnowledgeOverride, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DecodedPreferences,
-    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
-    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport,
-    KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason,
-    KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    Notice, NoticeScope, NotificationDuration, NotificationLevel, PreferenceChange,
-    SearchIndexStatus, SendMode, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
+    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationKnowledgeOverride,
+    ConversationSummary, CoreEvent, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
+    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, ReturnedPromptSource, SearchIndexStatus,
+    SendMode, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{
@@ -160,7 +158,7 @@ pub use outside_text::{
     clean_imported_messages, clean_outside_text, origins_in_messages, origins_that_suspend_grants,
 };
 pub use panic::{catch_expected_panic, is_panic_expected};
-pub use preset::{AssistantPreset, builtin_presets};
+pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
     PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,
@@ -178,7 +176,9 @@ pub use provider::{
     estimate_cost_with_images_at, is_image_generation_model, next_image_price_usd,
     pricing_change_instants, pricing_for_model_at, scheduled_model_pricing_at,
 };
-pub use provider_choice::{EndpointClass, endpoint_class};
+pub use provider_choice::{
+    EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
+};
 pub use request_limits::{
     AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
     request_limits,

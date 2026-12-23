@@ -71,14 +71,13 @@ use shale_core::mcp_credentials::{
 use shale_core::shortcut::KeyCode;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ComposerTarget, ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ElicitationId,
-    ExternalAppKind, Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, MentionCategory, Message, MessageId,
-    ModelParams, NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory,
-    PromptImportMode, PromptTemplate, PromptVariable, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, RenderedPrompt, SavePermission, ShaleThemeTokens, ThemeAppearance,
-    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
-    is_portal_document, parse_mention_trigger, parse_slash_invocation, strip_mention_trigger,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderChoiceError,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ReturnedPromptSource,
+    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
+    decode_base64_utf8, encode_base64, parse_mention_trigger, strip_mention_trigger,
 };
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
@@ -107,8 +106,8 @@ use crate::state::{
     AppMode, CommandCallback, ComposerMcpStatus, FrameTimingTracker, InChatFindField,
     InChatFindMatch, McpBlankValue, McpSecretsForm, MentionEntry, ModelPickerOption,
     ModelPickerTarget, ModelSelection, PaidAction, PendingSend, PendingSendDispatch,
-    ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
-    join_drafts,
+    ProviderPreset, QuickAskPaidAction, ReturnedPrompt, SendMode, SettingsTab, ShaleUiState,
+    SlashMenuItem, SubmittedPrompt, join_drafts,
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
@@ -1533,7 +1532,34 @@ impl ShaleRootView {
                 });
             }
         }
-        self.after_core_event(&draft_context, window, cx);
+        if let Some(PendingSendDispatch {
+            conversation_id,
+            parent_id,
+            pending,
+        }) = effect.flush_pending_send
+        {
+            // Several first messages can wait, but only the last one is remembered.
+            if let Some(sent) = &mut self.state.submitted_chat_prompt
+                && sent.conversation_id.is_none()
+                && sent.content == pending.content
+            {
+                sent.conversation_id = Some(conversation_id);
+            }
+            self.emit_command(AppCommand::SendMessage {
+                conversation_id,
+                parent_id,
+                content: pending.content,
+                attachments: pending.attachments,
+                provider_id: pending.provider_id,
+                provider: pending.provider,
+                model_id: pending.model_id,
+                params: pending.params,
+                use_knowledge: pending.use_knowledge,
+            });
+        }
+        if let Some(returned) = effect.returned_prompt {
+            self.restore_returned_prompt(returned, window, cx);
+        }
         if effect.repeat_global_search {
             let cmd = self.state.repeat_global_search(50);
             self.emit_command(cmd);
@@ -5625,16 +5651,92 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Resolves the [`ProviderId`] to attach to Quick Ask requests and promotions.
-    fn resolved_quick_ask_provider_id(&self) -> Option<ProviderId> {
-        let provider = self.state.quick_ask.provider;
-        self.state.quick_ask.provider_id.or_else(|| {
-            if self.state.active_provider == provider {
-                self.state.active_provider_id
+    /// Returns the card for a request with the model selected in Chat, see
+    /// [`Self::request_provider_for`].
+    pub(crate) fn chat_request_provider(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        self.request_provider_for(&self.state.window_model(), cx)
+    }
+
+    /// Returns the card for a request with `model`.
+    ///
+    /// If the card is unclear, asks the user to choose. The caller must then send nothing and
+    /// keep what the user typed.
+    pub(crate) fn request_provider_for(
+        &mut self,
+        model: &ModelSelection,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        let choice =
+            self.state
+                .request_provider_id(model.provider_id, model.provider, &model.model_id);
+        if let Err(err) = choice {
+            self.ask_for_provider(format!("{}: {err}", model.model_id), cx);
+        }
+        choice
+    }
+
+    fn ask_for_provider(&mut self, message: String, cx: &mut Context<Self>) {
+        self.state
+            .push_notification(NotificationLevel::Warning, "Choose a Provider", message);
+        cx.notify();
+    }
+
+    /// Puts a prompt that the engine did not send back into the composer it came from.
+    ///
+    /// A returned edit resumes and sets the current draft aside, as when the edit began.
+    /// Any other text goes in front of what was typed since.
+    fn restore_returned_prompt(
+        &mut self,
+        returned: ReturnedPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let join = |typed: &str| {
+            if typed.trim().is_empty() {
+                returned.content.clone()
             } else {
-                None
+                format!("{}\n\n{typed}", returned.content)
             }
-        })
+        };
+        match returned.source {
+            ReturnedPromptSource::Chat {
+                conversation_id,
+                editing_message_id,
+            } => {
+                let typed = self.composer_input.read(cx).value().to_string();
+                let is_open = self
+                    .state
+                    .active_tree
+                    .as_ref()
+                    .is_some_and(|t| t.conversation().id == conversation_id);
+                let resumes_edit = is_open
+                    && self.state.editing_message_id.is_none()
+                    && editing_message_id
+                        .and_then(|id| self.state.begin_message_edit(id, &typed))
+                        .is_some();
+                let text = if resumes_edit {
+                    self.state.composer_attachments = returned.attachments;
+                    returned.content
+                } else {
+                    let text = join(&typed);
+                    self.state
+                        .composer_attachments
+                        .splice(0..0, returned.attachments);
+                    text
+                };
+                self.replace_composer_text(text, window, cx);
+            }
+            ReturnedPromptSource::Arena => {
+                let input = self.ensure_arena_composer_input(window, cx);
+                input.update(cx, |input, cx| {
+                    let text = join(&input.value());
+                    input.set_value(text, window, cx);
+                });
+            }
+        }
     }
 
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
@@ -5706,6 +5808,17 @@ impl ShaleRootView {
             return;
         }
 
+        let provider_id = match self.state.quick_ask_request_provider_id() {
+            Ok(id) => id,
+            Err(err) => {
+                self.state.quick_ask.prompt = prompt;
+                self.state.quick_ask.error =
+                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                cx.notify();
+                return;
+            }
+        };
+
         if !bypass_budget_confirm && self.hold_quick_ask_over_budget(QuickAskPaidAction::Ask, cx) {
             return;
         }
@@ -5714,7 +5827,6 @@ impl ShaleRootView {
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
-        let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.inherited_arena_params();
 
@@ -5828,6 +5940,19 @@ impl ShaleRootView {
         // answer that was asked for; anything else streams (and bills) a new one.
         let only_saves =
             can_promote_answer || (standalone && self.state.quick_ask.was_asked(&prompt));
+        let provider_id = match self.state.quick_ask_request_provider_id() {
+            Ok(id) => id,
+            Err(_) if only_saves => None,
+            Err(err) => {
+                if !shows_answer {
+                    self.state.quick_ask.prompt = prompt;
+                }
+                self.state.quick_ask.error =
+                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                cx.notify();
+                return;
+            }
+        };
         if !only_saves
             && !bypass_budget_confirm
             && self.hold_quick_ask_over_budget(QuickAskPaidAction::OpenInChat, cx)
@@ -5867,7 +5992,6 @@ impl ShaleRootView {
         } else {
             None
         };
-        let provider_id = self.resolved_quick_ask_provider_id();
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
         let kept = Box::new(self.state.quick_ask.clone());
@@ -5880,6 +6004,11 @@ impl ShaleRootView {
             // The engine creates a persisted conversation and immediately streams a reply.
             let request_id = self.state.begin_create_conversation();
             let title: String = prompt.chars().take(48).collect();
+            self.state.submitted_chat_prompt = Some(SubmittedPrompt {
+                conversation_id: None,
+                editing_message_id: None,
+                content: prompt.clone(),
+            });
             self.state.pending_sends.push(PendingSend {
                 request_id,
                 content: prompt.clone(),
@@ -7857,6 +7986,11 @@ impl ShaleRootView {
             content = prompt;
             (model.provider_id, model.provider, model.model_id) = image_target;
         }
+        // Checked before the budget, or the user would confirm it for a message that is refused.
+        let Ok(provider_id) = self.request_provider_for(&model, cx) else {
+            return;
+        };
+        model.provider_id = provider_id;
         let is_remote = !model.provider.is_local();
         if !bypass_budget_confirm
             && self
@@ -7869,10 +8003,11 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_over_budget_confirm = false;
-        if let Some(command) = used_template {
-            self.record_prompt_use(command);
-        }
-        self.plain_text_draft = None;
+        self.state.submitted_chat_prompt = Some(SubmittedPrompt {
+            conversation_id: self.state.active_tree.as_ref().map(|t| t.conversation().id),
+            editing_message_id: self.state.editing_message_id,
+            content: content.clone(),
+        });
         self.state.slash_menu_open = false;
         self.state.mention_menu_open = false;
         self.state.mention_trigger = None;
@@ -8034,10 +8169,13 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        let Ok(provider_id) = self.chat_request_provider(cx) else {
+            return;
+        };
         let command = AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id: Some(pivot_message_id),
-            provider_id: self.state.active_provider_id,
+            provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
             params: self.state.model_params.clone(),
@@ -8062,9 +8200,12 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        let Ok(provider_id) = self.chat_request_provider(cx) else {
+            return;
+        };
         let command = AppCommand::RegenerateTitle {
             conversation_id,
-            provider_id: self.state.active_provider_id,
+            provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
         };
@@ -8157,6 +8298,16 @@ impl ShaleRootView {
         };
         // Compare like with like: the retry uses the parameters the column first ran with.
         target.params = params;
+        // The answer stays on screen if the provider is unclear.
+        let model = ModelSelection {
+            provider_id: target.provider_id,
+            provider: target.provider_kind,
+            model_id: target.model_id.clone(),
+        };
+        let Ok(provider_id) = self.request_provider_for(&model, cx) else {
+            return;
+        };
+        target.provider_id = provider_id;
         if !bypass_budget_confirm
             && self.arena_send_needs_budget_confirm(std::slice::from_ref(&target))
         {
@@ -8241,6 +8392,30 @@ impl ShaleRootView {
         if targets.is_empty() {
             return;
         }
+        // An unclear column holds back only itself. The engine shows the reason in that column.
+        let mut refused = Vec::new();
+        for (index, target) in targets.iter_mut().enumerate() {
+            match self.state.request_provider_id(
+                target.provider_id,
+                target.provider_kind,
+                &target.model_id,
+            ) {
+                Ok(id) => target.provider_id = id,
+                Err(err) => {
+                    // The engine knows neither the active preset nor which card lists the model
+                    // and might accept the ID, so the column must say that it is undecided. It
+                    // sees a removed card itself, and then names that reason.
+                    if !matches!(err, ProviderChoiceError::Unavailable(_)) {
+                        target.provider_id = Some(ProviderId::UNRESOLVED);
+                    }
+                    refused.push(format!("Column {} ({}): {err}", index + 1, target.model_id));
+                }
+            }
+        }
+        if refused.len() == targets.len() {
+            self.ask_for_provider(refused.join("\n"), cx);
+            return;
+        }
         if !bypass_budget_confirm && self.arena_send_needs_budget_confirm(&targets) {
             self.state.pending_arena_over_budget_confirm = true;
             self.state.pending_arena_retry_column = None;
@@ -8248,6 +8423,10 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_arena_over_budget_confirm = false;
+        if !refused.is_empty() {
+            self.ask_for_provider(refused.join("\n"), cx);
+        }
+        self.state.submitted_arena_prompt = Some(prompt.clone());
         arena_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.arena_restored_prompt = None;
         self.state.arena_slots = targets.clone();

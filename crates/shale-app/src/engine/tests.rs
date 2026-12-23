@@ -246,7 +246,12 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
 
 #[test]
 fn select_provider_config_default_kind_is_deterministic() {
-    for &kind in ProviderKind::ALL {
+    let compatible = ProviderKind::OpenAiCompatible;
+    assert_eq!(
+        select_provider_config(&[], None, compatible).expect_err("no default address"),
+        shale_core::ProviderChoiceError::NoCard(compatible)
+    );
+    for &kind in ProviderKind::ALL.iter().filter(|k| **k != compatible) {
         let (k1, cfg1) = select_provider_config(&[], None, kind).expect("default fallback config");
         let (k2, cfg2) = select_provider_config(&[], None, kind).expect("default fallback config");
         assert_eq!(k1, ProviderCacheKey::DefaultKind(kind));
@@ -255,6 +260,10 @@ fn select_provider_config_default_kind_is_deterministic() {
             cfg1, cfg2,
             "DefaultKind fallback config must be deterministic so cache lookups hit"
         );
+        let (by_id, _) = select_provider_config(&[], Some(cfg1.id), kind).expect("default ID");
+        assert_eq!(by_id, k1);
+        select_provider_config(&[], Some(shale_core::ProviderId::new()), kind)
+            .expect_err("a deleted card must not turn into the defaults");
     }
 }
 
@@ -321,6 +330,7 @@ fn test_engine_state_with_store_and_notices(
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         tool_refusals: Mutex::new(HashSet::new()),
+        last_runtime_scan: Mutex::new(None),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         key_saves: Arc::default(),
         session_only_keys_shown: AtomicBool::new(false),
@@ -4827,4 +4837,42 @@ fn descriptions_of_parameters_named_like_schema_keywords_are_cleaned_too() {
             "$defs": {"examples": {"description": "Path", "examples": [hidden]}},
         })
     );
+}
+
+/// A window that opens after a model was deleted gets the last scan again, which must not bring
+/// the model back.
+#[tokio::test]
+async fn a_deleted_model_is_gone_from_the_scan_that_later_windows_get() {
+    let (state, mut event_rx) = test_engine_state();
+    let model = |id: &str| ModelInfo {
+        id: id.to_owned(),
+        ..shale_core::builtin_model_catalog()
+            .into_iter()
+            .next()
+            .expect("a built-in model")
+    };
+    let runtime = |base_url: &str| shale_core::DiscoveredRuntimeSummary {
+        preset_id: "ollama".to_owned(),
+        display_name: "Ollama".to_owned(),
+        kind: ProviderKind::Ollama,
+        base_url: base_url.to_owned(),
+        online: true,
+        models: vec![model("kept"), model("deleted")],
+        detected_server: None,
+    };
+    let (here, elsewhere) = ("http://127.0.0.1:11434", "http://192.168.1.20:11434");
+    state.publish_runtime_scan(vec![runtime(here), runtime(elsewhere)]);
+    let card = ProviderConfig {
+        base_url: "http://localhost:11434".to_owned(),
+        ..ProviderConfig::for_kind(ProviderKind::Ollama)
+    };
+    state.update_last_runtime_scan(&card, &[model("kept")]);
+
+    while event_rx.try_recv().is_ok() {}
+    state.resend_runtime_scan();
+    let Ok(CoreEvent::LocalRuntimesDiscovered { runtimes }) = event_rx.try_recv() else {
+        panic!("the scan is sent again");
+    };
+    assert_eq!(runtimes[0].models, [model("kept")]);
+    assert_eq!(runtimes[1].models.len(), 2, "another server keeps its list");
 }

@@ -34,7 +34,7 @@ use crate::motion::{
     render_streaming_caret,
 };
 use crate::plain_text::try_strip_markdown_plain;
-use crate::state::{AppMode, InChatFindField, KnowledgeCitation, PaidAction};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, ModelSelection, PaidAction};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -1334,6 +1334,14 @@ fn render_message_row(
                                 cx.notify();
                                 return;
                             };
+                            let model = ModelSelection {
+                                provider_id,
+                                provider,
+                                model_id: model_id.clone(),
+                            };
+                            let Ok(provider_id) = this.request_provider_for(&model, cx) else {
+                                return;
+                            };
                             let command = AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
@@ -1410,15 +1418,26 @@ fn render_message_row(
                                     return;
                                 }
                                 let use_knowledge = this.state.uses_knowledge();
-                                let provider_id = this
+                                // The reply is continued with its own model.
+                                let Some((provider, model_id)) = this
                                     .state
                                     .active_tree
                                     .as_ref()
                                     .and_then(|tree| tree.get(msg_id))
-                                    .and_then(|m| m.provider_id.zip(m.model_id.as_deref()))
-                                    .and_then(|(kind, model)| {
-                                        this.state.provider_id_for_model(kind, model)
-                                    });
+                                    .and_then(|m| m.provider_id.zip(m.model_id.clone()))
+                                else {
+                                    return;
+                                };
+                                let model = ModelSelection {
+                                    provider_id: this
+                                        .state
+                                        .provider_id_for_model(provider, &model_id),
+                                    provider,
+                                    model_id,
+                                };
+                                let Ok(provider_id) = this.request_provider_for(&model, cx) else {
+                                    return;
+                                };
                                 let command = AppCommand::ContinueReply {
                                     conversation_id: conv_id,
                                     assistant_message_id: msg_id,
