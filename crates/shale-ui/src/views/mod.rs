@@ -167,6 +167,11 @@ pub struct ShaleRootView {
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
+    /// The conversation whose export destination in `export_path_input` came from the save panel.
+    ///
+    /// The panel's replace confirmation covers one export of that conversation only, so the path
+    /// is dropped once it is used or another conversation becomes active.
+    picked_export_path_for: Option<ConversationId>,
     pub(crate) monthly_budget_input: Entity<InputState>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
@@ -977,6 +982,7 @@ impl ShaleRootView {
             import_path_input,
             external_config_path_input,
             export_path_input,
+            picked_export_path_for: None,
             monthly_budget_input,
             editing_preset_id: None,
             new_preset_name_input,
@@ -3596,6 +3602,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(conversation_id) = self.state.active_conversation_id() else {
+            return;
+        };
         // Only builds a path. If the folder does not exist, the OS dialog picks its own start.
         let directory = home_dir_from_env()
             .map(|home| home.join("Downloads"))
@@ -3605,10 +3614,68 @@ impl ShaleRootView {
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(selection) = rx.await else { return };
             let _ = weak.update_in(cx, |this, window, cx| {
+                let picked = matches!(selection, Ok(Some(_)));
+                // The panel does not block the app, so the active thread can change while it is
+                // open. The choice was made for the previous thread and must not reach this one.
+                if picked && this.state.active_conversation_id() != Some(conversation_id) {
+                    this.state.push_notification(
+                        NotificationLevel::Info,
+                        "Export destination not used",
+                        "The active thread changed while the save dialog was open. Browse again to export this thread.",
+                    );
+                    cx.notify();
+                    return;
+                }
                 this.apply_picked_path(&input, selection, window, cx);
+                if picked {
+                    this.picked_export_path_for = Some(conversation_id);
+                }
             });
         })
         .detach();
+    }
+
+    /// Clears a save panel destination that was chosen for a conversation that is no longer active.
+    fn expire_picked_export_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picked_export_path_for.is_some()
+            && self.picked_export_path_for != self.state.active_conversation_id()
+        {
+            self.picked_export_path_for = None;
+            self.export_path_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// Exports `conversation_id` to the custom path, or to `default_name` when that is blank.
+    ///
+    /// A destination from the save panel is used once and then cleared, even if it was edited, so
+    /// that a later export cannot silently replace the file. A path the user typed stays.
+    pub(crate) fn export_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        format: shale_core::ExportFormat,
+        default_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom = self.export_path_input.read(cx).value().trim().to_owned();
+        let picked_for = self.picked_export_path_for.take();
+        if picked_for.is_some() {
+            self.export_path_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        let picked_for_other = picked_for.is_some_and(|id| id != conversation_id);
+        let destination_path = if custom.is_empty() || picked_for_other {
+            default_name.to_owned()
+        } else {
+            custom
+        };
+        self.emit_command(AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            destination_path,
+        });
+        cx.notify();
     }
 
     /// Writes a picker result into `input`. Cancelling keeps the current text, and a picker that
@@ -5606,6 +5673,7 @@ impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
+        self.expire_picked_export_path(window, cx);
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
@@ -6344,6 +6412,47 @@ pub(crate) fn byte_offset_to_position(
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     let character = prefix[line_start..].chars().count() as u32;
     gpui_kit::component::input::Position::new(line, character)
+}
+
+#[cfg(test)]
+mod path_picker_tests {
+    use super::*;
+
+    // GPUI's simulated dialogs can only answer or cancel, so the failure is passed in directly.
+    #[gpui_kit::test]
+    fn picker_that_cannot_open_reports_an_error_and_keeps_the_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut content = None;
+        let handle = cx.open_window(gpui_kit::size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(ShaleUiState::default(), Arc::new(|_| {}), window, cx)
+            });
+            content = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = content.expect("root view constructed");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let input = this.import_path_input.clone();
+                input.update(cx, |s, cx| s.set_value("/tmp/typed.json", window, cx));
+                this.apply_picked_path(&input, Err("no file chooser portal"), window, cx);
+
+                assert_eq!(input.read(cx).value().as_ref(), "/tmp/typed.json");
+                let toast = this
+                    .state
+                    .notifications
+                    .iter()
+                    .find(|n| n.title == "Could not open file picker")
+                    .expect("the failure must be reported");
+                assert_eq!(toast.level, NotificationLevel::Error);
+                assert!(toast.message.contains("no file chooser portal"));
+            });
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

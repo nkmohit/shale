@@ -686,6 +686,111 @@ fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut Test
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversation { destination_path, .. } if destination_path == export_path)));
 }
 
+/// A destination confirmed in the save panel is valid for one export of one thread. Reusing it
+/// would silently replace the file that the first export wrote.
+#[gpui_kit::test]
+fn picked_export_destination_is_used_for_one_export_only_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    let export_input = cx.update(|cx| view.read(cx).export_path_input().clone());
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let answer_save_panel = |cx: &mut TestAppContext, path: &'static str| {
+        cx.simulate_new_path_selection(|_| Some(path.into()));
+        cx.run_until_parked();
+    };
+    let set_export_path = |cx: &mut TestAppContext, path: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            export_input.update(cx, |s, cx| s.set_value(path, window, cx));
+        })
+        .unwrap();
+    };
+    let open_thread = |cx: &mut TestAppContext, title: &str| {
+        let tree = ConversationTree::new(Conversation::new(title));
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationLoaded {
+                        tree: Box::new(tree),
+                    },
+                    window,
+                    cx,
+                );
+                v.set_mode(AppMode::Settings, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let field = |cx: &mut TestAppContext| cx.update(|cx| export_input.read(cx).value().to_string());
+    let exported_paths = || -> Vec<String> {
+        commands
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|c| match c {
+                AppCommand::ExportConversation {
+                    destination_path, ..
+                } => Some(destination_path),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The second format must not replace the file that the first one wrote.
+    open_thread(cx, "Thread A");
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    click(cx, "export-md-btn");
+    assert_eq!(field(cx), "");
+    click(cx, "export-json-btn");
+    assert_eq!(exported_paths(), ["/tmp/picked/a.md", "thread-a.json"]);
+
+    // Editing a picked path does not make it reusable.
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    set_export_path(cx, "/tmp/picked/a2.md");
+    click(cx, "export-md-btn");
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["/tmp/picked/a2.md", "thread-a.md"]);
+
+    // An unused destination does not carry over to another thread.
+    click(cx, "settings-export-browse-btn");
+    answer_save_panel(cx, "/tmp/picked/a.md");
+    open_thread(cx, "Thread B");
+    assert_eq!(field(cx), "");
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["thread-b.md"]);
+
+    // Neither does one that is confirmed only after the thread changed.
+    click(cx, "settings-export-browse-btn");
+    open_thread(cx, "Thread C");
+    answer_save_panel(cx, "/tmp/picked/b.md");
+    assert_eq!(field(cx), "");
+    assert!(cx.update(|cx| {
+        view.read(cx)
+            .state()
+            .notifications
+            .iter()
+            .any(|n| n.title == "Export destination not used")
+    }));
+    click(cx, "export-md-btn");
+    assert_eq!(exported_paths(), ["thread-c.md"]);
+
+    // A path the user typed never went through the panel and stays as before.
+    set_export_path(cx, "/tmp/typed/c.md");
+    click(cx, "export-md-btn");
+    assert_eq!(field(cx), "/tmp/typed/c.md");
+    assert_eq!(exported_paths(), ["/tmp/typed/c.md"]);
+}
+
 #[gpui_kit::test]
 fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();

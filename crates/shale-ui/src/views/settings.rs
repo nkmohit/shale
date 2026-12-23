@@ -5180,21 +5180,16 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(cid) = active_id {
-                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
-                                    let destination_path = if custom.is_empty() {
-                                        default_md_for_click.clone()
-                                    } else {
-                                        custom
-                                    };
-                                    this.emit_command(AppCommand::ExportConversation {
-                                        conversation_id: cid,
-                                        format: ExportFormat::Markdown,
-                                        destination_path,
-                                    });
+                                    this.export_conversation(
+                                        cid,
+                                        ExportFormat::Markdown,
+                                        &default_md_for_click,
+                                        window,
+                                        cx,
+                                    );
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -5203,21 +5198,16 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(cid) = active_id {
-                                    let custom = this.export_path_input.read(cx).value().trim().to_owned();
-                                    let destination_path = if custom.is_empty() {
-                                        default_json_for_click.clone()
-                                    } else {
-                                        custom
-                                    };
-                                    this.emit_command(AppCommand::ExportConversation {
-                                        conversation_id: cid,
-                                        format: ExportFormat::Json,
-                                        destination_path,
-                                    });
+                                    this.export_conversation(
+                                        cid,
+                                        ExportFormat::Json,
+                                        &default_json_for_click,
+                                        window,
+                                        cx,
+                                    );
                                 }
-                                cx.notify();
                             })),
                     ),
             );
