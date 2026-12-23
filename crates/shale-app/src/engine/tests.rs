@@ -237,6 +237,7 @@ fn test_engine_state_with_store(
         tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
         after_tree_load_hook: Mutex::new(None),
         lanes: Arc::new(KeyedLaneMap::new()),
+        compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
         search: SearchCoordinator::new(),

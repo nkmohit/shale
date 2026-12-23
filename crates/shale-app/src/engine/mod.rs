@@ -62,6 +62,7 @@ use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
+use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
@@ -428,6 +429,7 @@ struct EngineState {
     #[cfg(test)]
     after_tree_load_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lanes: Arc<KeyedLaneMap>,
+    compactions: Mutex<CompactionRegistry>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
     search: SearchCoordinator,
@@ -519,6 +521,7 @@ impl ShaleEngine {
             #[cfg(test)]
             after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),
+            compactions: Mutex::new(CompactionRegistry::default()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),

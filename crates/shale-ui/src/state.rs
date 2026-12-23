@@ -2430,6 +2430,18 @@ impl ShaleUiState {
         self.invalidate_branch_map_cache();
     }
 
+    fn count_added_message(&mut self, conversation_id: ConversationId) {
+        if let Some(summary) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            summary.message_count += 1;
+            summary.updated_at = Utc::now();
+            self.bump_sidebar_generation();
+        }
+    }
+
     /// Increments the sidebar generation counter and marks the grouped sidebar cache dirty.
     pub fn bump_sidebar_generation(&mut self) {
         self.sidebar_generation = self.sidebar_generation.saturating_add(1);
@@ -3299,15 +3311,32 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
                 }
-                if let Some(summary) = self
-                    .conversations
-                    .iter_mut()
-                    .find(|c| c.id == conversation_id)
+                self.count_added_message(conversation_id);
+            }
+            CoreEvent::InactiveMessageAdded {
+                conversation_id,
+                message,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
                 {
-                    summary.message_count += 1;
-                    summary.updated_at = Utc::now();
-                    self.bump_sidebar_generation();
+                    let parent_id = message.parent_id;
+                    // `insert_message` opens the new message, so the open branch is put back.
+                    let open_leaf = tree.conversation().active_leaf;
+                    let _ = tree.insert_message(*message);
+                    tree.conversation_mut().active_leaf = open_leaf;
+                    self.rebuild_active_path_cache();
+                    // A visible sibling of the new message may gain its branch switcher.
+                    let sibling_row = match parent_id {
+                        Some(parent_id) => self.active_row_index(parent_id).map(|row| row + 1),
+                        None => Some(0),
+                    };
+                    if let Some(row) = sibling_row.filter(|row| *row < self.active_message_count())
+                    {
+                        effect.push_remeasure_row(row);
+                    }
                 }
+                self.count_added_message(conversation_id);
             }
             CoreEvent::StreamDelta {
                 conversation_id,
@@ -10135,6 +10164,46 @@ mod tests {
                 .iter()
                 .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
         );
+    }
+
+    #[test]
+    fn message_added_on_an_inactive_branch_keeps_the_open_branch_and_scroll_position() {
+        let mut state = ShaleUiState::default();
+        let mut tree = ConversationTree::new(Conversation::new("Compacted elsewhere"));
+        let conv_id = tree.conversation().id;
+        let prompt = Message::user(conv_id, None, "Prompt");
+        let follow_up = Message::user(conv_id, Some(prompt.id), "Follow-up");
+        let open_leaf = follow_up.id;
+        tree.insert_message(prompt).expect("insert prompt");
+        tree.insert_message(follow_up).expect("insert follow-up");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree.clone()),
+        });
+
+        let summary = Message::system(conv_id, None, "Summary");
+        let summary_id = summary.id;
+        let effect = state.apply_core_event(CoreEvent::InactiveMessageAdded {
+            conversation_id: conv_id,
+            message: Box::new(summary.clone()),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+        assert_eq!(effect.remeasure_row, Some(0));
+
+        // The engine follows up with the conversation, which still has the same branch open.
+        tree.insert_message(summary).expect("insert summary");
+        tree.conversation_mut().active_leaf = Some(open_leaf);
+        let effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+
+        assert_eq!(state.active_message_count(), 2);
+        assert_eq!(state.active_row_index(open_leaf), Some(1));
+        assert_eq!(state.active_path_node(0).map(|n| n.sibling_count), Some(2));
+        let tree = state.active_tree.as_ref().expect("active tree");
+        assert!(tree.get(summary_id).is_some());
     }
 
     #[test]

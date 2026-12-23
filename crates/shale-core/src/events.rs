@@ -657,7 +657,8 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
     },
-    /// Cancels an active generation stream.
+    /// Cancels an active generation stream or, if the conversation has none, its in-flight
+    /// branch compaction and title regeneration.
     StopGeneration {
         conversation_id: ConversationId,
         message_id: Option<MessageId>,
@@ -917,6 +918,11 @@ pub enum AppCommand {
     SyncWindowState,
     /// Non-destructively summarizes and compacts the active conversation branch into
     /// a clean continuation branch (preserving 100% of original messages in SQLite).
+    ///
+    /// Fails with [`CoreEvent::BranchCompactionFailed`] while the conversation has a reply in
+    /// progress. Turns submitted while compaction runs start once it has finished, failed or
+    /// been stopped, and branch switches requested after such a turn wait with it. Other
+    /// commands are not delayed.
     CompactBranch {
         conversation_id: ConversationId,
         pivot_message_id: Option<MessageId>,
@@ -967,6 +973,12 @@ pub enum CoreEvent {
     },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {
+        conversation_id: ConversationId,
+        message: Box<Message>,
+    },
+    /// A new message node was saved on a branch that is not open. The open branch and its scroll
+    /// position stay as they are.
+    InactiveMessageAdded {
         conversation_id: ConversationId,
         message: Box<Message>,
     },

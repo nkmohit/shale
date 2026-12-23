@@ -870,6 +870,10 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
     if let Some(tree) = state.active_tree.as_mut() {
         let conv_id = tree.conversation().id;
         let leaf = tree.conversation().active_leaf;
+        // The showcase reply is still streaming, and a branch cannot be compacted during a reply.
+        if let Some(reply) = leaf.and_then(|id| tree.get_mut(id)) {
+            reply.status = shale_core::MessageStatus::Complete;
+        }
         let big_msg = shale_core::Message::user(
             conv_id,
             leaf,
@@ -942,6 +946,69 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+/// Regression test for #484: compacting is unavailable while a reply is streaming.
+#[gpui_kit::test]
+fn compact_branch_is_not_requested_while_a_reply_is_streaming(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Streaming Thread");
+    let conv_id = conv.id;
+    let user = shale_core::Message::user(conv_id, None, "Prompt");
+    let reply = shale_core::Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Partial",
+        shale_core::MessageStatus::Streaming,
+    );
+    let reply_id = reply.id;
+    state.active_tree = Some(
+        shale_core::ConversationTree::from_messages(conv, vec![user, reply]).expect("build tree"),
+    );
+    state.rebuild_active_path_cache();
+
+    let (handle, view, commands) = mount_window(cx, state);
+    let compact_requests = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| matches!(cmd, AppCommand::CompactBranch { .. }))
+            .count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::CompactActiveBranch), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(compact_requests(), 0);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).state().compaction_in_progress);
+        view.update(cx, |v, cx| {
+            v.state
+                .active_tree
+                .as_mut()
+                .expect("active tree")
+                .get_mut(reply_id)
+                .expect("reply")
+                .status = shale_core::MessageStatus::Complete;
+            v.state.rebuild_active_path_cache();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::CompactActiveBranch), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(compact_requests(), 1);
 }
 
 fn edit_test_attachment(name: &str) -> shale_core::Attachment {
