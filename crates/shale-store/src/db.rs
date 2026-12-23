@@ -94,6 +94,19 @@ pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     }
 }
 
+/// Whether `dir` is Shale's own data directory, the parent of
+/// [`default_db_path`], rather than a directory chosen with `--db`.
+#[cfg(unix)]
+fn is_app_data_dir(dir: &Path) -> bool {
+    default_db_path().is_some_and(|default_path| default_path.parent() == Some(dir))
+}
+
+/// Ensures the database directory `dir` exists and is not a symlink.
+///
+/// On Unix, a directory created here and Shale's own data directory are made
+/// owner-only (`0o700`). Any other existing directory belongs to the user (for
+/// example `$HOME` or a group-shared folder), so its mode is left alone and the
+/// `0o600` mode of the database files keeps their contents private.
 pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -117,7 +130,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
                 // Do not chmod shared sticky directories such as /tmp.
-                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 {
+                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 && is_app_data_dir(dir) {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
@@ -714,9 +727,10 @@ impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     ///
     /// The special path `:memory:` opens a private in-memory database.
-    /// On Unix, parent directories are hardened to `0o700`, the database file
-    /// and any WAL/SHM sidecars are hardened to `0o600`, and symlink targets
-    /// are rejected.
+    /// On Unix, the database file and any WAL/SHM sidecars are hardened to
+    /// `0o600`, and symlink targets are rejected. The parent directory is
+    /// hardened to `0o700` only when it is created here or is Shale's own data
+    /// directory; the mode of any other existing directory is left unchanged.
     pub fn open(path: impl AsRef<Path>, secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {

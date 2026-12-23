@@ -405,8 +405,85 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Explains the risk when other users may be able to write to the folder of the
+/// open database at `db_path`, or returns `None` when there is nothing to report.
+///
+/// The `0600` mode of the database stops others from reading it, but anyone who
+/// can write to its folder can still delete or replace it. Only the mode bits are
+/// checked, so write access granted by an access control list is not noticed.
+#[must_use]
+pub fn shared_folder_warning(db_path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if db_path.as_os_str() == ":memory:" {
+            return None;
+        }
+        let folder = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let folder_meta = std::fs::metadata(folder).ok()?;
+        // Shale created or tightened this file, so its owner is the current user.
+        let user_id = std::fs::symlink_metadata(db_path).ok()?.uid();
+        others_can_replace_files(
+            folder_meta.mode(),
+            folder_meta.uid(),
+            folder_meta.gid(),
+            user_id,
+        )
+        .then(|| {
+            format!(
+                "Other users of this computer may be able to write to the folder {}. They could delete or replace your Shale database there. Use a folder that only you can write to, or remove their write access.",
+                folder.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        None
+    }
+}
+
+/// Whether a folder's mode bits let someone other than `user_id` delete or
+/// replace files in it.
+#[cfg(unix)]
+fn others_can_replace_files(mode: u32, owner_id: u32, group_id: u32, user_id: u32) -> bool {
+    // In a sticky folder such as /tmp, users can only remove their own files.
+    if mode & 0o1000 != 0 {
+        return false;
+    }
+    // Many Linux systems give each user a private group with the user's own
+    // number and create folders as 0775, which shares them with nobody.
+    let is_private_group = cfg!(target_os = "linux") && owner_id == user_id && group_id == user_id;
+    mode & 0o002 != 0 || (mode & 0o020 != 0 && !is_private_group)
+}
+
+/// Makes a damaged database file readable only by the user before it is set
+/// aside, because [`Store::open`] never sees it again. A failure is only logged:
+/// it must not stop the recovery.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not make the damaged database file readable only by its owner"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Moves a corrupt SQLite file (along with any `-wal` and `-shm` sidecars) to a
 /// timestamped `.corrupt.<UTC>` quarantine path so no data is silently deleted.
+/// On Unix the moved files are made owner-only (`0o600`).
 pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
     if std::fs::symlink_metadata(db_path)?.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -423,6 +500,7 @@ pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
         counter = counter.saturating_add(1);
     }
 
+    restrict_to_owner(db_path);
     std::fs::rename(db_path, &candidate)?;
 
     for sidecar in ["-wal", "-shm"] {
@@ -430,6 +508,7 @@ pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
         if let Ok(meta) = std::fs::symlink_metadata(&src)
             && !meta.file_type().is_symlink()
         {
+            restrict_to_owner(&src);
             let dst = append_path_suffix(&candidate, sidecar);
             if let Err(err) = std::fs::rename(&src, &dst) {
                 tracing::warn!(
@@ -722,6 +801,23 @@ mod tests {
     #[test]
     fn default_db_path_matches_store_crate() {
         assert_eq!(default_db_path(), shale_store::db::default_db_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_folder_warning_covers_group_write_except_private_groups() {
+        const USER: u32 = 1000;
+        const TEAM: u32 = 2000;
+        assert!(others_can_replace_files(0o775, USER, TEAM, USER));
+        assert!(others_can_replace_files(0o2775, TEAM, TEAM, USER));
+        assert!(!others_can_replace_files(0o755, USER, TEAM, USER));
+        assert!(!others_can_replace_files(0o1777, 0, 0, USER));
+        // The private group convention only exists on Linux.
+        assert_eq!(
+            others_can_replace_files(0o775, USER, USER, USER),
+            !cfg!(target_os = "linux")
+        );
+        assert!(others_can_replace_files(0o777, USER, USER, USER));
     }
 
     #[test]
