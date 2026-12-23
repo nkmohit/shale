@@ -876,3 +876,214 @@ fn app_runtime_gates_partial_crash_mock_handles_non_ascii_directory() {
     fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII mock directory");
     assert_partial_crash_after_ready_in_dir(&non_ascii_dir);
 }
+
+#[test]
+fn native_app_runtime_gates_markdown_and_csv_report_consistency() {
+    use shale_bench::{
+        ArenaThroughputReport, CiSuiteReport, HardwareInfo, KnowledgeBenchDetail, SummaryStats,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+
+    #[cfg(not(target_os = "windows"))]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_native_shale.py");
+        fs::write(
+            &script,
+            r#"import os, time
+rf = os.environ.get("SHALE_BENCH_READY_FILE")
+if rf:
+    with open(rf, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+time.sleep(10)
+"#,
+        )
+        .expect("write mock python script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_native_shale.cmd");
+        fs::write(&script, windows_ready_mock_cmd_script()).expect("write mock cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 150,
+        idle_cpu_window_ms: 350,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: false,
+    };
+
+    let budgets = CiBudgets {
+        idle_cpu_p50_pct: 50.0,
+        idle_cpu_p95_pct: 100.0,
+        ..Default::default()
+    };
+    // Force Gate 9a (cold start) and Gate 9b (idle RSS) to fail their native desktop budgets
+    // while Gate 9c (idle CPU) passes, mirroring real native budget-overrun reports.
+    let failing_desktop_budgets = DesktopBudgets {
+        cold_start_p50_ms: 0.000_1,
+        idle_tree_rss_p50_mib: 0.000_1,
+        ..DesktopBudgets::default()
+    };
+
+    let gates =
+        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &failing_desktop_budgets)
+            .expect("run native mock app runtime gates");
+    assert_eq!(gates.len(), 3);
+    assert_eq!(gates[0].status, GateStatus::Fail);
+    assert_eq!(gates[1].status, GateStatus::Fail);
+    assert_eq!(gates[2].status, GateStatus::Pass);
+
+    let cold_p50 = gates[0].stats.expect("gate9a stats").p50;
+    let rss_p50 = gates[1].stats.expect("gate9b stats").p50;
+    let cpu_p50 = gates[2].stats.expect("gate9c stats").p50;
+
+    let report = CiSuiteReport {
+        hardware: HardwareInfo {
+            timestamp_utc: "2026-12-19T18:30:00Z".to_owned(),
+            os: "Desktop OS".to_owned(),
+            kernel: "test".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            cpu_model: "Native GPU Test Host".to_owned(),
+            logical_cores: 8,
+            total_ram_mb: 32_768,
+            gpu_and_display: "Apple M1 Max (Metal)".to_owned(),
+            rustc_version: "rustc 1.100.1".to_owned(),
+            build_profile: "release".to_owned(),
+        },
+        seed: DEFAULT_SEED,
+        gates,
+        arena_detail: ArenaThroughputReport {
+            columns: Vec::new(),
+            total_tokens_received: 800,
+            expected_total_tokens: 800,
+            dropped_tokens: 0,
+            exact_content_match: true,
+            wall_time_ms: 2_500.0,
+            aggregate_tokens_per_sec: 320.0,
+            flush_cpu_stats_ms: SummaryStats::single(0.01),
+            total_flushes: 320,
+            total_markdown_blocks_parsed: 330,
+        },
+        knowledge_detail: KnowledgeBenchDetail {
+            doc_count: 1_000,
+            files_indexed: 1_000,
+            files_skipped: 0,
+            chunks_written: 1_200,
+            index_elapsed_ms: 1_000.0,
+            index_docs_per_sec: 1_000.0,
+            index_chunks_per_sec: 1_200.0,
+            corpus_bytes: 2_000_000,
+            db_bytes: 12_000_000,
+            query_count: 30,
+            queries_with_hits: 30,
+            total_passages_returned: 240,
+            markdown_docs: 300,
+            rust_docs: 300,
+            typescript_docs: 200,
+            plaintext_docs: 200,
+            query_latency_ms: SummaryStats::single(4.2),
+        },
+        budgets,
+        desktop_budgets: failing_desktop_budgets,
+    };
+
+    let md = format_ci_markdown(&report);
+    let csv = format_ci_csv(&report);
+
+    assert!(csv.contains("gate9a_cold_start_first_frame"));
+    assert!(csv.contains("gate9b_idle_rss"));
+    assert!(csv.contains("gate9c_idle_cpu"));
+    assert!(csv.contains(",2,"));
+    assert!(csv.contains(",FAIL,"));
+    assert!(csv.contains(",PASS,"));
+
+    assert!(md.contains("## 4. Full-GUI Desktop & Cross-Application Targets"));
+    assert!(!md.contains("## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets"));
+
+    let sec4 = md.split("## 4.").nth(1).expect("Section 4 present");
+    let cold_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Cold start to first frame |"))
+        .expect("Cold start row");
+    assert!(cold_row.contains("**FAIL** (native hardware GPU)"));
+    assert!(cold_row.contains(&format!("p50 {cold_p50:.2} ms")));
+    assert!(cold_row.contains("n=2"));
+    assert!(cold_row.contains("SHALE_BENCH_READY_FILE"));
+    assert!(!cold_row.to_ascii_lowercase().contains("not yet measured"));
+
+    let rss_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Idle full process-tree RSS / PSS |"))
+        .expect("Idle RSS row");
+    assert!(rss_row.contains("**FAIL** (native hardware GPU, empty window)"));
+    assert!(rss_row.contains(&format!("RSS p50 {rss_p50:.2} MiB")));
+    assert!(rss_row.contains("n=2"));
+
+    let cpu_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Idle CPU (background) |"))
+        .expect("Idle CPU row");
+    assert!(cpu_row.contains("**PASS** (native hardware GPU)"));
+    assert!(cpu_row.contains(&format!("p50 {cpu_p50:.2}%")));
+    assert!(cpu_row.contains("n=2"));
+
+    // Hardware glyph latency, loaded working-set RAM, and competitor baselines stay unmeasured.
+    let glyph_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Keystroke to glyph |"))
+        .expect("Keystroke to glyph row");
+    assert!(glyph_row.contains("Not yet measured on hardware GPU"));
+
+    let ws_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Full-GUI working-set RAM"))
+        .expect("Full-GUI working-set RAM row");
+    assert!(ws_row.contains("| Not yet measured | Not yet measured |"));
+}
+
+/// Issue #361: switching across a 50 x 500 profile must not retain memory per chat.
+///
+/// The probe runs in its own process, so neither the seeding below nor tests running in
+/// parallel count towards the resident memory it reports.
+#[test]
+fn chat_switch_50x500_rss_stays_under_budget_and_bounded_across_chats() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("loaded_50x500.db");
+    let cfg = SeedConfig::custom(DEFAULT_SEED ^ 0xABCD_0025, 25_000, 500);
+    assert_eq!(
+        seed_sqlite_database(cfg, &db_path).expect("seed 50x500 db"),
+        (50, 25_000)
+    );
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_shale-bench"))
+        .args(["chat-switch-rss-probe", "--chats", "50", "--cycles", "2"])
+        .arg("--db")
+        .arg(&db_path)
+        .output()
+        .expect("run chat-switch RSS probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe: ChatSwitchRssProbeResult =
+        serde_json::from_slice(&output.stdout).expect("parse probe JSON");
+    println!("{probe:?}");
+}

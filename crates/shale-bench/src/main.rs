@@ -58,6 +58,8 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        // Several subcommands print JSON on stdout, which log lines would corrupt.
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
