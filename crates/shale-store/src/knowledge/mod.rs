@@ -20,6 +20,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use shale_core::fold_for_match;
 use uuid::Uuid;
 
 use crate::db::Store;
@@ -315,8 +316,8 @@ impl Store {
     }
 
     /// Lists indexed documents across registered knowledge folders for `@file`
-    /// composer autocomplete, optionally filtered by a case-insensitive substring
-    /// match against `relative_path` or `folder.name`.
+    /// composer autocomplete, optionally filtered by a substring match against
+    /// `relative_path` or `folder.name` that ignores case and Unicode normalization form.
     pub fn list_indexed_files(
         &self,
         query: &str,
@@ -325,19 +326,19 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let capped = i64::try_from(limit.min(200)).unwrap_or(200);
-        let needle = query.trim().to_ascii_lowercase();
+        let capped = limit.min(200);
+        let needle = fold_for_match(query.trim());
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT f.id, f.name, f.root_path, d.relative_path, d.byte_size
                  FROM knowledge_documents d
                  JOIN knowledge_folders f ON f.id = d.folder_id
-                 WHERE (?1 = '' OR LOWER(d.relative_path) LIKE '%' || ?1 || '%' OR LOWER(f.name) LIKE '%' || ?1 || '%')
-                 ORDER BY d.relative_path COLLATE NOCASE ASC
-                 LIMIT ?2",
+                 ORDER BY d.relative_path COLLATE NOCASE ASC",
             )?;
+            // SQLite's LOWER and LIKE only fold ASCII, so rows are matched here. They are
+            // read lazily, and `take` stops the scan as soon as the limit is reached.
             let rows = stmt
-                .query_map(params![needle, capped], |row| {
+                .query_map([], |row| {
                     let folder_id: String = row.get(0)?;
                     let folder_name: String = row.get(1)?;
                     let root_path: String = row.get(2)?;
@@ -352,6 +353,14 @@ impl Store {
                         size_bytes: u64::try_from(byte_size).unwrap_or(0),
                     })
                 })?
+                .filter(|entry| {
+                    entry.as_ref().map_or(true, |file| {
+                        needle.is_empty()
+                            || fold_for_match(&file.relative_path).contains(&needle)
+                            || fold_for_match(&file.folder_name).contains(&needle)
+                    })
+                })
+                .take(capped)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
