@@ -555,3 +555,53 @@ fn artifact_pane_mermaid_preview_does_not_collide_with_row_zero(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn artifact_pane_shows_diff_without_hunk_ranges(cx: &mut TestAppContext) {
+    // Regression test for #512: the Diff view said "No differences between revisions."
+    let mut tree = ConversationTree::new(Conversation::new("Loose diff"));
+    let conv_id = tree.conversation().id;
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "Fix app.py"))
+        .expect("user message");
+    let reply = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(user),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            "```diff\n--- a/app.py\n+++ b/app.py\n@@\n def f():\n-    return 1\n+    return 2\n```",
+            MessageStatus::Complete,
+        ))
+        .expect("assistant message");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let cb: CommandCallback = Arc::new(|_| {});
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        Root::new(view, window, cx)
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::SharedString::from(format!("artifact-pill-{}-0", reply.as_uuid())),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window.try_find("artifact-diff-unified").is_some(),
+            "a diff artifact opens in the Diff view"
+        );
+        assert!(
+            window.try_find("artifact-hunk-header-0").is_some(),
+            "the hunk must render instead of the empty state"
+        );
+    })
+    .expect("window update");
+}
