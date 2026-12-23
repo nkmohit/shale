@@ -404,7 +404,8 @@ async fn dropped_connection_before_output_recovers() {
 #[tokio::test]
 async fn reset_connection_recovers_and_refused_connection_fails_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let base = format!("http://{}/v1", listener.local_addr().expect("addr"));
+    let address = listener.local_addr().expect("addr");
+    let base = format!("http://{address}/v1");
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);
     let server = tokio::spawn(async move {
@@ -437,8 +438,17 @@ async fn reset_connection_recovers_and_refused_connection_fails_at_once() {
         matches!(refused.error(2), ProviderError::Network(_)),
         "{refused:?}"
     );
-    // The first backoff alone is at least 187 ms, and three take over a second.
-    assert!(refused.elapsed < Duration::from_secs(1), "{refused:?}");
+    // Windows takes about two seconds to refuse a single connection, so compare
+    // with a plain connect. Three retries would add at least 1.3 s of backoff.
+    let started = Instant::now();
+    TcpStream::connect(address)
+        .await
+        .expect_err("nothing listens here");
+    let single_attempt = started.elapsed();
+    assert!(
+        refused.elapsed < single_attempt + Duration::from_secs(1),
+        "one refusal takes {single_attempt:?}: {refused:?}"
+    );
 }
 
 #[tokio::test]
